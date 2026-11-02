@@ -1643,7 +1643,7 @@ function WriteReadyToGoState([string]$RuntimeKind, [string]$RuntimeStatus, [stri
     $directKitReady = if ($runtimeStatusValue -eq "ok" -and $drumsepModelValue -eq "ok") { "yes" } else { "no" }
     $kitSplitReady = if ($normalModelReady -eq "yes" -and $directKitReady -eq "yes") { "yes" } else { "no" }
     $timestamp = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-    @(
+    $readyLines = @(
         "READY_TO_GO_STATUS=$readyStatus",
         "READY_TO_GO_DETAIL=$detailValue",
         "READY_TO_GO_LAST_CHECK_UTC=$timestamp",
@@ -1660,7 +1660,12 @@ function WriteReadyToGoState([string]$RuntimeKind, [string]$RuntimeStatus, [stri
         "SIX_STEM_READY=$sixStemReady",
         "DIRECT_KIT_READY=$directKitReady",
         "KIT_SPLIT_READY=$kitSplitReady"
-    ) | Out-File -FilePath $readyPath -Encoding ascii
+    )
+    [System.IO.File]::WriteAllText(
+        $readyPath,
+        ([string]::Join("`n", $readyLines) + "`n"),
+        [System.Text.UTF8Encoding]::new($false)
+    )
     return $true
 }
 
