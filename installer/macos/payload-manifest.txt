@@ -62,6 +62,7 @@ scripts/reaper/_internal/STEMwerk_Window.lua	_internal/STEMwerk_Window.lua
 scripts/reaper/_internal/STEMwerk_Workflow.lua	_internal/STEMwerk_Workflow.lua
 scripts/reaper/_internal/stemwerk_drumsep_process.py	_internal/stemwerk_drumsep_process.py
 scripts/reaper/_internal/stemwerk_samplerate_guard.py	_internal/stemwerk_samplerate_guard.py
+scripts/reaper/_internal/stemwerk_model_catalog.py	_internal/stemwerk_model_catalog.py
 scripts/reaper/assets/toolbar_icons/README.txt	assets/toolbar_icons/README.txt
 scripts/reaper/assets/toolbar_icons/single/stemwerk_all_stems_24.png	assets/toolbar_icons/single/stemwerk_all_stems_24.png
 scripts/reaper/assets/toolbar_icons/single/stemwerk_all_stems_30.png	assets/toolbar_icons/single/stemwerk_all_stems_30.png

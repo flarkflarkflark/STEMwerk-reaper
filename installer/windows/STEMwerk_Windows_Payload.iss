@@ -57,6 +57,7 @@ Source: "..\..\scripts\reaper\_internal\STEMwerk_Window.lua"; DestDir: "{app}\_i
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Workflow.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\stemwerk_drumsep_process.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\stemwerk_samplerate_guard.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\stemwerk_model_catalog.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
 
 ; Windows dependency constraints.
 Source: "..\..\scripts\reaper\constraints\base.txt"; DestDir: "{app}\constraints"; Flags: ignoreversion
