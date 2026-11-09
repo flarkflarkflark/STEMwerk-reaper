@@ -176,6 +176,96 @@ def verify_model_asset(path: str, filename: str) -> str:
     return "ok"
 
 
+# ---------------------------------------------------------------------------
+# Pinned MDX-Net runtime parameters (local-only loading)
+# ---------------------------------------------------------------------------
+# audio-separator normally resolves an MDX-Net model's runtime parameters by
+# looking up the MD5 of the model file in UVR's model-data JSON, which it
+# fetches from the network. STEMwerk processing must never do that, so the
+# parameters of the one MDX-Net model STEMwerk ships are pinned here instead.
+#
+# Provenance (read from a git-tracked source, not recalled from memory):
+#   Ultimate Vocal Remover GUI repository, commit 5517e0c,
+#   models/MDX_Net_Models/model_data/model_data.json, key
+#   "cd5b2989ad863f116c855db1dfe24e39".
+#   It is the only MDX entry with primary_stem "Reverb". It was added in
+#   upstream commit eb1ee99 (2023-09-25), the same commit that added the
+#   name-mapper entry "Reverb_HQ_By_FoxJoy" -> "Reverb HQ". Values are copied
+#   verbatim.
+#
+# The link between this MD5 and the actual model file is NOT assumed: it is
+# re-checked against the file on every load (md5 of the last 10000 KiB, the
+# same method in UVR and in audio-separator 0.23.0/0.24.4). A mismatch fails
+# closed; nothing here is ever used for a file whose MD5 differs.
+#
+# engine_output records what the audio-separator MDX engine really produces
+# (0.23.0 and 0.24.4 sources: audio is loaded at Separator.sample_rate, which
+# is 44100 and not overridden by STEMwerk, and mono is converted to stereo).
+# It does not preserve the source sample rate or channel count.
+_MD5_TAIL_BYTES = 10000 * 1024
+
+MDX_LOCAL_MODEL_SPECS = {
+    "dereverb": {
+        "md5": "cd5b2989ad863f116c855db1dfe24e39",
+        "model_data": {
+            "compensate": 1.035,
+            "mdx_dim_f_set": 3072,
+            "mdx_dim_t_set": 9,
+            "mdx_n_fft_scale_set": 6144,
+            "primary_stem": "Reverb",
+        },
+        # Exact output labels: primary stem "Reverb"; the secondary stem is
+        # audio-separator's "No " + primary stem.
+        "stem_identities": {"reverb": "reverb", "no reverb": "dry"},
+        "engine_output": {"samplerate": 44100, "channels": 2},
+    },
+}
+
+
+def local_mdx_spec(logical_id: str) -> Optional[Dict]:
+    """Pinned local-only MDX loading spec for a logical id (copy), or None."""
+    spec = MDX_LOCAL_MODEL_SPECS.get(str(logical_id))
+    if spec is None:
+        return None
+    return {
+        "md5": spec["md5"],
+        "model_data": dict(spec["model_data"]),
+        "stem_identities": dict(spec["stem_identities"]),
+        "engine_output": dict(spec["engine_output"]),
+    }
+
+
+def model_md5(path: str) -> str:
+    """MD5 of a model file exactly as UVR and audio-separator compute it.
+
+    MD5 of the last 10000 KiB, or of the whole file when it is smaller.
+    """
+    try:
+        digest = hashlib.md5(usedforsecurity=False)
+    except TypeError:
+        digest = hashlib.md5()
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        if size > _MD5_TAIL_BYTES:
+            fh.seek(-_MD5_TAIL_BYTES, 2)
+        digest.update(fh.read())
+    return digest.hexdigest()
+
+
+def verify_local_mdx_model(path: str, logical_id: str) -> str:
+    """Offline check that a cached file is the model the pinned spec describes.
+
+    Returns ``ok`` / ``missing`` / ``invalid`` (MD5 mismatch) / ``unsupported``
+    (no pinned spec for this logical id). Never downloads anything.
+    """
+    spec = MDX_LOCAL_MODEL_SPECS.get(str(logical_id))
+    if spec is None:
+        return "unsupported"
+    if not os.path.isfile(path):
+        return "missing"
+    return "ok" if model_md5(path) == spec["md5"] else "invalid"
+
+
 def catalog_completeness() -> Dict[str, List[str]]:
     """Report missing metadata per logical id.
 

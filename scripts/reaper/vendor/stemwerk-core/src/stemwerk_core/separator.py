@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
+import math
 import os
 import re
 import sys
@@ -104,7 +106,10 @@ _SEPARATOR_OUTPUT_STEM_IDENTITIES = {
 }
 
 
-def _separator_output_stem_identity(output_file: Union[str, Path]) -> Optional[str]:
+def _separator_output_stem_identity(
+    output_file: Union[str, Path],
+    extra_identities: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
     """Return the exact separator-generated stem identity from a filename."""
     filename_stem = Path(output_file).stem
     match = _SEPARATOR_OUTPUT_TOKEN_RE.search(filename_stem)
@@ -113,13 +118,18 @@ def _separator_output_stem_identity(output_file: Union[str, Path]) -> Optional[s
     # still preventing source-basename substrings from influencing identity.
     label = match.group("label") if match is not None else filename_stem
     label = label.strip().casefold()
-    return _SEPARATOR_OUTPUT_STEM_IDENTITIES.get(label)
+    identity = _SEPARATOR_OUTPUT_STEM_IDENTITIES.get(label)
+    if identity is None and extra_identities:
+        # Opt-in, exact, case-folded label match (never a substring match).
+        identity = extra_identities.get(label)
+    return identity
 
 
 def _map_separator_output_files(
     output_files: Sequence[Union[str, Path]],
     output_path: Path,
     required_stems: Optional[Sequence[str]] = None,
+    extra_identities: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Path]:
     """Map separator outputs by generated token, rejecting duplicates/misses."""
     result: Dict[str, Path] = {}
@@ -128,7 +138,7 @@ def _map_separator_output_files(
         if not output_file.is_absolute():
             output_file = output_path / output_file
 
-        identity = _separator_output_stem_identity(output_file)
+        identity = _separator_output_stem_identity(output_file, extra_identities)
         if identity is None:
             continue
         if identity in result:
@@ -274,6 +284,152 @@ def _load_local_demucs_asset(separator: Any, requested_model_name: str, resolved
         arch_config=separator.arch_specific_params["Demucs"],
     )
     separator.model_friendly_name = f"Demucs local asset: {Path(str(requested_model_name or '')).stem}"
+
+
+# ---------------------------------------------------------------------------
+# Opt-in local-only MDX-Net loading
+# ---------------------------------------------------------------------------
+# audio-separator's Separator.load_model() always calls download_model_files()
+# and then looks the model file's MD5 up in UVR's model-data JSON, which it
+# downloads when absent. Neither is acceptable during processing
+# (STEMWERK_PROCESSING_MAY_DOWNLOAD=no replaces download_model_files with a
+# blocker). This loader reproduces only the part of load_model() that builds
+# the MDX architecture instance (inspected in audio-separator 0.23.0 and
+# 0.24.4, where the MDX code path is identical) from a caller-supplied,
+# pinned parameter set, after proving the model file matches the pinned MD5.
+# It never touches the network, never falls back to another model, and fails
+# closed on any unverified input. Other audio-separator versions are refused.
+_LOCAL_MDX_AUDIO_SEPARATOR_VERSIONS = ("0.23.0", "0.24.4")
+_LOCAL_MDX_ARCH_KEYS = ("hop_length", "segment_size", "overlap", "batch_size", "enable_denoise")
+_LOCAL_MDX_MODEL_DATA_KINDS = {
+    "compensate": float,
+    "mdx_dim_f_set": int,
+    "mdx_dim_t_set": int,
+    "mdx_n_fft_scale_set": int,
+    "primary_stem": str,
+}
+_LOCAL_MDX_MD5_TAIL_BYTES = 10000 * 1024
+
+
+def _validate_local_mdx_spec(spec: Any) -> Tuple[str, Dict[str, Any], Dict[str, str]]:
+    """Strictly validate a pinned local MDX spec; return (md5, model_data, identities)."""
+    if not isinstance(spec, dict):
+        raise ValueError("local_mdx_spec_invalid:not_a_mapping")
+    md5 = spec.get("md5")
+    if not (isinstance(md5, str) and re.fullmatch(r"[0-9a-f]{32}", md5)):
+        raise ValueError("local_mdx_spec_invalid:md5")
+    data = spec.get("model_data")
+    if not isinstance(data, dict) or set(data) != set(_LOCAL_MDX_MODEL_DATA_KINDS):
+        raise ValueError("local_mdx_spec_invalid:model_data_keys")
+    clean: Dict[str, Any] = {}
+    for key, kind in _LOCAL_MDX_MODEL_DATA_KINDS.items():
+        value = data[key]
+        if kind is float:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("local_mdx_spec_invalid:%s" % key)
+            value = float(value)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("local_mdx_spec_invalid:%s" % key)
+        elif kind is int:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError("local_mdx_spec_invalid:%s" % key)
+        else:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("local_mdx_spec_invalid:%s" % key)
+        clean[key] = value
+    if clean["mdx_dim_t_set"] > 16:
+        raise ValueError("local_mdx_spec_invalid:mdx_dim_t_set")
+    raw_identities = spec.get("stem_identities")
+    if not isinstance(raw_identities, dict) or not raw_identities:
+        raise ValueError("local_mdx_spec_invalid:stem_identities")
+    identities: Dict[str, str] = {}
+    for label, identity in raw_identities.items():
+        if not (isinstance(label, str) and isinstance(identity, str) and label.strip() and identity.strip()):
+            raise ValueError("local_mdx_spec_invalid:stem_identities")
+        identities[label.strip().casefold()] = identity.strip().casefold()
+    return md5, clean, identities
+
+
+def _model_file_md5(path: Path) -> str:
+    """MD5 exactly as UVR and audio-separator compute it (last 10000 KiB)."""
+    try:
+        digest = hashlib.md5(usedforsecurity=False)
+    except TypeError:
+        digest = hashlib.md5()
+    size = path.stat().st_size
+    with open(path, "rb") as handle:
+        if size > _LOCAL_MDX_MD5_TAIL_BYTES:
+            handle.seek(-_LOCAL_MDX_MD5_TAIL_BYTES, 2)
+        digest.update(handle.read())
+    return digest.hexdigest()
+
+
+def _local_mdx_arch_params(separator: Any) -> Dict[str, Any]:
+    """MDX architecture parameters: the installed library's own defaults.
+
+    StemSeparator constructs Separator with mdx_params={"device": ...}, which
+    replaces the library defaults, so overlap/hop_length/segment_size would be
+    None. The defaults are read from the live Separator.__init__ signature
+    (never hard-coded); any recognised key already configured is kept.
+    """
+    defaults = None
+    try:
+        parameter = inspect.signature(type(separator).__init__).parameters.get("mdx_params")
+        defaults = parameter.default if parameter is not None else None
+    except (TypeError, ValueError):
+        defaults = None
+    if not isinstance(defaults, dict) or any(key not in defaults for key in _LOCAL_MDX_ARCH_KEYS):
+        raise RuntimeError("local_mdx_arch_defaults_unavailable")
+    arch = {key: defaults[key] for key in _LOCAL_MDX_ARCH_KEYS}
+    configured_all = getattr(separator, "arch_specific_params", None)
+    configured = configured_all.get("MDX") if isinstance(configured_all, dict) else None
+    if isinstance(configured, dict):
+        for key in _LOCAL_MDX_ARCH_KEYS:
+            if key in configured:
+                arch[key] = configured[key]
+    return arch
+
+
+def _load_local_mdx_asset(separator: Any, requested_model_name: str, spec: Any) -> None:
+    version = _pkg_version("audio-separator")
+    if version not in _LOCAL_MDX_AUDIO_SEPARATOR_VERSIONS:
+        raise RuntimeError("local_mdx_unsupported_audio_separator_version:%s" % (version or "unknown"))
+    expected_md5, model_data, _identities = _validate_local_mdx_spec(spec)
+    name = str(requested_model_name or "").strip()
+    if not name or Path(name).name != name:
+        raise ValueError("local_mdx_invalid_model_name")
+    model_file_dir = Path(str(getattr(separator, "model_file_dir", "") or _default_model_cache_dir()))
+    model_path = model_file_dir / name
+    if model_path.is_symlink() or not model_path.is_file():
+        raise RuntimeError("local_mdx_model_missing:%s" % model_path)
+    actual_md5 = _model_file_md5(model_path)
+    if actual_md5 != expected_md5:
+        raise RuntimeError("local_mdx_model_hash_mismatch:expected_%s:got_%s" % (expected_md5, actual_md5))
+    from audio_separator.separator.architectures.mdx_separator import MDXSeparator
+
+    arch_params = _local_mdx_arch_params(separator)
+    common_params = {
+        "logger": separator.logger,
+        "log_level": separator.log_level,
+        "torch_device": separator.torch_device,
+        "torch_device_cpu": separator.torch_device_cpu,
+        "torch_device_mps": separator.torch_device_mps,
+        "onnx_execution_provider": separator.onnx_execution_provider,
+        "model_name": name.split(".")[0],
+        "model_path": str(model_path),
+        "model_data": dict(model_data),
+        "output_format": separator.output_format,
+        "output_bitrate": separator.output_bitrate,
+        "output_dir": separator.output_dir,
+        "normalization_threshold": separator.normalization_threshold,
+        "amplification_threshold": separator.amplification_threshold,
+        "output_single_stem": separator.output_single_stem,
+        "invert_using_spec": separator.invert_using_spec,
+        "sample_rate": separator.sample_rate,
+        "use_soundfile": separator.use_soundfile,
+    }
+    separator.model_instance = MDXSeparator(common_config=common_params, arch_config=arch_params)
+    separator.model_friendly_name = "MDX local asset: %s" % name.split(".")[0]
 
 
 def _processing_downloads_disabled() -> bool:
@@ -449,13 +605,25 @@ class SeparationResult:
 class StemSeparator:
     """High-level wrapper around audio-separator for stem separation."""
 
-    def __init__(self, model: str = "htdemucs", device: str = "auto", quality: str = DEFAULT_QUALITY) -> None:
+    def __init__(
+        self,
+        model: str = "htdemucs",
+        device: str = "auto",
+        quality: str = DEFAULT_QUALITY,
+        local_mdx_models: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> None:
         self.model = model
         self.device = device
         normalized_quality = (quality or DEFAULT_QUALITY).strip().lower()
         if normalized_quality not in QUALITY_PRESETS:
             raise ValueError(f"Unknown quality preset '{quality}'. Use one of {sorted(QUALITY_PRESETS)}.")
         self.quality = normalized_quality
+        # Opt-in local-only MDX-Net assets {model filename: pinned spec}. The
+        # default (empty) leaves every existing route completely untouched.
+        self.local_mdx_models: Dict[str, Dict[str, Any]] = {}
+        for _mdx_name, _mdx_spec in (local_mdx_models or {}).items():
+            _validate_local_mdx_spec(_mdx_spec)
+            self.local_mdx_models[str(_mdx_name)] = _mdx_spec
         self.on_progress: Optional[ProgressCallback] = None
         self.on_phase: Optional[Callable[[str], None]] = None
         # Authoritative final runtime evidence for the most recent separate()
@@ -770,7 +938,11 @@ class StemSeparator:
 
             audio_ver = _pkg_version("audio-separator") or ""
             demucs_name = model_name[:-5] if str(model_name).endswith(".yaml") else str(model_name)
-            if audio_ver.startswith("0.14") and demucs_name in {"htdemucs", "htdemucs_ft", "htdemucs_6s", "hdemucs_mmi"}:
+            local_mdx_spec = self.local_mdx_models.get(str(model_name))
+            if local_mdx_spec is not None:
+                separator.logger.info(f"Loading local-only MDX asset {model_name}...")
+                _load_local_mdx_asset(separator, model_name, local_mdx_spec)
+            elif audio_ver.startswith("0.14") and demucs_name in {"htdemucs", "htdemucs_ft", "htdemucs_6s", "hdemucs_mmi"}:
                 warnings.warn(
                     f"audio-separator {audio_ver} treats Demucs identifiers as UVR models; skipping load_model('{demucs_name}')."
                 )
@@ -885,7 +1057,13 @@ class StemSeparator:
 
         self._emit_progress(92.0, "Writing stems")
 
-        result = _map_separator_output_files(output_files, output_path, required_stems=stems)
+        local_mdx_spec = self.local_mdx_models.get(str(model_name))
+        extra_identities = None
+        if local_mdx_spec is not None:
+            extra_identities = _validate_local_mdx_spec(local_mdx_spec)[2]
+        result = _map_separator_output_files(
+            output_files, output_path, required_stems=stems, extra_identities=extra_identities
+        )
 
         self._emit_progress(100.0, "Complete")
 

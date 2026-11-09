@@ -30,6 +30,7 @@ workflow yet):
 
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -76,12 +77,47 @@ def _checked_expected_duration(expected_duration):
     return value
 
 
+def _checked_duration_tolerance(tolerance_seconds, tolerance_frac):
+    """Fail-closed validation of the two duration-tolerance arguments.
+
+    Both must be numeric, finite and non-negative. NaN, infinity and
+    negative values raise ValueError so a requested tolerance can never be
+    silently ignored or silently widened.
+    """
+    try:
+        seconds = float(tolerance_seconds)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "stemwerk_wav_validation: duration_tolerance_seconds must be numeric, got %r"
+            % (tolerance_seconds,)
+        )
+    try:
+        frac = float(tolerance_frac)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "stemwerk_wav_validation: duration_tolerance_frac must be numeric, got %r"
+            % (tolerance_frac,)
+        )
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(
+            "stemwerk_wav_validation: duration_tolerance_seconds must be finite and >= 0, got %r"
+            % (tolerance_seconds,)
+        )
+    if not math.isfinite(frac) or frac < 0:
+        raise ValueError(
+            "stemwerk_wav_validation: duration_tolerance_frac must be finite and >= 0, got %r"
+            % (tolerance_frac,)
+        )
+    return seconds, frac
+
+
 def validate_wav(
     wav_path,
     *,
     expected_samplerate: Optional[int] = None,
     expected_channels: Optional[int] = None,
     expected_duration: Optional[float] = None,
+    expected_format: Optional[str] = None,
     duration_tolerance_seconds: float = 0.5,
     duration_tolerance_frac: float = 0.01,
 ) -> WavValidationResult:
@@ -93,6 +129,7 @@ def validate_wav(
       2. file exists and is a regular file
       3. readable by soundfile (missing/truncated/garbage headers rejected)
       4. frame count > 0 and sample rate > 0
+      4b. expected container format (for example "WAV"), when provided
       5. expected sample rate, when provided
       6. expected channel count, when provided
       7. duration tolerance against the source audio, when provided
@@ -103,6 +140,9 @@ def validate_wav(
     ValueError only for invalid caller arguments.
     """
     expected_duration_value = _checked_expected_duration(expected_duration)
+    tolerance_seconds, tolerance_frac = _checked_duration_tolerance(
+        duration_tolerance_seconds, duration_tolerance_frac
+    )
 
     path = Path(wav_path)
     if not path.exists():
@@ -124,6 +164,13 @@ def validate_wav(
     if samplerate <= 0:
         return _fail("invalid_samplerate:%s" % path.name, frames=frames, channels=channels)
     duration = frames / float(samplerate)
+    if expected_format is not None:
+        actual_format = str(getattr(info, "format", "") or "")
+        if actual_format.upper() != str(expected_format).upper():
+            return _fail(
+                "format_mismatch:%s:%s_vs_%s" % (path.name, actual_format or "unknown", expected_format),
+                frames=frames, samplerate=samplerate, channels=channels, duration=duration,
+            )
     if expected_samplerate is not None and samplerate != int(expected_samplerate):
         return _fail(
             "samplerate_mismatch:%s:%d_vs_%d" % (path.name, samplerate, int(expected_samplerate)),
@@ -135,10 +182,7 @@ def validate_wav(
             frames=frames, samplerate=samplerate, channels=channels, duration=duration,
         )
     if expected_duration_value is not None:
-        tolerance = max(
-            float(duration_tolerance_seconds),
-            float(duration_tolerance_frac) * expected_duration_value,
-        )
+        tolerance = max(tolerance_seconds, tolerance_frac * expected_duration_value)
         if abs(duration - expected_duration_value) > tolerance:
             return _fail(
                 "duration_mismatch:%s:%.3fs_vs_%.3fs"
@@ -208,3 +252,96 @@ def validate_output_set(
                 channels=result.channels, duration=result.duration,
             )
     return WavValidationResult(ok=True, reason=OK_REASON)
+
+
+def _is_within(root: Path, path: Path) -> bool:
+    """True when path is equal to, or a descendant of, root."""
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def check_output_layout(
+    stems: Dict[str, str],
+    output_root,
+    expected_keys: Tuple[str, ...],
+    *,
+    canonical_filenames: bool = True,
+):
+    """Fail-closed layout safety for a workflow output set.
+
+    Verifies, BEFORE any content validation, that the registered outputs are
+    safe to consume:
+
+      1. the key set matches expected_keys exactly (sorted comparison)
+      2. every value is a regular, non-symlink, non-hardlinked file
+      3. every resolved path lives INSIDE output_root
+      4. no duplicate (resolved) paths
+      5. canonical "<key>.wav" filenames when canonical_filenames is enabled
+
+    Returns the first violation as a reason string, or None when the layout
+    is safe. Read-only: never writes, deletes or repairs.
+    """
+    expected = tuple(str(key) for key in expected_keys)
+    actual = sorted(str(key) for key in (stems or {}))
+    if actual != sorted(expected):
+        return (
+            "output_keys_mismatch:expected_%s:got_%s"
+            % ("+".join(sorted(expected)), "+".join(actual) if actual else "none")
+        )
+    root = Path(output_root).resolve()
+    seen_paths = set()
+    for key in expected:
+        value = stems.get(key)
+        if not value:
+            return "missing_output:%s" % key
+        path = Path(value)
+        if canonical_filenames and path.name != "%s.wav" % key:
+            return "unexpected_filename:%s:%s" % (key, path.name)
+        if path.is_symlink() or not path.is_file():
+            return "not_a_regular_file:%s:%s" % (key, path.name)
+        try:
+            link_count = os.lstat(path).st_nlink
+        except OSError as exc:
+            return "unreadable_output:%s:%s" % (key, type(exc).__name__)
+        if link_count != 1:
+            # A hardlinked output shares its inode with another path, so a
+            # later in-place write or delete could touch a file we do not own.
+            return "hardlinked_output:%s:%s" % (key, path.name)
+        try:
+            resolved = path.resolve()
+        except Exception as exc:
+            return "unresolvable_path:%s:%s" % (key, type(exc).__name__)
+        if not _is_within(root, resolved):
+            return "path_outside_output_dir:%s:%s" % (key, path.name)
+        if str(resolved) in seen_paths:
+            return "duplicate_output_path:%s" % resolved
+        seen_paths.add(str(resolved))
+    return None
+
+
+_AUDIO_EXTENSIONS = frozenset((
+    ".wav", ".wave", ".w64", ".rf64", ".flac", ".mp3", ".ogg", ".oga", ".opus",
+    ".m4a", ".aac", ".aif", ".aiff", ".aifc", ".wma", ".caf",
+))
+
+
+def find_unexpected_entries(output_root, allowed_names) -> list:
+    """Names in output_root that are not an expected output (fail-closed scan).
+
+    Read-only. An entry is unexpected when its name is not in allowed_names
+    AND it is a directory, a symlink (even a dangling one), or a file with
+    an audio extension. Extensions are compared case-insensitively, so
+    "EXTRA.WAV" and "x.Flac" count; names are compared exactly. Other plain
+    non-audio files are not outputs and are ignored. Returns a sorted list.
+    """
+    allowed = set(str(name) for name in allowed_names)
+    unexpected = []
+    for entry in Path(output_root).iterdir():
+        if entry.name in allowed:
+            continue
+        if entry.is_symlink() or entry.is_dir() or entry.suffix.lower() in _AUDIO_EXTENSIONS:
+            unexpected.append(entry.name)
+    return sorted(unexpected)

@@ -4546,6 +4546,431 @@ def check_installation():
         return False
 
 
+DEREVERB_WORKFLOW_MODE = "dereverb"
+VOCAL_DEREVERB_WORKFLOW_MODE = "vocal_dereverb"
+DEREVERB_MODEL_LOGICAL_ID = "dereverb"
+DEREVERB_EXPECTED_STEMS = ("dry", "reverb")
+# Exact output labels the MDX engine writes: "<input>_(<label>)_<model>.wav".
+# The primary stem of Reverb HQ is "Reverb"; the secondary stem is the
+# engine's "No " + primary stem. Identification is by this exact label only,
+# never by searching the (user-controlled) source filename.
+DEREVERB_STEM_LABELS = {"dry": "No Reverb", "reverb": "Reverb"}
+DEREVERB_OUTPUT_FORMAT = "WAV"
+# Both stems come from one engine pass over one input, so they must agree to
+# within a few milliseconds of the source (resampling rounds to whole frames).
+DEREVERB_DURATION_TOLERANCE_SECONDS = 0.01
+DEREVERB_DURATION_TOLERANCE_FRAC = 0.0
+DEREVERB_SOURCE_METADATA_FILENAME = "dereverb_source_metadata.json"
+
+
+def _is_dereverb_mode(workflow_mode):
+    return str(workflow_mode or "").strip().lower() == DEREVERB_WORKFLOW_MODE
+
+
+def _is_vocal_dereverb_mode(workflow_mode):
+    return str(workflow_mode or "").strip().lower() == VOCAL_DEREVERB_WORKFLOW_MODE
+
+
+def _load_internal_module(module_name, filename):
+    """Load a sibling _internal module (stdlib-only) by file path."""
+    import importlib.util
+
+    path = Path(__file__).resolve().parent / "_internal" / filename
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_plus_model_catalog():
+    return _load_internal_module("stemwerk_model_catalog_runtime", "stemwerk_model_catalog.py")
+
+
+def _load_plus_wav_validation():
+    return _load_internal_module("stemwerk_wav_validation_runtime", "stemwerk_wav_validation.py")
+
+
+def _resolve_dereverb_model(model_cache_dir):
+    """Resolve and fully verify the De-Reverb model in the managed cache (offline).
+
+    Checks, in order: catalog identity, file present, size + SHA-256 against
+    the catalog, then the MD5 that binds the file to the pinned MDX parameters.
+    Returns {"primary", "spec", "engine_output"}. Raises RuntimeError with a
+    stable reason when the model is absent, incomplete, invalid or has no
+    pinned local loading spec. Never downloads anything and never substitutes
+    another model.
+    """
+    catalog = _load_plus_model_catalog()
+    ident = catalog.resolve_model_identity(DEREVERB_MODEL_LOGICAL_ID)
+    if not ident.get("resolved"):
+        raise RuntimeError("dereverb_model_unresolved:%s" % DEREVERB_MODEL_LOGICAL_ID)
+    primary = str(ident.get("primary_asset") or "").strip()
+    if not primary:
+        raise RuntimeError("dereverb_model_unresolved:no_primary_asset")
+    model_path = Path(model_cache_dir) / primary
+    status = catalog.verify_model_asset(str(model_path), primary)
+    if status == "missing":
+        raise RuntimeError("dereverb_model_missing:%s" % model_path)
+    if status != "ok":
+        raise RuntimeError("dereverb_model_invalid:%s" % model_path)
+    spec = catalog.local_mdx_spec(DEREVERB_MODEL_LOGICAL_ID)
+    if spec is None:
+        raise RuntimeError("dereverb_model_unresolved:no_local_mdx_spec")
+    md5_status = catalog.verify_local_mdx_model(str(model_path), DEREVERB_MODEL_LOGICAL_ID)
+    if md5_status == "missing":
+        raise RuntimeError("dereverb_model_missing:%s" % model_path)
+    if md5_status != "ok":
+        raise RuntimeError("dereverb_model_hash_mismatch:%s" % model_path)
+    return {"primary": primary, "spec": spec, "engine_output": dict(spec["engine_output"])}
+
+
+def _fresh_dereverb_output_dir(output_root):
+    """Create a fresh, isolated output directory for this run.
+
+    Uses exclusive creation (exist_ok=False) with a pid+counter suffix so a
+    stale directory from an earlier run can never be reused and pre-existing
+    user files are never touched.
+    """
+    output_root.mkdir(parents=True, exist_ok=True)
+    for counter in range(1, 10000):
+        candidate = output_root / ("dereverb_%d_%d" % (os.getpid(), counter))
+        try:
+            candidate.mkdir(parents=False, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+    raise RuntimeError("dereverb_output_dir_exhausted:%s" % output_root)
+
+
+def _extract_dereverb_stems(result, output_root, model_stem):
+    """Take the dry/reverb outputs from the StemSeparator result, exactly.
+
+    The core has already mapped each output by its exact "(label)" token.
+    This re-checks that contract independently: exactly the keys dry+reverb
+    (nothing missing, nothing extra), each file name ending in the exact
+    "_(<label>)_<model>.wav" structure, and two distinct files.
+    """
+    stems = getattr(result, "stems", None)
+    if not isinstance(stems, dict):
+        raise ValueError("dereverb_result_invalid")
+    actual = sorted(str(key) for key in stems)
+    if actual != sorted(DEREVERB_EXPECTED_STEMS):
+        raise RuntimeError(
+            "dereverb_stems_incomplete:expected_%s:got_%s"
+            % ("+".join(sorted(DEREVERB_EXPECTED_STEMS)), "+".join(actual) if actual else "none")
+        )
+    mapped = {}
+    for key in DEREVERB_EXPECTED_STEMS:
+        path = _resolve_stem_path(output_root, stems[key])
+        suffix = "_(%s)_%s.wav" % (DEREVERB_STEM_LABELS[key], model_stem)
+        if not path.name.endswith(suffix):
+            raise ValueError("dereverb_unexpected_stem_label:%s:%s" % (key, path.name))
+        if not os.path.lexists(path):
+            raise FileNotFoundError("dereverb_stem_missing:%s" % path)
+        mapped[key] = str(path)
+    if len(set(mapped.values())) != len(mapped):
+        raise ValueError("dereverb_duplicate_stem_path")
+    return mapped
+
+
+def _probe_dereverb_source(source_path):
+    """Read source duration/sample-rate/channels, fail-closed."""
+    import math
+
+    import soundfile as sf
+
+    path = Path(source_path)
+    if not path.is_file():
+        raise FileNotFoundError("dereverb_source_missing:%s" % path)
+    try:
+        info = sf.info(str(path))
+    except Exception as exc:
+        raise RuntimeError("dereverb_source_unreadable:%s" % type(exc).__name__)
+    frames = int(getattr(info, "frames", 0) or 0)
+    samplerate = int(getattr(info, "samplerate", 0) or 0)
+    channels = int(getattr(info, "channels", 0) or 0)
+    if frames <= 0:
+        raise RuntimeError("dereverb_source_empty")
+    if samplerate <= 0 or channels <= 0:
+        raise RuntimeError("dereverb_source_invalid_layout")
+    duration = frames / float(samplerate)
+    if not (duration > 0 and math.isfinite(duration)):
+        raise RuntimeError("dereverb_source_invalid_duration")
+    return {"frames": frames, "samplerate": samplerate, "channels": channels, "duration": duration}
+
+
+def _validate_and_finalize_dereverb_outputs(stems, output_root, source, engine_output):
+    """Validate every output, then canonicalize to dry.wav + reverb.wav.
+
+    Order matters and every step fails closed: layout safety (symlink,
+    hardlink, outside the run directory, duplicates) -> unexpected entries in
+    the run directory -> content (format, engine sample rate and channels,
+    source duration, finite samples; silence is legitimate) -> dry/reverb
+    frame-count parity -> atomic rename with rollback. Nothing is deleted.
+    Returns (final_paths, per_stem_validation_results).
+    """
+    val = _load_plus_wav_validation()
+    root = Path(output_root).resolve()
+    keys = DEREVERB_EXPECTED_STEMS
+
+    layout_reason = val.check_output_layout(stems, root, keys, canonical_filenames=False)
+    if layout_reason:
+        raise RuntimeError("dereverb_output_layout_invalid:%s" % layout_reason)
+
+    allowed_names = {Path(stems[key]).name for key in keys}
+    unexpected = val.find_unexpected_entries(root, allowed_names)
+    if unexpected:
+        raise RuntimeError("dereverb_unexpected_outputs:%s" % "+".join(unexpected))
+
+    results = {}
+    for key in keys:
+        outcome = val.validate_wav(
+            stems[key],
+            expected_format=DEREVERB_OUTPUT_FORMAT,
+            expected_samplerate=engine_output["samplerate"],
+            expected_channels=engine_output["channels"],
+            expected_duration=source["duration"],
+            duration_tolerance_seconds=DEREVERB_DURATION_TOLERANCE_SECONDS,
+            duration_tolerance_frac=DEREVERB_DURATION_TOLERANCE_FRAC,
+        )
+        if not outcome.ok:
+            raise RuntimeError("dereverb_output_validation_failed:%s:%s" % (key, outcome.reason))
+        results[key] = outcome
+    if results["dry"].frames != results["reverb"].frames:
+        raise RuntimeError(
+            "dereverb_frame_count_mismatch:dry_%d:reverb_%d"
+            % (results["dry"].frames, results["reverb"].frames)
+        )
+
+    renames = []
+    for key in keys:
+        src = Path(stems[key]).resolve()
+        dst = root / ("%s.wav" % key)
+        if src == dst:
+            continue
+        if os.path.lexists(dst):
+            raise RuntimeError("dereverb_finalize_conflict:%s" % dst.name)
+        renames.append((src, dst))
+    done = []
+    try:
+        for src, dst in renames:
+            os.rename(str(src), str(dst))
+            done.append((src, dst))
+    except OSError as exc:
+        for src, dst in reversed(done):
+            try:
+                os.rename(str(dst), str(src))
+            except OSError:
+                pass
+        raise RuntimeError("dereverb_finalize_failed:%s" % type(exc).__name__)
+    final = {key: str(root / ("%s.wav" % key)) for key in keys}
+    final_reason = val.check_output_layout(final, root, keys, canonical_filenames=True)
+    if final_reason:
+        raise RuntimeError("dereverb_output_layout_invalid:%s" % final_reason)
+    return final, results
+
+
+def _write_dereverb_source_metadata(output_root, input_path, source, engine_output, results):
+    """Record the source's own format next to the outputs (additive evidence).
+
+    The engine resamples to its own rate and converts mono to stereo, so the
+    outputs do NOT keep the source's sample rate or channel count; later REAPER
+    integration needs the original values. Written atomically; never replaces
+    an existing file.
+    """
+    payload = {
+        "schema": 1,
+        "source": {
+            "path": str(input_path),
+            "samplerate": source["samplerate"],
+            "channels": source["channels"],
+            "frames": source["frames"],
+            "duration_seconds": source["duration"],
+        },
+        "engine_output": {
+            "format": DEREVERB_OUTPUT_FORMAT,
+            "samplerate": engine_output["samplerate"],
+            "channels": engine_output["channels"],
+            "frames": results["dry"].frames,
+            "duration_seconds": results["dry"].duration,
+        },
+        "samplerate_preserved": source["samplerate"] == engine_output["samplerate"],
+        "channels_preserved": source["channels"] == engine_output["channels"],
+        "resampled_by_engine": source["samplerate"] != engine_output["samplerate"],
+        "mono_converted_to_stereo": source["channels"] == 1 and engine_output["channels"] == 2,
+    }
+    target = Path(output_root) / DEREVERB_SOURCE_METADATA_FILENAME
+    if os.path.lexists(target):
+        raise RuntimeError("dereverb_finalize_conflict:%s" % target.name)
+    temp = Path(output_root) / (DEREVERB_SOURCE_METADATA_FILENAME + ".tmp")
+    temp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(str(temp), str(target))
+    for key in ("samplerate_preserved", "channels_preserved", "resampled_by_engine", "mono_converted_to_stereo"):
+        print(f"dereverb_{key}={'yes' if payload[key] else 'no'}", file=sys.stderr)
+    return payload
+
+
+def _emit_dereverb_failure_evidence(output_root):
+    """List what a failed run left behind (names only); never deletes anything."""
+    if output_root is None:
+        return
+    try:
+        names = sorted(child.name for child in Path(output_root).iterdir())
+    except Exception:
+        return
+    print(f"dereverb_failure_run_dir={output_root}", file=sys.stderr)
+    print(f"dereverb_failure_run_dir_entries={'|'.join(names) if names else 'none'}", file=sys.stderr)
+    print("dereverb_failure_outputs_preserved_for_inspection=yes", file=sys.stderr)
+
+
+def _run_dereverb_route(args, model_cache_dir, device_preference, write_done, benchmark_sampler):
+    """De-Reverb route: input -> Reverb HQ (local-only MDX-Net) -> dry + reverb."""
+    import traceback
+
+    print(f"De-Reverb route detected: workflow_mode={args.workflow_mode}", file=sys.stderr)
+    print("workflow_mode=dereverb", file=sys.stderr)
+    output_root = None
+    runtime_env: Dict[str, object] = {}
+    resolved_device = str(device_preference or "auto")
+    primary = ""
+    try:
+        model = _resolve_dereverb_model(model_cache_dir)
+        primary = model["primary"]
+        print(f"dereverb_model={primary}", file=sys.stderr)
+        print(f"dereverb_model_cache_dir={model_cache_dir}", file=sys.stderr)
+        print("dereverb_model_loading=local_only_pinned", file=sys.stderr)
+        input_path = str(Path(args.input).resolve())
+        source = _probe_dereverb_source(input_path)
+        engine_output = model["engine_output"]
+        print(
+            "dereverb_source_samplerate=%d dereverb_source_channels=%d dereverb_source_duration=%.6f"
+            % (source["samplerate"], source["channels"], source["duration"]),
+            file=sys.stderr,
+        )
+        print(
+            "dereverb_engine_output_samplerate=%d dereverb_engine_output_channels=%d"
+            % (engine_output["samplerate"], engine_output["channels"]),
+            file=sys.stderr,
+        )
+    except Exception as exc:
+        text = traceback.format_exc()
+        print(f"ERROR: {exc}", file=sys.stderr)
+        print(text, file=sys.stderr, end="" if text.endswith("\n") else "\n")
+        emit_phase("python_error")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(benchmark_sampler, 1)
+
+    # Same device policy as the Normal workflow: an explicitly requested
+    # accelerator that is not available is refused, never silently downgraded.
+    requested_device, resolved_device, preview_text, live_device_ids = _resolve_normal_runtime_device(device_preference)
+    preview_device_id, _sep, preview_device_name = preview_text.partition("|")
+    print(f"normal_workflow_backend_seen_device_request={requested_device}", file=sys.stderr)
+    print(f"normal_workflow_live_device_ids={','.join(live_device_ids)}", file=sys.stderr)
+    print(f"normal_workflow_backend_seen_device_resolved={resolved_device}", file=sys.stderr)
+    print(f"normal_workflow_backend_preview_device={preview_device_id}", file=sys.stderr)
+    print(f"normal_workflow_backend_preview_name={preview_device_name}", file=sys.stderr)
+    backend = _resolve_normal_workflow_backend(resolved_device)
+    print("workflow_source=normal", file=sys.stderr)
+    print("route=dereverb", file=sys.stderr)
+    print("stage=single_stage", file=sys.stderr)
+    print(f"model_name={primary}", file=sys.stderr)
+    print(f"device={resolved_device}", file=sys.stderr)
+    print(f"backend={backend}", file=sys.stderr)
+    if _is_unexpected_cpu_downgrade(device_preference, preview_device_id):
+        print("normal_workflow_backend_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
+        print(
+            "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live normal STEMwerk runtime.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        output_root = _fresh_dereverb_output_dir(Path(args.output_dir).resolve())
+        print(f"dereverb_output_dir={output_root}", file=sys.stderr)
+        _configure_mps_runtime_fallback(device_preference, resolved_device)
+        resolved_device = _apply_mps_experimental_policy(device_preference, resolved_device, primary)
+        runtime_env = _emit_runtime_diagnostics(resolved_device)
+        _enable_torch_weights_only_compat(primary, resolved_device)
+
+        emit_phase("model_setup_start")
+        sep = StemSeparator(
+            model=primary,
+            device=resolved_device,
+            local_mdx_models={primary: model["spec"]},
+        )
+        emit_phase("model_setup_end")
+
+        def dereverb_progress(pct, msg):
+            emit_progress(pct, "De-Reverb: %s" % (msg or ""))
+
+        sep.on_progress = dereverb_progress
+        with _working_directory(output_root):
+            emit_phase("separate_start")
+            try:
+                result = sep.separate(input_path, str(output_root), stems=DEREVERB_EXPECTED_STEMS)
+            finally:
+                _emit_normal_runtime_evidence(sep)
+            emit_phase("separate_end")
+
+        emit_phase("stem_write_start")
+        mapped = _extract_dereverb_stems(result, output_root, primary.split(".")[0])
+        final, results = _validate_and_finalize_dereverb_outputs(mapped, output_root, source, engine_output)
+        _write_dereverb_source_metadata(output_root, input_path, source, engine_output, results)
+        emit_phase("stem_write_end")
+
+        print(json.dumps(final))
+        emit_phase("python_done")
+        if write_done:
+            write_done("DONE")
+        return _finish_benchmark_run(benchmark_sampler, 0)
+    except KeyboardInterrupt:
+        print("dereverb_cancelled=yes", file=sys.stderr)
+        print("ERROR: dereverb_cancelled", file=sys.stderr)
+        _emit_dereverb_failure_evidence(output_root)
+        emit_phase("python_cancelled")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(benchmark_sampler, 130)
+    except Exception as exc:
+        traceback_text = traceback.format_exc()
+        failure, model_failure = _classify_final_failure(
+            exc,
+            traceback_text,
+            device_preference,
+            resolved_device,
+            primary,
+            runtime_env,
+        )
+        if model_failure:
+            print(f"STEMWERK_ERROR_CLASS={model_failure['error_class']}", file=sys.stderr)
+            print(f"STEMWERK_ERROR_HINT={model_failure['error_hint']}", file=sys.stderr)
+            print(f"STEMWERK_MODEL_CACHE_HINT={model_failure['model_cache_hint']}", file=sys.stderr)
+            if model_failure.get("model_url"):
+                print(f"STEMWERK_MODEL_URL={model_failure['model_url']}", file=sys.stderr)
+            if model_failure.get("model_path"):
+                print(f"STEMWERK_MODEL_PATH={model_failure['model_path']}", file=sys.stderr)
+        if failure:
+            if failure.get("error_reason"):
+                print(f"error_reason={failure['error_reason']}", file=sys.stderr)
+            if failure.get("error_hint"):
+                print(f"error_hint={failure['error_hint']}", file=sys.stderr)
+            print(failure["marker"], file=sys.stderr)
+            for key, value in failure.get("details", {}).items():
+                if value in (None, ""):
+                    continue
+                print(f"STEMWERK_MPS_CONTEXT {key}={value}", file=sys.stderr)
+                print(f"STEMWERK_DIAG {key}={value}", file=sys.stderr)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        print(traceback_text, file=sys.stderr, end="" if traceback_text.endswith("\n") else "\n")
+        _emit_dereverb_failure_evidence(output_root)
+        emit_phase("python_error")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(benchmark_sampler, 1)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Audio Separator for STEMwerk")
     parser.add_argument("input", nargs="?", help="Input audio file")
@@ -4675,6 +5100,18 @@ def main():
     stems = _split_list(args.stems)
     run_model = _resolve_run_model(args)
     requested_stage2_model = _resolve_requested_stage2_model(args)
+    if _is_vocal_dereverb_mode(args.workflow_mode):
+        # Vocal De-Reverb (Vocals HQ + De-Reverb) is a later slice. Refuse it
+        # explicitly instead of letting it fall through to Normal Stems.
+        print("ERROR: vocal_dereverb_not_supported", file=sys.stderr)
+        emit_phase("python_error")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(benchmark_sampler, 1)
+    if _is_dereverb_mode(args.workflow_mode):
+        return _run_dereverb_route(
+            args, model_cache_dir, device_preference, write_done, benchmark_sampler
+        )
     if _is_extract_dks_source(args.workflow_mode, args.workflow_source):
         output_root = Path(args.output_dir).resolve()
         output_root.mkdir(parents=True, exist_ok=True)
