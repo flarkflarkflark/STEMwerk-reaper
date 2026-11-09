@@ -293,6 +293,150 @@ def _disable_separator_downloads(separator: Any) -> None:
         pass
 
 
+_WRITER_PATCH_APPLIED = False
+# audio-separator versions whose upstream CommonSeparator.write_audio_soundfile
+# is positively identified as carrying the layout defect (a C-contiguous
+# (frames, 2) array interleaved into a 1-D int16 mono buffer) and which contain
+# none of the newer writer behaviors (normalization, near-silent handling,
+# output_dir handling). 0.23.0 and 0.24.4 verified. 0.34.1+ additionally
+# normalize/handle near-silent output and MUST keep their upstream writer.
+_WRITER_PATCH_SUPPORTED_VERSIONS = ("0.23.0", "0.24.4")
+_WRITER_PATCH_STATUS = {"state": "not_evaluated", "version": "", "detail": ""}
+
+
+def _write_audio_soundfile_fixed(self, stem_path, stem_source):
+    """Layout-safe replacement for audio-separator's write_audio_soundfile.
+
+    audio-separator 0.23.0/0.24.4 flatten a C-contiguous (frames, 2) array
+    into a 1-D int16 mono buffer before sf.write(), producing MONO files
+    with DOUBLED frame counts (a 60 s source becomes a 120 s mono WAV) and
+    truncating float samples to int16. soundfile natively expects
+    (frames, channels): write the array directly so frame count, channel
+    count, channel ordering, sample rate and the default subtype are
+    preserved exactly.
+
+    Accepted layouts: 1-D (frames,) mono and 2-D (frames, channels) with 1
+    or 2 channels. Any other layout is rejected with a clear error instead
+    of being silently miswritten.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    source = np.asarray(stem_source)
+    if source.ndim == 1:
+        if source.shape[0] == 0:
+            raise ValueError("stemwerk_soundfile_write_rejected: zero-frame mono array")
+    elif source.ndim == 2:
+        if source.shape[0] == 0:
+            raise ValueError("stemwerk_soundfile_write_rejected: zero-frame array")
+        channels = int(source.shape[1])
+        if channels not in (1, 2):
+            raise ValueError(
+                "stemwerk_soundfile_write_rejected: unsupported channel layout "
+                "%r (expected (frames,) mono or (frames, 1|2))" % (source.shape,)
+            )
+        if not source.flags["C_CONTIGUOUS"]:
+            source = np.ascontiguousarray(source)
+    else:
+        raise ValueError(
+            "stemwerk_soundfile_write_rejected: unsupported array layout ndim=%d "
+            "(expected (frames,) mono or (frames, channels))" % source.ndim
+        )
+    sf.write(str(stem_path), source, self.sample_rate)
+
+
+def _defective_writer_signature(source_text):
+    """Positively identify the known-defective upstream writer body.
+
+    The defective implementations (0.23.0, 0.24.4) interleave a
+    C-contiguous (frames, 2) array into a 1-D int16 mono buffer. Newer
+    implementations additionally normalize, skip near-silent output and
+    handle output_dir; their presence disqualifies the override so their
+    upstream behavior is preserved.
+    """
+    required_markers = ("stereo_interleaved", "F_CONTIGUOUS", "np.int16")
+    modern_markers = ("normalize", "amplification_threshold", "self.output_dir")
+    if not all(marker in source_text for marker in required_markers):
+        return False
+    if any(marker in source_text for marker in modern_markers):
+        return False
+    return True
+
+
+def _soundfile_writer_patch_status():
+    """Snapshot of the writer-patch state for diagnostics/verification."""
+    return dict(_WRITER_PATCH_STATUS)
+
+
+def _patch_audio_separator_soundfile_writer():
+    """Install the layout-safe write_audio_soundfile on CommonSeparator.
+
+    Version-safe: the override is installed only when the installed
+    audio-separator version is explicitly allowlisted AND its writer body
+    positively matches the known-defective implementation. Unknown or
+    newer versions (and modified in-place builds) keep their upstream
+    writer and are reported via a warning; nothing is silently claimed
+    corrected. Idempotent; retries while audio-separator is not yet
+    importable.
+    """
+    global _WRITER_PATCH_APPLIED
+    if _WRITER_PATCH_APPLIED:
+        return
+    if _WRITER_PATCH_STATUS["state"] != "not_evaluated":
+        return
+    version = _pkg_version("audio-separator")
+    if version is None:
+        return  # audio-separator not installed yet; retry on a later call
+    if version not in _WRITER_PATCH_SUPPORTED_VERSIONS:
+        _WRITER_PATCH_STATUS.update(
+            state="skipped_unsupported_version", version=version,
+            detail="upstream writer behavior preserved",
+        )
+        warnings.warn(
+            "STEMwerk: soundfile-writer override not applied for audio-separator %s; "
+            "only %s are known to carry the layout defect. Preserving upstream writer behavior."
+            % (version, sorted(_WRITER_PATCH_SUPPORTED_VERSIONS)),
+            stacklevel=2,
+        )
+        return
+    try:
+        from audio_separator.separator.common_separator import CommonSeparator
+        source_text = inspect.getsource(CommonSeparator.write_audio_soundfile)
+    except Exception as exc:
+        _WRITER_PATCH_STATUS.update(
+            state="skipped_inspection_failed", version=version,
+            detail="%s: %s" % (type(exc).__name__, exc),
+        )
+        warnings.warn(
+            "STEMwerk: could not inspect audio-separator %s writer (%s); "
+            "no writer override installed." % (version, type(exc).__name__),
+            stacklevel=2,
+        )
+        return
+    if not _defective_writer_signature(source_text):
+        _WRITER_PATCH_STATUS.update(
+            state="skipped_signature_mismatch", version=version,
+            detail="upstream writer body does not match the known-defective implementation",
+        )
+        warnings.warn(
+            "STEMwerk: audio-separator %s writer body does not match the known-defective "
+            "implementation; no writer override installed (preserving upstream behavior)."
+            % version,
+            stacklevel=2,
+        )
+        return
+    CommonSeparator.write_audio_soundfile = _write_audio_soundfile_fixed
+    _WRITER_PATCH_APPLIED = True
+    _WRITER_PATCH_STATUS.update(
+        state="applied", version=version, detail="layout-safe writer installed",
+    )
+    warnings.warn(
+        "STEMwerk: installed layout-safe soundfile writer override for audio-separator %s."
+        % version,
+        stacklevel=2,
+    )
+
+
 @dataclass(frozen=True)
 class SeparationResult:
     """Result of a stem separation run."""
@@ -395,6 +539,8 @@ class StemSeparator:
         use_directml: bool,
     ) -> Tuple[Any, bool, str, bool]:
         from audio_separator.separator import Separator
+
+        _patch_audio_separator_soundfile_writer()
 
         init_params = inspect.signature(Separator.__init__).parameters
         legacy_directml_mode = False
