@@ -4781,6 +4781,7 @@ def _write_dereverb_source_metadata(output_root, input_path, source, engine_outp
     """
     payload = {
         "schema": 1,
+        "run_id": os.environ.get("STEMWERK_RUN_ID", ""),
         "source": {
             "path": str(input_path),
             "samplerate": source["samplerate"],

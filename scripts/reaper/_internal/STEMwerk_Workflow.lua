@@ -1060,6 +1060,8 @@ function WORKFLOW.finishSeparationCallback()
         debugLog("lua_result_probe_workflow_source=" .. tostring(C.progressState.workflowSource or ""))
         append_diag_log("lua_result_probe_workflow_source=" .. tostring(C.progressState.workflowSource or ""))
         local stems = {}
+        local isDereverb = tostring(C.progressState.workflowMode or "") == "dereverb"
+        if not isDereverb then
         local topLevelCount = 0
         for _, stem in ipairs(STEMS) do
             if stem.selected then
@@ -1123,12 +1125,45 @@ function WORKFLOW.finishSeparationCallback()
             append_diag_log(cntMsg)
             SW_LOG.logExecResult(cntMsg, nil, "")
         end
+        end -- generic probing is never reachable for De-Reverb
 
-        if next(stems) then
+        if next(stems) or isDereverb then
             debugLog("[LOG] Output detected for job (finishSeparationCallback)")
             persistWithExitCodeRetry(function()
                 -- Success - process stems
                 isProcessingActive = false  -- Reset guard so workflow can be restarted after result
+                if tostring(C.progressState.workflowMode or "") == "dereverb" then
+                    local gateOk, gateReason, gateStems
+                    if DEREVERB_IMPORT and DEREVERB_IMPORT.gateDereverbImport then
+                        gateOk, gateReason, gateStems = DEREVERB_IMPORT.gateDereverbImport({
+                            outputDir = C.progressState.outputDir,
+                            stdoutFile = C.progressState.stdoutFile,
+                            exitCodeFile = C.progressState.exitCodeFile,
+                            doneFile = C.progressState.outputDir .. PATH_SEP .. "done.txt",
+                            inputFile = WORKFLOW_TEMP_INPUT,
+                            runId = C.progressState.runContext and C.progressState.runContext.run_id,
+                            pythonPath = PYTHON_PATH,
+                            validatorScript = C.validatorScript,
+                            execProcess = OS == "Windows" and C.directExecProcess or C.execProcess,
+                            quoteArg = OS == "Windows" and C.validatorWindowsQuote or C.shellQuoteSingle,
+                        })
+                    else
+                        gateOk, gateReason = false, "dereverb_module_unavailable"
+                    end
+                    if not gateOk then
+                        SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=" .. tostring(gateReason))
+                        C.showMessage(
+                            "De-Reverb Failed",
+                            "De-Reverb did not complete successfully (" .. tostring(gateReason) .. "). Outputs were not imported.",
+                            "error", false
+                        )
+                        C.cleanupTempWorkDir(C.progressState.outputDir, { success = false, keepStemPaths = stems })
+                        return
+                    end
+                    -- Never hand the generic probe's independently collected
+                    -- map to the dedicated importer.
+                    stems = gateStems
+                end
                 debugLog("[LOG] Import start (processStemsResult)")
                 if tostring(C.progressState.workflowSource or "") == "dks_extract" then
                     debugLog("lua_dks_extract_import_start")

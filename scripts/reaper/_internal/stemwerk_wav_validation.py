@@ -345,3 +345,132 @@ def find_unexpected_entries(output_root, allowed_names) -> list:
         if entry.is_symlink() or entry.is_dir() or entry.suffix.lower() in _AUDIO_EXTENSIONS:
             unexpected.append(entry.name)
     return sorted(unexpected)
+
+
+def validate_dereverb_preimport(run_dir, stdout_file, exit_file, done_file,
+                               input_file, run_id):
+    """Read-only, strict final check of one completed De-Reverb run.
+
+    The worker creates an exclusive child directory and records its run id in
+    the sidecar. This check binds that sidecar, the exact stdout paths, the
+    input fixture, and the actual decoded WAV samples before REAPER sees them.
+    """
+    import json
+    import re
+    import soundfile as sf
+
+    def read_limited(path):
+        with open(path, "rb") as handle:
+            data = handle.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise ValueError("oversize_control_file")
+        return data.decode("utf-8", "strict")
+
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate_json_key")
+            result[key] = value
+        return result
+
+    def bad_constant(value):
+        raise ValueError("invalid_json_constant:%s" % value)
+
+    def strict_json(text):
+        return json.loads(text, object_pairs_hook=unique_pairs,
+                          parse_constant=bad_constant)
+
+    if not run_id or not isinstance(run_id, str):
+        raise ValueError("missing_run_id")
+    root = Path(run_dir)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("invalid_run_dir")
+    root = root.resolve(strict=True)
+    for path in (stdout_file, exit_file, done_file, input_file):
+        target = Path(path)
+        if target.is_symlink() or target.parent.resolve(strict=True) != root:
+            raise ValueError("control_path_outside_run")
+    if read_limited(exit_file).strip() != "0":
+        raise ValueError("exit_nonzero")
+    if read_limited(done_file).strip() != "DONE":
+        raise ValueError("done_not_success")
+    lines = [line.strip() for line in read_limited(stdout_file).splitlines()
+             if line.lstrip().startswith("{")]
+    if len(lines) != 1:
+        raise ValueError("result_count_invalid")
+    stems = strict_json(lines[0])
+    if not isinstance(stems, dict) or set(stems) != {"dry", "reverb"}:
+        raise ValueError("output_keys_invalid")
+    if any(not isinstance(p, str) or not p for p in stems.values()):
+        raise ValueError("output_path_invalid")
+    dry, reverb = (Path(stems[key]) for key in ("dry", "reverb"))
+    if not dry.is_absolute() or not reverb.is_absolute():
+        raise ValueError("output_path_not_absolute")
+    if ".." in dry.parts or ".." in reverb.parts:
+        raise ValueError("output_path_traversal")
+    parent = dry.parent
+    if parent != reverb.parent or parent.parent != root:
+        raise ValueError("output_not_in_current_run")
+    if not re.fullmatch(r"dereverb_[0-9]+_[0-9]+", parent.name):
+        raise ValueError("output_run_dir_invalid")
+    if parent.is_symlink() or parent.resolve(strict=True) != parent:
+        raise ValueError("output_run_dir_symlink")
+    if dry.name != "dry.wav" or reverb.name != "reverb.wav":
+        raise ValueError("output_filename_invalid")
+    layout = check_output_layout(stems, parent, ("dry", "reverb"))
+    if layout:
+        raise ValueError("output_layout:%s" % layout)
+    metadata_path = parent / "dereverb_source_metadata.json"
+    if metadata_path.is_symlink() or not metadata_path.is_file():
+        raise ValueError("metadata_missing")
+    meta = strict_json(read_limited(metadata_path))
+    if not isinstance(meta, dict) or meta.get("schema") != 1:
+        raise ValueError("metadata_schema_invalid")
+    if meta.get("run_id") != run_id:
+        raise ValueError("metadata_run_id_mismatch")
+    source = meta.get("source") or {}
+    engine = meta.get("engine_output") or {}
+    if source.get("path") != str(Path(input_file).resolve(strict=True)):
+        raise ValueError("metadata_source_mismatch")
+    source_info = sf.info(str(input_file))
+    expected_duration = source_info.frames / float(source_info.samplerate)
+    if source.get("frames") != source_info.frames or abs(float(source.get("duration_seconds", -1)) - expected_duration) > 0.001:
+        raise ValueError("metadata_input_mismatch")
+    if engine.get("format") != "WAV" or engine.get("samplerate") != 44100 or engine.get("channels") != 2:
+        raise ValueError("metadata_engine_mismatch")
+    extra = find_unexpected_entries(parent, {"dry.wav", "reverb.wav", metadata_path.name})
+    if extra:
+        raise ValueError("unexpected_outputs:%s" % ",".join(extra))
+    checked = {}
+    for key in ("dry", "reverb"):
+        checked[key] = validate_wav(stems[key], expected_format="WAV",
+                                    expected_samplerate=44100, expected_channels=2,
+                                    expected_duration=expected_duration)
+        if not checked[key].ok:
+            raise ValueError("invalid_%s:%s" % (key, checked[key].reason))
+    if checked["dry"].frames != checked["reverb"].frames or checked["dry"].frames != engine.get("frames"):
+        raise ValueError("output_frames_mismatch")
+    return str(dry), str(reverb)
+
+
+def _dereverb_preimport_cli(argv):
+    import sys
+    if len(argv) != 6:
+        print("ERROR:invalid_arguments")
+        return 2
+    try:
+        dry, reverb = validate_dereverb_preimport(*argv)
+    except Exception as exc:
+        print("ERROR:%s" % str(exc).replace("\n", " ")[:200])
+        return 2
+    sys.stdout.write("OK:%d:%s%d:%s" % (len(dry.encode("utf-8")), dry,
+                                      len(reverb.encode("utf-8")), reverb))
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) < 2 or sys.argv[1] != "--dereverb-preimport":
+        raise SystemExit(2)
+    raise SystemExit(_dereverb_preimport_cli(sys.argv[2:]))

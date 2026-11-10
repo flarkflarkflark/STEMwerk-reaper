@@ -107,6 +107,17 @@ end
 
 local SW_SETUP = dofile(script_path .. "_internal/STEMwerk_Runtime_Setup.lua")
 local DKS_WORKFLOW = dofile(script_path .. "_internal/STEMwerk_DrumKit_Workflow.lua")
+DEREVERB_WORKFLOW = (function()
+    local ok, mod = pcall(dofile, script_path .. "_internal/STEMwerk_Dereverb_Workflow.lua")
+    if ok and type(mod) == "table" then return mod end
+    return {
+        WORKFLOW_DEREVERB = "dereverb", SOURCE_NORMAL = "normal",
+        isDereverbMode = function(m) return tostring(m or "") == "dereverb" end,
+        isDereverbSource = function(s) return tostring(s or "") == "normal" end,
+        buildDereverbRunOptions = function() return { workflowMode = "dereverb", workflowSource = "normal" } end,
+        dereverbAssets = function() return {} end,
+    }
+end)()
 local SYSTEM = dofile(script_path .. "_internal/STEMwerk_System.lua")
 local getOS = SYSTEM.getOS
 local isAbsolutePath = SYSTEM.isAbsolutePath
@@ -1208,6 +1219,17 @@ end
 -- First 4 are always shown, Guitar/Piano only for 6-stem model
 -- DKS import helpers (pure module, loaded before first delegation use).
 DKS_IMPORT = dofile(script_path .. "_internal/STEMwerk_DKS_Import.lua")
+DEREVERB_IMPORT = (function()
+    local ok, mod = pcall(dofile, script_path .. "_internal/STEMwerk_Dereverb_Import.lua")
+    if ok and type(mod) == "table" then return mod end
+    return {
+        gateDereverbImport = function() return false, "dereverb_module_unavailable" end,
+        assertNewTracksOnly = function() return false, "dereverb_module_unavailable" end,
+        importDereverbStems = function() return false, "dereverb_module_unavailable", 0 end,
+        expectedTracksForItems = function(n) return 0 end,
+        validateImportResult = function() return false, "dereverb_module_unavailable" end,
+    }
+end)()
 -- Origin-project capture/validation for import targeting (issue #91).
 PROJECT_CONTEXT = dofile(script_path .. "_internal/STEMwerk_Project_Context.lua")
 STEMS = {
@@ -1227,6 +1249,11 @@ local DRUMKIT_STEMS = {
     { name = "Hi-Hat", color = {90, 190, 230},  file = "hi-hat.wav", selected = true, key = "4", sixStemOnly = false },
     { name = "Ride",   color = {150, 130, 240}, file = "ride.wav",   selected = true, key = "5", sixStemOnly = false },
     { name = "Crash",  color = {240, 120, 180}, file = "crash.wav",  selected = true, key = "6", sixStemOnly = false },
+}
+
+DEREVERB_STEMS = {
+    { name = "Dry",    color = {255, 205, 90},  file = "dry.wav",    selected = true, key = "1", sixStemOnly = false },
+    { name = "Reverb", color = {120, 170, 255}, file = "reverb.wav", selected = true, key = "2", sixStemOnly = false },
 }
 
 local function activateWorkflowStemSet(isDirectDKS)
@@ -1268,6 +1295,15 @@ function stemPathMapLooksLikeDrumKit(stemPaths)
         and normalized["hi-hat"] and normalized["ride"] and normalized["crash"]
 end
 
+function stemPathMapLooksLikeDereverb(stemPaths)
+    local normalized = normalizeStemPathMap(stemPaths)
+    local count = 0
+    for _ in pairs(normalized) do count = count + 1 end
+    if count ~= 2 then return false end
+    if not normalized["dry"] or not normalized["reverb"] then return false end
+    return normalized["dry"] ~= normalized["reverb"]
+end
+
 local function safeDrumKitWorkflowActive()
     local drumkitMode = (DKS_WORKFLOW and DKS_WORKFLOW.WORKFLOW_DRUMKIT) or "drumkit"
     local directSource = (DKS_WORKFLOW and DKS_WORKFLOW.SOURCE_DIRECT) or "dks_direct"
@@ -1304,6 +1340,9 @@ local function safeDrumKitWorkflowActive()
 end
 
 function resolveStemSetForPaths(stemPaths)
+    if stemPathMapLooksLikeDereverb(stemPaths) then
+        return DEREVERB_STEMS, true
+    end
     if stemPathMapLooksLikeDrumKit(stemPaths) then
         return DRUMKIT_STEMS, true
     end
@@ -2147,9 +2186,25 @@ local function selectExtractDrumKitWorkflow()
     return true
 end
 
+selectDereverbWorkflow = function()
+    dialogWorkflowSource = DEREVERB_WORKFLOW.SOURCE_NORMAL
+    SETTINGS.workflowMode = DEREVERB_WORKFLOW.WORKFLOW_DEREVERB
+    SETTINGS.workflowSource = DEREVERB_WORKFLOW.SOURCE_NORMAL
+    reaper.SetExtState(EXT_SECTION, "active_workflow_mode", DEREVERB_WORKFLOW.WORKFLOW_DEREVERB, false)
+    reaper.SetExtState(EXT_SECTION, "active_workflow_source", DEREVERB_WORKFLOW.SOURCE_NORMAL, false)
+    activateWorkflowStemSet(false)
+    STEMS = DEREVERB_STEMS
+    if SETTINGS_MOD and SETTINGS_MOD.configure then SETTINGS_MOD.configure({ STEMS = STEMS }) end
+    return true
+end
+
 restoreDialogWorkflowSelection = function()
     local mode = tostring(SETTINGS.workflowMode or "")
     local source = tostring(SETTINGS.workflowSource or "")
+    if mode == DEREVERB_WORKFLOW.WORKFLOW_DEREVERB then
+        selectDereverbWorkflow()
+        return
+    end
     local drumkit = mode == DKS_WORKFLOW.WORKFLOW_DRUMKIT and DKS_WORKFLOW.isDrumKitSource(source)
     if drumkit and intelMacDksPolicyBlocked() then
         clearDialogWorkflowSelection()
@@ -14192,6 +14247,10 @@ function B0_collectProcessingRequiredAssets(runOptions)
     local workflowMode = tostring((runOptions and runOptions.workflowMode) or "")
     local workflowSource = tostring((runOptions and runOptions.workflowSource) or "")
     local requirements = {}
+    if workflowMode == "dereverb" then
+        requirements[#requirements + 1] = { route = "De-Reverb", assets = DEREVERB_WORKFLOW.dereverbAssets() }
+        return requirements
+    end
     if workflowMode == "drumkit" and workflowSource == DKS_WORKFLOW.SOURCE_DIRECT then
         requirements[#requirements + 1] = { route = "Direct Kit", assets = B0_directKitAssets() }
         return requirements
@@ -17096,6 +17155,15 @@ WORKFLOW.configure({
     getExtStateValue              = getExtStateValue,
     isAbsolutePath                = isAbsolutePath,
     quoteArg                      = quoteArg,
+    shellQuoteSingle              = shellQuoteSingle,
+    execProcess                   = execProcess,
+    directExecProcess             = function(cmd, timeout)
+        return SYSTEM.parseExecProcessResult(reaper.ExecProcess(cmd, timeout))
+    end,
+    validatorWindowsQuote         = function(value)
+        return '"' .. tostring(value):gsub('"', '\\"') .. '"'
+    end,
+    validatorScript               = script_path .. "_internal/stemwerk_wav_validation.py",
     canRunPython                  = canRunPython,
     handleArtAdvance              = UI_Window.handleArtAdvance,
     updateTheme                   = updateTheme,
@@ -18282,6 +18350,48 @@ end
 
 -- Process stems after separation completes (called from progress UI)
 function processStemsResult(stems)
+    if tostring(progressState.workflowMode or "") == "dereverb" then
+        -- De-Reverb is a COMPLETE handler: it imports via the dedicated
+        -- transaction-safe importer and RETURNS here, never reaching the
+        -- generic finalizeStemFiles / resolveStemSetForPaths / createStemTracks
+        -- body below.
+        if timeSelectionMode or timeSelectionSourceItem then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dereverb_time_selection_unsupported")
+            showMessage("De-Reverb", "De-Reverb requires one full selected audio item.", "error", false)
+            return false, "dereverb_time_selection_unsupported"
+        end
+        local newTracksOk, newTracksReason = DEREVERB_IMPORT.assertNewTracksOnly(SETTINGS)
+        if not newTracksOk then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=" .. tostring(newTracksReason))
+            showMessage(
+                "De-Reverb",
+                T("dereverb_new_tracks_only") or "De-Reverb imports to new tracks only in this release.",
+                "warning", false
+            )
+            return false, newTracksReason
+        end
+        local sourceItem = selectedItem
+        if not sourceItem or not reaper.ValidatePtr(sourceItem, "MediaItem*") then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dereverb_source_item_missing")
+            showMessage("De-Reverb", "De-Reverb requires a valid selected item.", "error", false)
+            return false, "dereverb_source_item_missing"
+        end
+        local itemPos = reaper.GetMediaItemInfo_Value(sourceItem, "D_POSITION") or 0
+        local itemLen = reaper.GetMediaItemInfo_Value(sourceItem, "D_LENGTH") or 0
+        if not (itemLen and itemLen > 0) then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dereverb_source_item_invalid_length")
+            showMessage("De-Reverb", "De-Reverb requires a valid selected item.", "error", false)
+            return false, "dereverb_source_item_invalid_length"
+        end
+        local ok, reason, count = DEREVERB_IMPORT.importDereverbStems(reaper, stems, itemPos, itemLen)
+        if not ok or count ~= 2 then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=" .. tostring(reason or "dereverb_import_count_mismatch"))
+            showMessage("De-Reverb Import Failed", "De-Reverb import failed: " .. tostring(reason or "incomplete import"), "error", false)
+            return false, reason or "dereverb_import_count_mismatch"
+        end
+        SW_LOG.logExecResult("dereverb_imported_track_count=" .. tostring(count), nil, "")
+        return true, count
+    end
     SW_LOG.logExecResult("timing:finalize_start single", nil, "")
     refreshProgressRuntimeMetadataFromLogFile(true)
     local count
@@ -22826,6 +22936,22 @@ end
 
 -- Process all stems after parallel jobs complete
 _sep.processAllStemsResult = function()
+    if tostring(multiTrackQueue.workflowMode or "") == "dereverb" then
+        SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dereverb_multi_item_unsupported")
+        showMessage("De-Reverb", "De-Reverb supports one full audio item only.", "error", false)
+        multiTrackQueue.active = false
+        isProcessingActive = false
+        return false
+    end
+    for _, job in ipairs(multiTrackQueue.jobs or {}) do
+        if tostring(job.workflowMode or "") == "dereverb" then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dereverb_multi_item_unsupported")
+            showMessage("De-Reverb", "De-Reverb supports one full audio item only.", "error", false)
+            multiTrackQueue.active = false
+            isProcessingActive = false
+            return false
+        end
+    end
     SW_LOG.logExecResult("timing:finalize_start multi", nil, "")
     reaper.Undo_BeginBlock()
     for _, job in ipairs(multiTrackQueue.jobs or {}) do
@@ -22940,6 +23066,8 @@ _sep.processAllStemsResult = function()
         local jobWorkflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or "")
         local isDrumKitJob = jobWorkflowMode == DKS_WORKFLOW.WORKFLOW_DRUMKIT
             and DKS_WORKFLOW.isDrumKitSource(jobWorkflowSource)
+        local isDereverbJob = jobWorkflowMode == DEREVERB_WORKFLOW.WORKFLOW_DEREVERB
+            and DEREVERB_WORKFLOW.isDereverbSource(jobWorkflowSource)
         local stemSetForJob = isDrumKitJob and DRUMKIT_STEMS or STEMS
         local expectedOutputCount = 0
         for _, stem in ipairs(stemSetForJob) do
@@ -22967,23 +23095,44 @@ _sep.processAllStemsResult = function()
                 SW_LOG.logExecResult("lua_dks_multi_stdout_json_ok=no", nil, "")
             end
         end
-        for _, stem in ipairs(stemSetForJob) do
-            -- Skip 6-stem-only stems if not using 6-stem model
-            local stemApplies = stem.selected and (not stem.sixStemOnly or is6Stem)
-            if stemApplies then
-                selectedCount = selectedCount + 1
-                local stemPath = job.trackDir .. PATH_SEP .. stem.name:lower() .. ".wav"
-                local f = io.open(stemPath, "r")
-                if f then
-                    f:close()
-                    local stemKey = normalizeStemPathKey(stem.name)
-                    if not stems[stemKey] then
-                        stems[stemKey] = stemPath
-                        foundCount = foundCount + 1
+        if isDereverbJob then
+            local gateOk, gateReason, gateStems = DEREVERB_IMPORT.gateDereverbImport({
+                outputDir = job.trackDir,
+                stdoutFile = job.stdoutFile,
+                exitCodeFile = job.exitCodeFile,
+                doneFile = job.trackDir .. PATH_SEP .. "done.txt",
+            })
+            if gateOk and gateStems then
+                for key, path in pairs(gateStems) do
+                    stems[key] = path
+                    foundCount = foundCount + 1
+                end
+                job.outputDetected = true
+                job.workerExitCode = SW_LOG.readExitCode(job.exitCodeFile)
+            else
+                SW_LOG.logExecResult("lua_dereverb_multi_gate_failed", nil, "reason=" .. tostring(gateReason))
+                job.outputDetected = false
+            end
+        end
+        if not isDereverbJob then
+            for _, stem in ipairs(stemSetForJob) do
+                -- Skip 6-stem-only stems if not using 6-stem model
+                local stemApplies = stem.selected and (not stem.sixStemOnly or is6Stem)
+                if stemApplies then
+                    selectedCount = selectedCount + 1
+                    local stemPath = job.trackDir .. PATH_SEP .. stem.name:lower() .. ".wav"
+                    local f = io.open(stemPath, "r")
+                    if f then
+                        f:close()
+                        local stemKey = normalizeStemPathKey(stem.name)
+                        if not stems[stemKey] then
+                            stems[stemKey] = stemPath
+                            foundCount = foundCount + 1
+                        end
+                        debugLog("  Found stem: " .. stem.name:lower() .. " at " .. stemPath)
+                    else
+                        debugLog("  MISSING stem: " .. stem.name:lower() .. " at " .. stemPath)
                     end
-                    debugLog("  Found stem: " .. stem.name:lower() .. " at " .. stemPath)
-                else
-                    debugLog("  MISSING stem: " .. stem.name:lower() .. " at " .. stemPath)
                 end
             end
         end
@@ -23846,6 +23995,7 @@ function runSeparationWorkflow(originProjectContext)
         and DKS_WORKFLOW.isDrumKitSource(workflowSourceState)
     local isDirectDKS = isDrumKitWorkflow and workflowSourceState == DKS_WORKFLOW.SOURCE_DIRECT
     local isExtractDKS = isDrumKitWorkflow and workflowSourceState == DKS_WORKFLOW.SOURCE_EXTRACT
+    local isDereverbWorkflow = DEREVERB_WORKFLOW.isDereverbMode(workflowModeState)
     if workflowModeState ~= "" then
         reaper.DeleteExtState(EXT_SECTION, "active_workflow_mode", false)
     end
@@ -23858,12 +24008,41 @@ function runSeparationWorkflow(originProjectContext)
         isProcessingActive = false
         return
     end
+    if isDereverbWorkflow then
+        -- Scope this release to one full audio item before extraction or any
+        -- worker launch. The dedicated importer never changes that source.
+        local dereverbSelectedItems = reaper.CountSelectedMediaItems(0) or 0
+        local dereverbSelectedTracks = reaper.CountSelectedTracks(0) or 0
+        local dereverbTsStart, dereverbTsEnd = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+        local dereverbHasTimeSel = (dereverbTsEnd or 0) > (dereverbTsStart or 0)
+        if reaper.GetSet_LoopTimeRange2 then
+            local s2, e2 = reaper.GetSet_LoopTimeRange2(0, false, false, 0, 0, false)
+            dereverbHasTimeSel = dereverbHasTimeSel or (e2 or 0) > (s2 or 0)
+        end
+        local item = dereverbSelectedItems == 1 and reaper.GetSelectedMediaItem(0, 0) or nil
+        local take = item and reaper.GetActiveTake(item) or nil
+        local safeSettings, settingReason = DEREVERB_IMPORT.assertNewTracksOnly(SETTINGS)
+        local wrongTrack = dereverbSelectedTracks > 1 or (dereverbSelectedTracks == 1 and item
+            and reaper.GetSelectedTrack(0, 0) ~= reaper.GetMediaItem_Track(item))
+        if dereverbSelectedItems ~= 1 or dereverbHasTimeSel or wrongTrack
+            or not item or not take or reaper.TakeIsMIDI(take)
+            or (reaper.GetMediaItemInfo_Value(item, "D_LENGTH") or 0) <= 0 or not safeSettings then
+            SW_LOG.logExecResult("workflow_success=no", nil,
+                "workflow_failure_reason=" .. tostring((not safeSettings and settingReason) or "dereverb_single_full_audio_item_required"))
+            showMessage("De-Reverb", "Select one full audio item with new-track, temp output and source-preserving settings.", "warning", false)
+            isProcessingActive = false
+            return
+        end
+    end
     if isDirectDKS then
         runOptions = DKS_WORKFLOW.buildDirectRunOptions()
         debugLog("Direct DKS mode active: skipping Demucs dependency guard")
     elseif isExtractDKS then
         runOptions = DKS_WORKFLOW.buildExtractRunOptions()
         debugLog("Extract DKS mode active: stage1 uses normal runtime, stage2 uses DrumSep runtime")
+    elseif isDereverbWorkflow then
+        runOptions = DEREVERB_WORKFLOW.buildDereverbRunOptions()
+        debugLog("De-Reverb mode active: local-only MDX-Net route")
     else
         runOptions = {
             workflowMode = "stems",
@@ -23871,6 +24050,10 @@ function runSeparationWorkflow(originProjectContext)
         }
     end
     activateWorkflowStemSet(isDrumKitWorkflow)
+    if isDereverbWorkflow then
+        STEMS = DEREVERB_STEMS
+        if SETTINGS_MOD and SETTINGS_MOD.configure then SETTINGS_MOD.configure({ STEMS = STEMS }) end
+    end
     setWorkflowContextForRun(runOptions)
 
     if not verifyProcessingAssetsReady(runOptions) then
@@ -23906,7 +24089,7 @@ function runSeparationWorkflow(originProjectContext)
             ))
         end
     end
-    if not hasTimeSel then
+    if not hasTimeSel and not isDereverbWorkflow then
         -- Fallback: if loop points are set but time selection isn't linked, mirror loop points.
         local loopStart, loopEnd = reaper.GetSet_LoopTimeRange(false, true, 0, 0, false)
         if (loopEnd or 0) > (loopStart or 0) then
@@ -24511,6 +24694,9 @@ function checkQuickPreset()
         elseif preset == DKS_WORKFLOW.WORKFLOW_DRUMKIT or DKS_WORKFLOW.isDirectPreset(preset) then
             reaper.SetExtState(EXT_SECTION, "active_workflow_mode", DKS_WORKFLOW.WORKFLOW_DRUMKIT, false)
             reaper.SetExtState(EXT_SECTION, "active_workflow_source", DKS_WORKFLOW.SOURCE_DIRECT, false)
+        elseif preset == DEREVERB_WORKFLOW.WORKFLOW_DEREVERB then
+            reaper.SetExtState(EXT_SECTION, "active_workflow_mode", DEREVERB_WORKFLOW.WORKFLOW_DEREVERB, false)
+            reaper.SetExtState(EXT_SECTION, "active_workflow_source", DEREVERB_WORKFLOW.SOURCE_NORMAL, false)
         end
 
         return true  -- Quick mode, skip dialog

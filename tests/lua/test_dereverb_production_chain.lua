@@ -1,0 +1,374 @@
+-- test_dereverb_production_chain.lua
+-- End-to-end test of the REAL processStemsResult completion handler loaded
+-- from the real STEMwerk.lua, under a faithful mock reaper. Proves that the
+-- dedicated DEREVERB_IMPORT.importDereverbStems runs and the generic importer
+-- (createStemTracks / createStemTracksForSelection) is NEVER invoked.
+
+local PASS = 0
+local FAIL = 0
+local function check(cond, name, extra)
+    if cond then
+        PASS = PASS + 1
+        print("PASS " .. name)
+    else
+        FAIL = FAIL + 1
+        print("FAIL " .. name .. (extra and (" -- " .. extra) or ""))
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Faithful mock REAPER API (reproduces REAPER return-value shapes)
+-- ---------------------------------------------------------------------------
+local function makeReaper(failGetTrackAfter)
+    local state = {
+        tracks = {},          -- index 1 == top (most recently inserted)
+        items = {},
+        insertTrackCount = 0,
+        addItemCount = 0,
+        deleteTrackCount = 0,
+        undoBegin = 0,
+        undoEnd = 0,
+        attachedSources = 0,
+        sourceMutations = 0,
+        failGetTrackAfter = failGetTrackAfter,
+        failAddItemAfter = nil,
+        sourceItem = { __fakeItem = true, pos = 10.0, len = 5.0 },
+    }
+    local methods = {}
+    methods.GetExtState = function() return "" end
+    methods.atexit = function() end
+    methods.InsertTrackAtIndex = function(idx, wantDefaults)
+        local tr = { __fakeTrack = true, items = {} }
+        table.insert(state.tracks, idx + 1, tr)
+        state.insertTrackCount = state.insertTrackCount + 1
+    end
+    methods.GetTrack = function(proj, idx)
+        if state.failGetTrackAfter and state.insertTrackCount > state.failGetTrackAfter then
+            return nil
+        end
+        return state.tracks[idx + 1]
+    end
+    methods.CountTracks = function() return #state.tracks end
+    methods.GetSetMediaTrackInfo_String = function(track, key, name, set)
+        if set then track.name = name end
+        return true, track.name or ""
+    end
+    methods.AddMediaItemToTrack = function(tr)
+        if state.failAddItemAfter and state.addItemCount >= state.failAddItemAfter then return nil end
+        local it = { __fakeItem = true, pos = 0, len = 0 }
+        table.insert(tr.items, it)
+        table.insert(state.items, it)
+        state.addItemCount = state.addItemCount + 1
+        return it
+    end
+    methods.AddTakeToMediaItem = function(item)
+        if state.failTakeAfter and state.insertTrackCount >= state.failTakeAfter then return nil end
+        local take = {}; item.take = take; return take
+    end
+    methods.PCM_Source_CreateFromFile = function(path)
+        if state.failSourceAfter and state.insertTrackCount >= state.failSourceAfter then return nil end
+        return { path = path }
+    end
+    methods.SetMediaItemTake_Source = function(take, source)
+        take.source = source; state.attachedSources = state.attachedSources + 1
+    end
+    methods.GetMediaItemTake_Source = function(take) return take.source end
+    methods.GetMediaSourceFileName = function(source) return source.path end
+    methods.GetMediaItemTake = function(item, takeIdx) return item.take end
+    methods.GetMousePosition = function() return 0, 0 end
+    methods.GetScreenWidth = function() return 1920 end
+    methods.GetScreenHeight = function() return 1080 end
+    methods.SetMediaItemInfo_Value = function(it, key, val)
+        if key == "D_POSITION" then it.pos = val
+        elseif key == "D_LENGTH" then it.len = val end
+        return true
+    end
+    methods.GetMediaItemInfo_Value = function(it, key)
+        if key == "D_POSITION" then return it.pos
+        elseif key == "D_LENGTH" then return it.len end
+        return 0
+    end
+    methods.ValidatePtr = function(ptr, t) return not not (ptr and (ptr.__fakeItem or ptr.__fakeTrack)) end
+    methods.Undo_BeginBlock = function() state.undoBegin = state.undoBegin + 1; state.undoTrackCount = #state.tracks end
+    methods.Undo_EndBlock = function(name, flags) state.undoEnd = state.undoEnd + 1 end
+    methods.Undo_DoUndo2 = function()
+        while #state.tracks > (state.undoTrackCount or 0) do table.remove(state.tracks) end
+    end
+    methods.DeleteTrack = function(tr)
+        state.deleteTrackCount = state.deleteTrackCount + 1
+        for i, tt in ipairs(state.tracks) do
+            if tt == tr then table.remove(state.tracks, i); break end
+        end
+        return true
+    end
+    methods.DeleteTrackMediaItem = function()
+        state.sourceMutations = state.sourceMutations + 1
+    end
+
+    local reaper = setmetatable({}, {
+        __index = function(_, k)
+            local m = methods[k]
+            if m then return m end
+            return function() return nil end
+        end,
+    })
+    return reaper, state
+end
+
+local mock, mockState = makeReaper()
+reaper = mock
+reaper = mock
+gfx = { mouse_cap = 0, w = 640, h = 480, getchar = function() return 0 end, mouse_x = 0, mouse_y = 0 }
+setmetatable(gfx, { __index = function() return function() return 0 end end })
+
+-- ---------------------------------------------------------------------------
+-- Load the REAL STEMwerk.lua (trailing main() stripped so the GUI never runs)
+-- ---------------------------------------------------------------------------
+local here = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or ""
+local mainPath = here .. "../../scripts/reaper/STEMwerk.lua"
+local f = io.open(mainPath, "r")
+if not f then print("FATAL: cannot open " .. mainPath); os.exit(2) end
+local text = f:read("*a"); f:close()
+text = text:gsub("%s*main%(%)%s*$", "\n")
+local chunk, lerr = load(text, "@" .. mainPath)
+if not chunk then print("FATAL LOAD: " .. tostring(lerr)); os.exit(2) end
+local ok, rerr = pcall(chunk)
+if not ok then print("FATAL EXEC: " .. tostring(rerr)); os.exit(2) end
+check(type(processStemsResult) == "function", "loaded real STEMwerk.lua processStemsResult")
+check(type(DEREVERB_IMPORT) == "table", "loaded real DEREVERB_IMPORT")
+
+-- Neutralise log/message side effects, and wrap the generic importers with
+-- counters to prove they are never invoked for dereverb.
+local genericTrackCalls = 0
+local genericSelectionCalls = 0
+if type(SW_LOG) == "table" then SW_LOG.logExecResult = function() end end
+showMessage = function() end
+local _origCreateStemTracks = createStemTracks
+local _origCreateStemTracksForSelection = createStemTracksForSelection
+createStemTracks = function(...) genericTrackCalls = genericTrackCalls + 1; return _origCreateStemTracks and _origCreateStemTracks(...) or 0 end
+createStemTracksForSelection = function(...) genericSelectionCalls = genericSelectionCalls + 1; return _origCreateStemTracksForSelection and _origCreateStemTracksForSelection(...) or 0 end
+
+-- ---------------------------------------------------------------------------
+-- Helpers to reset per-case state
+-- ---------------------------------------------------------------------------
+local function resetCase(opts)
+    opts = opts or {}
+    mockState.tracks = {}
+    mockState.items = {}
+    mockState.insertTrackCount = 0
+    mockState.addItemCount = 0
+    mockState.deleteTrackCount = 0
+    mockState.undoBegin = 0
+    mockState.undoEnd = 0
+    mockState.attachedSources = 0
+    mockState.failAddItemAfter = nil
+    mockState.failTakeAfter = nil
+    mockState.failSourceAfter = nil
+    genericTrackCalls = 0
+    genericSelectionCalls = 0
+    timeSelectionSourceItem = nil
+    selectedItem = (not opts.noSource) and mockState.sourceItem or nil
+    -- progressState is a chunk-local upvalue of the real STEMwerk.lua; the
+    -- global setWorkflowContextForRun is the only safe way to set it.
+    setWorkflowContextForRun({ workflowMode = "dereverb", workflowSource = "normal" })
+    SETTINGS.createNewTracks = opts.createNewTracks ~= false
+    SETTINGS.deleteOriginal = not not opts.deleteOriginal
+    SETTINGS.deleteOriginalTrack = not not opts.deleteOriginalTrack
+    SETTINGS.muteOriginal = not not opts.muteOriginal
+    SETTINGS.muteSelection = not not opts.muteSelection
+    SETTINGS.deleteSelection = not not opts.deleteSelection
+    SETTINGS.stemFileDestination = opts.stemFileDestination or "temp"
+end
+
+local function fakeStems()
+    local dry, reverb = "/run/dry.wav", "/run/reverb.wav"
+    local receipt = "OK:" .. #dry .. ":" .. dry .. #reverb .. ":" .. reverb
+    local ok, _, stems = DEREVERB_IMPORT.gateDereverbImport({
+        outputDir="/run", stdoutFile="/run/stdout", exitCodeFile="/run/exit",
+        doneFile="/run/done", inputFile="/run/input.wav", runId="mock-run",
+        pythonPath="python", validatorScript="validator.py",
+        quoteArg=function(x) return x end,
+        execProcess=function() return 0, receipt end,
+    })
+    assert(ok)
+    return stems
+end
+
+-- ---------------------------------------------------------------------------
+-- Case 1: successful single-item dry/reverb import via the dedicated importer
+-- ---------------------------------------------------------------------------
+resetCase({})
+local ok1, res1 = processStemsResult(fakeStems())
+check(ok1 == true, "success returns true", "got " .. tostring(ok1))
+check(res1 == 2, "success returns count 2", "got " .. tostring(res1))
+check(mockState.insertTrackCount == 2, "2 tracks inserted", "got " .. tostring(mockState.insertTrackCount))
+check(mockState.addItemCount == 2, "2 items added", "got " .. tostring(mockState.addItemCount))
+check(mockState.attachedSources == 2, "two valid audio sources attached")
+check(mockState.tracks[1].items[1].take.source.path == "/run/dry.wav" and
+      mockState.tracks[2].items[1].take.source.path == "/run/reverb.wav", "Dry/Reverb sources attached to correct tracks")
+check(#mockState.tracks == 2, "2 tracks remain", "got " .. tostring(#mockState.tracks))
+check(mockState.tracks[1].items[1].pos == 10.0 and mockState.tracks[1].items[1].len == 5.0, "timeline position/length correct")
+check(genericTrackCalls == 0 and genericSelectionCalls == 0, "generic importer NOT invoked", genericTrackCalls .. "/" .. genericSelectionCalls)
+check(mockState.sourceMutations == 0, "original source preserved")
+
+-- Case 2: in-place (createNewTracks=false) rejected, no import
+resetCase({ createNewTracks = false })
+local ok2, res2 = processStemsResult(fakeStems())
+check(ok2 == false and res2 == "dereverb_new_tracks_required", "in-place rejected", tostring(res2))
+check(mockState.insertTrackCount == 0, "no tracks on in-place reject")
+
+-- Case 3: deleteOriginal rejected
+resetCase({ deleteOriginal = true })
+local ok3, res3 = processStemsResult(fakeStems())
+check(ok3 == false and res3 == "dereverb_destructive_mode_rejected", "deleteOriginal rejected", tostring(res3))
+check(mockState.insertTrackCount == 0, "no tracks on deleteOriginal reject")
+
+-- Case 4: missing source item fails closed
+resetCase({ noSource = true })
+local ok4, res4 = processStemsResult(fakeStems())
+check(ok4 == false and res4 == "dereverb_source_item_missing", "missing source item fails closed", tostring(res4))
+check(mockState.insertTrackCount == 0, "no tracks on missing source")
+
+-- Case 5: import exception after first track -> full rollback
+resetCase({})
+mockState.failAddItemAfter = 1  -- GetTrack returns nil after first insert
+local ok5, res5 = processStemsResult(fakeStems())
+check(ok5 == false, "partial-import failure returns false", tostring(ok5))
+check(#mockState.tracks == 0, "rollback removed all tracks", "remaining " .. tostring(#mockState.tracks))
+check(mockState.deleteTrackCount >= 1, "rollback deleted created track", tostring(mockState.deleteTrackCount))
+check(genericTrackCalls == 0, "generic importer not used on failure")
+
+-- Case 6: stem map missing reverb (dedicated importer contract invalid)
+resetCase({})
+local ok6, res6 = processStemsResult({ dry = "/run/dry.wav" })
+check(ok6 == false, "incomplete stem map fails closed", tostring(ok6))
+check(mockState.insertTrackCount == 0, "no tracks on incomplete contract")
+
+-- The real entrypoint must reject a time selection before it creates a run
+-- directory, extracts audio, or launches Python.
+resetCase({})
+local oldGetExtState = reaper.GetExtState
+local oldGetTimeRange = reaper.GetSet_LoopTimeRange
+local oldCountItems = reaper.CountSelectedMediaItems
+local oldGetSelectedItem = reaper.GetSelectedMediaItem
+local oldGetActiveTake = reaper.GetActiveTake
+local oldTakeIsMIDI = reaper.TakeIsMIDI
+local oldCountSelectedTracks = reaper.CountSelectedTracks
+reaper.GetExtState = function(_, key)
+    if key == "active_workflow_mode" then return "dereverb" end
+    if key == "active_workflow_source" then return "normal" end
+    return ""
+end
+reaper.GetSet_LoopTimeRange = function() return 0, 1 end
+reaper.CountSelectedMediaItems = function() return 1 end
+reaper.GetSelectedMediaItem = function() return mockState.sourceItem end
+reaper.GetActiveTake = function() return {} end
+reaper.TakeIsMIDI = function() return false end
+reaper.CountSelectedTracks = function() return 0 end
+local workerCalls = 0
+local originalRunWithProgress = WORKFLOW.runSeparationWithProgress
+WORKFLOW.runSeparationWithProgress = function() workerCalls = workerCalls + 1 end
+isProcessingActive = false
+local preflightOk = pcall(runSeparationWorkflow)
+check(preflightOk and workerCalls == 0 and mockState.insertTrackCount == 0,
+    "real workflow rejects time selection before worker launch")
+WORKFLOW.runSeparationWithProgress = originalRunWithProgress
+reaper.GetExtState = oldGetExtState
+reaper.GetSet_LoopTimeRange = oldGetTimeRange
+reaper.CountSelectedMediaItems = oldCountItems
+reaper.GetSelectedMediaItem = oldGetSelectedItem
+reaper.GetActiveTake = oldGetActiveTake
+reaper.TakeIsMIDI = oldTakeIsMIDI
+reaper.CountSelectedTracks = oldCountSelectedTracks
+
+-- The REAL finishSeparationCallback must pass gateStems, never its generic
+-- top-level probe map. Both sets exist on disk and deliberately disagree.
+resetCase({})
+STEMS = DEREVERB_STEMS
+local runDir = os.tmpname() .. "_dereverb_callback"
+os.execute("mkdir -p '" .. runDir .. "'")
+for _, name in ipairs({"dry.wav", "reverb.wav", "stdout.txt", "exit_code.txt"}) do
+    local fh = assert(io.open(runDir .. "/" .. name, "wb"))
+    fh:write("generic-path-fixture")
+    fh:close()
+end
+local verified = {dry="/validated/dry.wav", reverb="/validated/reverb.wav"}
+local captured = nil
+local gateCalled = false
+local originalGate = DEREVERB_IMPORT.gateDereverbImport
+local originalImporter = DEREVERB_IMPORT.importDereverbStems
+DEREVERB_IMPORT.gateDereverbImport = function()
+    gateCalled = true
+    return true, "ok", verified
+end
+DEREVERB_IMPORT.importDereverbStems = function(_, stems)
+    captured = stems
+    return true, "ok", 2
+end
+SW_LOG.persistRunDiagnostics = function() end
+SW_LOG.readExitCode = function() return 0 end
+PROJECT_CONTEXT.validateOriginProjectContext = function() return true, "ok" end
+PROJECT_CONTEXT.withProjectInstance = function(_, _, fn) return pcall(fn) end
+local callbackState = {
+    outputDir=runDir, stdoutFile=runDir .. "/stdout.txt",
+    exitCodeFile=runDir .. "/exit_code.txt", logFile=runDir .. "/worker.log",
+    workflowMode="dereverb", workflowSource="normal",
+    runContext={run_id="callback-run", project={ref={}}},
+}
+WORKFLOW.configure({progressState=callbackState,
+    cleanupTempWorkDir=function() end,
+    showMessage=function() end})
+WORKFLOW.finishSeparationCallback()
+check(gateCalled, "real finish callback invokes gate")
+check(captured == verified and captured.dry == "/validated/dry.wav",
+    "real finish callback imports only validated map")
+check(genericTrackCalls == 0 and genericSelectionCalls == 0,
+    "real finish callback never invokes generic import")
+os.execute("rm -rf '" .. runDir .. "'")
+
+-- Optional real-disk integration, invoked by the Python fixture suite.
+-- Drives this same REAL callback through the REAL Python validator and REAL
+-- dedicated importer, with a REAPER-faithful API mock.
+if arg and arg[1] and arg[2] then
+    resetCase({})
+    mockState.sourceItem.len = 0.1
+    DEREVERB_IMPORT.gateDereverbImport = originalGate
+    DEREVERB_IMPORT.importDereverbStems = originalImporter
+    PYTHON_PATH = arg[2]
+    WORKFLOW_TEMP_INPUT = arg[1] .. "/input.wav"
+    local realState = {
+        outputDir=arg[1], stdoutFile=arg[1] .. "/stdout.txt",
+        exitCodeFile=arg[1] .. "/exit_code.txt", logFile=arg[1] .. "/worker.log",
+        workflowMode="dereverb", workflowSource="normal",
+        runContext={run_id="run-123", project={ref={}}},
+    }
+    local messages = {}
+    WORKFLOW.configure({progressState=realState,
+        execProcess=function(cmd)
+            local pipe = assert(io.popen(cmd .. " 2>&1", "r"))
+            local output = pipe:read("*a") or ""
+            local okClose, _, code = pipe:close()
+            return okClose and 0 or (tonumber(code) or 1), output
+        end,
+        cleanupTempWorkDir=function() end,
+        showMessage=function(_, text) messages[#messages+1]=text end})
+    WORKFLOW.finishSeparationCallback()
+    if arg[3] == "reject" then
+        check(#mockState.tracks==0 and #messages>0,
+            "real WAV callback rejected invalid run before media creation")
+        check(genericTrackCalls==0 and genericSelectionCalls==0 and mockState.sourceMutations==0,
+            "rejected run preserved source and bypassed generic import")
+    else
+        check(#mockState.tracks==2 and mockState.attachedSources==2,
+            "real WAV callback created two attached sources")
+        check(mockState.tracks[1].items[1].take.source.path:find("/dry.wav",1,true) ~= nil and
+              mockState.tracks[2].items[1].take.source.path:find("/reverb.wav",1,true) ~= nil,
+              "real WAV callback used validated paths")
+        check(genericTrackCalls==0 and genericSelectionCalls==0 and mockState.sourceMutations==0,
+            "real WAV callback bypassed generic import and preserved source")
+        check(#messages==0, "real WAV callback reported no failure")
+    end
+end
+
+print(string.format("DEREREVERB PRODUCTION CHAIN: %d passed, %d failed", PASS, FAIL))
+if FAIL > 0 then os.exit(1) end
