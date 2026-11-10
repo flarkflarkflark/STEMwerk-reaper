@@ -66,9 +66,9 @@ class TestAuthoritativeRunIdGeneration:
     def test_run_id_is_not_derived_from_run_dir_name(self):
         text = _read(STEMWERK_LUA)
         start = text.index("function runSeparationWorkflow(originProjectContext)")
-        window = text[start:start + 20000]
-        ctx_start = window.index("progressState.runContext = {")
-        block = window[ctx_start:ctx_start + 500]
+        workflow = text[start:text.index("\nend\n", start)]
+        ctx_start = workflow.index("progressState.runContext = {")
+        block = workflow[ctx_start:workflow.index("\n    }", ctx_start)]
         assert "run_id = (reaper and reaper.genGuid" in block, (
             "run_id field must come from reaper.genGuid(), not from "
             "WORKFLOW_TEMP_DIR / makeUniqueTempSubdir's generated name"
