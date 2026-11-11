@@ -7,6 +7,7 @@ scripts/reaper/STEMwerk_Bass_Only.lua	STEMwerk_Bass_Only.lua
 scripts/reaper/STEMwerk_Benchmark_Flashy_Idle.lua	STEMwerk_Benchmark_Flashy_Idle.lua
 scripts/reaper/STEMwerk_Benchmark_REAPER_Native_Idle.lua	STEMwerk_Benchmark_REAPER_Native_Idle.lua
 scripts/reaper/STEMwerk_Bootstrap_macOS.sh	STEMwerk_Bootstrap_macOS.sh
+scripts/reaper/STEMwerk_De-Reverb.lua	STEMwerk_De-Reverb.lua
 scripts/reaper/STEMwerk_Dev_Prepare_Benchmark_State.lua	STEMwerk_Dev_Prepare_Benchmark_State.lua
 scripts/reaper/STEMwerk_Dev_Project_State_Snapshot.lua	STEMwerk_Dev_Project_State_Snapshot.lua
 scripts/reaper/STEMwerk_Drum_Kit_Split.lua	STEMwerk_Drum_Kit_Split.lua
@@ -30,6 +31,8 @@ installer/assets/stemwerk.svg	stemwerk.svg
 README.md	README.md
 LICENSE	LICENSE
 THIRD_PARTY_NOTICES.md	THIRD_PARTY_NOTICES.md
+scripts/reaper/_internal/STEMwerk_Dereverb_Import.lua	_internal/STEMwerk_Dereverb_Import.lua
+scripts/reaper/_internal/STEMwerk_Dereverb_Workflow.lua	_internal/STEMwerk_Dereverb_Workflow.lua
 scripts/reaper/_internal/STEMwerk_Devices.lua	_internal/STEMwerk_Devices.lua
 scripts/reaper/_internal/STEMwerk_DKS_Import.lua	_internal/STEMwerk_DKS_Import.lua
 scripts/reaper/_internal/STEMwerk_DrumKit_Workflow.lua	_internal/STEMwerk_DrumKit_Workflow.lua

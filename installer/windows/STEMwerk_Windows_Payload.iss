@@ -9,6 +9,7 @@ Source: "..\..\scripts\reaper\STEMwerk_All_Stems.lua"; DestDir: "{app}"; Flags: 
 Source: "..\..\scripts\reaper\STEMwerk_Bass_Only.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk_Benchmark_Flashy_Idle.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk_Benchmark_REAPER_Native_Idle.lua"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\STEMwerk_De-Reverb.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk_Dev_Prepare_Benchmark_State.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk_Dev_Project_State_Snapshot.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk_Drum_Kit_Split.lua"; DestDir: "{app}"; Flags: ignoreversion
@@ -26,6 +27,8 @@ Source: "..\..\scripts\reaper\STEMwerk_Bootstrap_Windows.ps1"; DestDir: "{app}";
 Source: "..\..\scripts\reaper\audio_separator_process.py"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Shared REAPER internals used on Windows.
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Dereverb_Import.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Dereverb_Workflow.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Devices.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_DKS_Import.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_DrumKit_Workflow.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
