@@ -17,6 +17,7 @@ If you load scripts manually, load only:
 - STEMwerk-SETUP.lua
 - STEMwerk.lua
 - STEMwerk_Drum_Kit_Split.lua
+- STEMwerk_De-Reverb.lua
 - STEMwerk_Explode_Takes.lua
 
 Use STEMwerk-SETUP.lua only as a support or repair path if something is missing after installation.

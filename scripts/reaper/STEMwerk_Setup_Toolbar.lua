@@ -177,6 +177,7 @@ local scriptFiles = {
     "STEMwerk-SETUP.lua",
     "STEMwerk_Save_Support_Bundle.lua",
     "STEMwerk_Drum_Kit_Split.lua",
+    "STEMwerk_De-Reverb.lua",
     "STEMwerk_Explode_Takes.lua",
     "STEMwerk_Karaoke.lua",
     "STEMwerk_Vocals_Only.lua",
