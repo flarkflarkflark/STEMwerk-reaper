@@ -1195,7 +1195,16 @@ function WORKFLOW.finishSeparationCallback()
                         "warning", false
                     )
                 elseif importOk == false then
-                    SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dks_import_invariant_violation")
+                    if isDereverb then
+                        -- processStemsResult already logged the specific De-Reverb
+                        -- failure reason. The Drum Kit Split (DKS) invariant label
+                        -- below applies only to Direct Kit and Kit Split. Use the
+                        -- mode captured when this probe started: a failed import
+                        -- reloads settings and switches the stemset.
+                        debugLog("[LOG] De-Reverb import failed; reason logged by processStemsResult")
+                    else
+                        SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dks_import_invariant_violation")
+                    end
                 end
                 if tostring(C.progressState.workflowSource or "") == "dks_extract" then
                     debugLog("lua_dks_extract_import_end")

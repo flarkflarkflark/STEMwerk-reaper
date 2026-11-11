@@ -326,6 +326,146 @@ check(genericTrackCalls == 0 and genericSelectionCalls == 0,
     "real finish callback never invokes generic import")
 os.execute("rm -rf '" .. runDir .. "'")
 
+-- Failure logging through the REAL finishSeparationCallback (Smoke 4.3).
+-- A De-Reverb import that fails inside the dedicated importer (for example
+-- PCM_Source_CreateFromFile returning nil -> pcm_source_missing) must be
+-- reported once, with its own reason, and never as a Kit Split/DKS invariant
+-- violation. Outputs must be preserved. Every other (DKS) failure keeps its
+-- existing diagnostic.
+local function runFinishCallback(opts)
+    local tmpFile = os.tmpname()
+    local dir = tmpFile .. "_failure_logging"
+    os.execute("mkdir -p '" .. dir .. "'")
+    for _, name in ipairs({"dry.wav", "reverb.wav", "drums.wav", "stdout.txt", "exit_code.txt"}) do
+        local fh = assert(io.open(dir .. "/" .. name, "wb"))
+        fh:write("fixture")
+        fh:close()
+    end
+    local logs = {}
+    local originalLog = SW_LOG.logExecResult
+    SW_LOG.logExecResult = function(a, b, c)
+        logs[#logs + 1] = tostring(a or "") .. " " .. tostring(b or "") .. " " .. tostring(c or "")
+    end
+    local cleanup = nil
+    local messages = {}
+    local state = {
+        outputDir = dir, stdoutFile = dir .. "/stdout.txt",
+        exitCodeFile = dir .. "/exit_code.txt", logFile = dir .. "/worker.log",
+        workflowMode = opts.workflowMode, workflowSource = opts.workflowSource,
+        runContext = {run_id = "failure-run", project = {ref = {}}},
+    }
+    WORKFLOW.configure({
+        progressState = state,
+        cleanupTempWorkDir = function(d, o) cleanup = { dir = d, opts = o } end,
+        showMessage = function(title, text) messages[#messages + 1] = tostring(title) end,
+    })
+    opts.arrange(dir, state)
+    local ran, runErr = pcall(WORKFLOW.finishSeparationCallback)
+    SW_LOG.logExecResult = originalLog
+    os.execute("rm -rf '" .. dir .. "'")
+    os.remove(tmpFile)
+    if not ran then error(runErr, 0) end
+    local function count(needle)
+        local n = 0
+        for _, line in ipairs(logs) do if line:find(needle, 1, true) then n = n + 1 end end
+        return n
+    end
+    return logs, cleanup, messages, count
+end
+
+-- Approved stem map minted by the REAL gate (the importer only accepts these).
+local function approvedStems()
+    local dry, reverb = "/run/dry.wav", "/run/reverb.wav"
+    local receipt = "OK:" .. #dry .. ":" .. dry .. #reverb .. ":" .. reverb
+    local ok, _, stems = originalGate({
+        outputDir="/run", stdoutFile="/run/stdout", exitCodeFile="/run/exit",
+        doneFile="/run/done", inputFile="/run/input.wav", runId="mock-run",
+        pythonPath="python", validatorScript="validator.py",
+        quoteArg=function(x) return x end,
+        execProcess=function() return 0, receipt end,
+    })
+    assert(ok)
+    return stems
+end
+
+-- Case A: De-Reverb, real gate approval + real importer, source creation fails.
+resetCase({})
+STEMS = DEREVERB_STEMS
+DEREVERB_IMPORT.importDereverbStems = originalImporter
+local logsA, cleanupA, _, countA = runFinishCallback({
+    workflowMode = "dereverb", workflowSource = "normal",
+    arrange = function()
+        DEREVERB_IMPORT.gateDereverbImport = function() return true, "ok", approvedStems() end
+        mockState.failSourceAfter = 1
+    end,
+})
+check(countA("pcm_source_missing") >= 1, "De-Reverb import failure keeps its real reason in the log",
+    table.concat(logsA, " | "))
+check(countA("workflow_failure_reason=") == 1, "De-Reverb import failure logs exactly one failure reason",
+    table.concat(logsA, " | "))
+check(countA("dks_import_invariant_violation") == 0, "De-Reverb failure is never labelled a DKS invariant violation",
+    table.concat(logsA, " | "))
+check(countA("workflow_failure_reason=dereverb_import_failed:") == 1,
+    "De-Reverb reason is the importer's dereverb_import_failed reason", table.concat(logsA, " | "))
+check(cleanupA and cleanupA.opts.success == false and cleanupA.opts.keepStemPaths ~= nil,
+    "De-Reverb failure still preserves outputs (cleanup success=false)")
+check(#mockState.tracks == 0 and mockState.deleteTrackCount >= 1, "De-Reverb failure rolled back created tracks")
+mockState.failSourceAfter = nil
+
+-- Case A2: same failure, but the live mode changes during the import (the real
+-- failed import reloads settings and switches the stemset). The label decision
+-- must use the mode captured when the probe started, not post-import state.
+resetCase({})
+STEMS = DEREVERB_STEMS
+local logsA2, cleanupA2, _, countA2 = runFinishCallback({
+    workflowMode = "dereverb", workflowSource = "normal",
+    arrange = function(_, state)
+        DEREVERB_IMPORT.gateDereverbImport = function() return true, "ok", approvedStems() end
+        DEREVERB_IMPORT.importDereverbStems = function(...)
+            state.workflowMode = "drumkit"
+            return originalImporter(...)
+        end
+        mockState.failSourceAfter = 1
+    end,
+})
+check(countA2("workflow_failure_reason=") == 1 and countA2("dks_import_invariant_violation") == 0,
+    "De-Reverb label ignores workflow mode changed during import", table.concat(logsA2, " | "))
+check(cleanupA2 and cleanupA2.opts.success == false, "De-Reverb failure preserves outputs when mode changes during import")
+DEREVERB_IMPORT.importDereverbStems = originalImporter
+mockState.failSourceAfter = nil
+
+-- Case B: a Kit Split (DKS) failure still reports its existing diagnostic.
+local originalProcessStemsResult = processStemsResult
+resetCase({})
+local selectedStemsBackup = STEMS
+STEMS = { { name = "Drums", file = "drums.wav", selected = true } }
+local logsB, cleanupB, _, countB = runFinishCallback({
+    workflowMode = "drumkit", workflowSource = "dks_extract",
+    arrange = function()
+        processStemsResult = function() return false end
+    end,
+})
+check(countB("workflow_failure_reason=dks_import_invariant_violation") == 1,
+    "DKS import failure still logs dks_import_invariant_violation once", table.concat(logsB, " | "))
+check(cleanupB and cleanupB.opts.success == false, "DKS import failure still preserves outputs")
+processStemsResult = originalProcessStemsResult
+STEMS = selectedStemsBackup
+
+-- Case C: a De-Reverb run that imports successfully logs no failure at all.
+resetCase({})
+STEMS = DEREVERB_STEMS
+local logsC, cleanupC, _, countC = runFinishCallback({
+    workflowMode = "dereverb", workflowSource = "normal",
+    arrange = function()
+        DEREVERB_IMPORT.gateDereverbImport = function() return true, "ok", approvedStems() end
+    end,
+})
+check(countC("workflow_failure_reason=") == 0 and countC("dks_import_invariant_violation") == 0,
+    "successful De-Reverb import logs no failure reason", table.concat(logsC, " | "))
+check(cleanupC and cleanupC.opts.success == true, "successful De-Reverb import cleans up normally")
+DEREVERB_IMPORT.gateDereverbImport = originalGate
+DEREVERB_IMPORT.importDereverbStems = originalImporter
+
 -- Optional real-disk integration, invoked by the Python fixture suite.
 -- Drives this same REAL callback through the REAL Python validator and REAL
 -- dedicated importer, with a REAPER-faithful API mock.
