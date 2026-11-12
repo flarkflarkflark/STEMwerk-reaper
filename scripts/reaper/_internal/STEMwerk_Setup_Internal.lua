@@ -5342,6 +5342,7 @@ function setupChoiceLabel(choiceId)
         ["drumsep-rocm-runtime"] = "setup_choice_drumsep_rocm_runtime_label",
         ["drumsep-cuda-runtime"] = "setup_choice_drumsep_cuda_runtime_label",
         ["drumsep-directml-runtime"] = "setup_choice_drumsep_directml_runtime_label",
+        ["optional-models"] = "setup_choice_optional_models_label",
         ["delete-models"] = "setup_choice_delete_models_label",
         ["delete-runtime"] = "setup_choice_delete_runtime_label",
         ["cancel"] = "setup_choice_cancel_label",
@@ -5361,6 +5362,7 @@ function setupChoiceSubtitle(choiceId)
         ["drumsep-rocm-runtime"] = "setup_choice_drumsep_rocm_runtime_sub",
         ["drumsep-cuda-runtime"] = "setup_choice_drumsep_cuda_runtime_sub",
         ["drumsep-directml-runtime"] = "setup_choice_drumsep_directml_runtime_sub",
+        ["optional-models"] = "setup_choice_optional_models_sub",
         ["delete-models"] = "setup_choice_delete_models_sub",
         ["delete-runtime"] = "setup_choice_delete_runtime_sub",
         ["cancel"] = "setup_choice_cancel_sub",
@@ -5380,6 +5382,7 @@ function setupSummaryLabel(choiceId, fallback)
         ["drumsep-rocm-runtime"] = "setup_summary_drumkit_rocm",
         ["drumsep-cuda-runtime"] = "setup_summary_drumkit_cuda",
         ["drumsep-directml-runtime"] = "setup_summary_drumkit_dml",
+        ["optional-models"] = "setup_summary_optional_models",
         ["delete-models"] = "setup_summary_delete_models",
         ["delete-runtime"] = "setup_summary_delete_runtime",
         ["cancel"] = "setup_summary_cancel",
@@ -6013,12 +6016,23 @@ function linuxSetupTick()
     if LINUX_SETUP.finalized then
         restoreLinuxWindowGeometry()
         linuxDrawFinal(LINUX_SETUP.finalMessage, LINUX_SETUP.finalSuccess, state, logLines, pid)
+        -- Repair never downloads optional models; it only re-verifies them (P3b)
+        -- and points a damaged one at Setup > Optional models. Once per run.
+        if LINUX_SETUP.finalSuccess and LINUX_SETUP.mode == "repair"
+            and not LINUX_SETUP.optionalModelsReverified and OptionalModels then
+            LINUX_SETUP.optionalModelsReverified = true
+            pcall(OptionalModels.reverifyAfterRepair, LINUX_SETUP.runtime)
+        end
         if LINUX_SETUP.finalSuccess
             and not LINUX_SETUP.postActionRefreshQueued
             and (LINUX_SETUP.mode == "repair" or LINUX_SETUP.mode == "rebuild-venv") then
             LINUX_SETUP.postActionRefreshQueued = true
             local runtime = LINUX_SETUP.runtime
             local separatorScript = LINUX_SETUP.separatorScript
+            -- Only the very first setup (flagged by the first-run flow, never by the
+            -- menu's Repair) offers the optional models, once the runtime is ready.
+            local offerOptionalModels = LINUX_SETUP.firstRunOptionalModels == true
+                and LINUX_SETUP.mode == "repair" and OptionalModels ~= nil
             local refreshStateFile = runtime.runtimeState .. PATH_SEP .. "bootstrap.env"
             local refreshCapFile = runtime.runtimeState .. PATH_SEP .. "capabilities.env"
             local attempts = 0
@@ -6031,7 +6045,13 @@ function linuxSetupTick()
                 if (stateReady and ffmpegReady) or attempts >= 12 then
                     if gfx then gfx.quit() end
                     LINUX_SETUP = nil
-                    verifyExistingSetup(runtime, separatorScript)
+                    if offerOptionalModels then
+                        OptionalModels.continueAfterSetup(runtime, separatorScript, function()
+                            verifyExistingSetup(runtime, separatorScript)
+                        end)
+                    else
+                        verifyExistingSetup(runtime, separatorScript)
+                    end
                     return
                 end
                 reaper.defer(reopenWithFreshState)
@@ -7457,6 +7477,7 @@ function existingRuntimeSetupMenuTick()
         if id == "drumsep-rocm-runtime" then return setupSummaryLabel(id, "DrumKit ROCm") end
         if id == "drumsep-cuda-runtime" then return setupSummaryLabel(id, "DrumKit CUDA") end
         if id == "drumsep-directml-runtime" then return setupSummaryLabel(id, "DrumKit DML") end
+        if id == "optional-models" then return setupSummaryLabel(id, "Models") end
         if id == "delete-models" then return setupSummaryLabel(id, "Delete models") end
         if id == "delete-runtime" then return setupSummaryLabel(id, "Delete runtime") end
         if id == "cancel" then return setupSummaryLabel(id, "Cancel") end
@@ -7946,6 +7967,14 @@ function existingRuntimeSetupMenuTick()
     end
 
     local headerBottom = math.max(y, midPanelY + midPanelH)
+    -- The Optional models card makes the grid ten cards or more (nine on Intel
+    -- macOS before). If the grid's rows no longer fit below the header (small
+    -- window at high text zoom), go from three to four columns: fewer rows.
+    if layout.cols == 3 and #choices > 9 and bodyW >= 900 and layout.btnY < headerBottom + headerGap then
+        layout = buildButtonLayout(4, showSubs)
+        local fewerRows = math.ceil(#choices / layout.cols)
+        layout.btnY = tooltipY - minButtonGap - ((fewerRows * layout.btnH) + ((fewerRows - 1) * btnGapY))
+    end
     -- Retain the footer-derived lower anchor as the available-space limit,
     -- then distribute the flexible space around the action grid instead of
     -- leaving one large void above it. A little less than half stays above
@@ -8279,6 +8308,11 @@ function existingRuntimeSetupMenuTick()
             reaper.defer(function()
                 runSupportBundleAction()
             end)
+        elseif chosen == "optional-models" and OS ~= "Windows" then
+            gfx.quit()
+            reaper.defer(function()
+                OptionalModels.runFlow(runtime, separatorScript)
+            end)
         elseif chosen == "cancel" then
             gfx.quit()
         end
@@ -8387,6 +8421,628 @@ function resolveLinuxDrumsepGpuCapability(runtime, state)
     return "unknown"
 end
 
+-- ===========================================================================
+-- Optional models (P3b, Linux + macOS only).
+--
+-- The Setup menu's "Optional models" card lists every model the catalog flags
+-- as optional (asked of the shared provisioner, stemwerk_model_provision.py,
+-- never hard-coded here), shows its credit, size, source host and state, and
+-- installs one only after an explicit Yes in a consent dialog. The installer is
+-- the provisioner CLI, started by the bootstrap's `install-model` mode with
+-- `--consent <model id>`: this UI never downloads or hashes anything itself and
+-- has no path that skips the consent question. Repair never installs: it only
+-- re-verifies (reverifyAfterRepair). A failed or declined model never affects
+-- the runtime: it has its own state/pid files and never touches bootstrap.env,
+-- capabilities.env or the bootstrap guard.
+--
+-- Intel Macs are offered the De-Reverb model with a "CPU only, slow" note. That
+-- is a hardware fact of its own (isIntelMacCpuOnly): isIntelMacDksUnsupported()
+-- is the Drum Kit runtime policy and must never gate a model here.
+--
+-- Everything is a field of the single global table OptionalModels (pure
+-- helpers stay headlessly testable; no new top-level locals).
+-- ===========================================================================
+-- The do-block keeps the helper locals out of the (full, 200-slot) main chunk.
+do
+OptionalModels = {}
+local OM = OptionalModels
+
+OM.MODE = "install-model"
+OM.STATE_NAME = "optional_model_install.env"
+OM.PID_NAME = "optional_model_install.pid"
+OM.LOG_NAME = "optional_models.log"
+OM.RUN_MARKER = "=== optional model install started"
+
+function OM.isIntelMacCpuOnly()
+    return OS == "macOS" and tostring(MAC_ARCH or "") == "x86_64"
+end
+
+-- Exit code -> outcome. Mirrors the provisioner's contract (report 22 v2 table).
+-- 0/10 are success; every other code has its own message so the user can tell
+-- network, integrity, quarantine, space and filesystem problems apart.
+OM.OUTCOMES = {
+    [0]   = { name = "installed",                  kind = "success",   key = "optmodel_result_installed" },
+    [10]  = { name = "already_installed",          kind = "success",   key = "optmodel_result_already_installed" },
+    [20]  = { name = "declined_no_consent",        kind = "declined",  key = "optmodel_result_declined" },
+    [21]  = { name = "blocked_processing_context", kind = "blocked",   key = "optmodel_result_blocked" },
+    [30]  = { name = "network_error",              kind = "failure",   key = "optmodel_result_network" },
+    [31]  = { name = "verification_failed",        kind = "failure",   key = "optmodel_result_integrity" },
+    [32]  = { name = "quarantined",                kind = "failure",   key = "optmodel_result_quarantined" },
+    [33]  = { name = "insufficient_space",         kind = "failure",   key = "optmodel_result_space" },
+    [34]  = { name = "io_error",                   kind = "failure",   key = "optmodel_result_io" },
+    [130] = { name = "interrupted",                kind = "cancelled", key = "optmodel_result_cancelled" },
+}
+OM.UNEXPECTED = { name = "error", kind = "failure", key = "optmodel_result_error" }
+
+function OM.outcomeForExit(code)
+    code = tonumber(code)
+    return (code and OM.OUTCOMES[code]) or OM.UNEXPECTED
+end
+
+-- "<token>" substitution (no braces or percent signs, which the i18n tooling dislikes).
+function OM.fill(template, tokens)
+    tokens = tokens or {}
+    return (tostring(template or ""):gsub("<(%w+)>", function(key)
+        local value = tokens[key]
+        if value == nil then return "<" .. key .. ">" end
+        return tostring(value)
+    end))
+end
+
+function OM.text(key, tokens)
+    return OM.fill(setupText(key, key), tokens)
+end
+
+function OM.formatSize(bytes)
+    local mb = math.floor((tonumber(bytes) or 0) / 1048576 + 0.5)
+    if mb < 1 then mb = 1 end
+    return tostring(mb) .. " MB"
+end
+
+-- --- minimal JSON reader (the provisioner prints one ASCII JSON object per line)
+local function utf8Char(cp)
+    if cp < 0x80 then return string.char(cp) end
+    if cp < 0x800 then return string.char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64) end
+    if cp < 0x10000 then
+        return string.char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+    end
+    return string.char(0xF0 + math.floor(cp / 262144), 0x80 + math.floor(cp / 4096) % 64,
+        0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+end
+
+function OM.decodeJson(text)
+    text = tostring(text or "")
+    local pos = 1
+    local parseValue
+    local escapes = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+
+    local function skip()
+        pos = text:find("[^ \t\r\n]", pos) or (#text + 1)
+    end
+
+    local function parseString()
+        local out = {}
+        pos = pos + 1
+        while true do
+            local c = text:sub(pos, pos)
+            if c == "" then error("unterminated string") end
+            if c == '"' then
+                pos = pos + 1
+                return table.concat(out)
+            end
+            if c == "\\" then
+                local e = text:sub(pos + 1, pos + 1)
+                if e == "u" then
+                    local hex = text:sub(pos + 2, pos + 5)
+                    if not hex:match("^%x%x%x%x$") then error("bad unicode escape") end
+                    local cp = tonumber(hex, 16)
+                    pos = pos + 6
+                    if cp >= 0xD800 and cp <= 0xDBFF and text:sub(pos, pos + 1) == "\\u" then
+                        local low = tonumber(text:sub(pos + 2, pos + 5), 16)
+                        if low and low >= 0xDC00 and low <= 0xDFFF then
+                            cp = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
+                            pos = pos + 6
+                        end
+                    end
+                    out[#out + 1] = utf8Char(cp)
+                elseif escapes[e] then
+                    out[#out + 1] = escapes[e]
+                    pos = pos + 2
+                else
+                    error("bad escape")
+                end
+            else
+                out[#out + 1] = c
+                pos = pos + 1
+            end
+        end
+    end
+
+    parseValue = function()
+        skip()
+        local c = text:sub(pos, pos)
+        if c == "{" then
+            local obj = {}
+            pos = pos + 1
+            skip()
+            if text:sub(pos, pos) == "}" then pos = pos + 1 return obj end
+            while true do
+                skip()
+                if text:sub(pos, pos) ~= '"' then error("object key expected") end
+                local key = parseString()
+                skip()
+                if text:sub(pos, pos) ~= ":" then error("colon expected") end
+                pos = pos + 1
+                obj[key] = parseValue()
+                skip()
+                local d = text:sub(pos, pos)
+                pos = pos + 1
+                if d == "}" then return obj end
+                if d ~= "," then error("comma expected") end
+            end
+        elseif c == "[" then
+            local arr = {}
+            pos = pos + 1
+            skip()
+            if text:sub(pos, pos) == "]" then pos = pos + 1 return arr end
+            while true do
+                arr[#arr + 1] = parseValue()
+                skip()
+                local d = text:sub(pos, pos)
+                pos = pos + 1
+                if d == "]" then return arr end
+                if d ~= "," then error("comma expected") end
+            end
+        elseif c == '"' then
+            return parseString()
+        elseif text:sub(pos, pos + 3) == "true" then
+            pos = pos + 4
+            return true
+        elseif text:sub(pos, pos + 4) == "false" then
+            pos = pos + 5
+            return false
+        elseif text:sub(pos, pos + 3) == "null" then
+            pos = pos + 4
+            return nil
+        end
+        local num = text:match("^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
+        if not num or num == "" then error("unexpected character") end
+        pos = pos + #num
+        return tonumber(num)
+    end
+
+    local ok, value = pcall(parseValue)
+    if not ok then return nil end
+    return value
+end
+
+-- JSON-lines text -> list of decoded objects (anything that is not a JSON object
+-- line, e.g. the provisioner's one-line stderr summary, is ignored).
+function OM.parseLines(text)
+    local events = {}
+    for line in tostring(text or ""):gmatch("[^\r\n]+") do
+        if line:match("^%s*{") then
+            local decoded = OM.decodeJson(line)
+            if type(decoded) == "table" then events[#events + 1] = decoded end
+        end
+    end
+    return events
+end
+
+function OM.lastResult(events)
+    for i = #events, 1, -1 do
+        if events[i].event == "result" then return events[i] end
+    end
+    return nil
+end
+
+-- --- talking to the provisioner (read-only modes only; never `install` from Lua)
+function OM.provisionerPath()
+    return RAW_SCRIPT_DIR .. "stemwerk_model_provision.py"
+end
+
+function OM.readOnlyCommand(runtime, mode)
+    local python = "python3"
+    if runtime and runtime.venvPython and fileExists(runtime.venvPython) then
+        python = runtime.venvPython
+    end
+    return "env PYTHONDONTWRITEBYTECODE=1 " .. quoteArg(python) .. " -I -B " .. quoteArg(OM.provisionerPath()) .. " " .. mode
+end
+
+function OM.runReadOnly(runtime, mode)
+    if mode ~= "list" and mode ~= "status" then return {}, nil end
+    local _, out = execCapture(OM.readOnlyCommand(runtime, mode), 60000)
+    local events = OM.parseLines(out)
+    return events, OM.lastResult(events)
+end
+
+-- One row per optional model: catalog facts from `list`, live state from `status`.
+function OM.query(runtime)
+    local listEvents, listResult = OM.runReadOnly(runtime, "list")
+    if not listResult or listResult.status ~= "ok" then
+        return { ok = false, reason = "list_failed" }
+    end
+    local statusEvents, statusResult = OM.runReadOnly(runtime, "status")
+    if not statusResult or statusResult.status ~= "ok" then
+        return { ok = false, reason = "status_failed" }
+    end
+    local live = {}
+    for _, e in ipairs(statusEvents) do
+        if e.event == "model" and e.model then live[e.model] = e end
+    end
+    local rows = {}
+    for _, e in ipairs(listEvents) do
+        if e.event == "model_info" and e.model then
+            local st = live[e.model]
+            local sources = type(e.sources) == "table" and e.sources or {}
+            rows[#rows + 1] = {
+                id = tostring(e.model),
+                name = tostring(e.display_name or e.model),
+                credit = tostring(e.credit or ""),
+                bytes = tonumber(e.disk_bytes) or 0,
+                host = tostring(sources[1] or ""),
+                state = st and tostring(st.state or "") or "",
+                dir = st and tostring(st.models_dir or "") or "",
+            }
+        end
+    end
+    return { ok = true, rows = rows }
+end
+
+function OM.statusWord(state)
+    if state == "installed" then return OM.text("optmodel_status_installed") end
+    if state == "invalid" then return OM.text("optmodel_status_damaged") end
+    return OM.text("optmodel_status_not_installed")
+end
+
+function OM.rowTokens(row)
+    return {
+        name = row.name, credit = row.credit, size = OM.formatSize(row.bytes), host = row.host,
+        dir = row.dir, status = OM.statusWord(row.state),
+        note = OM.isIntelMacCpuOnly() and ("\n\n" .. OM.text("optmodel_cpu_only_note")) or "",
+    }
+end
+
+function OM.detailsText(row)
+    return OM.text("optmodel_details_body", OM.rowTokens(row))
+end
+
+function OM.consentTitle(row)
+    return OM.text("optmodel_consent_title", OM.rowTokens(row))
+end
+
+function OM.consentText(row)
+    return OM.text(row.state == "invalid" and "optmodel_consent_reinstall_body" or "optmodel_consent_body", OM.rowTokens(row))
+end
+
+-- --- activity log (own file: never bootstrap.log, never replaced)
+function OM.logPath(runtime)
+    return runtime.runtimeLogs .. PATH_SEP .. OM.LOG_NAME
+end
+
+function OM.appendLog(runtime, line)
+    ensureDir(runtime.runtimeLogs)
+    local f = io.open(OM.logPath(runtime), "a")
+    if not f then return end
+    f:write(tostring(line or "") .. "\n")
+    f:close()
+end
+
+function OM.reopenMenu(runtime, separatorScript)
+    if startExistingRuntimeSetupMenu then
+        startExistingRuntimeSetupMenu(runtime, separatorScript)
+    end
+end
+
+-- Where Setup goes on once a model flow is over: the continuation of the first-run
+-- flow when there is one, otherwise back to the menu (the card's behaviour).
+function OM.after(runtime, separatorScript, cont)
+    if cont then
+        cont()
+    else
+        OM.reopenMenu(runtime, separatorScript)
+    end
+end
+
+-- The ONE consent question, shared by the card and the first-run flow: a plain
+-- Yes/No box (type 4) naming model, size and source host. Only an explicit Yes
+-- (6) is consent; No, a closed box or anything else changes nothing and only
+-- appends a log line.
+function OM.askConsent(runtime, row, origin)
+    local answer = msgBox(OM.consentTitle(row), OM.consentText(row), 4)
+    if answer == 6 then return true end
+    OM.appendLog(runtime, "Optional model " .. row.id .. ": not installed (declined in the " .. origin .. " consent dialog); nothing was downloaded")
+    return false
+end
+
+-- The card's click handler. Asks one question per model that is not installed;
+-- No (or closing the dialog) changes nothing and only writes a log line.
+function OM.runFlow(runtime, separatorScript)
+    if OS == "Windows" then return end -- install/repair on Windows belongs to the installer
+    local title = OM.text("optmodel_title")
+    local query = OM.query(runtime)
+    if not query.ok then
+        OM.appendLog(runtime, "Optional models: model tool unavailable (" .. tostring(query.reason) .. ")")
+        msgBox(title, OM.text("optmodel_unavailable_body", { log = OM.logPath(runtime) }), 16)
+        OM.reopenMenu(runtime, separatorScript)
+        return
+    end
+    if #query.rows == 0 then
+        msgBox(title, OM.text("optmodel_none_body"), 0)
+        OM.reopenMenu(runtime, separatorScript)
+        return
+    end
+    for _, row in ipairs(query.rows) do
+        if row.state == "installed" then
+            msgBox(title, OM.detailsText(row), 0)
+        else
+            if OM.askConsent(runtime, row, "card") then
+                OM.startInstall(runtime, separatorScript, row, row.id)
+                return
+            end
+        end
+    end
+    OM.reopenMenu(runtime, separatorScript)
+end
+
+-- First run: once the runtime is ready, one consent box per optional model that is
+-- not installed, in catalog order (default: nothing is installed). A Yes goes through
+-- exactly the card's road (askConsent -> startInstall -> bootstrap --consent ->
+-- provisioner); No or a closed box changes nothing and the next model is asked. When
+-- all are answered (and any started install is over) `cont` continues Setup.
+function OM.firstRunStep(runtime, separatorScript, rows, index, cont)
+    while index <= #rows do
+        local row = rows[index]
+        if OM.askConsent(runtime, row, "first-run") then
+            local nextIndex = index + 1
+            OM.startInstall(runtime, separatorScript, row, row.id, function()
+                OM.firstRunStep(runtime, separatorScript, rows, nextIndex, cont)
+            end)
+            return
+        end
+        index = index + 1
+    end
+    cont()
+end
+
+function OM.firstRunFlow(runtime, separatorScript, cont)
+    if OS == "Windows" then return cont() end
+    local query = OM.query(runtime)
+    if not query.ok then
+        OM.appendLog(runtime, "Optional models: first-run offer skipped (model tool unavailable: " .. tostring(query.reason) .. "); nothing was downloaded")
+        return cont()
+    end
+    local pending = {}
+    for _, row in ipairs(query.rows) do
+        if row.state ~= "installed" then pending[#pending + 1] = row end
+    end
+    OM.firstRunStep(runtime, separatorScript, pending, 1, cont)
+end
+
+-- Entry point of the first-setup hook: runs the first-run offer and guarantees that
+-- Setup continues exactly once, even if the offer fails unexpectedly.
+function OM.continueAfterSetup(runtime, separatorScript, cont)
+    local continued = false
+    local function goOn()
+        if continued then return end
+        continued = true
+        cont()
+    end
+    if not pcall(OM.firstRunFlow, runtime, separatorScript, goOn) then goOn() end
+end
+
+-- Starts the background install. `consent` is the model id, handed over only by
+-- runFlow after an explicit Yes; the provisioner re-checks it and refuses
+-- otherwise (exit 20).
+function OM.startInstall(runtime, separatorScript, row, consent, cont)
+    local id = tostring(row and row.id or "")
+    if not id:match("^[%w_%-]+$") or tostring(consent or "") ~= id then
+        OM.appendLog(runtime, "Optional model install refused: no valid consent for '" .. id .. "'; nothing was downloaded")
+        OM.after(runtime, separatorScript, cont)
+        return false
+    end
+    local stateFile = runtime.runtimeState .. PATH_SEP .. OM.STATE_NAME
+    local pidFile = runtime.runtimeState .. PATH_SEP .. OM.PID_NAME
+    local logFile = OM.logPath(runtime)
+    ensureDir(runtime.runtimeState)
+    ensureDir(runtime.runtimeLogs)
+
+    if linuxPidAlive(pidFile) then
+        msgBox(OM.text("optmodel_title"), OM.text("optmodel_busy_body"), 0)
+        OM.after(runtime, separatorScript, cont)
+        return false
+    end
+    local scriptPath = PATH_HELPER.getBootstrapScriptPath(INSTALL_ROOT, OS, PATH_SEP)
+    if not fileExists(scriptPath) then
+        OM.appendLog(runtime, "Optional model install not started: bootstrap script missing: " .. tostring(scriptPath))
+        msgBox(OM.text("optmodel_title"), OM.text("optmodel_unavailable_body", { log = logFile }), 16)
+        OM.after(runtime, separatorScript, cont)
+        return false
+    end
+
+    os.remove(pidFile)
+    local sf = io.open(stateFile, "w")
+    if sf then
+        sf:write("STATUS=running\nSTATUS_REASON=\nMODE=" .. OM.MODE .. "\nOPTIONAL_MODEL_ID=" .. id .. "\n")
+        sf:close()
+    end
+    OM.appendLog(runtime, OM.RUN_MARKER .. " " .. tostring(os.time()) .. " model=" .. id .. " ===")
+
+    -- Direct (launcher-less) form, like the bootstrap's own fallback: the model id
+    -- and the consent travel as explicit arguments, so the launcher need not know them.
+    local cmd = "/bin/sh " .. quoteArg(scriptPath)
+        .. " --runtime-base " .. quoteArg(runtime.base)
+        .. " --state-file " .. quoteArg(stateFile)
+        .. " --log-file " .. quoteArg(logFile)
+        .. " --mode " .. quoteArg(OM.MODE)
+        .. " --model " .. quoteArg(id)
+        .. " --consent " .. quoteArg(consent)
+        .. " </dev/null >>" .. quoteArg(logFile) .. " 2>&1 & echo $! > " .. quoteArg(pidFile)
+
+    local launchPending = (OS == "macOS")
+    if not launchPending then
+        exec(cmd, 20000)
+    end
+    gfx.init(OM.text("optmodel_progress_title", { name = row.name }), 560, 220, 0, 160, 120)
+    OPTIONAL_MODEL_INSTALL = {
+        runtime = runtime, separatorScript = separatorScript, row = row,
+        stateFile = stateFile, pidFile = pidFile, logFile = logFile,
+        launchCmd = cmd, launchPending = launchPending,
+        startedAt = os.time(), pidSeen = false, finished = false, cont = cont,
+    }
+    reaper.defer(OM.tick)
+    return true
+end
+
+-- Last progress event of THIS run (text after the final run marker).
+function OM.progressPercent(logText)
+    logText = tostring(logText or "")
+    local last = 1
+    while true do
+        local s, e = logText:find(OM.RUN_MARKER, last, true)
+        if not s then break end
+        last = e + 1
+    end
+    local percent = 0
+    for line in logText:sub(last):gmatch("[^\r\n]+") do
+        if line:find('"event": "progress"', 1, true) then
+            local bytes = tonumber(line:match('"bytes":%s*(%d+)'))
+            local total = tonumber(line:match('"total":%s*(%d+)'))
+            if bytes and total and total > 0 then
+                percent = math.max(0, math.min(100, math.floor(bytes * 100 / total)))
+            end
+        end
+    end
+    return percent
+end
+
+function OM.resultEventFromLog(logText)
+    logText = tostring(logText or "")
+    local last = 1
+    while true do
+        local s, e = logText:find(OM.RUN_MARKER, last, true)
+        if not s then break end
+        last = e + 1
+    end
+    return OM.lastResult(OM.parseLines(logText:sub(last)))
+end
+
+function OM.readFileText(path)
+    local f = io.open(path, "r")
+    if not f then return "" end
+    local content = f:read("*a") or ""
+    f:close()
+    return content
+end
+
+function OM.resultText(outcome, row, resultEvent, logFile)
+    local tokens = { name = row and row.name or "", log = logFile or "", dir = row and row.dir or "" }
+    local quarantined = resultEvent and resultEvent.quarantined
+    if type(quarantined) == "table" and quarantined[1] and quarantined[1].to then
+        tokens.file = tostring(quarantined[1].to):match("([^/\\]+)$") or tostring(quarantined[1].to)
+    else
+        tokens.file = "?"
+    end
+    tokens.need = resultEvent and resultEvent.needed_bytes and OM.formatSize(resultEvent.needed_bytes) or "?"
+    tokens.free = resultEvent and resultEvent.free_bytes and OM.formatSize(resultEvent.free_bytes) or "?"
+    local body = OM.text(outcome.key, tokens)
+    if outcome.kind ~= "success" then
+        body = body .. "\n\n" .. OM.text("optmodel_result_footer", tokens)
+    end
+    return body
+end
+
+function OM.finish(state, reasonCrashed)
+    local s = OPTIONAL_MODEL_INSTALL
+    OPTIONAL_MODEL_INSTALL = nil
+    if gfx and gfx.quit then gfx.quit() end
+    local code = tonumber(state and state.OPTIONAL_MODEL_EXIT or "")
+    local outcome = OM.outcomeForExit(code)
+    local resultEvent = OM.resultEventFromLog(OM.readFileText(s.logFile))
+    OM.appendLog(s.runtime, "Optional model " .. tostring(s.row.id) .. ": finished with exit code " .. tostring(code or "none")
+        .. " (" .. outcome.name .. ")" .. (reasonCrashed and " [process ended without a result]" or ""))
+    local mbType = (outcome.kind == "success") and 0 or 48
+    msgBox(OM.text("optmodel_title"), OM.resultText(outcome, s.row, resultEvent, s.logFile), mbType)
+    -- Non-fatal by construction: whatever happened, Setup goes on.
+    OM.after(s.runtime, s.separatorScript, s.cont)
+end
+
+function OM.tick()
+    local s = OPTIONAL_MODEL_INSTALL
+    if not s then return end
+    if s.launchPending then
+        tryExec(s.launchCmd)
+        s.launchPending = false
+    end
+    local state = parseStateFile(s.stateFile)
+    local alive = linuxPidAlive(s.pidFile)
+    if alive then s.pidSeen = true end
+    local status = state.STATUS or ""
+    if status == "ok" or status == "failed" then
+        return OM.finish(state, false)
+    end
+    if not alive and (s.pidSeen or (os.time() - s.startedAt) >= 5) then
+        -- the process is gone and never reported: treat as an unexpected failure
+        return OM.finish({}, true)
+    end
+
+    local percent = OM.progressPercent(OM.readFileText(s.logFile))
+    local w, h = gfx.w or 560, gfx.h or 220
+    gfx.set(0.06, 0.06, 0.07, 1)
+    gfx.rect(0, 0, w, h, 1)
+    gfx.set(0.92, 0.92, 0.94, 1)
+    gfx.setfont(1, "Arial", 18)
+    gfx.x, gfx.y = 20, 20
+    gfx.drawstr(OM.text("optmodel_progress_title", { name = s.row.name }))
+    gfx.setfont(1, "Arial", 14)
+    gfx.x, gfx.y = 20, 60
+    gfx.drawstr(percent > 0 and OM.text("optmodel_progress_line", { pct = percent }) or OM.text("optmodel_progress_wait"))
+    gfx.set(0.2, 0.2, 0.22, 1)
+    gfx.rect(20, 100, w - 40, 16, 1)
+    gfx.set(0.22, 0.62, 0.70, 1)
+    gfx.rect(20, 100, math.floor((w - 40) * percent / 100), 16, 1)
+    gfx.set(0.6, 0.6, 0.64, 1)
+    gfx.x, gfx.y = 20, 140
+    gfx.drawstr(OM.text("optmodel_progress_hint"))
+    gfx.update()
+    if gfx.getchar() == -1 then
+        -- Closing the window only stops watching; the install keeps going in the background.
+        OPTIONAL_MODEL_INSTALL = nil
+        OM.appendLog(s.runtime, "Optional model progress window closed; the install continues in the background")
+        OM.after(s.runtime, s.separatorScript, s.cont)
+        return
+    end
+    reaper.defer(OM.tick)
+end
+
+-- Repair never downloads an optional model. After a successful Repair this only
+-- re-verifies what is installed (provisioner `status`, read-only) and, for a
+-- damaged model, says so and points at the card. Returns the list of damaged ids.
+function OM.reverifyAfterRepair(runtime)
+    if OS == "Windows" then return {} end
+    local query = OM.query(runtime)
+    local damaged = {}
+    if not query.ok then
+        appendSetupLog(runtime, "Optional models: could not re-verify (model tool unavailable)", false)
+        return damaged
+    end
+    for _, row in ipairs(query.rows) do
+        if row.state == "installed" then
+            appendSetupLog(runtime, "Optional model " .. row.id .. ": installed, verified", false)
+        elseif row.state == "invalid" then
+            damaged[#damaged + 1] = row
+            appendSetupLog(runtime, "Optional model " .. row.id .. ": DAMAGED; Repair does not download optional models; reinstall it from Setup > Optional models", false)
+        else
+            appendSetupLog(runtime, "Optional model " .. row.id .. ": not installed (optional)", false)
+        end
+    end
+    for _, row in ipairs(damaged) do
+        msgBox(OM.text("optmodel_repair_damaged_title"), OM.text("optmodel_repair_damaged_body", OM.rowTokens(row)), 48)
+    end
+    return damaged
+end
+end -- do (OptionalModels)
+
 -- Global (not local) and side-effect-free (no gfx, no ExtState, no file
 -- writes) specifically so the exact production policy -- what buttons this
 -- OS/machine is allowed to see -- is independently, headlessly testable.
@@ -8424,6 +9080,10 @@ function buildSetupMenuChoices(runtime, state)
         if OS == "Linux" and machineCapability == "rocm" then
             choices[#choices + 1] = { id = "drumsep-rocm-runtime", accent = { 0.16, 0.56, 0.78 } }
         end
+        -- Optional models (P3b): every optional catalog model, installed only on
+        -- explicit consent. Offered on Linux and on BOTH macOS architectures: the
+        -- Intel-Mac Drum Kit policy above does not apply to models.
+        choices[#choices + 1] = { id = "optional-models", accent = { 0.62, 0.48, 0.90 } }
         choices[#choices + 1] = { id = "delete-models", accent = { 0.88, 0.28, 0.28 } }
         choices[#choices + 1] = { id = "delete-runtime", accent = { 0.82, 0.22, 0.22 } }
     end
@@ -8556,6 +9216,7 @@ do
             "Run this setup once in REAPER before using STEMwerk.lua.\n\n"
             .. "STEMwerk will prepare a runtime in:\n  " .. runtime.base .. "\n\n"
             .. "Downloaded models will be kept in:\n  " .. getModelCacheDir() .. "\n\n"
+            .. (OptionalModels and (OptionalModels.text("optmodel_first_run_note") .. "\n\n") or "")
             .. "Continue with first-time setup?", 4) ~= 6 then
             return
         end
@@ -8565,6 +9226,8 @@ do
         end
 
         startLinuxSetup(runtime, separatorScript, "repair")
+        -- Mark this run as the first-time setup (see the post-action hook above).
+        if LINUX_SETUP and LINUX_SETUP.mode == "repair" then LINUX_SETUP.firstRunOptionalModels = true end
         return
     end
 

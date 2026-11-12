@@ -30,6 +30,8 @@ RUNTIME_BASE=""
 STATE_FILE=""
 LOG_FILE=""
 MODE="repair"
+OPTIONAL_MODEL_ID=""
+OPTIONAL_MODEL_CONSENT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,6 +39,8 @@ while [ $# -gt 0 ]; do
     --state-file) STATE_FILE="$2"; shift 2 ;;
     --log-file) LOG_FILE="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
+    --model) OPTIONAL_MODEL_ID="${2:-}"; if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
+    --consent) OPTIONAL_MODEL_CONSENT="${2:-}"; if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
     *) shift ;;
   esac
 done
@@ -50,6 +54,84 @@ log() {
     printf "%s\n" "$*" >> "$LOG_FILE"
   fi
 }
+
+# --- install-model mode (P3b) ------------------------------------------------
+# Self-contained early exit, identical in the Linux and macOS bootstraps: runs the
+# shared model provisioner (the single owner of download + verification) for ONE
+# optional model and records its exit code. It touches no venv, no runtime state
+# and no bootstrap.env; a failed model never affects the runtime. The consent is
+# an explicit --consent argument handed over by the Setup UI after a Yes; this
+# script never invents one, and the provisioner refuses without it (exit 20).
+optional_model_status_name() {
+  case "$1" in
+    0) echo "installed" ;;
+    10) echo "already_installed" ;;
+    20) echo "declined_no_consent" ;;
+    21) echo "blocked_processing_context" ;;
+    30) echo "network_error" ;;
+    31) echo "verification_failed" ;;
+    32) echo "quarantined" ;;
+    33) echo "insufficient_space" ;;
+    34) echo "io_error" ;;
+    130) echo "interrupted" ;;
+    *) echo "error" ;;
+  esac
+}
+
+write_optional_model_state() {
+  # $1 exit code, $2 status name
+  [ -n "${STATE_FILE}" ] || return 0
+  _om_status="failed"
+  case "$1" in 0|10) _om_status="ok" ;; esac
+  {
+    echo "STATUS=${_om_status}"
+    echo "STATUS_REASON=$2"
+    echo "MODE=install-model"
+    echo "OPTIONAL_MODEL_ID=${OPTIONAL_MODEL_ID}"
+    echo "OPTIONAL_MODEL_EXIT=$1"
+    echo "OPTIONAL_MODEL_STATUS=$2"
+  } > "${STATE_FILE}"
+}
+
+run_install_model_only() {
+  # The id is written to the state file and the log: accept only the id alphabet,
+  # never echo anything else (a hand-run call could otherwise forge state lines).
+  case "${OPTIONAL_MODEL_ID}" in
+    *[!A-Za-z0-9_-]*)
+      OPTIONAL_MODEL_ID=""
+      log "Optional model install not started: invalid model id"
+      write_optional_model_state 1 "error"
+      return 1
+      ;;
+  esac
+  log "Optional model install requested: model=${OPTIONAL_MODEL_ID:-none}"
+  _om_py=""
+  if [ -n "${RUNTIME_BASE}" ] && [ -x "${RUNTIME_BASE}/.venv/bin/python" ]; then
+    _om_py="${RUNTIME_BASE}/.venv/bin/python"
+  else
+    _om_py="$(command -v python3 2>/dev/null || true)"
+  fi
+  _om_tool="${SCRIPT_DIR}/_internal/stemwerk_model_provision.py"
+  if [ -z "${OPTIONAL_MODEL_ID}" ] || [ -z "${_om_py}" ] || [ ! -f "${_om_tool}" ]; then
+    log "Optional model install not started: missing model id, Python or model tool"
+    write_optional_model_state 1 "error"
+    return 1
+  fi
+  PYTHONDONTWRITEBYTECODE=1 "${_om_py}" -I -B "${_om_tool}" install \
+    --model "${OPTIONAL_MODEL_ID}" --consent "${OPTIONAL_MODEL_CONSENT}" >> "${LOG_FILE}" 2>&1
+  _om_rc=$?
+  _om_name="$(optional_model_status_name "${_om_rc}")"
+  log "Optional model install finished: exit=${_om_rc} status=${_om_name}"
+  write_optional_model_state "${_om_rc}" "${_om_name}"
+  case "${_om_rc}" in 0|10) return 0 ;; esac
+  return 1
+}
+
+if [ "${MODE}" = "install-model" ]; then
+  run_install_model_only
+  exit $?
+fi
+# --- end install-model mode ----------------------------------------------------
 
 resolve_existing_path() {
   if [ -z "${1:-}" ] || [ ! -e "$1" ]; then

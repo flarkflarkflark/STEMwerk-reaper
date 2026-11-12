@@ -421,7 +421,7 @@ local freshIntelIds = idsOf(freshIntelChoices)
 existingRuntimeSetupMenuTick()
 local expectedFreshIntelIds = table.concat({
     "verify", "support-bundle", "open-logs", "open-runtime", "repair",
-    "rebuild-venv", "delete-models", "delete-runtime", "cancel",
+    "rebuild-venv", "optional-models", "delete-models", "delete-runtime", "cancel",
 }, ",")
 record(
     "fresh-intel-production-load-detects-x86_64-without-global-injection",
@@ -455,6 +455,10 @@ record(
 
 -- --- 0b: Shared renderer polish -- EN/NL/DE, size and zoom contracts ------
 
+-- Card count of the healthy Intel-macOS grid: the original nine plus the
+-- "optional-models" card (P3b: models are offered on Intel Macs, unlike Drum Kit).
+-- The "nine" in the pinned marker names below is historical.
+local EXPECTED_CARD_COUNT = 10
 local EXPECTED_MODES_TITLE = { en = "Modes", nl = "Modi", de = "Modi" }
 local EXPECTED_EXISTING_SUBTITLE = {
     en = "Existing runtime found. Choose what to do:",
@@ -546,7 +550,7 @@ for _, langCode in ipairs({ "en", "nl", "de" }) do
     local modesComplete, modesDetail = completeModesLegend(localizedChoices)
     record(
         "intel-default-layout-has-nine-uniform-nonoverlapping-cards-" .. langCode,
-        cardsAreUniformAndSeparated(cards, 9, 1260, 904)
+        cardsAreUniformAndSeparated(cards, EXPECTED_CARD_COUNT, 1260, 904)
             and cardsEndBeforeFooter(cards, "100%") and cardTextStaysInside(cards)
             and modesComplete and renderedUtf8Valid,
         "cards=" .. tostring(#cards) .. " " .. tostring(modesDetail)
@@ -562,7 +566,7 @@ for _, viewport in ipairs({
     local modesComplete = completeModesLegend(viewportChoices)
     record(
         "intel-" .. viewport.name .. "-viewport-keeps-uniform-nonoverlapping-action-grid",
-        cardsAreUniformAndSeparated(cards, 9, viewport.w, viewport.h)
+        cardsAreUniformAndSeparated(cards, EXPECTED_CARD_COUNT, viewport.w, viewport.h)
             and cardsEndBeforeFooter(cards, "100%") and cardTextStaysInside(cards)
             and modesComplete and renderedUtf8Valid,
         "cards=" .. tostring(#cards)
@@ -574,7 +578,7 @@ local zoomedCards = actionCardRects(zoomedChoices)
 local zoomedModesComplete = completeModesLegend(zoomedChoices)
 record(
     "intel-minimum-viewport-at-160pct-keeps-action-grid-in-bounds",
-    cardsAreUniformAndSeparated(zoomedCards, 9, 1120, 760)
+    cardsAreUniformAndSeparated(zoomedCards, EXPECTED_CARD_COUNT, 1120, 760)
         and cardsEndBeforeFooter(zoomedCards, "160%") and cardTextStaysInside(zoomedCards)
         and zoomedModesComplete and renderedUtf8Valid and renderedContains("160%"),
     "cards=" .. tostring(#zoomedCards) .. " text=" .. table.concat(renderedText, " | ")
@@ -585,7 +589,7 @@ local reducedZoomCards = actionCardRects(reducedZoomChoices)
 local reducedZoomModesComplete = completeModesLegend(reducedZoomChoices)
 record(
     "intel-minimum-viewport-at-80pct-keeps-action-grid-in-bounds",
-    cardsAreUniformAndSeparated(reducedZoomCards, 9, 1120, 760)
+    cardsAreUniformAndSeparated(reducedZoomCards, EXPECTED_CARD_COUNT, 1120, 760)
         and cardsEndBeforeFooter(reducedZoomCards, "80%") and cardTextStaysInside(reducedZoomCards)
         and reducedZoomModesComplete and renderedUtf8Valid and renderedContains("80%"),
     "cards=" .. tostring(#reducedZoomCards) .. " text=" .. table.concat(renderedText, " | ")
@@ -596,7 +600,7 @@ local compactZoomCards = actionCardRects(compactZoomChoices)
 local compactZoomModesComplete = completeModesLegend(compactZoomChoices)
 record(
     "intel-minimum-viewport-at-260pct-uses-compact-grid-in-bounds",
-    cardsAreUniformAndSeparated(compactZoomCards, 9, 1120, 760)
+    cardsAreUniformAndSeparated(compactZoomCards, EXPECTED_CARD_COUNT, 1120, 760)
         and cardsEndBeforeFooter(compactZoomCards, "260%") and cardTextStaysInside(compactZoomCards)
         and compactZoomModesComplete and renderedUtf8Valid and renderedContains("260%"),
     "cards=" .. tostring(#compactZoomCards) .. " text=" .. table.concat(renderedText, " | ")
@@ -614,7 +618,7 @@ for _, langCode in ipairs({ "en", "nl", "de" }) do
         record(
             "intel-localized-layout-complete-valid-utf8-" .. langCode .. "-" .. zoomCase.label,
             renderedUtf8Valid and matrixModesComplete
-                and cardsAreUniformAndSeparated(matrixCards, 9, 1120, 760)
+                and cardsAreUniformAndSeparated(matrixCards, EXPECTED_CARD_COUNT, 1120, 760)
                 and cardsEndBeforeFooter(matrixCards, zoomCase.label)
                 and cardTextStaysInside(matrixCards),
             tostring(matrixModesDetail) .. " text=" .. table.concat(renderedText, " | ")
@@ -640,7 +644,7 @@ for _, viewport in ipairs({
         record(
             "intel-size-zoom-matrix-" .. viewport.name .. "-" .. zoomCase.label,
             renderedUtf8Valid and matrixModesComplete
-                and cardsAreUniformAndSeparated(matrixCards, 9, viewport.w, viewport.h)
+                and cardsAreUniformAndSeparated(matrixCards, EXPECTED_CARD_COUNT, viewport.w, viewport.h)
                 and cardsEndBeforeFooter(matrixCards, zoomCase.label)
                 and cardTextStaysInside(matrixCards),
             tostring(matrixModesDetail) .. " text=" .. table.concat(renderedText, " | ")
@@ -823,8 +827,8 @@ for _, zoomCase in ipairs({ { steps = 16, label = "260%" }, { steps = 20, label 
     local modesComplete, modesDetail = completeModesLegend(highZoomChoices)
     record(
         "apple-silicon-modes-complete-" .. zoomCase.label,
-        #highZoomChoices == 10 and modesComplete and renderedUtf8Valid
-            and cardsAreUniformAndSeparated(highZoomCards, 10, 1120, 760)
+        #highZoomChoices == 11 and modesComplete and renderedUtf8Valid
+            and cardsAreUniformAndSeparated(highZoomCards, 11, 1120, 760)
             and cardsEndBeforeFooter(highZoomCards, zoomCase.label)
             and cardTextStaysInside(highZoomCards)
             and renderedContains("DrumKit") and renderedContains("CPU"),
