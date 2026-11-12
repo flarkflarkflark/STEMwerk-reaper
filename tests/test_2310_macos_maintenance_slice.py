@@ -70,13 +70,18 @@ def _lua_state_literal(state: dict[str, str] | None) -> str:
 
 
 def _run_choices_harness(
-    tmp_path: Path, os_value: str, runtime_state_dir: Path | None = None, state: dict[str, str] | None = None
+    tmp_path: Path,
+    os_value: str,
+    runtime_state_dir: Path | None = None,
+    state: dict[str, str] | None = None,
+    mac_arch: str | None = None,
 ) -> list[str]:
     harness = tmp_path / f"choices_{os_value}.lua"
     state_dir = str(runtime_state_dir).replace("\\", "\\\\") if runtime_state_dir else str(tmp_path).replace("\\", "\\\\")
     harness.write_text(
         f"""
 STEMWERK_SETUP_HEADLESS_TEST = true
+{f'MAC_ARCH = "{mac_arch}"' if mac_arch else ""}
 reaper = {{
     ShowMessageBox = function() return 0 end,
     GetOS = function() return "{'Win64' if os_value == 'Windows' else ('OSX64' if os_value == 'macOS' else 'Other')}" end,
@@ -104,9 +109,24 @@ for _, c in ipairs(choices) do print(c.id) end
 
 @pytestmark_lua
 def test_rocm_setup_action_hidden_on_macos(tmp_path: Path):
-    ids = _run_choices_harness(tmp_path, "macOS")
+    # Pin the simulated Mac to Apple Silicon through the pre-existing
+    # production MAC_ARCH hook (STEMwerk_Setup_Internal.lua only probes
+    # `uname -m` when MAC_ARCH is empty), so this never depends on the host
+    # CPU: on Intel macs the product policy hides drumsep-runtime entirely
+    # (covered by test_cpu_drumsep_action_hidden_on_intel_macos below).
+    ids = _run_choices_harness(tmp_path, "macOS", mac_arch="arm64")
     assert "drumsep-rocm-runtime" not in ids, f"ROCm action must not appear on macOS: {ids}"
-    assert "drumsep-runtime" in ids, "CPU DrumSep action must still appear on macOS"
+    assert "drumsep-runtime" in ids, "CPU DrumSep action must still appear on Apple Silicon macOS"
+    assert "delete-models" in ids and "delete-runtime" in ids
+
+
+@pytestmark_lua
+def test_cpu_drumsep_action_hidden_on_intel_macos(tmp_path: Path):
+    # The Intel-Mac product policy (isIntelMacDksUnsupported) must hide both
+    # Drum Kit runtime choices; repair/maintenance actions stay.
+    ids = _run_choices_harness(tmp_path, "macOS", mac_arch="x86_64")
+    assert "drumsep-runtime" not in ids, f"DrumSep runtime action must be hidden on Intel macOS: {ids}"
+    assert "drumsep-rocm-runtime" not in ids, f"ROCm action must not appear on macOS: {ids}"
     assert "delete-models" in ids and "delete-runtime" in ids
 
 

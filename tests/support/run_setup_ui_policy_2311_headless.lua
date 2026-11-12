@@ -8,9 +8,13 @@
 --      according to what capabilities.env actually evidences (CPU / CUDA
 --      GPU / neutral-unknown), and "drumsep-rocm-runtime" must only appear
 --      when ROCm hardware evidence (TORCH_HIP) is present.
---   3) macOS: the same choices-list code path must produce byte-identical
---      output to before this slice (generic "Drum Kit Split runtime"
---      label, "DrumKit CPU" compact summary, no OS-specific gating change).
+--   3) macOS: on Apple Silicon the same choices-list code path must produce
+--      byte-identical output to before this slice (generic "Drum Kit Split
+--      runtime" label, "DrumKit CPU" compact summary, no OS-specific gating
+--      change); on Intel macOS the product policy hides the Drum Kit runtime
+--      choices. Both architectures are simulated via the pre-existing
+--      production MAC_ARCH hook, plus one case through the real `uname -m`
+--      detection route with a stubbed io.popen.
 --
 -- This dofile()s the real production script exactly like the other
 -- tests/support/run_*_headless.lua harnesses. Because `OS` is computed once
@@ -51,9 +55,16 @@ local function writeFile(path, content)
     f:close()
 end
 
-local function loadTargetWithOS(reportedOS, testHooks)
+local function loadTargetWithOS(reportedOS, testHooks, macArch)
     STEMWERK_SETUP_HEADLESS_TEST = true
     STEMWERK_SETUP_TEST_HOOKS = testHooks or {}
+    -- Pin the simulated CPU architecture through the pre-existing production
+    -- hook: STEMwerk_Setup_Internal.lua only runs its real `uname -m`
+    -- detection when MAC_ARCH is empty, and reads MAC_ARCH only when
+    -- OS == "macOS". Every macOS scenario below passes an explicit arch
+    -- (nil clears the global) so no scenario leaks into the next and no load
+    -- in this file depends on the host CPU.
+    MAC_ARCH = macArch
     reaper = {
         ShowMessageBox = function() return 0 end,
         GetOS = function() return reportedOS end,
@@ -80,6 +91,31 @@ local function loadTargetWithOS(reportedOS, testHooks)
     assertf(type(resolveLinuxDrumsepGpuCapability) == "function", "resolveLinuxDrumsepGpuCapability was not exposed as a global function")
     assertf(type(verifyExistingSetup) == "function", "verifyExistingSetup was not exposed as a global function")
     assertf(type(startExistingRuntimeSetupMenu) == "function", "startExistingRuntimeSetupMenu was not exposed as a global function")
+end
+
+-- Detection-route counterpart to loadTargetWithOS: does NOT inject MAC_ARCH;
+-- stubs the real `uname -m` probe instead (precedent:
+-- loadTargetWithDetectedMacArch in run_macos_intel_dks_setup_ui_headless.lua),
+-- so the production architecture-discovery route (STEMwerk_Setup_Internal.lua
+-- -> STEMwerk_System.lua getArch) is exercised host-independently. Returns how
+-- often the stub fired.
+local function loadTargetWithDetectedMacArch(reportedOS, detectedArch)
+    local originalPopen = io.popen
+    local unameCalls = 0
+    io.popen = function(command, mode)
+        if command == "uname -m 2>/dev/null" then
+            unameCalls = unameCalls + 1
+            return {
+                read = function(_self, _format) return detectedArch end,
+                close = function() return true end,
+            }
+        end
+        return originalPopen(command, mode)
+    end
+    local ok, err = pcall(loadTargetWithOS, reportedOS, nil, nil)
+    io.popen = originalPopen
+    assertf(ok, "failed to load the production architecture-detection route for " .. tostring(detectedArch) .. ": " .. tostring(err))
+    return unameCalls
 end
 
 local function buildMenuChoices(runtimeStateDir, state)
@@ -261,7 +297,7 @@ local function testLinuxAndMacosDispatchNotBlockedByWindowsGuard()
     -- extensively above/elsewhere) and that startWindowsSetup itself is
     -- simply never in that call path for those OSes.
     for _, os_value in ipairs({ "Other", "OSX64" }) do
-        loadTargetWithOS(os_value)
+        loadTargetWithOS(os_value, nil, os_value == "OSX64" and "arm64" or nil)
         local dir = mkTempDir("dispatch-" .. os_value)
         local choices = buildMenuChoices(dir)
         assertf(containsId(choices, "repair"), "Linux/macOS must still offer repair, unaffected by the Windows guard (OS=" .. os_value .. ")")
@@ -548,24 +584,59 @@ local function testLinuxUncertainCapabilityUsesNeutralFallback()
 end
 
 -- ===========================================================================
--- 6) macOS: unaffected -- same generic label/behavior as before this slice.
+-- 6) macOS: unaffected on Apple Silicon -- same generic label/behavior as
+-- before this slice. The simulated Mac is pinned to arm64 through the
+-- production MAC_ARCH hook so this never depends on the host CPU.
 -- ===========================================================================
-local function testMacosChoicesAndLabelsAreUnchanged()
-    loadTargetWithOS("OSX64")
+local function testMacosAppleSiliconChoicesAndLabelsAreUnchanged()
+    loadTargetWithOS("OSX64", nil, "arm64")
     local dir = mkTempDir("macos")
     local choices = buildMenuChoices(dir)
     local hasDrumsep, drumsepChoice = containsId(choices, "drumsep-runtime")
     local hasRocm = containsId(choices, "drumsep-rocm-runtime")
     local hasRepair = containsId(choices, "repair")
     local hasRebuildVenv = containsId(choices, "rebuild-venv")
-    assertf(hasDrumsep, "macOS must still offer drumsep-runtime")
+    assertf(hasDrumsep, "Apple Silicon macOS must still offer drumsep-runtime")
     assertf(not hasRocm, "macOS must never offer the Linux-only ROCm choice")
     assertf(hasRepair and hasRebuildVenv, "macOS Repair/Rebuild venv must remain unaffected by the Windows policy change")
     assertf(drumsepChoice.label == "Drum Kit Split runtime",
         "macOS drumsep-runtime label must stay the original generic text, got: " .. tostring(drumsepChoice.label))
     assertf(drumsepChoice.linuxGpuCapability == nil,
         "macOS choices must never be tagged with a Linux GPU capability")
-    print("PASS macos-choices-and-labels-are-unchanged")
+    print("PASS macos-apple-silicon-choices-and-labels-unchanged")
+end
+
+-- The Intel-Mac product policy (isIntelMacDksUnsupported) hid
+-- drumsep-runtime on this harness before only as an accidental artifact of
+-- the host CPU; pin it explicitly instead.
+local function testMacosIntelHidesDrumsepRuntime()
+    loadTargetWithOS("OSX64", nil, "x86_64")
+    local dir = mkTempDir("macos-intel")
+    local choices = buildMenuChoices(dir)
+    assertf(not containsId(choices, "drumsep-runtime"), "Intel macOS must hide drumsep-runtime (isIntelMacDksUnsupported)")
+    assertf(not containsId(choices, "drumsep-rocm-runtime"), "Intel macOS must hide drumsep-rocm-runtime")
+    assertf(containsId(choices, "repair"), "Intel macOS must still offer repair")
+    assertf(containsId(choices, "rebuild-venv"), "Intel macOS must still offer rebuild-venv")
+    print("PASS macos-intel-hides-drumsep-runtime")
+end
+
+-- The injection cases above only pin the MAC_ARCH hook; this case pins the
+-- hook's absence path too: with MAC_ARCH unset, production must run its real
+-- `uname -m` detection (stubbed here) and honor the detected arch, so the
+-- detection route cannot rot while the hook takes over every other case.
+local function testMacosArchDetectionRouteHonorsRealUnameProbe()
+    local unameCalls = loadTargetWithDetectedMacArch("OSX64", "arm64")
+    assertf(unameCalls >= 1, "production must actually probe `uname -m` when MAC_ARCH is unset")
+    local dir = mkTempDir("macos-detect-arm64")
+    local choices = buildMenuChoices(dir)
+    assertf(containsId(choices, "drumsep-runtime"), "detected arm64 macOS must offer drumsep-runtime")
+
+    unameCalls = loadTargetWithDetectedMacArch("OSX64", "x86_64")
+    assertf(unameCalls >= 1, "production must actually probe `uname -m` when MAC_ARCH is unset")
+    dir = mkTempDir("macos-detect-x86_64")
+    choices = buildMenuChoices(dir)
+    assertf(not containsId(choices, "drumsep-runtime"), "detected x86_64 macOS must hide drumsep-runtime")
+    print("PASS macos-arch-detection-route-honors-real-uname-probe")
 end
 
 -- ===========================================================================
@@ -713,7 +784,9 @@ testLinuxPartialStateIsNeutral()
 testLinuxForeignProfileIsNeutral()
 testLinuxCorrectNeutralFallbackDispatchesToNoGpuChoice()
 testLinuxUncertainCapabilityUsesNeutralFallback()
-testMacosChoicesAndLabelsAreUnchanged()
+testMacosAppleSiliconChoicesAndLabelsAreUnchanged()
+testMacosIntelHidesDrumsepRuntime()
+testMacosArchDetectionRouteHonorsRealUnameProbe()
 testRealProbeRoutePublishesOnlyCompleteCurrentEvidence()
 testRealProbeRouteNeverReusesEarlierSuccess()
 testRealProbeRouteConsecutiveSuccessAndPersistentCrosschecks()
