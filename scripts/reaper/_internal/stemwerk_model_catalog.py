@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import hashlib
 import os
-from typing import Dict, List, Optional, Tuple
+import sys
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Dict, List, Mapping, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Model descriptors (canonical metadata from STEMwerkPLUS model_contract.json)
@@ -56,10 +58,24 @@ DEREVERB_MODEL = {
     "catalog_entry_name": "MDX-Net Model: Reverb HQ By FoxJoy",
     "model_family": "mdx_net",
     "primary_asset": "Reverb_HQ_By_FoxJoy.onnx",
+    # Provisioning metadata (P3a). Read only by the provisioning tool;
+    # processing never looks at it. "optional" is what makes a model eligible
+    # for the provisioner at all (a model without it cannot be installed by it).
+    "optional": True,
+    "default_selected": False,
+    # Checks the provisioner applies in addition to the per-asset pins. "uvr_md5"
+    # compares model_md5() of the primary asset with MDX_LOCAL_MODEL_SPECS.
+    "verification": ["size", "sha256", "uvr_md5"],
+    "credit": "Ultimate Vocal Remover project; FoxJoy",
     "assets": [
         {
             "file": "Reverb_HQ_By_FoxJoy.onnx",
             "url": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Reverb_HQ_By_FoxJoy.onnx",
+            # Ordered download sources; "url" stays the primary (urls[0]). One
+            # maintainer-pinned URL only; the list leaves room for a vetted mirror.
+            "urls": [
+                "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Reverb_HQ_By_FoxJoy.onnx",
+            ],
             "size": 66780123,
             "sha256": "233bb5c6aaa365e568659a0a81211746fa881f8f47f82d9e864fce1f7692db80",
         },
@@ -174,6 +190,78 @@ def verify_model_asset(path: str, filename: str) -> str:
     if sha and _sha256_file(path) != sha:
         return "invalid"
     return "ok"
+
+
+# ---------------------------------------------------------------------------
+# Model cache directory (P3a)
+# ---------------------------------------------------------------------------
+
+def resolve_models_dir(
+    env: Optional[Mapping[str, str]] = None,
+    platform: Optional[str] = None,
+    home: Optional[str] = None,
+) -> str:
+    """Models cache directory, resolved exactly as Python processing does.
+
+    Mirrors ``audio_separator_process._default_model_cache_dir`` (and the
+    vendored core's copy): ``AUDIO_SEPARATOR_MODEL_DIR`` when non-empty, else
+    Windows ``%LOCALAPPDATA%\\STEMwerk\\models`` (fallback
+    ``~/AppData/Local/...``), macOS ``~/Library/Application Support/STEMwerk/models``,
+    otherwise ``$XDG_DATA_HOME/STEMwerk/models`` or ``~/.local/share/STEMwerk/models``.
+    ``env`` defaults to ``os.environ``, ``platform`` to ``sys.platform`` and
+    ``home`` to the current user's home. Pure: nothing is created or touched.
+    """
+    env = os.environ if env is None else env
+    platform = sys.platform if platform is None else platform
+    is_windows = platform == "win32"
+    pure = PureWindowsPath if is_windows else PurePosixPath
+
+    override = env.get("AUDIO_SEPARATOR_MODEL_DIR")
+    if override:
+        # The worker returns Path(override).expanduser().
+        if override.startswith("~"):
+            if home is None:
+                override = os.path.expanduser(override)
+            elif override == "~" or override[1:2] in ("/", "\\"):
+                override = str(home) + override[1:]
+        return str(pure(override))
+
+    home_path = pure(str(home)) if home is not None else pure(str(Path.home()))
+    if is_windows:
+        local_appdata = env.get("LOCALAPPDATA")
+        if local_appdata:
+            return str(pure(local_appdata) / "STEMwerk" / "models")
+        return str(home_path / "AppData" / "Local" / "STEMwerk" / "models")
+    if platform == "darwin":
+        return str(home_path / "Library" / "Application Support" / "STEMwerk" / "models")
+    xdg_data_home = env.get("XDG_DATA_HOME")
+    if xdg_data_home:
+        return str(pure(xdg_data_home) / "STEMwerk" / "models")
+    return str(home_path / ".local" / "share" / "STEMwerk" / "models")
+
+
+def model_urls(asset: Dict) -> List[str]:
+    """Ordered download sources for an asset: ``urls`` if present, else ``[url]``."""
+    urls = asset.get("urls")
+    if isinstance(urls, (list, tuple)) and urls:
+        return [str(u) for u in urls]
+    url = asset.get("url")
+    return [str(url)] if url else []
+
+
+# model_disk_bytes() and optional_model_ids() are read-only helpers for UI callers
+# (the Setup card and installer disk checks, P3b/P3c); the provisioner does not use them.
+def model_disk_bytes(logical_id: str) -> int:
+    """Total size of every asset of a model (0 when unknown)."""
+    model = get_model(logical_id)
+    if model is None:
+        return 0
+    return sum(int(a.get("size") or 0) for a in model.get("assets", []))
+
+
+def optional_model_ids() -> Tuple[str, ...]:
+    """Logical ids flagged ``optional`` (the only ones the provisioner may install)."""
+    return tuple(lid for lid, model in MODEL_CATALOG.items() if model.get("optional") is True)
 
 
 # ---------------------------------------------------------------------------
@@ -292,5 +380,24 @@ def catalog_completeness() -> Dict[str, List[str]]:
                 missing.append(f"{prefix}.sha256")
             if not isinstance(asset.get("size"), int) or asset.get("size", 0) <= 0:
                 missing.append(f"{prefix}.size")
+            if "urls" in asset:
+                urls = asset.get("urls")
+                if not isinstance(urls, list) or not urls or not all(isinstance(u, str) and u for u in urls):
+                    missing.append(f"{prefix}.urls")
+                elif asset.get("url") and urls[0] != asset.get("url"):
+                    missing.append(f"{prefix}.urls[0]")
+        if model.get("optional") is True:
+            # Everything the provisioner needs to install and verify the model.
+            verification = model.get("verification")
+            if not isinstance(verification, list) or not verification:
+                missing.append("verification")
+            elif "uvr_md5" in verification:
+                spec = MDX_LOCAL_MODEL_SPECS.get(logical_id)
+                if not spec or not spec.get("md5"):
+                    missing.append("uvr_md5")
+            if not model.get("credit"):
+                missing.append("credit")
+            if "default_selected" not in model:
+                missing.append("default_selected")
         report[logical_id] = missing
     return report

@@ -17,12 +17,14 @@ SOURCE_RE = re.compile(
 )
 
 # Every runtime component of the De-Reverb route, as (repository path, path
-# relative to the installed scripts root).
+# relative to the installed scripts root). The P3a provisioner is shipped next to
+# the catalog but is never loaded by the route itself.
 DEREVERB_COMPONENTS = [
     ("scripts/reaper/STEMwerk_De-Reverb.lua", "STEMwerk_De-Reverb.lua"),
     ("scripts/reaper/_internal/STEMwerk_Dereverb_Workflow.lua", "_internal/STEMwerk_Dereverb_Workflow.lua"),
     ("scripts/reaper/_internal/STEMwerk_Dereverb_Import.lua", "_internal/STEMwerk_Dereverb_Import.lua"),
     ("scripts/reaper/_internal/stemwerk_model_catalog.py", "_internal/stemwerk_model_catalog.py"),
+    ("scripts/reaper/_internal/stemwerk_model_provision.py", "_internal/stemwerk_model_provision.py"),
     ("scripts/reaper/_internal/stemwerk_wav_validation.py", "_internal/stemwerk_wav_validation.py"),
 ]
 IDS = [Path(source).name for source, _ in DEREVERB_COMPONENTS]
