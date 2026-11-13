@@ -1,6 +1,13 @@
 #!/bin/sh
 set -u
 
+# Issue #137: refuse to run on a system that is provably Linux, before any
+# argument is read and before any directory, log or state file is touched.
+if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+  echo "STEMwerk: STEMwerk_Bootstrap_macOS.sh is the macOS runtime setup, but this system is Linux. Nothing was changed. Run STEMwerk Setup from REAPER; it starts the Linux setup." >&2
+  exit 64
+fi
+
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 BUNDLED_CORE_DIR="${SCRIPT_DIR}/vendor/stemwerk-core"
 BUNDLED_PAYLOAD_DIR="${SCRIPT_DIR}/_bundled/macos/apple-silicon"

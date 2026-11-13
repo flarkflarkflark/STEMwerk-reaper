@@ -324,12 +324,21 @@ def _sandbox(tmp_path: Path, name: str, tool: str | None = "stub") -> dict:
             shutil.copy(INTERNAL / fn, root / "_internal" / fn)
     (tmp_path / "state").mkdir()
     (tmp_path / "logs").mkdir()
+    # The macOS bootstrap refuses to run on Linux (issue #137); this host is Linux, so the
+    # macOS case runs under a `uname` that reports Darwin, as it would on a real Mac.
+    shim = tmp_path / "shim-bin"
+    if name == "macos":
+        shim.mkdir()
+        (shim / "uname").write_text("#!/bin/sh\necho Darwin\n", encoding="utf-8")
+        (shim / "uname").chmod(0o755)
     return {"script": script, "base": tmp_path / "runtime-base", "state": tmp_path / "state" / "optional_model_install.env",
-            "log": tmp_path / "logs" / "optional_models.log", "args": tmp_path / "stub-args.json"}
+            "log": tmp_path / "logs" / "optional_models.log", "args": tmp_path / "stub-args.json", "shim": shim}
 
 
 def _run_bootstrap(box: dict, *extra: str, env_extra: dict | None = None, mode: str = "install-model"):
     env = _clean_env(STUB_ARGS=str(box["args"]), **(env_extra or {}))
+    if box["shim"].is_dir():
+        env["PATH"] = f"{box['shim']}:{env['PATH']}"
     return subprocess.run(
         ["/bin/sh", str(box["script"]), "--runtime-base", str(box["base"]), "--state-file", str(box["state"]),
          "--log-file", str(box["log"]), "--mode", mode, *extra],

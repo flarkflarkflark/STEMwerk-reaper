@@ -446,13 +446,64 @@ function M.ensureWritableDir(path)
     return true
 end
 
+-- Issue #137: a saved runtimeBase that carries another operating system's
+-- signature (a macOS ".../Library/Application Support" home path, a Linux
+-- ".../.local/share" home path, a Windows drive/UNC path) can never work here.
+-- Only these proven signatures are refused; every other path, including ones
+-- that merely contain "Application Support", stays honored. The same rule lives
+-- in STEMwerk_Setup_Internal.lua (setupForeignRuntimeBaseOrigin); keep them equal.
+-- Returns the owning OS name of a proven foreign path, otherwise nil.
+function M.foreignRuntimeBaseOrigin(osName, path)
+    if osName ~= "Windows" and osName ~= "macOS" and osName ~= "Linux" then return nil end
+    local p = tostring(path or "")
+    if osName ~= "Windows" and (p:match("^%a:[/\\]") or p:match("^\\\\")) then return "Windows" end
+    local slashed = p .. "/"
+    if osName ~= "macOS" and slashed:match("^/Users/[^/]+/Library/Application Support/") then return "macOS" end
+    if osName ~= "Linux" and slashed:match("^/home/[^/]+/%.local/share/") then return "Linux" end
+    return nil
+end
+
+local function runtimeBaseText(key, fallback, rejection)
+    local text = fallback
+    if type(C.T) == "function" then
+        local ok, value = pcall(C.T, key)
+        if ok and type(value) == "string" and value ~= "" and value ~= key and value ~= key:gsub("_", " ") then
+            text = value
+        end
+    end
+    text = text:gsub("<os>", rejection.os):gsub("<origin>", rejection.origin)
+    text = text:gsub("<path>", function() return rejection.value end)
+    return text
+end
+
+-- Diagnostic for a refused saved runtime location (no side effects).
+function M.runtimeBaseRejectedText(rejection)
+    return runtimeBaseText("rtbase_foreign_body",
+        "The saved STEMwerk runtime location belongs to another operating system and cannot be used on <os>:\n\n  <path>\n\nIt looks like a <origin> location. This usually happens when REAPER settings were copied from, or shared with, another computer.",
+        rejection)
+        .. "\n\n" .. runtimeBaseText("rtbase_runtime_hint",
+        "Nothing was changed. Run STEMwerk Setup from REAPER (STEMwerk-SETUP.lua): it can remove the saved location after you confirm.",
+        rejection)
+end
+
 function M.getRuntimeBase(readOnly)
     local isAbsolutePath = C.isAbsolutePath
     local getExtStateValue = C.getExtStateValue
     local getHome = C.getHome
 
     local override = (type(getExtStateValue) == "function") and getExtStateValue("runtimeBase") or nil
-    if override ~= nil and type(isAbsolutePath) == "function" and isAbsolutePath(override) then
+    local rejected = nil
+    local origin = (override ~= nil and override ~= "") and M.foreignRuntimeBaseOrigin(C.OS, override) or nil
+    if origin then
+        -- Refused, never rewritten: the saved value stays untouched and nothing is
+        -- created or persisted for it; the default below is only reported.
+        rejected = { value = tostring(override), origin = origin, os = C.OS }
+        readOnly = true
+        if M.lastRejectedRuntimeBase ~= override then
+            M.lastRejectedRuntimeBase = override
+            debugLog("runtimeBase override refused (" .. origin .. " location on " .. tostring(C.OS) .. "): " .. tostring(override))
+        end
+    elseif override ~= nil and type(isAbsolutePath) == "function" and isAbsolutePath(override) then
         return override
     end
 
@@ -474,7 +525,7 @@ function M.getRuntimeBase(readOnly)
 
     for _, base in ipairs(candidates) do
         if readOnly then
-            return base
+            return base, rejected
         elseif M.ensureWritableDir(base) then
             if type(C.setExtStateValue) == "function" then
                 C.setExtStateValue("runtimeBase", tostring(base))
@@ -483,11 +534,11 @@ function M.getRuntimeBase(readOnly)
         end
     end
 
-    return candidates[1] or (home .. PATH_SEP .. ".STEMwerk")
+    return candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), rejected
 end
 
 function M.getRuntimePaths(readOnly)
-    local base = M.getRuntimeBase(readOnly)
+    local base, rejectedOverride = M.getRuntimeBase(readOnly)
     local PATH_SEP = C.PATH_SEP or "/"
     local OS = C.OS
     local runtimeRoot = base
@@ -497,6 +548,7 @@ function M.getRuntimePaths(readOnly)
     local venvDir = base .. PATH_SEP .. ".venv"
     return {
         base = base,
+        rejectedOverride = rejectedOverride,
         runtimeRoot = runtimeRoot,
         runtimeBin = base .. PATH_SEP .. "bin",
         runtimePython = base .. PATH_SEP .. "python",
@@ -1091,6 +1143,15 @@ function M.ensureDependenciesInteractive()
     end
 
     local runtime = M.getRuntimePaths()
+    if runtime.rejectedOverride then
+        -- Issue #137: never offer to create a runtime for a refused saved location.
+        if state.prompted then return false end
+        state.prompted = true
+        setDepState("failed", "runtime_base_rejected")
+        logExec("runtime_base_rejected", -1, runtime.rejectedOverride.value)
+        C.showMessageBox("STEMwerk Setup", M.runtimeBaseRejectedText(runtime.rejectedOverride), 0)
+        return false
+    end
     local msg =
         "STEMwerk is missing required runtime components:\n\n- " .. table.concat(missing, "\n- ") ..
         "\n\nSTEMwerk can open setup/repair now and create or repair the runtime at:\n" .. tostring(runtime.base) ..

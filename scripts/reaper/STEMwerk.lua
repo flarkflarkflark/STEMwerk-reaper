@@ -1061,6 +1061,9 @@ SW_SETUP.configure({
         end
         return 0
     end,
+    T = function(key)
+        return T and T(key) or nil
+    end,
     SW_LOG = SW_LOG,
 })
 

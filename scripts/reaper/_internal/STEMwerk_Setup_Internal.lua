@@ -462,10 +462,48 @@ local function getHome()
     return os.getenv("HOME") or "/tmp"
 end
 
+-- Issue #137: a saved runtimeBase that carries another operating system's
+-- signature (a macOS ".../Library/Application Support" home path, a Linux
+-- ".../.local/share" home path, a Windows drive/UNC path) can never work here.
+-- Only these proven signatures are refused; every other path, including ones
+-- that merely contain "Application Support", stays honored. The same rule lives
+-- in STEMwerk_Runtime_Setup.lua (M.foreignRuntimeBaseOrigin); keep them equal.
+-- Returns the owning OS name of a proven foreign path, otherwise nil.
+function setupForeignRuntimeBaseOrigin(osName, path)
+    if osName ~= "Windows" and osName ~= "macOS" and osName ~= "Linux" then return nil end
+    local p = tostring(path or "")
+    if osName ~= "Windows" and (p:match("^%a:[/\\]") or p:match("^\\\\")) then return "Windows" end
+    local slashed = p .. "/"
+    if osName ~= "macOS" and slashed:match("^/Users/[^/]+/Library/Application Support/") then return "macOS" end
+    if osName ~= "Linux" and slashed:match("^/home/[^/]+/%.local/share/") then return "Linux" end
+    return nil
+end
+
+-- Text of the consent dialog shown when the saved runtime location is refused.
+function setupRuntimeBaseRejectionPrompt(runtime)
+    local rejection = runtime.rejectedOverride
+    local function fill(text)
+        return (text:gsub("<os>", rejection.os):gsub("<origin>", rejection.origin)
+            :gsub("<path>", function() return rejection.value end)
+            :gsub("<default>", function() return runtime.base end))
+    end
+    return fill(setupText("rtbase_foreign_body",
+        "The saved STEMwerk runtime location belongs to another operating system and cannot be used on <os>:\n\n  <path>\n\nIt looks like a <origin> location. This usually happens when REAPER settings were copied from, or shared with, another computer."))
+        .. "\n\n" .. fill(setupText("rtbase_reset_question",
+        "Remove the saved location and use the default location for this computer instead?\n\n  <default>\n\nYes: the saved setting is removed and Setup continues.\nNo: nothing is changed and Setup closes."))
+end
+
 local function getRuntimeBase()
     local override = reaper and reaper.GetExtState and reaper.GetExtState(EXT_SECTION, "runtimeBase") or ""
+    local rejected = nil
     if override ~= "" then
-        return normalizePlatformPath(override, false)
+        local origin = setupForeignRuntimeBaseOrigin(OS, override)
+        if not origin then
+            return (normalizePlatformPath(override, false))
+        end
+        -- Refused, never rewritten: the saved value is left untouched. The default
+        -- below is only reported (no directory is created); the caller decides.
+        rejected = { value = override, origin = origin, os = OS }
     end
     local home = getHome()
     local candidates = {}
@@ -483,17 +521,21 @@ local function getRuntimeBase()
         end
         table.insert(candidates, home .. "/.local/share/STEMwerk")
     end
+    if rejected then
+        return (normalizePlatformPath(candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), false)), rejected
+    end
     for _, base in ipairs(candidates) do
         base = normalizePlatformPath(base, false)
         if ensureWritableDir(base) then
             return base
         end
     end
-    return normalizePlatformPath(candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), false)
+    return (normalizePlatformPath(candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), false))
 end
 
 local function getRuntimePaths()
-    local base = normalizePlatformPath(getRuntimeBase(), false)
+    local rawBase, rejectedOverride = getRuntimeBase()
+    local base = normalizePlatformPath(rawBase, false)
     local runtimeRoot = base
     local runtimeState = base .. PATH_SEP .. "state"
     local runtimeLogs = base .. PATH_SEP .. "logs"
@@ -501,6 +543,7 @@ local function getRuntimePaths()
     local venvDir = base .. PATH_SEP .. ".venv"
     return {
         base = base,
+        rejectedOverride = rejectedOverride,
         runtimeRoot = runtimeRoot,
         runtimeState = runtimeState,
         runtimeLogs = runtimeLogs,
@@ -508,6 +551,10 @@ local function getRuntimePaths()
         venvDir = venvDir,
         venvPython = OS == "Windows" and (venvDir .. "\\Scripts\\python.exe") or (venvDir .. "/bin/python"),
     }
+end
+
+if STEMWERK_SETUP_HEADLESS_TEST and type(STEMWERK_SETUP_TEST_HOOKS) == "table" then
+    STEMWERK_SETUP_TEST_HOOKS.getRuntimePaths = getRuntimePaths
 end
 
 local function getModelCacheDir()
@@ -9193,6 +9240,16 @@ do
     end
 
     local runtime = getRuntimePaths()
+    if runtime.rejectedOverride then
+        -- Issue #137: the saved runtime location belongs to another OS. Nothing is
+        -- created, installed or re-saved. The saved value is only removed after an
+        -- explicit Yes; any other answer leaves every setting exactly as it was.
+        if msgBox("STEMwerk Setup", setupRuntimeBaseRejectionPrompt(runtime), 4) ~= 6 then return end
+        if not (reaper and reaper.DeleteExtState) then return end
+        reaper.DeleteExtState(EXT_SECTION, "runtimeBase", true)
+        runtime = getRuntimePaths()
+        if runtime.rejectedOverride then return end
+    end
     if OS ~= "macOS" then
         setExt("runtimeBase", runtime.base)
     end
