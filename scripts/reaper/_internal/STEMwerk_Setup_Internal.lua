@@ -4167,6 +4167,9 @@ end
 local SETUP_MENU = nil
 local SETUP_MENU_DEFAULT_W = 1260
 local SETUP_MENU_DEFAULT_H = 904
+if STEMWERK_SETUP_HEADLESS_TEST and type(STEMWERK_SETUP_TEST_HOOKS) == "table" then
+    STEMWERK_SETUP_TEST_HOOKS.getSetupMenu = function() return SETUP_MENU end
+end
 local LINUX_SETUP_FONT_SCALE_KEY = "linuxSetupFontScale"
 local LINUX_SETUP_FONT_SCALE_DEFAULT = 1.0
 local LINUX_SETUP_FONT_SCALE_MIN = 0.7
@@ -6493,6 +6496,146 @@ local function uniqueTrashPath(trashRoot, prefix)
     return nil, "trash_target_collision"
 end
 
+-- H3 (Linux and macOS): Delete models / Delete runtime move the folder into a STEMwerk-owned
+-- trash folder in Lua (os.rename) and delete that trash in the background. reaper.ExecProcess
+-- runs no shell on either platform (see setupBackgroundCommand), and on macOS it does not
+-- search PATH either (a bare program name returns -999 and never starts). The old
+-- "rm -rf <trash> >/dev/null 2>&1 &" therefore ran rm in the FOREGROUND with the operators as
+-- extra operands and ExecProcess terminated it after 1 s on Linux (a big trash folder stayed
+-- half deleted), and on macOS rm never started at all (everything stayed behind). The launch
+-- below uses the ABSOLUTE /bin/sh with a constant script; the trash path, the audit log and
+-- the label are positional parameters, so no caller string is ever part of the script text.
+-- These are global functions on purpose: this file is at the 200-local limit.
+
+-- One argument for reaper.ExecProcess: it groups on double OR single quotes and processes no
+-- escapes, so the quote kind used must not occur in the text. nil = cannot be passed safely.
+function setupDeleteExecArg(text)
+    text = tostring(text or "")
+    if text == "" then return nil end
+    for i = 1, #text do
+        local b = text:byte(i)
+        if b < 32 or b == 127 then return nil end
+    end
+    if not text:find('"', 1, true) then return '"' .. text .. '"' end
+    if not text:find("'", 1, true) then return "'" .. text .. "'" end
+    return nil
+end
+
+-- /bin/sh -c '<constant script>' sh <trash> <audit log> <label>. The script re-checks the
+-- trash name and that it is a plain directory (no symlink) at the moment it runs, deletes it
+-- in a detached background job and appends the real end of the deletion to the audit log.
+function setupTrashDeleteCommand(trashPath, auditPath, label)
+    local pathArg = setupDeleteExecArg(trashPath)
+    local auditArg = setupDeleteExecArg(auditPath)
+    local labelArg = setupDeleteExecArg(label)
+    if not pathArg or not auditArg or not labelArg then return nil end
+    local script =
+        't=$1; a=$2; k=$3; '
+        .. 'case "$t" in */state/model-trash/models-*|*/.stemwerk-runtime-trash/runtime-*) ;; *) exit 2;; esac; '
+        .. 'if [ ! -d "$t" ] || [ -L "$t" ]; then exit 3; fi; '
+        .. '( rm -rf -- "$t"; r=$?; '
+        .. 'printf "%s Delete-%s background cleanup finished rc=%s\\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$k" "$r" >> "$a" ) '
+        .. '</dev/null >/dev/null 2>&1 &'
+    return "/bin/sh -c '" .. script .. "' sh " .. pathArg .. " " .. auditArg .. " " .. labelArg
+end
+
+-- Start the background delete of an already moved trash folder. Returns started, rc.
+function setupStartTrashDelete(kind, trashPath)
+    local cmd = setupTrashDeleteCommand(trashPath, getHome() .. "/.stemwerk_setup_delete.log", kind)
+    if not cmd then return false, -1 end
+    local rc = exec(cmd, 10000)
+    return rc == 0, rc
+end
+
+-- true = symlink, false = not a symlink, nil = could not be decided (callers refuse).
+-- Absolute /bin/sh, constant script, the path is a positional parameter (a bare "test" would
+-- never start on macOS).
+function setupPathIsSymlink(path)
+    local arg = setupDeleteExecArg(path)
+    if not arg then return nil end
+    local rc = exec("/bin/sh -c 'if [ -L \"$1\" ]; then exit 0; fi; exit 1' sh " .. arg, 5000)
+    if rc == 0 then return true end
+    if rc == 1 then return false end
+    return nil
+end
+
+-- Guard in front of every Linux trash delete. kind: "models" | "runtime"; sourceDir: the
+-- folder about to be moved into the trash; trashPath: where it will be moved (and then
+-- deleted). Pure string checks first, the one filesystem check (a symlink at the top level
+-- of sourceDir) last. Returns true, or false plus a reason code. Nothing is created or moved.
+function setupDeleteGuard(kind, sourceDir, trashPath, runtime)
+    local function norm(path)
+        local p = tostring(path or ""):gsub("/+", "/")
+        if #p > 1 then p = p:gsub("/$", "") end
+        return p
+    end
+    local function overlap(a, b)
+        return a == b or a:sub(1, #b + 1) == (b .. "/") or b:sub(1, #a + 1) == (a .. "/")
+    end
+    if kind ~= "models" and kind ~= "runtime" then return false, "bad_kind" end
+    if type(trashPath) ~= "string" or trashPath == "" or type(sourceDir) ~= "string" or sourceDir == "" then
+        return false, "empty_path"
+    end
+    for _, text in ipairs({ trashPath, sourceDir }) do
+        for i = 1, #text do
+            local b = text:byte(i)
+            if b < 32 or b == 127 then return false, "control_character" end
+        end
+        if text:find('"', 1, true) and text:find("'", 1, true) then return false, "unquotable_path" end
+    end
+    if setupForeignRuntimeBaseOrigin(OS, trashPath) or setupForeignRuntimeBaseOrigin(OS, sourceDir) then
+        return false, "foreign_os_path"
+    end
+    local target = norm(trashPath)
+    if target:sub(1, 1) ~= "/" or (target .. "/"):find("/%.%.?/") then return false, "not_absolute" end
+    if target == "/" then return false, "root_path" end
+    local home = norm(getHome())
+    if home ~= "" and (target == home or (overlap(target, home) and #target < #home)) then
+        return false, "home_path"
+    end
+    local resource = PATH_HELPER and PATH_HELPER.getReaperResourcePath and PATH_HELPER.getReaperResourcePath(OS, PATH_SEP) or ""
+    if resource == "" and reaper and reaper.GetResourcePath then resource = reaper.GetResourcePath() or "" end
+    resource = norm(resource)
+    if resource ~= "" and overlap(target, resource) then return false, "resource_path" end
+    if runtime and runtime.rejectedOverride then return false, "runtime_base_rejected" end
+    -- the STEMwerk-owned folder: the runtime base (runtime) / the folder that owns the model cache (models)
+    local ownedBase
+    if kind == "runtime" then
+        ownedBase = norm((getRuntimeBase()))
+    else
+        ownedBase = norm(getModelCacheDir()):match("^(.*)/[^/]+$") or ""
+    end
+    if ownedBase:match("[^/]+$") ~= "STEMwerk" then return false, "not_stemwerk_base" end
+    local trashParent, leaf = target:match("^(.*)/([^/]+)$")
+    local pattern = "^" .. kind .. "%-%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d"
+    if not leaf or not (leaf:match(pattern .. "$") or leaf:match(pattern .. "%-%d+$")) then
+        return false, "bad_trash_name"
+    end
+    local expectedParent
+    if kind == "runtime" then
+        expectedParent = (ownedBase:match("^(.*)/[^/]+$") or "") .. "/.stemwerk-runtime-trash"
+    else
+        expectedParent = ownedBase .. "/state/model-trash"
+    end
+    if trashParent ~= expectedParent then return false, "outside_owned_parent" end
+    if norm(sourceDir) ~= ((kind == "runtime") and ownedBase or (ownedBase .. "/models")) then
+        return false, "source_mismatch"
+    end
+    local link = setupPathIsSymlink(sourceDir)
+    if link == nil then return false, "symlink_check_failed" end
+    if link then return false, "source_is_symlink" end
+    return true
+end
+
+-- Text of one of the delete messages with <path> / <trash> / <reason> filled in.
+function setupDeleteText(key, fallback, values)
+    local text = setupText(key, fallback)
+    for name, value in pairs(values or {}) do
+        text = text:gsub("<" .. name .. ">", function() return tostring(value) end)
+    end
+    return text
+end
+
 local function dirIsEmpty(path)
     if not path or path == "" then return true end
     local rc, out = execCapture("find " .. quoteArg(path) .. " -mindepth 1 -print -quit", 4000)
@@ -6631,27 +6774,44 @@ local function deleteDownloadedModels(runtime, opts)
     end
 
     local trashRoot = (runtime and runtime.runtimeState or (baseDir .. PATH_SEP .. "state")) .. PATH_SEP .. "model-trash"
-    ensureDir(trashRoot)
     local trashPath, trashErr = uniqueTrashPath(trashRoot, "models")
     if not trashPath then
+        ensureDir(trashRoot)
         appendSetupLog(runtime, "Delete-models aborted: unable to allocate trash path (" .. tostring(trashErr) .. ")", false)
         appendDeleteAudit("Delete-models aborted trash reason=" .. tostring(trashErr))
         return fail("Unable to allocate a safe trash destination for models.\n\nNothing was deleted.", 16)
     end
+    local guardOk, guardReason = setupDeleteGuard("models", modelDir, trashPath, runtime)
+    if not guardOk then
+        appendSetupLog(runtime, "Delete-models refused by the delete guard: " .. tostring(guardReason), false)
+        appendDeleteAudit("Delete-models refused by the delete guard reason=" .. tostring(guardReason) .. " trash=" .. tostring(trashPath))
+        return fail(setupDeleteText("setup_delete_trash_refused",
+            "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
+            { path = modelDir, reason = guardReason }), 16)
+    end
+    ensureDir(trashRoot)
 
     local moved = os.rename(modelDir, trashPath)
     if moved then
         appendSetupLog(runtime, "Delete-models moved to trash path: " .. tostring(trashPath), false)
         appendDeleteAudit("Delete-models moved to trash path=" .. tostring(trashPath))
         ensureDir(modelDir)
-        exec("rm -rf " .. quoteArg(trashPath) .. " >/dev/null 2>&1 &", 1000)
+        -- ExecProcess runs no shell and (macOS) no PATH search: the background delete goes
+        -- through the absolute /bin/sh (see setupTrashDeleteCommand). Never say "deleted"
+        -- while it is still running.
+        local started, startRc = setupStartTrashDelete("models", trashPath)
+        if not started then
+            appendSetupLog(runtime, "Delete-models background cleanup could NOT be started (rc=" .. tostring(startRc) .. "); trash left at " .. tostring(trashPath), false)
+            appendDeleteAudit("Delete-models background cleanup could not be started rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
+            return info(setupDeleteText("setup_delete_bg_failed",
+                "The files were taken out of use, but STEMwerk could not start the background deletion.\n\nThe old files are still on disk and use space:\n<trash>\n\nThis folder can be deleted manually when it is no longer needed.",
+                { trash = trashPath }))
+        end
         appendSetupLog(runtime, "Delete-models background cleanup started", false)
         appendDeleteAudit("Delete-models background cleanup started")
-        return info(
-            "Downloaded models were removed.\n\n"
-                .. "Removed path: " .. tostring(modelDir) .. "\n\n"
-                .. "STEMwerk setup will now reopen with live progress."
-        )
+        return info(setupDeleteText("setup_delete_models_bg_done",
+            "Downloaded models were removed from STEMwerk.\n\nPath: <path>\n\nThe old files are still being deleted in the background. The disk space is freed when that has finished.",
+            { path = modelDir }))
     end
 
     appendSetupLog(runtime, "Delete-models move to trash failed; aborting safely", false)
@@ -6782,27 +6942,47 @@ local function deleteRuntimeBase(runtime, opts)
     end
 
     local trashRoot = parent .. "/.stemwerk-runtime-trash"
-    ensureDir(trashRoot)
     local trashPath, trashErr = uniqueTrashPath(trashRoot, "runtime")
     if not trashPath then
+        ensureDir(trashRoot)
         appendDeleteAudit("Delete-runtime aborted trash reason=" .. tostring(trashErr))
         return fail("Unable to allocate a safe trash destination for runtime.\n\nNothing was deleted.", 16)
     end
+    local guardOk, guardReason = setupDeleteGuard("runtime", runtimeDir, trashPath, runtime)
+    if not guardOk then
+        appendSetupLog(runtime, "Delete-runtime refused by the delete guard: " .. tostring(guardReason), false)
+        appendDeleteAudit("Delete-runtime refused by the delete guard reason=" .. tostring(guardReason) .. " trash=" .. tostring(trashPath))
+        return fail(setupDeleteText("setup_delete_trash_refused",
+            "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
+            { path = runtimeDir, reason = guardReason }), 16)
+    end
+    ensureDir(trashRoot)
 
     local moved = os.rename(runtimeDir, trashPath)
     if moved then
         appendDeleteAudit("Delete-runtime moved to trash path=" .. tostring(trashPath))
-        exec("rm -rf " .. quoteArg(trashPath) .. " >/dev/null 2>&1 &", 1000)
+        -- see deleteDownloadedModels: no shell and no PATH search in ExecProcess, never claim
+        -- "deleted" while it runs
+        local started, startRc = setupStartTrashDelete("runtime", trashPath)
+        if not started then
+            appendDeleteAudit("Delete-runtime background cleanup could not be started rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
+            return info(setupDeleteText("setup_delete_bg_failed",
+                "The files were taken out of use, but STEMwerk could not start the background deletion.\n\nThe old files are still on disk and use space:\n<trash>\n\nThis folder can be deleted manually when it is no longer needed.",
+                { trash = trashPath }))
+        end
         appendDeleteAudit("Delete-runtime background cleanup started")
-        return info(
-            "Runtime was removed.\n\n"
-                .. "Removed path: " .. tostring(runtimeDir) .. "\n\n"
-                .. "STEMwerk setup will now reopen with live progress."
-        )
+        return info(setupDeleteText("setup_delete_runtime_bg_done",
+            "Runtime was removed from STEMwerk.\n\nPath: <path>\n\nThe old files are still being deleted in the background. The disk space is freed when that has finished.\n\nSTEMwerk setup will now reopen with live progress.",
+            { path = runtimeDir }))
     end
 
     appendDeleteAudit("Delete-runtime move to trash failed; no direct delete fallback")
     return fail("Failed to move runtime directory to a safe trash location.\n\nPath: " .. tostring(runtimeDir) .. "\n\nNothing was deleted.", 16)
+end
+
+if STEMWERK_SETUP_HEADLESS_TEST and type(STEMWERK_SETUP_TEST_HOOKS) == "table" then
+    STEMWERK_SETUP_TEST_HOOKS.deleteDownloadedModels = deleteDownloadedModels
+    STEMWERK_SETUP_TEST_HOOKS.deleteRuntimeBase = deleteRuntimeBase
 end
 
 local function clearTransientSetupState(runtime)
@@ -8260,20 +8440,26 @@ function existingRuntimeSetupMenuTick()
                         ok, msg = deleteRuntimeBase(m.runtime, { skipConfirm = true, noDialogs = true })
                     end
                     m.confirmModal = nil
+                    if modal.kind == "models" then
+                        -- H3 v3: whatever the outcome (done, refused, launch failed) the result goes into a
+                        -- message box (the inline notice wraps to 2 lines) and the menu keeps running. This
+                        -- branch used to `return` without re-scheduling the tick, which ended the loop and
+                        -- closed the Setup window without showing anything.
+                        msgBox("STEMwerk Setup", tostring(msg or "Delete action failed."), ok and 0 or 16)
+                        m.mouseWasDown = true
+                        gfx.update()
+                        reaper.defer(existingRuntimeSetupMenuTick)
+                        return
+                    end
                     if ok then
-                        if modal.kind == "models" then
-                            m.noticeText = msg or "Model cache deleted."
-                            m.noticeUntil = os.time() + 10
-                        else
-                            local runtime = m.runtime
-                            local separatorScript = m.separatorScript
-                            if msg and msg ~= "" then
-                                msgBox("STEMwerk Setup", tostring(msg), 0)
-                            end
-                            gfx.quit()
-                            SETUP_MENU = nil
-                            verifyExistingSetup(runtime, separatorScript)
+                        local runtime = m.runtime
+                        local separatorScript = m.separatorScript
+                        if msg and msg ~= "" then
+                            msgBox("STEMwerk Setup", tostring(msg), 0)
                         end
+                        gfx.quit()
+                        SETUP_MENU = nil
+                        verifyExistingSetup(runtime, separatorScript)
                         return
                     end
                     m.noticeText = msg or "Delete action failed."

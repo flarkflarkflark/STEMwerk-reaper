@@ -161,6 +161,10 @@ en = {
         setup_delete_models_now = "Delete downloaded models now?",
         setup_delete_reopen_notice = "Setup will reopen with live progress after deletion.",
         setup_delete_button_label = "Delete",
+        setup_delete_models_bg_done = "Downloaded models were removed from STEMwerk.\n\nPath: <path>\n\nThe old files are still being deleted in the background. The disk space is freed when that has finished.",
+        setup_delete_runtime_bg_done = "Runtime was removed from STEMwerk.\n\nPath: <path>\n\nThe old files are still being deleted in the background. The disk space is freed when that has finished.\n\nSTEMwerk setup will now reopen with live progress.",
+        setup_delete_bg_failed = "The files were taken out of use, but STEMwerk could not start the background deletion.\n\nThe old files are still on disk and use space:\n<trash>\n\nThis folder can be deleted manually when it is no longer needed.",
+        setup_delete_trash_refused = "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
         fx_switch_native_suffix = "Right-click: switch to REAPER Native UI.",
 
         -- Main dialog
@@ -942,6 +946,10 @@ en = {
         setup_delete_models_now = "Gedownloade modellen nu verwijderen?",
         setup_delete_reopen_notice = "Setup wordt na het verwijderen opnieuw geopend met live voortgang.",
         setup_delete_button_label = "Verwijderen",
+        setup_delete_models_bg_done = "Gedownloade modellen zijn uit STEMwerk gehaald.\n\nPad: <path>\n\nDe oude bestanden worden nog op de achtergrond gewist. De schijfruimte komt vrij zodra dat klaar is.",
+        setup_delete_runtime_bg_done = "De runtime is uit STEMwerk gehaald.\n\nPad: <path>\n\nDe oude bestanden worden nog op de achtergrond gewist. De schijfruimte komt vrij zodra dat klaar is.\n\nSTEMwerk Setup wordt nu opnieuw geopend met live voortgang.",
+        setup_delete_bg_failed = "De bestanden zijn uit gebruik genomen, maar STEMwerk kon het wissen op de achtergrond niet starten.\n\nDe oude bestanden staan nog op schijf en nemen ruimte in:\n<trash>\n\nDeze map kan handmatig worden verwijderd wanneer hij niet meer nodig is.",
+        setup_delete_trash_refused = "De veiligheidscontrole heeft het wissen geblokkeerd.\n\nDoel: <path>\nReden: <reason>\n\nEr is niets verwijderd.",
         fx_switch_native_suffix = "Rechtsklik: wissel naar REAPER Native UI.",
 
         -- Main dialog
@@ -1723,6 +1731,10 @@ en = {
         setup_delete_models_now = "Heruntergeladene Modelle jetzt löschen?",
         setup_delete_reopen_notice = "Setup wird nach dem Löschen mit Live-Fortschritt erneut geöffnet.",
         setup_delete_button_label = "Löschen",
+        setup_delete_models_bg_done = "Heruntergeladene Modelle wurden aus STEMwerk entfernt.\n\nPfad: <path>\n\nDie alten Dateien werden noch im Hintergrund gelöscht. Der Speicherplatz wird frei, sobald das abgeschlossen ist.",
+        setup_delete_runtime_bg_done = "Die Runtime wurde aus STEMwerk entfernt.\n\nPfad: <path>\n\nDie alten Dateien werden noch im Hintergrund gelöscht. Der Speicherplatz wird frei, sobald das abgeschlossen ist.\n\nSTEMwerk Setup wird jetzt mit Live-Fortschritt erneut geöffnet.",
+        setup_delete_bg_failed = "Die Dateien wurden außer Betrieb genommen, aber STEMwerk konnte das Löschen im Hintergrund nicht starten.\n\nDie alten Dateien liegen noch auf dem Datenträger und belegen Platz:\n<trash>\n\nDieser Ordner kann manuell gelöscht werden, wenn er nicht mehr benötigt wird.",
+        setup_delete_trash_refused = "Die Sicherheitsprüfung hat das Löschen blockiert.\n\nZiel: <path>\nGrund: <reason>\n\nEs wurde nichts gelöscht.",
         fx_switch_native_suffix = "Rechtsklick: zu REAPER Native UI wechseln.",
 
         -- Main dialog
