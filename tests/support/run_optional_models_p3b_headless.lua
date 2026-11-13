@@ -83,6 +83,7 @@ local function newWorld()
         boxes = {},          -- { title, text, type }
         answers = {},        -- queue of ShowMessageBox answers (default 7 = No)
         execs = {},          -- every reaper.ExecProcess command
+        execTimeouts = {},   -- the timeout each ExecProcess call was given (same index as execs)
         shells = {},         -- every os.execute command
         deferred = {},       -- reaper.defer callbacks
         menuReopened = 0,
@@ -120,6 +121,7 @@ local function installStubs(reportedOS, macArch, lang)
         get_action_context = function() return "", "" end,
         ExecProcess = function(cmd, _timeout)
             world.execs[#world.execs + 1] = cmd
+            world.execTimeouts[#world.execs] = _timeout
             local mode = cmd:match("stemwerk_model_provision%.py%s+(%a+)%s*$")
             if mode == "list" then return "0\n" .. world.listOut end
             if mode == "status" then return "0\n" .. world.statusOut end
@@ -154,7 +156,7 @@ local function installStubs(reportedOS, macArch, lang)
     assertf(type(OptionalModels) == "table", "OptionalModels was not exposed")
     -- Loading the script from a worktree shows one unrelated "non-canonical install
     -- location" notice and may run helper commands; none of that is under test.
-    world.boxes, world.execs, world.shells, world.deferred = {}, {}, {}, {}
+    world.boxes, world.execs, world.shells, world.deferred, world.execTimeouts = {}, {}, {}, {}, {}
     -- the language is process-global state: every scenario starts in English unless it asks otherwise
     setLanguage(lang or "en")
     startExistingRuntimeSetupMenu = function()
@@ -510,11 +512,159 @@ local function testUnexpectedAndMissingExitCodesAreHandled()
     installStubs("Other", nil)
     local runtime = mkRuntime("vanished")
     runCard(runtime, { 6 })
-    OPTIONAL_MODEL_INSTALL.startedAt = os.time() - 30
+    OPTIONAL_MODEL_INSTALL.startedAt = os.time() - 60
     world.boxes = {}
     OptionalModels.tick()
-    assertf(#world.boxes == 1 and contains(world.boxes[1].text, "unexpected problem") and world.menuReopened == 1, "a vanished process is a handled failure")
+    assertf(#world.boxes == 1 and contains(world.boxes[1].text, "lost track of the installation") and world.menuReopened == 1, "a vanished process is a handled failure")
     print("PASS unexpected-and-missing-exit-codes-are-handled")
+end
+
+
+-- ===========================================================================
+-- 4b) F2: how the worker is launched, and who decides the verdict
+-- ===========================================================================
+-- reaper.ExecProcess has NO shell on Linux: it splits the line on spaces and quotes
+-- (double and single quotes group, nothing is escaped or expanded). Emulated here.
+local function execProcessTokens(cmd)
+    local tokens, i, n = {}, 1, #cmd
+    while i <= n do
+        while i <= n and cmd:sub(i, i):find("%s") do i = i + 1 end
+        if i > n then break end
+        local tok = ""
+        while i <= n and not cmd:sub(i, i):find("%s") do
+            local c = cmd:sub(i, i)
+            if c == '"' or c == "'" then
+                local j = cmd:find(c, i + 1, true)
+                assertf(j ~= nil, "unterminated quote in: " .. cmd)
+                tok = tok .. cmd:sub(i + 1, j - 1)
+                i = j + 1
+            else
+                tok = tok .. c
+                i = i + 1
+            end
+        end
+        tokens[#tokens + 1] = tok
+    end
+    return tokens
+end
+
+local function testTheWorkerIsLaunchedThroughAShellWrapperAndNeverBlocksTheUi()
+    installStubs("Other", nil)
+    local runtime = mkRuntime("launch-shape")
+    runCard(runtime, { 6 })
+    local cmds = launchedInstallCommands()
+    assertf(#cmds == 1, "one launch")
+    local argv = execProcessTokens(cmds[1])
+    -- /bin/sh -c '<script>' sh <log> <pid> <worker command line>
+    assertf(argv[1] == "/bin/sh" and argv[2] == "-c" and argv[4] == "sh", "wrapped in /bin/sh -c: " .. cmds[1])
+    local script = argv[3]
+    assertf(contains(script, "</dev/null") and contains(script, '>>"$l"') and contains(script, "2>&1")
+        and contains(script, "&") and contains(script, 'echo $! > "$p"') and contains(script, '"$@"'),
+        "the script detaches the worker (stdin/stdout/stderr redirected, backgrounded, pid captured): " .. tostring(script))
+    assertf(argv[5] == runtime.runtimeLogs .. "/optional_models.log" and argv[6] == runtime.runtimeState .. "/optional_model_install.pid",
+        "log and pid file are positional arguments: " .. tostring(argv[5]) .. " | " .. tostring(argv[6]))
+    assertf(argv[7] == "/bin/sh" and contains(argv[8], "STEMwerk_Bootstrap_Linux.sh"), "the worker command follows: " .. tostring(argv[7]) .. " " .. tostring(argv[8]))
+    -- no shell operator may reach the worker as a loose argument (ExecProcess would pass it on literally)
+    for i = 1, #argv do
+        if i ~= 3 then
+            assertf(not argv[i]:find("[<>|&;]") and not argv[i]:find("$", 1, true),
+                "shell syntax outside the -c script (argument " .. i .. "): " .. argv[i])
+        end
+    end
+    local timeout = nil
+    for idx, cmd in ipairs(world.execs) do if cmd == cmds[1] then timeout = world.execTimeouts[idx] end end
+    assertf(type(timeout) == "number" and timeout > 0 and timeout <= 10000,
+        "the launch never waits long for the worker (it returns at once): timeout " .. tostring(timeout))
+    print("PASS worker-is-launched-through-a-shell-wrapper-and-never-blocks-the-ui")
+end
+
+local function appendLog(runtime, text)
+    local f = io.open(runtime.runtimeLogs .. "/optional_models.log", "a")
+    f:write(text .. "\n")
+    f:close()
+end
+
+local function ownPid()
+    local f = io.open("/proc/self/stat", "r")
+    local pid = f and f:read("*l"):match("^(%d+)") or "1"
+    if f then f:close() end
+    return pid
+end
+
+local function testASlowInstallIsNeverReportedAsFailedWhileBytesFlow()
+    installStubs("Other", nil)
+    local runtime = mkRuntime("slow-install")
+    runCard(runtime, { 6 })
+    -- the wrapper shell is gone (its pid file never says alive) and the state file still says "running",
+    -- exactly what the first live run left behind; the provisioner keeps logging progress
+    world.boxes = {}
+    OptionalModels.tick()                                    -- first observation of the log
+    OPTIONAL_MODEL_INSTALL.startedAt = os.time() - 120       -- the install has been running for a long while
+    for step = 1, 3 do
+        appendLog(runtime, '{"bytes": ' .. (step * 1000) .. ', "event": "progress", "file": "f", "total": 66780123}')
+        OptionalModels.tick()
+        assertf(OPTIONAL_MODEL_INSTALL ~= nil and #world.boxes == 0, "step " .. step .. ": still working, no message while bytes flow")
+    end
+    assertf(contains(readAll(runtime.runtimeState .. "/optional_model_install.env"), "STATUS=running"), "fixture: state file never resolved")
+    -- the provisioner's result line decides, even though the state file was never written
+    appendLog(runtime, '{"display_name": "De-Reverb", "event": "result", "exit_code": 0, "status": "installed"}')
+    OptionalModels.tick()
+    assertf(OPTIONAL_MODEL_INSTALL == nil and #world.boxes == 1 and contains(world.boxes[1].text, "downloaded, verified and installed")
+        and world.boxes[1].type == 0 and world.menuReopened == 1, "success comes from the result line: " .. tostring(world.boxes[1] and world.boxes[1].text))
+    print("PASS slow-install-is-never-reported-as-failed-while-bytes-flow")
+end
+
+local function testAFailureResultLineIsReportedWithItsOwnMessage()
+    installStubs("Other", nil)
+    local runtime = mkRuntime("result-line-failure")
+    runCard(runtime, { 6 })
+    appendLog(runtime, '{"event": "result", "exit_code": 30, "status": "network_error"}')
+    world.boxes = {}
+    OptionalModels.tick()
+    assertf(OPTIONAL_MODEL_INSTALL == nil and #world.boxes == 1 and contains(world.boxes[1].text, "The download failed"), "exit 30 from the result line")
+    print("PASS failure-result-line-is-reported-with-its-own-message")
+end
+
+local function testAQuietButLiveWorkerIsNotDeclaredLost()
+    installStubs("Other", nil)
+    local runtime = mkRuntime("quiet-alive")
+    runCard(runtime, { 6 })
+    writeFile(runtime.runtimeState .. "/optional_model_install.pid", ownPid() .. "\n")
+    world.pidAlive = true
+    OPTIONAL_MODEL_INSTALL.startedAt = os.time() - 600
+    world.boxes = {}
+    OptionalModels.tick()
+    assertf(OPTIONAL_MODEL_INSTALL ~= nil and #world.boxes == 0, "a live worker is never declared lost, however quiet")
+    print("PASS quiet-but-live-worker-is-not-declared-lost")
+end
+
+local function testALostWorkerGetsATruthfulMessage()
+    installStubs("Other", nil)
+    local runtime = mkRuntime("lost-worker")
+    runCard(runtime, { 6 })
+    OPTIONAL_MODEL_INSTALL.startedAt = os.time() - 5
+    world.boxes = {}
+    OptionalModels.tick()
+    assertf(OPTIONAL_MODEL_INSTALL ~= nil and #world.boxes == 0, "a dead worker is not declared lost before the grace period")
+    OPTIONAL_MODEL_INSTALL.startedAt = os.time() - 120
+    OptionalModels.tick()
+    assertf(OPTIONAL_MODEL_INSTALL == nil and #world.boxes == 1 and world.menuReopened == 1, "after the grace period: one message, Setup goes on")
+    local text = world.boxes[1].text
+    assertf(contains(text, "lost track of the installation") and contains(text, "may still be running"), "truthful wording: " .. text)
+    assertf(not contains(text, "Nothing was installed"), "it must not claim that nothing was installed: " .. text)
+    assertf(contains(text, runtime.runtimeLogs .. "/optional_models.log"), "log path given")
+    assertf(contains(readAll(runtime.runtimeLogs .. "/optional_models.log"), "(vanished) [no result was reported]"), "logged")
+    print("PASS lost-worker-gets-a-truthful-message")
+end
+
+local function testTheStartLinuxSetupFallbackUsesTheSameWrapper()
+    local f = io.open(TARGET, "r")
+    local src = f:read("*a")
+    f:close()
+    assertf(src:find("cmd = setupBackgroundCommand(worker, logFile, pidFile, false)", 1, true), "the launcher-less Linux fallback goes through the wrapper")
+    assertf(not src:find('.. " </dev/null >" .. quoteArg(logFile) .. " 2>&1 & echo $! > " .. quoteArg(pidFile)\n    end', 1, true),
+        "no bare shell-operator launch is left in the Linux branch")
+    print("PASS launcher-less-linux-fallback-uses-the-same-wrapper")
 end
 
 local function testQuarantineAndSpaceMessagesUseTheResultDetails()
@@ -914,6 +1064,12 @@ testFailuresReassureAndPointAtTheLog()
 testUnexpectedAndMissingExitCodesAreHandled()
 testQuarantineAndSpaceMessagesUseTheResultDetails()
 testProgressIsReadFromThisRunOnly()
+testTheWorkerIsLaunchedThroughAShellWrapperAndNeverBlocksTheUi()
+testASlowInstallIsNeverReportedAsFailedWhileBytesFlow()
+testAFailureResultLineIsReportedWithItsOwnMessage()
+testAQuietButLiveWorkerIsNotDeclaredLost()
+testALostWorkerGetsATruthfulMessage()
+testTheStartLinuxSetupFallbackUsesTheSameWrapper()
 testRepairOnlyReverifiesAndNeverDownloads()
 testEveryNewStringResolvesInEnNlDe()
 testNoTokenSurvivesFormatting()

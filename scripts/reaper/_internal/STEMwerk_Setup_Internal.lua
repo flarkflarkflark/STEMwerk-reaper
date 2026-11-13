@@ -312,6 +312,23 @@ local function exec(cmd, timeoutMs)
     return (ok == true or ok == 0) and 0 or 1, ""
 end
 
+-- Start a long-running worker in the background and record its pid.
+-- reaper.ExecProcess on Linux does NOT run a shell: it only splits the command
+-- line on spaces and quotes, so "... </dev/null >log 2>&1 & echo $! > pid" reaches
+-- the worker as plain arguments, the worker runs in the foreground and
+-- ExecProcess waits for it (and terminates it when the timeout runs out, 20 s for
+-- the old callers). The shell operators therefore live inside ONE single-quoted
+-- script handed to /bin/sh -c; the log, the pid file and the worker command line
+-- are positional arguments ($1, $2, then "$@"), so no path is ever re-parsed by a
+-- shell. Returns at once (the script ends right after the "&") and the worker
+-- keeps running. os.execute (macOS deferred launch) runs the same string in a
+-- real shell with the same result. appendLog selects ">>" instead of ">".
+function setupBackgroundCommand(workerArgs, logFile, pidFile, appendLog)
+    local redirect = appendLog and ">>" or ">"
+    local script = 'l=$1; p=$2; shift 2; "$@" </dev/null ' .. redirect .. '"$l" 2>&1 & echo $! > "$p"'
+    return "/bin/sh -c '" .. script .. "' sh " .. quoteArg(logFile) .. " " .. quoteArg(pidFile) .. " " .. workerArgs
+end
+
 local function execCapture(cmd, timeoutMs)
     local rc, out = exec(cmd, timeoutMs or 20000)
     out = out or ""
@@ -7392,12 +7409,17 @@ startLinuxSetup = function(runtime, separatorScript, mode)
             .. " --pid-file " .. quoteArg(pidFile)
             .. " --bootstrap-script " .. quoteArg(scriptPath)
     else
-        cmd = envPrefix .. '/bin/sh ' .. quoteArg(scriptPath)
+        local worker = envPrefix .. '/bin/sh ' .. quoteArg(scriptPath)
             .. " --runtime-base " .. quoteArg(runtime.base)
             .. " --state-file " .. quoteArg(stateFile)
             .. " --log-file " .. quoteArg(logFile)
             .. " --mode " .. quoteArg(mode)
-            .. " </dev/null >" .. quoteArg(logFile) .. " 2>&1 & echo $! > " .. quoteArg(pidFile)
+        if OS == "Linux" then
+            -- reaper.ExecProcess has no shell: the redirects and the pid capture need the wrapper
+            cmd = setupBackgroundCommand(worker, logFile, pidFile, false)
+        else
+            cmd = worker .. " </dev/null >" .. quoteArg(logFile) .. " 2>&1 & echo $! > " .. quoteArg(pidFile)
+        end
     end
 
     PATH_HELPER.writeEnvFile(guardPath, {
@@ -8520,6 +8542,11 @@ OM.OUTCOMES = {
     [130] = { name = "interrupted",                kind = "cancelled", key = "optmodel_result_cancelled" },
 }
 OM.UNEXPECTED = { name = "error", kind = "failure", key = "optmodel_result_error" }
+-- No terminal state, no result line and no sign of life: the worker is gone or hung.
+-- Deliberately NOT worded as "nothing was installed" (it may well still be running).
+OM.VANISHED = { name = "vanished", kind = "failure", key = "optmodel_result_vanished" }
+OM.LAUNCH_TIMEOUT_MS = 10000   -- the launch wrapper returns at once; this only bounds a broken launch
+OM.QUIET_GRACE_S = 30          -- a dead worker is only declared lost after this long without log activity
 
 function OM.outcomeForExit(code)
     code = tonumber(code)
@@ -8915,27 +8942,33 @@ function OM.startInstall(runtime, separatorScript, row, consent, cont)
     end
     OM.appendLog(runtime, OM.RUN_MARKER .. " " .. tostring(os.time()) .. " model=" .. id .. " ===")
 
-    -- Direct (launcher-less) form, like the bootstrap's own fallback: the model id
-    -- and the consent travel as explicit arguments, so the launcher need not know them.
-    local cmd = "/bin/sh " .. quoteArg(scriptPath)
+    -- Direct (launcher-less) form: the model id and the consent travel as explicit
+    -- arguments, so the launcher need not know them. The worker is started through
+    -- setupBackgroundCommand (reaper.ExecProcess has no shell, see there): it returns
+    -- at once, the worker keeps running and its pid lands in the pid file.
+    local cmd = setupBackgroundCommand("/bin/sh " .. quoteArg(scriptPath)
         .. " --runtime-base " .. quoteArg(runtime.base)
         .. " --state-file " .. quoteArg(stateFile)
         .. " --log-file " .. quoteArg(logFile)
         .. " --mode " .. quoteArg(OM.MODE)
         .. " --model " .. quoteArg(id)
-        .. " --consent " .. quoteArg(consent)
-        .. " </dev/null >>" .. quoteArg(logFile) .. " 2>&1 & echo $! > " .. quoteArg(pidFile)
+        .. " --consent " .. quoteArg(consent), logFile, pidFile, true)
 
     local launchPending = (OS == "macOS")
+    local launchRc = nil
     if not launchPending then
-        exec(cmd, 20000)
+        launchRc = exec(cmd, OM.LAUNCH_TIMEOUT_MS)
+        if launchRc ~= 0 then
+            OM.appendLog(runtime, "Optional model " .. id .. ": launch returned " .. tostring(launchRc))
+        end
     end
     gfx.init(OM.text("optmodel_progress_title", { name = row.name }), 560, 220, 0, 160, 120)
     OPTIONAL_MODEL_INSTALL = {
         runtime = runtime, separatorScript = separatorScript, row = row,
         stateFile = stateFile, pidFile = pidFile, logFile = logFile,
-        launchCmd = cmd, launchPending = launchPending,
+        launchCmd = cmd, launchPending = launchPending, launchRc = launchRc,
         startedAt = os.time(), pidSeen = false, finished = false, cont = cont,
+        lastLogSize = nil, lastActivity = nil,
     }
     reaper.defer(OM.tick)
     return true
@@ -9005,9 +9038,10 @@ function OM.finish(state, reasonCrashed)
     if gfx and gfx.quit then gfx.quit() end
     local code = tonumber(state and state.OPTIONAL_MODEL_EXIT or "")
     local outcome = OM.outcomeForExit(code)
+    if reasonCrashed and code == nil then outcome = OM.VANISHED end
     local resultEvent = OM.resultEventFromLog(OM.readFileText(s.logFile))
     OM.appendLog(s.runtime, "Optional model " .. tostring(s.row.id) .. ": finished with exit code " .. tostring(code or "none")
-        .. " (" .. outcome.name .. ")" .. (reasonCrashed and " [process ended without a result]" or ""))
+        .. " (" .. outcome.name .. ")" .. (reasonCrashed and " [no result was reported]" or ""))
     local mbType = (outcome.kind == "success") and 0 or 48
     msgBox(OM.text("optmodel_title"), OM.resultText(outcome, s.row, resultEvent, s.logFile), mbType)
     -- Non-fatal by construction: whatever happened, Setup goes on.
@@ -9025,15 +9059,30 @@ function OM.tick()
     local alive = linuxPidAlive(s.pidFile)
     if alive then s.pidSeen = true end
     local status = state.STATUS or ""
+    -- 1) the bootstrap's own terminal state is the verdict
     if status == "ok" or status == "failed" then
         return OM.finish(state, false)
     end
-    if not alive and (s.pidSeen or (os.time() - s.startedAt) >= 5) then
-        -- the process is gone and never reported: treat as an unexpected failure
+    local logText = OM.readFileText(s.logFile)
+    -- 2) the provisioner's result line of THIS run is the next-best truth: it also covers a
+    --    wrapper shell that died before it could write the state file (state stays "running")
+    local resultEvent = OM.resultEventFromLog(logText)
+    if resultEvent and tonumber(resultEvent.exit_code) ~= nil then
+        return OM.finish({ OPTIONAL_MODEL_EXIT = tostring(resultEvent.exit_code) }, false)
+    end
+    -- 3) no verdict yet: bytes still flowing (log growth) means the worker is working,
+    --    whatever its pid says; only a dead worker that has also been silent for
+    --    OM.QUIET_GRACE_S (and has no terminal state or result) is reported as lost
+    if s.lastLogSize ~= #logText then
+        if s.lastLogSize ~= nil then s.lastActivity = os.time() end
+        s.lastLogSize = #logText
+    end
+    local quietFor = os.time() - math.max(s.lastActivity or 0, s.startedAt)
+    if not alive and quietFor >= OM.QUIET_GRACE_S and (s.pidSeen or (os.time() - s.startedAt) >= 5) then
         return OM.finish({}, true)
     end
 
-    local percent = OM.progressPercent(OM.readFileText(s.logFile))
+    local percent = OM.progressPercent(logText)
     local w, h = gfx.w or 560, gfx.h or 220
     gfx.set(0.06, 0.06, 0.07, 1)
     gfx.rect(0, 0, w, h, 1)

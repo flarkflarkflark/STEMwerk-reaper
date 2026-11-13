@@ -96,6 +96,12 @@ HARNESS_MARKERS = [
     "PASS unexpected-and-missing-exit-codes-are-handled",
     "PASS quarantine-and-space-messages-use-the-result-details",
     "PASS progress-is-read-from-this-run-only",
+    "PASS worker-is-launched-through-a-shell-wrapper-and-never-blocks-the-ui",
+    "PASS slow-install-is-never-reported-as-failed-while-bytes-flow",
+    "PASS failure-result-line-is-reported-with-its-own-message",
+    "PASS quiet-but-live-worker-is-not-declared-lost",
+    "PASS lost-worker-gets-a-truthful-message",
+    "PASS launcher-less-linux-fallback-uses-the-same-wrapper",
     "PASS repair-only-reverifies-and-never-downloads",
     "PASS every-new-string-resolves-in-en-nl-de-and-the-flow-speaks-them",
     "PASS no-token-survives-formatting",
@@ -466,7 +472,7 @@ NEW_KEYS = [
     "optmodel_progress_title", "optmodel_progress_line", "optmodel_progress_wait", "optmodel_progress_hint",
     "optmodel_result_installed", "optmodel_result_already_installed", "optmodel_result_declined", "optmodel_result_blocked",
     "optmodel_result_network", "optmodel_result_integrity", "optmodel_result_quarantined", "optmodel_result_space",
-    "optmodel_result_io", "optmodel_result_cancelled", "optmodel_result_error", "optmodel_result_footer",
+    "optmodel_result_io", "optmodel_result_cancelled", "optmodel_result_error", "optmodel_result_vanished", "optmodel_result_footer",
     "optmodel_repair_damaged_title", "optmodel_repair_damaged_body", "optmodel_first_run_note",
 ]
 
@@ -523,3 +529,69 @@ def test_existing_setup_labels_are_not_reworded():
         "setup_summary_drumkit_cpu": "DrumKit CPU",
     }.items():
         assert _value(en, key) == value
+
+
+# ---------------------------------------------------------------------------
+# F2: the worker launch (reaper.ExecProcess has no shell on Linux)
+# ---------------------------------------------------------------------------
+
+def _lua_function_source(name_pattern: str, end_marker: str) -> str:
+    start = SETUP_TEXT.index(name_pattern)
+    return SETUP_TEXT[start:SETUP_TEXT.index(end_marker, start) + len(end_marker)]
+
+
+def _background_command(lua: str, tmp_path: Path, worker_args: str, log: Path, pid: Path, append: bool) -> str:
+    """The production helper, extracted from the real source and evaluated by the interpreter."""
+    quote = _lua_function_source("quoteArg = function(s)", "\nend\n")
+    helper = _lua_function_source("function setupBackgroundCommand(", "\nend\n")
+    script = tmp_path / "bgcmd.lua"
+    script.write_text("local quoteArg\n%s\n%s\nio.write(setupBackgroundCommand(%s, %s, %s, %s))\n" % (
+        quote, helper, json.dumps(worker_args), json.dumps(str(log)), json.dumps(str(pid)), "true" if append else "false"),
+        encoding="utf-8")
+    proc = subprocess.run([lua, str(script)], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+@needs_lua
+@pytest.mark.parametrize("lua", LUAS)
+@pytest.mark.parametrize("append", [True, False], ids=["append", "truncate"])
+def test_background_command_returns_at_once_records_the_pid_and_the_worker_keeps_running(lua, append, tmp_path):
+    import shlex
+    import time
+    spaced = tmp_path / "dir with space"
+    spaced.mkdir()
+    worker = spaced / "worker.sh"
+    done = spaced / "worker.done"
+    worker.write_text("#!/bin/sh\necho \"worker started: $1\"\nsleep 3\necho finished > \"%s\"\n" % done, encoding="utf-8")
+    log, pid = spaced / "run.log", spaced / "run.pid"
+    log.write_text("earlier run\n", encoding="utf-8")
+    cmd = _background_command(lua, tmp_path, '/bin/sh "%s" "an argument"' % worker, log, pid, append)
+    argv = shlex.split(cmd)   # what reaper.ExecProcess does: split on spaces and quotes, no shell
+    assert argv[:2] == ["/bin/sh", "-c"], cmd
+    started = time.monotonic()
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=20)   # blocks on any inherited pipe, like ExecProcess
+    elapsed = time.monotonic() - started
+    assert proc.returncode == 0 and proc.stdout == "" and proc.stderr == "", (proc.stdout, proc.stderr)
+    assert elapsed < 2.0, "the launch must return at once, not wait for the worker (took %.1f s)" % elapsed
+    worker_pid = int(pid.read_text().strip())
+    os.kill(worker_pid, 0)                                   # the pid is real and the worker is still running
+    assert not done.exists(), "the worker is still working when the launch has returned"
+    deadline = time.monotonic() + 15
+    while not done.exists() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert done.exists(), "the worker must survive the launch and finish"
+    text = log.read_text(encoding="utf-8")
+    assert "worker started: an argument" in text, "the worker's output goes to the log"
+    assert ("earlier run" in text) == append, "'>>' keeps the earlier log, '>' replaces it"
+
+
+def test_no_launch_in_the_model_flow_or_the_linux_fallback_relies_on_shell_operators_in_execprocess():
+    assert "setupBackgroundCommand(" in OM_BLOCK
+    assert "& echo $!" not in OM_BLOCK, "the model flow must not hand shell operators to reaper.ExecProcess"
+    assert "exec(cmd, 20000)" not in OM_BLOCK, "the worker launch must not wait 20 s for (and then terminate) the worker"
+    fallback = SETUP_TEXT[SETUP_TEXT.index("local worker = envPrefix"):]
+    fallback = fallback[:fallback.index("PATH_HELPER.writeEnvFile(guardPath")]
+    assert 'if OS == "Linux" then' in fallback and "setupBackgroundCommand(worker, logFile, pidFile, false)" in fallback
+    # exactly one place builds the shell script
+    assert SETUP_TEXT.count('"$@" </dev/null') == 1
