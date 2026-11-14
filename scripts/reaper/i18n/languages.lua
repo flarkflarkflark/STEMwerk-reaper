@@ -165,6 +165,11 @@ en = {
         setup_delete_runtime_bg_done = "Runtime was removed from STEMwerk.\n\nPath: <path>\n\nThe old files are still being deleted in the background. The disk space is freed when that has finished.\n\nSTEMwerk setup will now reopen with live progress.",
         setup_delete_bg_failed = "The files were taken out of use, but STEMwerk could not start the background deletion.\n\nThe old files are still on disk and use space:\n<trash>\n\nThis folder can be deleted manually when it is no longer needed.",
         setup_delete_trash_refused = "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
+        setup_leftover_trash_prompt = "STEMwerk found leftover folders from interrupted Delete models or Delete runtime actions of an older version.\n\nFolders: <count>\nDisk space used: <size>\n\nLocation:\n<folders>\n\nSTEMwerk does not use these folders. Removing them is optional and only frees disk space. Nothing is removed unless you answer Yes.\n\nRemove them now? The removal runs in the background.",
+        setup_leftover_trash_size_unknown = "unknown (could not be measured quickly)",
+        setup_leftover_trash_started = "The background cleanup was started.\n\nFolders: <count>\n\nThe disk space is freed when it has finished.",
+        setup_leftover_trash_partial = "The background cleanup could be started for <started> of <count> folders.\n\nNot started (still on disk and using space):\n<folders>\n\nSTEMwerk does not retry automatically. It asks again the next time Setup starts if these folders are still there. They can also be removed manually.",
+        setup_leftover_trash_changed = "The leftover folders changed or could not be verified after you were asked, so nothing was removed.\n\nIf leftover folders are still there, STEMwerk asks again the next time Setup starts.",
         fx_switch_native_suffix = "Right-click: switch to REAPER Native UI.",
 
         -- Main dialog
@@ -950,6 +955,11 @@ en = {
         setup_delete_runtime_bg_done = "De runtime is uit STEMwerk gehaald.\n\nPad: <path>\n\nDe oude bestanden worden nog op de achtergrond gewist. De schijfruimte komt vrij zodra dat klaar is.\n\nSTEMwerk Setup wordt nu opnieuw geopend met live voortgang.",
         setup_delete_bg_failed = "De bestanden zijn uit gebruik genomen, maar STEMwerk kon het wissen op de achtergrond niet starten.\n\nDe oude bestanden staan nog op schijf en nemen ruimte in:\n<trash>\n\nDeze map kan handmatig worden verwijderd wanneer hij niet meer nodig is.",
         setup_delete_trash_refused = "De veiligheidscontrole heeft het wissen geblokkeerd.\n\nDoel: <path>\nReden: <reason>\n\nEr is niets verwijderd.",
+        setup_leftover_trash_prompt = "STEMwerk heeft restmappen gevonden van onderbroken acties Modellen wissen of Runtime wissen van een oudere versie.\n\nMappen: <count>\nGebruikte schijfruimte: <size>\n\nLocatie:\n<folders>\n\nSTEMwerk gebruikt deze mappen niet. Opruimen is optioneel en maakt alleen schijfruimte vrij. Er wordt niets opgeruimd tenzij er Ja wordt geantwoord.\n\nNu opruimen? Het opruimen gebeurt op de achtergrond.",
+        setup_leftover_trash_size_unknown = "onbekend (kon niet snel worden gemeten)",
+        setup_leftover_trash_started = "Het opruimen op de achtergrond is gestart.\n\nMappen: <count>\n\nDe schijfruimte komt vrij zodra dat klaar is.",
+        setup_leftover_trash_partial = "Het opruimen op de achtergrond kon voor <started> van <count> mappen worden gestart.\n\nNiet gestart (staan nog op schijf en nemen ruimte in):\n<folders>\n\nSTEMwerk probeert het niet automatisch opnieuw. Als deze mappen er nog staan, wordt er de volgende keer dat Setup start opnieuw gevraagd. Ze kunnen ook handmatig worden opgeruimd.",
+        setup_leftover_trash_changed = "De restmappen zijn veranderd of konden niet worden gecontroleerd nadat ernaar werd gevraagd, dus er is niets opgeruimd.\n\nAls er nog restmappen zijn, vraagt STEMwerk het opnieuw de volgende keer dat Setup start.",
         fx_switch_native_suffix = "Rechtsklik: wissel naar REAPER Native UI.",
 
         -- Main dialog
@@ -1735,6 +1745,11 @@ en = {
         setup_delete_runtime_bg_done = "Die Runtime wurde aus STEMwerk entfernt.\n\nPfad: <path>\n\nDie alten Dateien werden noch im Hintergrund gelöscht. Der Speicherplatz wird frei, sobald das abgeschlossen ist.\n\nSTEMwerk Setup wird jetzt mit Live-Fortschritt erneut geöffnet.",
         setup_delete_bg_failed = "Die Dateien wurden außer Betrieb genommen, aber STEMwerk konnte das Löschen im Hintergrund nicht starten.\n\nDie alten Dateien liegen noch auf dem Datenträger und belegen Platz:\n<trash>\n\nDieser Ordner kann manuell gelöscht werden, wenn er nicht mehr benötigt wird.",
         setup_delete_trash_refused = "Die Sicherheitsprüfung hat das Löschen blockiert.\n\nZiel: <path>\nGrund: <reason>\n\nEs wurde nichts gelöscht.",
+        setup_leftover_trash_prompt = "STEMwerk hat übrig gebliebene Ordner von unterbrochenen Aktionen Modelle löschen oder Runtime löschen einer älteren Version gefunden.\n\nOrdner: <count>\nBelegter Speicherplatz: <size>\n\nSpeicherort:\n<folders>\n\nSTEMwerk verwendet diese Ordner nicht. Das Aufräumen ist optional und gibt nur Speicherplatz frei. Es wird nichts entfernt, solange nicht mit Ja geantwortet wird.\n\nJetzt aufräumen? Das Aufräumen läuft im Hintergrund.",
+        setup_leftover_trash_size_unknown = "unbekannt (konnte nicht schnell ermittelt werden)",
+        setup_leftover_trash_started = "Das Aufräumen im Hintergrund wurde gestartet.\n\nOrdner: <count>\n\nDer Speicherplatz wird frei, sobald es abgeschlossen ist.",
+        setup_leftover_trash_partial = "Das Aufräumen im Hintergrund konnte für <started> von <count> Ordnern gestartet werden.\n\nNicht gestartet (liegen noch auf dem Datenträger und belegen Platz):\n<folders>\n\nSTEMwerk versucht es nicht automatisch erneut. Sind diese Ordner noch vorhanden, fragt STEMwerk beim nächsten Start von Setup erneut. Sie können auch manuell entfernt werden.",
+        setup_leftover_trash_changed = "Die übrig gebliebenen Ordner haben sich geändert oder konnten nach der Frage nicht überprüft werden, deshalb wurde nichts entfernt.\n\nSind noch übrig gebliebene Ordner vorhanden, fragt STEMwerk beim nächsten Start von Setup erneut.",
         fx_switch_native_suffix = "Rechtsklick: zu REAPER Native UI wechseln.",
 
         -- Main dialog

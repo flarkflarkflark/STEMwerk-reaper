@@ -6985,6 +6985,311 @@ if STEMWERK_SETUP_HEADLESS_TEST and type(STEMWERK_SETUP_TEST_HOOKS) == "table" t
     STEMWERK_SETUP_TEST_HOOKS.deleteRuntimeBase = deleteRuntimeBase
 end
 
+-- H3b: leftover trash of the released delete defect. Delete models / Delete runtime of v2.3.1.x
+-- moved the old folder into a STEMwerk trash folder and then lost the 'rm' (Linux: cut off after
+-- 1 s, macOS: never started). Those folders are not used by anything and can hold many GB.
+-- At Setup start (Linux and macOS) they are DETECTED and ONE consent question is asked; nothing is
+-- ever removed without a Yes. Only the exact shapes the delete flows create qualify:
+--   <STEMwerk>/state/model-trash/models-YYYYMMDD-HHMMSS[-N]      (kind models)
+--   <parent of STEMwerk>/.stemwerk-runtime-trash/runtime-YYYYMMDD-HHMMSS[-N]   (kind runtime)
+-- Every candidate must pass setupDeleteGuard (the H3 guard, including the H2 rejected-runtime-base
+-- rule) and the cleanup reuses setupStartTrashDelete (the H3 guarded background launch, whose
+-- script re-checks name shape, plain directory and no symlink when it runs). Discovery is one
+-- non-recursive listing per trash parent plus one bounded du; it never deletes anything.
+-- Consent lifecycle (v2): a No is remembered for the exact set (path + directory identity); a Yes
+-- authorizes only the targets validated at that moment and is NEVER stored. A cleanup that is still
+-- running (a live H3 job process for that folder) is not offered again and never launched twice; a
+-- folder that is still there with no live job (launch failed, rm failed, job killed, REAPER or the
+-- machine restarted) simply counts as a fresh leftover and is offered again at the next Setup start.
+-- Global functions on purpose: this file is at the 200-local limit.
+
+function setupLeftoverTrashNorm(path)
+    local p = tostring(path or ""):gsub("/+", "/")
+    if #p > 1 then p = p:gsub("/$", "") end
+    return p
+end
+
+-- The two trash parents and the live source the delete guard expects for each kind.
+function setupLeftoverTrashLocations(runtime)
+    if OS ~= "Linux" and OS ~= "macOS" then return nil, "unsupported_os" end
+    if type(runtime) ~= "table" or runtime.rejectedOverride then return nil, "runtime_base_rejected" end
+    local base, rejected = getRuntimeBase()
+    if rejected then return nil, "runtime_base_rejected" end
+    local modelsOwned = setupLeftoverTrashNorm(getModelCacheDir()):match("^(.*)/[^/]+$") or ""
+    local runtimeOwned = setupLeftoverTrashNorm(base)
+    local runtimeParent = runtimeOwned:match("^(.*)/[^/]+$") or ""
+    local locations = {}
+    if modelsOwned ~= "" then
+        locations[#locations + 1] = { kind = "models", parent = modelsOwned .. "/state/model-trash", source = modelsOwned .. "/models" }
+    end
+    if runtimeParent ~= "" then
+        locations[#locations + 1] = { kind = "runtime", parent = runtimeParent .. "/.stemwerk-runtime-trash", source = runtimeOwned }
+    end
+    return locations
+end
+
+-- The eligible leftovers, sorted by path: { kind, path, inode }. Also returns the rejected
+-- candidates { path, reason } (diagnostics). The shell only PROPOSES names (constant script,
+-- positional parameters, one directory level, no symlink, no control character); Lua and the H3
+-- guard decide. Never deletes, never recurses.
+function setupLeftoverTrashDiscover(runtime)
+    local locations, why = setupLeftoverTrashLocations(runtime)
+    local found, rejected, seen = {}, {}, {}
+    if not locations then return found, rejected, why end
+    local script =
+        'd=$1; p=$2; if [ ! -d "$d" ] || [ -L "$d" ]; then exit 0; fi; '
+        .. 'for f in "$d"/"$p"-*; do case "$f" in *[[:cntrl:]]*) continue;; esac; '
+        .. 'if [ -d "$f" ] && [ ! -L "$f" ]; then QUOTING_STYLE=literal ls -di -- "$f" 2>/dev/null; fi; done; exit 0'
+    for _, loc in ipairs(locations) do
+        local parentArg = setupDeleteExecArg(loc.parent)
+        local kindArg = setupDeleteExecArg(loc.kind)
+        if parentArg and kindArg then
+            local rc, out = exec("/bin/sh -c '" .. script .. "' sh " .. parentArg .. " " .. kindArg, 5000)
+            if rc == 0 then
+                for line in tostring(out or ""):gmatch("[^\r\n]+") do
+                    local inode, path = line:match("^%s*(%d+) (/.+)$")
+                    if inode and path and path:sub(1, #loc.parent + 1) == (loc.parent .. "/") and not seen[path] then
+                        seen[path] = true
+                        local ok, reason = setupDeleteGuard(loc.kind, loc.source, path, runtime)
+                        if ok and not pathExists(path) then ok, reason = false, "missing" end
+                        if ok then
+                            found[#found + 1] = { kind = loc.kind, path = path, inode = inode }
+                        else
+                            rejected[#rejected + 1] = { path = path, reason = reason }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(found, function(a, b) return a.path < b.path end)
+    return found, rejected
+end
+
+-- Combined disk usage in KB, or nil ("unknown") unless the measurement is COMPLETE and EXACT: du must exit 0
+-- (a partly unreadable tree exits non-zero with a plausible smaller total), and its output must be exactly one
+-- well-formed line per folder of the set, nothing else. One bounded du (constant script, paths as positional
+-- parameters); the answer is matched against the known paths and never trusted for anything else.
+function setupLeftoverTrashMeasureKb(set)
+    if #set == 0 then return 0 end
+    local args = {}
+    for i, item in ipairs(set) do
+        args[i] = setupDeleteExecArg(item.path)
+        if not args[i] then return nil end
+    end
+    local rc, out = exec("/bin/sh -c 'du -sk -- \"$@\" 2>/dev/null' sh " .. table.concat(args, " "), 6000)
+    if rc ~= 0 then return nil end
+    local sizes, lines = {}, 0
+    for line in tostring(out or ""):gmatch("[^\r\n]+") do
+        local kb, path = line:match("^(%d+)%s+(/.+)$")
+        if not kb or sizes[path] then return nil end
+        sizes[path] = tonumber(kb)
+        lines = lines + 1
+    end
+    if lines ~= #set then return nil end
+    local total = 0
+    for _, item in ipairs(set) do
+        if not sizes[item.path] then return nil end
+        total = total + sizes[item.path]
+    end
+    return total
+end
+
+function setupLeftoverTrashFormatKb(kb)
+    if kb < 1024 then return string.format("%.0f KB", kb) end
+    if kb < 1024 * 1024 then return string.format("%.1f MB", kb / 1024) end
+    return string.format("%.1f GB", kb / (1024 * 1024))
+end
+
+-- Stable id of one trash folder for the refusal memory: its path AND its directory identity (inode), so a folder
+-- recreated at the same path is a different folder. The inode does not change while a folder is being emptied,
+-- so ordinary size changes never re-ask. Two small modular hashes (no bit library needed); a collision could
+-- only suppress a question, never cause a deletion.
+function setupLeftoverTrashId(item)
+    local text = tostring(item.path) .. "\n" .. tostring(item.inode)
+    local a, b = 5381, 52711
+    for i = 1, #text do
+        local c = text:byte(i)
+        a = (a * 33 + c) % 4294967291
+        b = (b * 131 + c + i) % 4294967279
+    end
+    return string.format("%08x%08x", a, b)
+end
+
+-- true when every folder (identity) of the set was part of a set the user already REFUSED. Only refusals are
+-- remembered; a Yes is never stored.
+function setupLeftoverTrashIsRefused(set)
+    local stored = getExt("leftoverTrashRefused")
+    if stored == "" or #set == 0 then return false end
+    local known = {}
+    for id in stored:gmatch("[0-9a-f]+") do known[id] = true end
+    for _, item in ipairs(set) do
+        if not known[setupLeftoverTrashId(item)] then return false end
+    end
+    return true
+end
+
+function setupLeftoverTrashRememberRefusal(set)
+    local ids = {}
+    for i, item in ipairs(set) do ids[i] = setupLeftoverTrashId(item) end
+    table.sort(ids)
+    setExt("leftoverTrashRefused", table.concat(ids, ","))
+end
+
+function setupLeftoverTrashSameSet(a, b)
+    if #a ~= #b then return false end
+    for i = 1, #a do
+        if a[i].path ~= b[i].path or a[i].kind ~= b[i].kind or a[i].inode ~= b[i].inode then return false end
+    end
+    return true
+end
+
+function setupLeftoverTrashFolderList(items)
+    local parents, seen = {}, {}
+    for _, item in ipairs(items) do
+        local path = type(item) == "table" and item.path or item
+        local parent = path:match("^(.*)/[^/]+$") or path
+        if not seen[parent] then
+            seen[parent] = true
+            parents[#parents + 1] = parent
+        end
+    end
+    return table.concat(parents, "\n")
+end
+
+-- Which folders of the set are being removed RIGHT NOW by an H3 background job? Evidence = a live process list
+-- (ps, absolute /bin/sh, constant script): the job's wrapper subshell (its command line carries the H3 script and
+-- `sh <folder> <audit log> <label>`) or its `rm -rf -- <folder>`. Returns { [path] = true }, or nil when it cannot
+-- be decided (ps failed / empty answer) - callers then neither ask nor launch (fail closed). The H3 audit line
+-- `finished rc=N` is deliberately not used for this: it names no folder and is shared with the other H3 deletes.
+function setupLeftoverTrashActive(set)
+    local rc, out = exec("/bin/sh -c 'ps -A -o args= 2>/dev/null' sh", 8000)
+    out = tostring(out or "")
+    if rc ~= 0 or not out:find("%S") then return nil end
+    local audit = getHome() .. "/.stemwerk_setup_delete.log"
+    local active = {}
+    for raw in out:gmatch("[^\r\n]+") do
+        local line = raw:gsub("^%s+", "")
+        for _, item in ipairs(set) do
+            local tail = "rm -rf -- " .. item.path
+            local isRm = line == tail or (line:sub(-#tail - 1) == (" " .. tail)) or (line:sub(-#tail - 1) == ("/" .. tail))
+            local isJob = line:find("background cleanup finished", 1, true) and line:find(" sh " .. item.path .. " " .. audit .. " ", 1, true)
+            if isRm or isJob then active[item.path] = true end
+        end
+    end
+    return active
+end
+
+-- The folders that may be offered or cleaned right now: the validated set minus the ones a live job is already
+-- removing. Returns pending, activeCount, set - or nil, reason when the job state cannot be decided. Without any
+-- leftover nothing but the listings runs.
+function setupLeftoverTrashPending(runtime)
+    local set = setupLeftoverTrashDiscover(runtime)
+    if #set == 0 then return {}, 0, set end
+    local active = setupLeftoverTrashActive(set)
+    if not active then return nil, "job_state_unknown" end
+    local pending, activeCount = {}, 0
+    for _, item in ipairs(set) do
+        if active[item.path] then activeCount = activeCount + 1 else pending[#pending + 1] = item end
+    end
+    return pending, activeCount, set
+end
+
+-- Consent granted: revalidate the EXACT consented set, then launch the H3 guarded background
+-- delete once per folder. A changed, missing or newly unsafe folder fails closed: nothing is
+-- launched and nothing is substituted. Returns "started" | "partial" | "failed" | "changed".
+function setupLeftoverTrashCleanup(runtime, consented)
+    local current = setupLeftoverTrashPending(runtime)
+    if not current or #consented == 0 or not setupLeftoverTrashSameSet(consented, current) then
+        appendDeleteAudit("Leftover-trash cleanup refused: the set changed (or its job state could not be verified) after consent; nothing was removed")
+        msgBox("STEMwerk Setup", setupText("setup_leftover_trash_changed",
+            "The leftover folders changed or could not be verified after you were asked, so nothing was removed.\n\nIf leftover folders are still there, STEMwerk asks again the next time Setup starts."), 16)
+        return "changed"
+    end
+    local started, failed = 0, {}
+    for _, item in ipairs(current) do
+        appendDeleteAudit("Leftover-trash cleanup requested kind=" .. item.kind .. " path=" .. item.path)
+        local ok, rc = setupStartTrashDelete(item.kind, item.path)
+        if ok then
+            started = started + 1
+            appendDeleteAudit("Leftover-trash background cleanup started path=" .. item.path)
+        else
+            failed[#failed + 1] = item.path
+            appendDeleteAudit("Leftover-trash background cleanup could not be started rc=" .. tostring(rc) .. " path=" .. item.path)
+        end
+    end
+    if #failed == 0 then
+        msgBox("STEMwerk Setup", setupDeleteText("setup_leftover_trash_started",
+            "The background cleanup was started.\n\nFolders: <count>\n\nThe disk space is freed when it has finished.",
+            { count = started }), 0)
+        return "started"
+    end
+    msgBox("STEMwerk Setup", setupDeleteText("setup_leftover_trash_partial",
+        "The background cleanup could be started for <started> of <count> folders.\n\nNot started (still on disk and using space):\n<folders>\n\nSTEMwerk does not retry automatically. It asks again the next time Setup starts if these folders are still there. They can also be removed manually.",
+        { started = started, count = #current, folders = table.concat(failed, "\n") }), 16)
+    return started > 0 and "partial" or "failed"
+end
+
+-- The question itself (consent, then the guarded cleanup). Only called with a non-empty set of pending folders that
+-- the user has not refused. A No is remembered; a Yes authorizes only what the cleanup re-validates now and is
+-- never stored (a failed or partial cleanup is therefore offered again at the next Setup start).
+function setupLeftoverTrashAsk(runtime, set)
+    local kb = setupLeftoverTrashMeasureKb(set)
+    local size = kb and setupLeftoverTrashFormatKb(kb)
+        or setupText("setup_leftover_trash_size_unknown", "unknown (could not be measured quickly)")
+    appendDeleteAudit("Leftover-trash offered count=" .. #set .. " size_kb=" .. tostring(kb or "unknown"))
+    local answer = msgBox("STEMwerk Setup", setupDeleteText("setup_leftover_trash_prompt",
+        "STEMwerk found leftover folders from interrupted Delete models or Delete runtime actions of an older version.\n\nFolders: <count>\nDisk space used: <size>\n\nLocation:\n<folders>\n\nSTEMwerk does not use these folders. Removing them is optional and only frees disk space. Nothing is removed unless you answer Yes.\n\nRemove them now? The removal runs in the background.",
+        { count = #set, size = size, folders = setupLeftoverTrashFolderList(set) }), 4)
+    if answer == 6 then
+        appendDeleteAudit("Leftover-trash cleanup consent given count=" .. #set)
+        return setupLeftoverTrashCleanup(runtime, set)
+    end
+    appendDeleteAudit("Leftover-trash cleanup declined count=" .. #set)
+    setupLeftoverTrashRememberRefusal(set)
+    return "declined"
+end
+
+function setupLeftoverTrashOfferInner(runtime)
+    local set, activeCount = setupLeftoverTrashPending(runtime)
+    if not set then
+        appendDeleteAudit("Leftover-trash job state could not be determined (" .. tostring(activeCount) .. "): no question, nothing launched")
+        return "unknown"
+    end
+    if #set == 0 then
+        if activeCount > 0 then
+            appendDeleteAudit("Leftover-trash cleanup is still running for " .. activeCount .. " folder(s): no question, no second job")
+            return "active"
+        end
+        return "none"
+    end
+    if setupLeftoverTrashIsRefused(set) then return "refused" end
+    -- a second Setup instance that is already asking: stay silent. The flag is a non-persistent ExtState holding the
+    -- time it was set; it is only touched around a real question, released with an empty value, and a flag older than
+    -- the lease (a script killed mid-question) is ignored, so a stale flag can never suppress the question for long
+    -- (REAPER does not persist it, so a restart clears it anyway).
+    local since = tonumber(reaper and reaper.GetExtState and reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") or "")
+    if since and math.abs(os.time() - since) < 600 then return "busy" end
+    if reaper and reaper.SetExtState then reaper.SetExtState(EXT_SECTION, "leftoverTrashBusy", tostring(os.time()), false) end
+    local ok, outcome = pcall(setupLeftoverTrashAsk, runtime, set)
+    if reaper and reaper.SetExtState then reaper.SetExtState(EXT_SECTION, "leftoverTrashBusy", "", false) end
+    if not ok then error(outcome, 0) end
+    return outcome
+end
+
+-- Setup start (Linux and macOS): the single entry point. Runs before any Setup window exists, so no gfx, no defer
+-- and no mouse state are involved, and without leftovers it touches nothing (no ExtState, no prompt). A failure in
+-- here never stops Setup and is never retried.
+function setupLeftoverTrashOffer(runtime)
+    if OS ~= "Linux" and OS ~= "macOS" then return "unsupported" end
+    local ok, result = pcall(setupLeftoverTrashOfferInner, runtime)
+    if not ok then
+        appendDeleteAudit("Leftover-trash check failed: " .. tostring(result))
+        return "error"
+    end
+    return result
+end
+
 local function clearTransientSetupState(runtime)
     local stateFile = runtime.runtimeState .. PATH_SEP .. "bootstrap.env"
     local pidFile = runtime.runtimeState .. PATH_SEP .. "bootstrap.pid"
@@ -9492,6 +9797,9 @@ do
     if OS ~= "macOS" and fileExists(separatorScript) then
         setExt("separatorScript", separatorScript)
     end
+
+    -- H3b: one consent question about leftover delete trash, before any Setup window exists.
+    if OS == "Linux" or OS == "macOS" then setupLeftoverTrashOffer(runtime) end
 
     if OS == "Windows" then
         startExistingRuntimeSetupMenu(runtime, separatorScript)
