@@ -411,10 +411,10 @@ local function testALaunchFailureIsReportedTruthfully()
     realExecute("mkdir -p " .. q(h.base .. "/state"))
     local ok, msg = deleteModels(h)
     local trash = h.modelTrash .. "/" .. sh("ls -1 " .. q(h.modelTrash)):gsub("%s+$", "")
-    assertf(ok == true and contains(msg, "could not start the background deletion") and contains(msg, trash), "names the leftover folder: " .. tostring(msg))
+    assertf(ok == true and contains(msg, "Launch outcome uncertain") and contains(msg, trash), "names the leftover folder: " .. tostring(msg))
     assertf(not contains(msg, "still being deleted") and not claimsCompletion(msg), "does not claim a running or finished delete")
     assertf(exists(trash) and count(trash) > 1, "the files are still there")
-    assertf(contains(readAll(h.audit), "could not be started"), "audit log tells the truth")
+    assertf(contains(readAll(h.audit), "launch outcome unknown rc=127"), "audit log tells the truth")
     assertf(not contains(readAll(h.audit), "background cleanup started"), "and never says it started")
     installStubs(OSNAME, "en", { execOverride = function(cmd)
         if cmd:find("rm -rf --", 1, true) then return "127\nsh: not found\n" end
@@ -422,7 +422,7 @@ local function testALaunchFailureIsReportedTruthfully()
     local h2 = newHome("launch-failed-rt")
     fillRuntime(h2, 2, 3)
     local ok2, msg2 = deleteRuntime(h2)
-    assertf(ok2 == true and contains(msg2, "could not start the background deletion") and contains(msg2, h2.runtimeTrash), "runtime: " .. tostring(msg2))
+    assertf(ok2 == true and contains(msg2, "Launch outcome uncertain") and contains(msg2, h2.runtimeTrash), "runtime: " .. tostring(msg2))
     report("a-launch-failure-is-reported-truthfully")
 end
 
@@ -736,7 +736,7 @@ local function testTheSetupWindowStaysOpenAfterDeleteModels()
             opts = { execOverride = function(cmd)
                 if cmd:find("rm -rf --", 1, true) then return "127\nsh: not found\n" end
             end }
-            want = "could not start the background deletion"
+            want = "Launch outcome uncertain"
         end
         local session = menuSession(h, extra, opts)
         local label = outcome

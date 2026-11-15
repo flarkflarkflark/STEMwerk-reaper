@@ -4167,7 +4167,7 @@ end
 local SETUP_MENU = nil
 local SETUP_MENU_DEFAULT_W = 1260
 local SETUP_MENU_DEFAULT_H = 904
-if STEMWERK_SETUP_HEADLESS_TEST and type(STEMWERK_SETUP_TEST_HOOKS) == "table" then
+if type(STEMWERK_SETUP_TEST_HOOKS) == "table" then
     STEMWERK_SETUP_TEST_HOOKS.getSetupMenu = function() return SETUP_MENU end
 end
 local LINUX_SETUP_FONT_SCALE_KEY = "linuxSetupFontScale"
@@ -6539,12 +6539,13 @@ function setupTrashDeleteCommand(trashPath, auditPath, label)
     return "/bin/sh -c '" .. script .. "' sh " .. pathArg .. " " .. auditArg .. " " .. labelArg
 end
 
--- Start the background delete of an already moved trash folder. Returns started, rc.
+-- Preserve the legacy acknowledgement/rc returns; the third result is the evidence-based
+-- outcome. A nonzero ExecProcess acknowledgement does not prove that its child never ran.
 function setupStartTrashDelete(kind, trashPath)
     local cmd = setupTrashDeleteCommand(trashPath, getHome() .. "/.stemwerk_setup_delete.log", kind)
-    if not cmd then return false, -1 end
+    if not cmd then return false, -1, "not_started" end
     local rc = exec(cmd, 10000)
-    return rc == 0, rc
+    return rc == 0, rc, rc == 0 and "started" or "unknown"
 end
 
 -- true = symlink, false = not a symlink, nil = could not be decided (callers refuse).
@@ -6659,8 +6660,13 @@ local function appendDeleteAudit(line)
     local auditPath = getHome() .. "/.stemwerk_setup_delete.log"
     local f = io.open(auditPath, "a")
     if not f then return end
-    f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. tostring(line or "") .. "\n")
-    f:close()
+    local ok, err = pcall(function()
+        f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. tostring(line or "") .. "\n")
+    end)
+    pcall(function() f:close() end)
+    if not ok then
+        error(err, 0)
+    end
 end
 
 local function getModelsDeleteContext(runtime)
@@ -6799,8 +6805,13 @@ local function deleteDownloadedModels(runtime, opts)
         -- ExecProcess runs no shell and (macOS) no PATH search: the background delete goes
         -- through the absolute /bin/sh (see setupTrashDeleteCommand). Never say "deleted"
         -- while it is still running.
-        local started, startRc = setupStartTrashDelete("models", trashPath)
+        local started, startRc, launchOutcome = setupStartTrashDelete("models", trashPath)
         if not started then
+            if launchOutcome ~= "not_started" then
+                appendDeleteAudit("Delete-models background launch outcome unknown rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
+                return info(setupDeleteText("setup_leftover_trash_uncertain", "Cleanup launch outcome uncertain: <unknown>",
+                    { started = 0, count = 1, unknown = trashPath, not_started = "-", not_attempted = "-" }))
+            end
             appendSetupLog(runtime, "Delete-models background cleanup could NOT be started (rc=" .. tostring(startRc) .. "); trash left at " .. tostring(trashPath), false)
             appendDeleteAudit("Delete-models background cleanup could not be started rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
             return info(setupDeleteText("setup_delete_bg_failed",
@@ -6963,8 +6974,13 @@ local function deleteRuntimeBase(runtime, opts)
         appendDeleteAudit("Delete-runtime moved to trash path=" .. tostring(trashPath))
         -- see deleteDownloadedModels: no shell and no PATH search in ExecProcess, never claim
         -- "deleted" while it runs
-        local started, startRc = setupStartTrashDelete("runtime", trashPath)
+        local started, startRc, launchOutcome = setupStartTrashDelete("runtime", trashPath)
         if not started then
+            if launchOutcome ~= "not_started" then
+                appendDeleteAudit("Delete-runtime background launch outcome unknown rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
+                return info(setupDeleteText("setup_leftover_trash_uncertain", "Cleanup launch outcome uncertain: <unknown>",
+                    { started = 0, count = 1, unknown = trashPath, not_started = "-", not_attempted = "-" }))
+            end
             appendDeleteAudit("Delete-runtime background cleanup could not be started rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
             return info(setupDeleteText("setup_delete_bg_failed",
                 "The files were taken out of use, but STEMwerk could not start the background deletion.\n\nThe old files are still on disk and use space:\n<trash>\n\nThis folder can be deleted manually when it is no longer needed.",
@@ -7195,59 +7211,285 @@ function setupLeftoverTrashPending(runtime)
     return pending, activeCount, set
 end
 
+-- Capture once, before measurement or dispatch. false denotes the pre-window caller.
+function setupLeftoverTrashContext(context)
+    return context or { menu = SETUP_MENU or false }
+end
+
+function setupLeftoverTrashOwnsUi(context)
+    local m = context.menu
+    if not m then return not SETUP_MENU end
+    return SETUP_MENU == m and not m.closed
+end
+
+function setupLeftoverTrashCanReport(context)
+    if not setupLeftoverTrashOwnsUi(context) then return false end
+    local m = context.menu
+    return not m or not m.confirmModal or m.confirmModal == context.resultModal
+end
+
+function setupLeftoverTrashReport(text, isError, context)
+    context = setupLeftoverTrashContext(context)
+    if not setupLeftoverTrashCanReport(context) then return false end
+    local m = context.menu
+    if m and setupOpenConfirmModal then
+        local opened = setupOpenConfirmModal(m, {
+            id = "leftover-trash-result",
+            kind = "leftover-trash-info",
+            title = "STEMwerk Setup",
+            body = text,
+            replaceModal = m.confirmModal == context.resultModal,
+            buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+        })
+        if not opened then error("could not open leftover-trash-result modal", 0) end
+        context.resultModal = m.confirmModal
+        return true
+    end
+    msgBox("STEMwerk Setup", text, isError and 16 or 0)
+    return true
+end
+
+function setupLeftoverTrashReportSafe(text, isError, context)
+    context = setupLeftoverTrashContext(context)
+    local logOk = true
+    for attempt = 1, 2 do
+        if not setupLeftoverTrashCanReport(context) then break end
+        local ok, result = pcall(setupLeftoverTrashReport, text, isError, context)
+        if ok and result ~= false then return true end
+        logOk = pcall(function() appendDeleteAudit("Leftover-trash presentation failed: " .. tostring(result)) end) and logOk
+    end
+    -- Diagnostics retain the action outcome even when its window has gone away.
+    logOk = pcall(function() appendDeleteAudit("Leftover-trash result: " .. tostring(text)) end) and logOk
+    if setupLeftoverTrashCanReport(context) and context.menu then
+        local m = context.menu
+        if m.confirmModal == context.resultModal then m.confirmModal = nil end
+        local suffix = logOk and "" or " (audit log unavailable)"
+        m.noticeText = tostring(text or "Cleanup status could not be displayed.") .. suffix
+        m.noticeUntil = os.time() + 8
+    end
+    return false
+end
+
+-- Both values live in REAPER's shared, nonpersistent ExtState, not in one Lua VM.
+-- Issuance has no yield/ExecProcess between reading and publishing the serial. A restart
+-- clears the serial and lease together and destroys the callbacks that could own them.
+-- This does not provide a cross-process lock or remove H3b's check/launch race.
+function setupLeftoverTrashInteger(raw)
+    if type(raw) ~= "string" or not raw:match("^%d+$") then return nil end
+    local n = tonumber(raw)
+    if not n or n < 0 or n > 9007199254740990 or n % 1 ~= 0 then return nil end
+    if string.format("%.0f", n) ~= raw then return nil end
+    return n
+end
+
+function setupLeftoverTrashParseLease(raw)
+    local serial, since = tostring(raw or ""):match("^v4:(%d+):(%d+)$")
+    serial, since = setupLeftoverTrashInteger(serial), setupLeftoverTrashInteger(since)
+    if not serial or serial == 0 or not since then return nil end
+    return { raw = raw, serial = serial, since = since }
+end
+
+function setupLeftoverTrashLeaseFresh(lease)
+    local now = os.time()
+    return lease and type(now) == "number" and now == now and math.abs(now - lease.since) < 600
+end
+
+function setupLeftoverTrashAcquireLease()
+    if not (reaper and reaper.GetExtState and reaper.SetExtState) then return nil end
+    local raw = reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") or ""
+    local previous = setupLeftoverTrashParseLease(raw)
+    local legacy = setupLeftoverTrashInteger(raw)
+    if setupLeftoverTrashLeaseFresh(previous or (legacy and { since = legacy })) then return nil end
+    local sequence = reaper.GetExtState(EXT_SECTION, "leftoverTrashLeaseSerial") or ""
+    local serial = sequence == "" and 0 or setupLeftoverTrashInteger(sequence)
+    if not serial or serial >= 9007199254740990 then return nil end
+    local now = os.time()
+    if type(now) ~= "number" or now ~= now or now < 0 or now % 1 ~= 0 or now > 9007199254740990 then return nil end
+    local nextSerial = string.format("%.0f", serial + 1)
+    reaper.SetExtState(EXT_SECTION, "leftoverTrashLeaseSerial", nextSerial, false)
+    if reaper.GetExtState(EXT_SECTION, "leftoverTrashLeaseSerial") ~= nextSerial then return nil end
+    local lease = { serial = serial + 1, since = now, raw = "v4:" .. nextSerial .. ":" .. string.format("%.0f", now) }
+    reaper.SetExtState(EXT_SECTION, "leftoverTrashBusy", lease.raw, false)
+    if reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") ~= lease.raw then return nil end
+    return lease
+end
+
+function setupLeftoverTrashReleaseLease(lease, requireFresh)
+    local ok, released = pcall(function()
+        if not lease or not setupLeftoverTrashParseLease(lease.raw) then return false end
+        if requireFresh and not setupLeftoverTrashLeaseFresh(lease) then return false end
+        if reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") ~= lease.raw then return false end
+        reaper.SetExtState(EXT_SECTION, "leftoverTrashBusy", "", false)
+        return reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") == ""
+    end)
+    return ok and released == true
+end
+
+function setupLeftoverTrashMayLaunch(lease)
+    local ok, allowed = pcall(function()
+        return setupLeftoverTrashLeaseFresh(lease) and reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") == ""
+    end)
+    return ok and allowed == true
+end
+
+-- Four disjoint categories; acknowledged launch is never reported as completed deletion.
+function setupLeftoverTrashOutcomeText(p, fallbackOnly)
+    local key, fallback, outcome, vars
+    if #p.unknown > 0 or #p.notAttempted > 0 then
+        key, outcome = "setup_leftover_trash_uncertain", "unknown"
+        fallback = "The background cleanup was confirmed started for <started> of <count> folders.\n\nConfirmed not started:\n<not_started>\n\nLaunch outcome uncertain (may still be running in the background):\n<unknown>\n\nNot attempted:\n<not_attempted>\n\nSTEMwerk does not retry automatically. It checks running jobs and remaining folders the next time Setup starts."
+        vars = { started = p.started, count = p.count,
+            not_started = #p.notStarted > 0 and table.concat(p.notStarted, "\n") or "-",
+            unknown = #p.unknown > 0 and table.concat(p.unknown, "\n") or "-",
+            not_attempted = #p.notAttempted > 0 and table.concat(p.notAttempted, "\n") or "-" }
+    elseif #p.notStarted == 0 then
+        key, outcome = "setup_leftover_trash_started", "started"
+        fallback = "The background cleanup was started.\n\nFolders: <count>\n\nThe disk space is freed when it has finished."
+        vars = { count = p.started }
+    else
+        key, outcome = "setup_leftover_trash_partial", p.started > 0 and "partial" or "failed"
+        fallback = "The background cleanup could be started for <started> of <count> folders.\n\nNot started (still on disk and using space):\n<folders>\n\nSTEMwerk does not retry automatically. It asks again the next time Setup starts if these folders are still there. They can also be removed manually."
+        vars = { started = p.started, count = p.count, folders = table.concat(p.notStarted, "\n") }
+    end
+    if fallbackOnly then
+        return (fallback:gsub("<([%w_]+)>", function(k) return tostring(vars[k] or "-") end)), outcome
+    end
+    return setupDeleteText(key, fallback, vars), outcome
+end
+
 -- Consent granted: revalidate the EXACT consented set, then launch the H3 guarded background
 -- delete once per folder. A changed, missing or newly unsafe folder fails closed: nothing is
--- launched and nothing is substituted. Returns "started" | "partial" | "failed" | "changed".
-function setupLeftoverTrashCleanup(runtime, consented)
-    local current = setupLeftoverTrashPending(runtime)
-    if not current or #consented == 0 or not setupLeftoverTrashSameSet(consented, current) then
-        appendDeleteAudit("Leftover-trash cleanup refused: the set changed (or its job state could not be verified) after consent; nothing was removed")
-        msgBox("STEMwerk Setup", setupText("setup_leftover_trash_changed",
-            "The leftover folders changed or could not be verified after you were asked, so nothing was removed.\n\nIf leftover folders are still there, STEMwerk asks again the next time Setup starts."), 16)
-        return "changed"
+-- launched and nothing is substituted. Returns "started" | "partial" | "failed" | "unknown" | "changed".
+function setupLeftoverTrashCleanup(runtime, consented, context, mayLaunch)
+    context = setupLeftoverTrashContext(context)
+    local okPending, current = pcall(function() return setupLeftoverTrashPending(runtime) end)
+    if not okPending then
+        pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(current)) end)
+        current = nil
     end
-    local started, failed = 0, {}
-    for _, item in ipairs(current) do
-        appendDeleteAudit("Leftover-trash cleanup requested kind=" .. item.kind .. " path=" .. item.path)
-        local ok, rc = setupStartTrashDelete(item.kind, item.path)
-        if ok then
-            started = started + 1
-            appendDeleteAudit("Leftover-trash background cleanup started path=" .. item.path)
-        else
-            failed[#failed + 1] = item.path
-            appendDeleteAudit("Leftover-trash background cleanup could not be started rc=" .. tostring(rc) .. " path=" .. item.path)
+    local okSame, same = false, false
+    if current and #consented > 0 then
+        okSame, same = pcall(function() return setupLeftoverTrashSameSet(consented, current) end)
+        if not okSame then
+            pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(same)) end)
+            same = false
         end
     end
-    if #failed == 0 then
-        msgBox("STEMwerk Setup", setupDeleteText("setup_leftover_trash_started",
-            "The background cleanup was started.\n\nFolders: <count>\n\nThe disk space is freed when it has finished.",
-            { count = started }), 0)
-        return "started"
+    if not current or #consented == 0 or not same then
+        pcall(function() appendDeleteAudit("Leftover-trash cleanup refused: the set changed (or its job state could not be verified) after consent; nothing was removed") end)
+        setupLeftoverTrashReportSafe(setupText("setup_leftover_trash_changed",
+            "The leftover folders changed or could not be verified after you were asked, so nothing was removed.\n\nIf leftover folders are still there, STEMwerk asks again the next time Setup starts."), true, context)
+        return "changed"
     end
-    msgBox("STEMwerk Setup", setupDeleteText("setup_leftover_trash_partial",
-        "The background cleanup could be started for <started> of <count> folders.\n\nNot started (still on disk and using space):\n<folders>\n\nSTEMwerk does not retry automatically. It asks again the next time Setup starts if these folders are still there. They can also be removed manually.",
-        { started = started, count = #current, folders = table.concat(failed, "\n") }), 16)
-    return started > 0 and "partial" or "failed"
+    local progress = { started = 0, count = #current, notStarted = {}, unknown = {}, notAttempted = {} }
+    context.progress = progress
+    local notStarted, unknown, notAttempted = progress.notStarted, progress.unknown, progress.notAttempted
+    for idx, item in ipairs(current) do
+        pcall(function() appendDeleteAudit("Leftover-trash cleanup requested kind=" .. item.kind .. " path=" .. item.path) end)
+        if mayLaunch and not mayLaunch() then
+            for rest = idx, #current do notAttempted[#notAttempted + 1] = current[rest].path end
+            break
+        end
+        local callOk, ok, rc, launchOutcome = pcall(function() return setupStartTrashDelete(item.kind, item.path) end)
+        local confirmedStarted = callOk and ok == true and (launchOutcome == nil or launchOutcome == "started")
+        local confirmedNotStarted = callOk and ok == false and launchOutcome == "not_started"
+        if not confirmedStarted and not confirmedNotStarted then
+            pcall(function() appendDeleteAudit("Leftover-trash launch outcome unknown: " .. tostring(callOk and rc or ok) .. " path=" .. item.path) end)
+            unknown[#unknown + 1] = item.path
+            for rest = idx + 1, #current do
+                notAttempted[#notAttempted + 1] = current[rest].path
+            end
+            break
+        elseif ok then
+            progress.started = progress.started + 1
+            pcall(function() appendDeleteAudit("Leftover-trash background cleanup started path=" .. item.path) end)
+        else
+            notStarted[#notStarted + 1] = item.path
+            pcall(function() appendDeleteAudit("Leftover-trash background cleanup could not be started rc=" .. tostring(rc) .. " path=" .. item.path) end)
+        end
+    end
+    local text, outcome = setupLeftoverTrashOutcomeText(progress)
+    setupLeftoverTrashReportSafe(text, outcome ~= "started", context)
+    return outcome
 end
 
 -- The question itself (consent, then the guarded cleanup). Only called with a non-empty set of pending folders that
 -- the user has not refused. A No is remembered; a Yes authorizes only what the cleanup re-validates now and is
 -- never stored (a failed or partial cleanup is therefore offered again at the next Setup start).
-function setupLeftoverTrashAsk(runtime, set)
+function setupLeftoverTrashAsk(runtime, set, lease)
+    local context = setupLeftoverTrashContext()
     local kb = setupLeftoverTrashMeasureKb(set)
     local size = kb and setupLeftoverTrashFormatKb(kb)
         or setupText("setup_leftover_trash_size_unknown", "unknown (could not be measured quickly)")
-    appendDeleteAudit("Leftover-trash offered count=" .. #set .. " size_kb=" .. tostring(kb or "unknown"))
-    local answer = msgBox("STEMwerk Setup", setupDeleteText("setup_leftover_trash_prompt",
+    local body = setupDeleteText("setup_leftover_trash_prompt",
         "STEMwerk found leftover folders from interrupted Delete models or Delete runtime actions of an older version.\n\nFolders: <count>\nDisk space used: <size>\n\nLocation:\n<folders>\n\nSTEMwerk does not use these folders. Removing them is optional and only frees disk space. Nothing is removed unless you answer Yes.\n\nRemove them now? The removal runs in the background.",
-        { count = #set, size = size, folders = setupLeftoverTrashFolderList(set) }), 4)
-    if answer == 6 then
-        appendDeleteAudit("Leftover-trash cleanup consent given count=" .. #set)
-        return setupLeftoverTrashCleanup(runtime, set)
+        { count = #set, size = size, folders = setupLeftoverTrashFolderList(set) })
+    appendDeleteAudit("Leftover-trash offered count=" .. #set .. " size_kb=" .. tostring(kb or "unknown"))
+    local function reportChanged(detail)
+        local text = setupText("setup_leftover_trash_changed",
+            "The leftover folders changed or could not be verified after you were asked, so nothing was removed.\n\nIf leftover folders are still there, STEMwerk asks again the next time Setup starts.")
+        if detail then text = text .. "\n\nCleanup check failed: " .. tostring(detail) end
+        setupLeftoverTrashReportSafe(text, true, context)
     end
-    appendDeleteAudit("Leftover-trash cleanup declined count=" .. #set)
-    setupLeftoverTrashRememberRefusal(set)
-    return "declined"
+    local function acceptLeftoverTrash()
+        if not setupLeftoverTrashOwnsUi(context) or not setupLeftoverTrashReleaseLease(lease, true) then
+            pcall(function() appendDeleteAudit("Leftover-trash cleanup refused: busy lease expired, replaced, or could not be released; nothing was removed") end)
+            reportChanged()
+            return "changed"
+        end
+        appendDeleteAudit("Leftover-trash cleanup consent given count=" .. #set)
+        return setupLeftoverTrashCleanup(runtime, set, context, function()
+            return setupLeftoverTrashOwnsUi(context) and setupLeftoverTrashMayLaunch(lease)
+        end)
+    end
+    local function declineLeftoverTrash()
+        setupLeftoverTrashReleaseLease(lease, false)
+        -- Saving No does not depend on successful release or on optional diagnostics.
+        setupLeftoverTrashRememberRefusal(set)
+        pcall(function() appendDeleteAudit("Leftover-trash cleanup declined count=" .. #set) end)
+        return "declined"
+    end
+    local function acceptSafe()
+        local ok, result = pcall(acceptLeftoverTrash)
+        if ok then return result end
+        pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(result)) end)
+        if context.progress then
+            -- Preserve established outcomes even if translation/presentation itself failed.
+            local text = setupLeftoverTrashOutcomeText(context.progress, true)
+            setupLeftoverTrashReportSafe(text .. "\n\nCleanup check failed: " .. tostring(result), true, context)
+        else
+            reportChanged(result)
+        end
+        return "error"
+    end
+    if context.menu and setupLeftoverTrashOwnsUi(context) and setupOpenConfirmModal then
+        local opened = setupOpenConfirmModal(context.menu, {
+            id = "leftover-trash", kind = "leftover-trash", title = "STEMwerk Setup", body = body,
+            buttons = {
+                { id = "yes", label = setupText("yes", "Yes"), role = "confirm" },
+                { id = "no", label = setupText("no", "No"), role = "cancel" },
+            },
+            onConfirm = acceptSafe,
+            onCancel = function()
+                local ok, err = pcall(declineLeftoverTrash)
+                if not ok then
+                    local logOk = pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(err)) end)
+                    if setupLeftoverTrashCanReport(context) then
+                        local suffix = logOk and "" or " (audit log unavailable)"
+                        context.menu.noticeText = "Could not save refusal: " .. tostring(err) .. suffix
+                        context.menu.noticeUntil = os.time() + 8
+                    end
+                end
+            end,
+        })
+        if opened then return "modal" end
+        setupLeftoverTrashReleaseLease(lease, false)
+        return "busy"
+    end
+    if not setupLeftoverTrashOwnsUi(context) then return "busy" end
+    local answer = msgBox("STEMwerk Setup", body, 4)
+    if answer == 6 then return acceptSafe() end
+    return declineLeftoverTrash()
 end
 
 function setupLeftoverTrashOfferInner(runtime)
@@ -7264,15 +7506,10 @@ function setupLeftoverTrashOfferInner(runtime)
         return "none"
     end
     if setupLeftoverTrashIsRefused(set) then return "refused" end
-    -- a second Setup instance that is already asking: stay silent. The flag is a non-persistent ExtState holding the
-    -- time it was set; it is only touched around a real question, released with an empty value, and a flag older than
-    -- the lease (a script killed mid-question) is ignored, so a stale flag can never suppress the question for long
-    -- (REAPER does not persist it, so a restart clears it anyway).
-    local since = tonumber(reaper and reaper.GetExtState and reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") or "")
-    if since and math.abs(os.time() - since) < 600 then return "busy" end
-    if reaper and reaper.SetExtState then reaper.SetExtState(EXT_SECTION, "leftoverTrashBusy", tostring(os.time()), false) end
-    local ok, outcome = pcall(setupLeftoverTrashAsk, runtime, set)
-    if reaper and reaper.SetExtState then reaper.SetExtState(EXT_SECTION, "leftoverTrashBusy", "", false) end
+    local lease = setupLeftoverTrashAcquireLease()
+    if not lease then return "busy" end
+    local ok, outcome = pcall(setupLeftoverTrashAsk, runtime, set, lease)
+    if outcome ~= "modal" then setupLeftoverTrashReleaseLease(lease, false) end
     if not ok then error(outcome, 0) end
     return outcome
 end
@@ -7284,7 +7521,7 @@ function setupLeftoverTrashOffer(runtime)
     if OS ~= "Linux" and OS ~= "macOS" then return "unsupported" end
     local ok, result = pcall(setupLeftoverTrashOfferInner, runtime)
     if not ok then
-        appendDeleteAudit("Leftover-trash check failed: " .. tostring(result))
+        pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(result)) end)
         return "error"
     end
     return result
@@ -7952,12 +8189,519 @@ startLinuxSetup = function(runtime, separatorScript, mode)
     reaper.defer(linuxSetupTick)
 end
 
+-- Reusable in-window confirmation / information modal for SETUP_MENU (U1a).
+-- Scoped in an anonymous closure so the main chunk adds zero locals (200-local LuaJIT limit).
+(function()
+    local MODAL_KEYS = {
+        TAB = 9,
+        ENTER = 13,
+        ESC = 27,
+        SPACE = 32,
+        UP = 30064,
+        DOWN = 1685026670,
+        LEFT = 1818584692,
+        RIGHT = 1919379572,
+    }
+
+    local function modalDefaultFocusIndex(buttons)
+        if type(buttons) ~= "table" or #buttons == 0 then
+            return 1
+        end
+        for i = #buttons, 1, -1 do
+            if buttons[i].role == "cancel" then
+                return i
+            end
+        end
+        return #buttons
+    end
+
+    local function wrapModalTextByWidth(text, maxPixelW, fontName, fontSize)
+        local lines = {}
+        local raw = tostring(text or "")
+        gfx.setfont(1, fontName or "Arial", fontSize or linuxFontSize(12))
+        local limit = math.max(80, math.floor(tonumber(maxPixelW) or 80))
+
+        local function pushTokenBroken(token)
+            local chunk = ""
+            local idx = 1
+            local len = #token
+            while idx <= len do
+                local b = token:byte(idx) or 0
+                local charLen = 1
+                if b >= 0xF0 then charLen = 4
+                elseif b >= 0xE0 then charLen = 3
+                elseif b >= 0xC0 then charLen = 2 end
+                local ch = token:sub(idx, math.min(len, idx + charLen - 1))
+                local candidate = chunk .. ch
+                if chunk ~= "" and gfx.measurestr(candidate) > limit then
+                    lines[#lines + 1] = chunk
+                    chunk = ch
+                else
+                    chunk = candidate
+                end
+                idx = idx + charLen
+            end
+            return chunk
+        end
+
+        for paragraph in (raw .. "\n"):gmatch("(.-)\n") do
+            if paragraph == "" then
+                lines[#lines + 1] = ""
+            else
+                local current = ""
+                for word in paragraph:gmatch("%S+") do
+                    local candidate = (current == "") and word or (current .. " " .. word)
+                    if gfx.measurestr(candidate) <= limit then
+                        current = candidate
+                    else
+                        if current ~= "" then
+                            lines[#lines + 1] = current
+                        end
+                        if gfx.measurestr(word) <= limit then
+                            current = word
+                        else
+                            current = pushTokenBroken(word)
+                        end
+                    end
+                end
+                if current ~= "" then
+                    lines[#lines + 1] = current
+                end
+            end
+        end
+        if #lines == 0 then
+            lines[1] = ""
+        end
+        return lines
+    end
+
+    local menuTickCore = nil
+    local dispatchedMenu = nil
+    local dispatchedToken = nil
+    local nextMenuGeneration = 0
+
+    function setupRegisterMenuTickCore(fn)
+        menuTickCore = fn
+    end
+
+    function setupNextMenuGeneration()
+        nextMenuGeneration = nextMenuGeneration + 1
+        return nextMenuGeneration
+    end
+
+    function setupInvalidateMenu(m)
+        if not m then
+            return
+        end
+        m.closed = true
+        m.activeToken = nil
+        m.inTick = false
+        if SETUP_MENU == m then
+            SETUP_MENU = nil
+        end
+    end
+
+    function setupScheduleMenuTick(m)
+        if not m or m.closed or SETUP_MENU ~= m then
+            return false
+        end
+        if m.inModalCallback and not m.skipNextMenuDefer then
+            return false
+        end
+        if m.activeToken ~= nil then
+            return false
+        end
+        local token = (m.nextToken or 0) + 1
+        m.nextToken = token
+        m.activeToken = token
+        local invoked = false
+        local function ownedMenuTick()
+            if invoked then
+                return
+            end
+            invoked = true
+            if not m or m.closed or SETUP_MENU ~= m or m.activeToken ~= token or m.inTick then
+                return
+            end
+            dispatchedMenu = m
+            dispatchedToken = token
+            local ok, err = pcall(menuTickCore)
+            dispatchedMenu = nil
+            dispatchedToken = nil
+            m.inTick = false
+            if not ok then
+                error(err, 0)
+            end
+        end
+        m.tickFn = ownedMenuTick
+        existingRuntimeSetupMenuTick = ownedMenuTick
+        reaper.defer(existingRuntimeSetupMenuTick)
+        return true
+    end
+
+    function setupEnterOwnedMenuTick()
+        local m = dispatchedMenu
+        local token = dispatchedToken
+        dispatchedMenu = nil
+        dispatchedToken = nil
+        if not m or m.closed or SETUP_MENU ~= m or token == nil or m.activeToken ~= token or m.inTick then
+            return nil
+        end
+        m.activeToken = nil
+        m.inTick = true
+        return m, token
+    end
+
+    local function queryConfirmKeyState()
+        if not (gfx and type(gfx.getchar) == "function") then
+            return false, false
+        end
+        local okE, rawE = pcall(gfx.getchar, MODAL_KEYS.ENTER)
+        local okS, rawS = pcall(gfx.getchar, MODAL_KEYS.SPACE)
+        if not okE or not okS or type(rawE) ~= "number" or type(rawS) ~= "number" then
+            return false, false
+        end
+        if rawE < 0 or rawS < 0 then
+            return false, false
+        end
+        local anyDown = (rawE > 0) or (rawS > 0)
+        local bothReleased = (rawE == 0) and (rawS == 0)
+        return anyDown, bothReleased
+    end
+
+    local function isConfirmKeyDown()
+        local anyDown = queryConfirmKeyState()
+        return anyDown
+    end
+
+    function setupOpenConfirmModal(m, spec)
+        m = m or SETUP_MENU
+        if not m or m.closed or type(spec) ~= "table" then
+            return false
+        end
+        if m.confirmModal and not m.confirmModal.resolved and not spec.replaceModal then
+            return false
+        end
+        local buttons = spec.buttons
+        if type(buttons) ~= "table" or #buttons == 0 then
+            buttons = {
+                { id = "yes", label = setupText("yes", "Yes"), role = "confirm" },
+                { id = "no", label = setupText("no", "No"), role = "cancel" },
+            }
+        end
+        local defaultFocus = spec.defaultFocus or modalDefaultFocusIndex(buttons)
+        if defaultFocus < 1 or defaultFocus > #buttons then
+            defaultFocus = modalDefaultFocusIndex(buttons)
+        end
+        local mouseNow = ((gfx and gfx.mouse_cap or 0) & 1) == 1
+        local chNow = m.lastKey or 0
+        local keyNowDown = isConfirmKeyDown()
+        local fromConfirmKey = (spec.waitKeyRelease == true) or keyNowDown or (chNow == MODAL_KEYS.ENTER or chNow == MODAL_KEYS.SPACE)
+        m.confirmModal = {
+            id = spec.id or spec.kind or "confirm",
+            kind = spec.kind or spec.id or "confirm",
+            step = spec.step or 1,
+            modelId = spec.modelId,
+            runtimeDir = spec.runtimeDir,
+            sizeText = spec.sizeText,
+            title = tostring(spec.title or "STEMwerk Setup"),
+            body = tostring(spec.body or ""),
+            buttons = buttons,
+            defaultFocus = defaultFocus,
+            focusedIndex = defaultFocus,
+            scroll = 0,
+            resolved = false,
+            outcome = nil,
+            waitMouseRelease = (spec.waitMouseRelease == true) or mouseNow or (m.mouseWasDown == true),
+            waitKeyRelease = fromConfirmKey and true or false,
+            onConfirm = spec.onConfirm,
+            onCancel = spec.onCancel,
+        }
+        m.modalMouseWasDown = mouseNow
+        m.modalKeyWasDown = fromConfirmKey and true or false
+        return true
+    end
+
+    function setupRenderConfirmModal(m, modal, geom, theme)
+        local panelX, panelY, panelW, panelH = geom.panelX, geom.panelY, geom.panelW, geom.panelH
+        local bodyX, bodyY, bodyW = geom.bodyX, geom.bodyY, geom.bodyW
+
+        gfx.set(0, 0, 0, 0.62)
+        gfx.rect(panelX, panelY, panelW, panelH, 1)
+
+        local mw = math.min(panelW - 16, math.max(math.min(panelW - 16, 460), math.floor(bodyW * 0.76)))
+        mw = math.max(240, mw)
+        local padX = math.max(12, linuxLineHeight(14))
+        local padTop = math.max(12, linuxLineHeight(12))
+        local padBottom = math.max(12, linuxLineHeight(12))
+        local innerW = math.max(160, mw - (padX * 2))
+
+        local titleFontSize = linuxFontSize(15)
+        local titleLineH = linuxLineHeight(20)
+        local bodyFontSize = linuxFontSize(12)
+        local bodyLineH = linuxLineHeight(16)
+        local titleLines = wrapModalTextByWidth(modal.title, innerW, "Arial Bold", titleFontSize)
+        local bodyLines = wrapModalTextByWidth(modal.body, innerW, "Arial", bodyFontSize)
+
+        local btnFontSize = linuxFontSize(13)
+        local bH = math.max(28, linuxLineHeight(28))
+        local bGap = math.max(10, linuxLineHeight(10))
+        gfx.setfont(1, "Arial", btnFontSize)
+        local btnWidths = {}
+        local totalBtnW = 0
+        local maxBtnW = math.max(96, linuxLineHeight(88))
+        for i, btn in ipairs(modal.buttons) do
+            local label = tostring(btn.label or "")
+            local measured = gfx.measurestr(label) + math.max(24, linuxLineHeight(20))
+            local bw = math.max(maxBtnW, measured)
+            btnWidths[i] = bw
+            totalBtnW = totalBtnW + bw
+        end
+        if #modal.buttons > 1 then
+            totalBtnW = totalBtnW + bGap * (#modal.buttons - 1)
+        end
+        if totalBtnW > innerW and #modal.buttons > 0 then
+            local perW = math.max(60, math.floor((innerW - bGap * math.max(0, #modal.buttons - 1)) / #modal.buttons))
+            totalBtnW = 0
+            for i = 1, #modal.buttons do
+                btnWidths[i] = perW
+                totalBtnW = totalBtnW + perW
+            end
+            if #modal.buttons > 1 then
+                totalBtnW = totalBtnW + bGap * (#modal.buttons - 1)
+            end
+        end
+
+        local titleBlockH = (#titleLines * titleLineH) + math.max(8, linuxLineHeight(8))
+        local btnAreaH = math.max(12, linuxLineHeight(12)) + bH
+        local maxModalH = math.max(180, panelH - 16)
+        local maxBodyH = math.max(bodyLineH * 2, maxModalH - padTop - padBottom - titleBlockH - btnAreaH)
+        local maxVisibleLines = math.max(1, math.floor(maxBodyH / bodyLineH))
+        local visibleCount = math.min(#bodyLines, maxVisibleLines)
+        local needScroll = (#bodyLines > maxVisibleLines)
+        local maxScroll = math.max(0, #bodyLines - maxVisibleLines)
+        modal.scroll = math.max(0, math.min(maxScroll, tonumber(modal.scroll) or 0))
+        modal.maxScroll = maxScroll
+
+        local desiredH = padTop + titleBlockH + (visibleCount * bodyLineH) + btnAreaH + padBottom
+        local mh = math.max(math.min(maxModalH, 200), math.min(maxModalH, desiredH))
+        local mx = panelX + math.floor((panelW - mw) / 2)
+        local my = panelY + math.max(8, math.floor((panelH - mh) / 2))
+
+        local cardBg = theme.cardBg or { 0.12, 0.12, 0.13 }
+        local panelBorder = theme.accent or theme.border or { 0.30, 0.30, 0.32 }
+        local titleColor = theme.textPrimary or { 0.95, 0.95, 0.96 }
+        local bodyColor = theme.textSecondary or { 0.84, 0.86, 0.90 }
+        local accentColor = theme.accent or { 0.90, 0.63, 0.00 }
+
+        drawLinuxPanel(mx, my, mw, mh, { cardBg[1], cardBg[2], cardBg[3], 1 }, { panelBorder[1], panelBorder[2], panelBorder[3], 1 })
+        gfx.set(accentColor[1], accentColor[2], accentColor[3], 1)
+        gfx.rect(mx, my, mw, math.max(4, linuxLineHeight(4)), 1)
+
+        local tx = mx + padX
+        local ty = my + padTop
+        gfx.setfont(1, "Arial Bold", titleFontSize)
+        gfx.set(titleColor[1], titleColor[2], titleColor[3], 1)
+        for _, line in ipairs(titleLines) do
+            gfx.x = tx
+            gfx.y = ty
+            gfx.drawstr(line)
+            ty = ty + titleLineH
+        end
+        ty = ty + math.max(6, linuxLineHeight(6))
+
+        gfx.setfont(1, "Arial", bodyFontSize)
+        gfx.set(bodyColor[1], bodyColor[2], bodyColor[3], 1)
+        local firstLine = 1 + modal.scroll
+        local lastLine = math.min(#bodyLines, firstLine + visibleCount - 1)
+        for lineIndex = firstLine, lastLine do
+            gfx.x = tx
+            gfx.y = ty
+            gfx.drawstr(bodyLines[lineIndex])
+            ty = ty + bodyLineH
+        end
+        if needScroll then
+            gfx.setfont(1, "Arial", linuxFontSize(10))
+            gfx.set(bodyColor[1], bodyColor[2], bodyColor[3], 0.75)
+            gfx.x = tx
+            gfx.y = my + mh - padBottom - bH - linuxLineHeight(12)
+            gfx.drawstr(string.format("[%d-%d / %d]", firstLine, lastLine, #bodyLines))
+        end
+
+        local by = my + mh - bH - padBottom
+        local curX = mx + mw - padX - totalBtnW
+        local btnRects = {}
+        for i, btn in ipairs(modal.buttons) do
+            local bw = btnWidths[i]
+            local isFocused = (modal.focusedIndex == i)
+            local isHovered = isMouseIn(curX, by, bw, bH)
+            drawButton(btn.label, curX, by, bw, bH, isFocused and "primary" or nil)
+            if isFocused or isHovered then
+                local ring = isFocused and accentColor or { 0.85, 0.85, 0.88 }
+                gfx.set(ring[1], ring[2], ring[3], 1)
+                gfx.rect(curX - 1, by - 1, bw + 2, bH + 2, 0)
+                if isFocused then
+                    gfx.rect(curX - 2, by - 2, bw + 4, bH + 4, 0)
+                end
+            end
+            btnRects[i] = {
+                x = curX,
+                y = by,
+                w = bw,
+                h = bH,
+                id = btn.id,
+                role = btn.role,
+                label = btn.label,
+            }
+            curX = curX + bw + bGap
+        end
+
+        modal.rendered = {
+            mx = mx,
+            my = my,
+            mw = mw,
+            mh = mh,
+            innerW = innerW,
+            bodyFontSize = bodyFontSize,
+            titleLines = titleLines,
+            bodyLines = bodyLines,
+            visibleCount = visibleCount,
+            needScroll = needScroll,
+            buttons = btnRects,
+        }
+        return btnRects
+    end
+
+    local function invokeModalCallback(m, modal, reason, callback)
+        if not callback then
+            return
+        end
+        m.inModalCallback = true
+        local ok, err = pcall(callback, modal, reason)
+        m.inModalCallback = false
+        if not ok then
+            local logOk = pcall(function() appendDeleteAudit("Modal callback failed (" .. tostring(modal and modal.id or "unknown") .. "): " .. tostring(err)) end)
+            if SETUP_MENU == m and not m.closed and reason ~= "window-close" then
+                local suffix = logOk and "" or " (audit log unavailable)"
+                m.noticeText = "Action failed: " .. tostring(err) .. suffix
+                m.noticeUntil = os.time() + 8
+            end
+        end
+    end
+
+    local function dispatchModalOutcome(m, modal, reason, callback)
+        if modal.resolved then
+            m.confirmModal = nil
+            return reason == "window-close" and "closed" or "handled"
+        end
+        modal.resolved = true
+        modal.outcome = reason
+        m.confirmModal = nil
+        local mouseDown = ((gfx and gfx.mouse_cap or 0) & 1) == 1
+        m.mouseWasDown = mouseDown
+        m.modalMouseWasDown = mouseDown
+        if reason == "window-close" then
+            setupInvalidateMenu(m)
+            invokeModalCallback(m, modal, reason, callback)
+            if gfx and gfx.quit then gfx.quit() end
+            return "closed"
+        end
+        invokeModalCallback(m, modal, reason, callback)
+        return "handled"
+    end
+
+    function setupHandleConfirmModalInput(m, modal, ch, btnRects)
+        if not modal or modal.resolved then
+            m.confirmModal = nil
+            return "handled"
+        end
+        m.lastKey = ch
+
+        -- Window close NEVER implies Yes: always runs cancel/refusal path cleanly and shuts down window.
+        if ch < 0 then
+            return dispatchModalOutcome(m, modal, "window-close", modal.onCancel)
+        end
+
+        -- Escape ALWAYS cancels, even if waitKeyRelease is set or confirm button was focused.
+        if ch == MODAL_KEYS.ESC then
+            return dispatchModalOutcome(m, modal, "escape", modal.onCancel)
+        end
+
+        local mouseDown = ((gfx and gfx.mouse_cap or 0) & 1) == 1
+        if not mouseDown then
+            modal.waitMouseRelease = false
+        end
+        local lastModalMouse = m.modalMouseWasDown or false
+        m.modalMouseWasDown = mouseDown
+
+        -- R1: an empty character queue (ch == 0) is NOT proof of physical key release while Enter/Space
+        -- remains held down (gfx.getchar(13) > 0 or gfx.getchar(32) > 0), and non-zero navigation keys
+        -- (Tab / arrows) must never clear waitKeyRelease either. Invalid/non-numeric/negative key-state
+        -- queries fail closed (not treated as confirmed release).
+        local isConfirmChar = (ch == MODAL_KEYS.ENTER or ch == MODAL_KEYS.SPACE)
+        local keyPhysicallyDown, bothKeysReleased = queryConfirmKeyState()
+        local confirmKeyDown = isConfirmChar or keyPhysicallyDown
+        if not confirmKeyDown and ch == 0 and bothKeysReleased then
+            modal.waitKeyRelease = false
+        end
+        local lastModalKey = m.modalKeyWasDown or false
+        m.modalKeyWasDown = confirmKeyDown
+
+        local numButtons = #(modal.buttons or {})
+        if numButtons > 1 and not modal.waitKeyRelease then
+            if ch == MODAL_KEYS.TAB then
+                local shiftHeld = ((gfx and gfx.mouse_cap or 0) & 8) == 8
+                if shiftHeld then
+                    modal.focusedIndex = ((modal.focusedIndex - 2) % numButtons) + 1
+                else
+                    modal.focusedIndex = (modal.focusedIndex % numButtons) + 1
+                end
+            elseif ch == MODAL_KEYS.LEFT then
+                modal.focusedIndex = math.max(1, modal.focusedIndex - 1)
+            elseif ch == MODAL_KEYS.RIGHT then
+                modal.focusedIndex = math.min(numButtons, modal.focusedIndex + 1)
+            end
+        end
+
+        -- Scrollable long body text inside modal
+        if (modal.maxScroll or 0) > 0 then
+            if ch == MODAL_KEYS.UP then
+                modal.scroll = math.max(0, (modal.scroll or 0) - 1)
+            elseif ch == MODAL_KEYS.DOWN then
+                modal.scroll = math.min(modal.maxScroll, (modal.scroll or 0) + 1)
+            end
+        end
+
+        local activatedBtn = nil
+        if isConfirmChar and not modal.waitKeyRelease and not lastModalKey then
+            activatedBtn = modal.buttons[modal.focusedIndex]
+        elseif mouseDown and not lastModalMouse and not modal.waitMouseRelease and btnRects then
+            for i, rect in ipairs(btnRects) do
+                if isMouseIn(rect.x, rect.y, rect.w, rect.h) then
+                    modal.focusedIndex = i
+                    activatedBtn = modal.buttons[i]
+                    break
+                end
+            end
+        end
+
+        if activatedBtn then
+            if activatedBtn.role == "confirm" then
+                return dispatchModalOutcome(m, modal, activatedBtn.id or "yes", modal.onConfirm)
+            else
+                return dispatchModalOutcome(m, modal, activatedBtn.id or "no", modal.onCancel)
+            end
+        end
+        return "continue"
+    end
+end)()
+
 -- Deferred tick for the existing-runtime setup mode selection menu.
 -- Draws the window, handles input, and dispatches to verifyExistingSetup /
 -- startLinuxSetup / cancel. Never blocks the REAPER UI thread.
 function existingRuntimeSetupMenuTick()
-    if not SETUP_MENU then return end
-    local m = SETUP_MENU
+    local m = setupEnterOwnedMenuTick()
+    if not m then return end
     refreshSetupMenuChoiceLabels(m)
     enforceSetupWindowMinimum(m)
     local w, h = gfx.w, gfx.h
@@ -8042,12 +8786,19 @@ function existingRuntimeSetupMenuTick()
     local wheel = gfx.mouse_wheel or 0
     local lastWheel = m.lastMouseWheel or 0
     if wheel ~= lastWheel then
-        local ctrlHeld = ((gfx.mouse_cap or 0) & 4) == 4
-        if ctrlHeld then
-            if wheel > lastWheel then
-                adjustLinuxSetupFontScale(LINUX_SETUP_FONT_SCALE_STEP)
-            else
-                adjustLinuxSetupFontScale(-LINUX_SETUP_FONT_SCALE_STEP)
+        if modal then
+            if (modal.maxScroll or 0) > 0 then
+                local delta = (wheel > lastWheel) and -1 or 1
+                modal.scroll = math.max(0, math.min(modal.maxScroll, (modal.scroll or 0) + delta))
+            end
+        else
+            local ctrlHeld = ((gfx.mouse_cap or 0) & 4) == 4
+            if ctrlHeld then
+                if wheel > lastWheel then
+                    adjustLinuxSetupFontScale(LINUX_SETUP_FONT_SCALE_STEP)
+                else
+                    adjustLinuxSetupFontScale(-LINUX_SETUP_FONT_SCALE_STEP)
+                end
             end
         end
         m.lastMouseWheel = wheel
@@ -8179,8 +8930,8 @@ function existingRuntimeSetupMenuTick()
         w = w - panelX,
         mx = gfx.mouse_x,
         my = gfx.mouse_y,
-        mouseDown = (gfx.mouse_cap & 1) == 1,
-        rightMouseDown = (gfx.mouse_cap & 2) == 2,
+        mouseDown = (not modal) and ((gfx.mouse_cap & 1) == 1),
+        rightMouseDown = (not modal) and ((gfx.mouse_cap & 2) == 2),
         state = utilityState,
         iconScale = 0.66,
         themeSize = utilitySize,
@@ -8549,7 +9300,7 @@ function existingRuntimeSetupMenuTick()
         local col = (i - 1) % layout.cols
         local bx = layout.gridX + col * (layout.btnW + btnGapX)
         local by = layout.btnY + row * (layout.btnH + btnGapY)
-        local hot = isMouseIn(bx, by, layout.btnW, layout.btnH)
+        local hot = (not modal) and isMouseIn(bx, by, layout.btnW, layout.btnH)
         if hot then hoveredChoice = c end
 
         local acc = c.accent
@@ -8652,42 +9403,77 @@ function existingRuntimeSetupMenuTick()
         end
     end
 
-    local modalYes = nil
-    local modalNo = nil
+    local modalBtnRects = nil
     if modal then
-        gfx.set(0, 0, 0, 0.60)
-        gfx.rect(panelX, panelY, panelW, panelH, 1)
+        modalBtnRects = setupRenderConfirmModal(m, modal, {
+            panelX = panelX,
+            panelY = panelY,
+            panelW = panelW,
+            panelH = panelH,
+            bodyX = bodyX,
+            bodyY = bodyY,
+            bodyW = bodyW,
+        }, {
+            cardBg = { 0.12, 0.12, 0.13 },
+            border = themeBorder,
+            accent = themeAccent,
+            textPrimary = themeText,
+            textSecondary = { 0.84, 0.86, 0.90 },
+        })
+    end
 
-        local mw = math.max(520, math.floor(bodyW * 0.74))
-        local mh = math.max(220, linuxLineHeight(210))
-        local mx = bodyX + math.floor((bodyW - mw) / 2)
-        local my = bodyY + math.max(20, math.floor((panelH - mh) / 2))
-        drawLinuxPanel(mx, my, mw, mh, { 0.12, 0.12, 0.13, 1 }, { 0.30, 0.30, 0.32, 1 })
-
-        local tx = mx + 14
-        local ty = my + 12
-        local isRuntime = modal.kind == "runtime"
-        local title
-        if modal.step == 1 then
-            title = isRuntime and setupText("setup_delete_runtime_title", "Delete runtime - Full reset?") or setupText("setup_delete_models_title", "Delete downloaded models?")
+    local function executeConfirmedDelete(confirmedModal)
+        local ok, msg
+        if confirmedModal.kind == "models" then
+            ok, msg = deleteDownloadedModels(m.runtime, { skipConfirm = true, noDialogs = true })
         else
-            title = setupText("setup_final_confirmation", "Final confirmation")
+            ok, msg = deleteRuntimeBase(m.runtime, { skipConfirm = true, noDialogs = true })
         end
-        gfx.setfont(1, "Arial Bold", linuxFontSize(15))
-        gfx.set(0.95, 0.95, 0.96, 1)
-        gfx.x = tx
-        gfx.y = ty
-        gfx.drawstr(title)
-        ty = ty + linuxLineHeight(24)
+        m.confirmModal = nil
+        do
+            local modal = confirmedModal
+            if modal.kind == "models" then
+                        -- H3 v3: whatever the outcome (done, refused, launch failed) the result goes into a
+                        -- message box (the inline notice wraps to 2 lines) and the menu keeps running. This
+                        -- branch used to `return` without re-scheduling the tick, which ended the loop and
+                        -- closed the Setup window without showing anything.
+                        msgBox("STEMwerk Setup", tostring(msg or "Delete action failed."), ok and 0 or 16)
+                        m.mouseWasDown = true
+                        m.skipNextMenuDefer = true
+                        gfx.update()
+                        if setupScheduleMenuTick then
+                            setupScheduleMenuTick(m)
+                        else
+                            reaper.defer(existingRuntimeSetupMenuTick)
+                        end
+                        return
+            end
+        end
+        if ok then
+            local runtime = m.runtime
+            local separatorScript = m.separatorScript
+            if msg and msg ~= "" then
+                msgBox("STEMwerk Setup", tostring(msg), 0)
+            end
+            gfx.quit()
+            setupInvalidateMenu(m)
+            verifyExistingSetup(runtime, separatorScript)
+            return
+        end
+        m.noticeText = msg or "Delete action failed."
+        m.noticeUntil = os.time() + 8
+    end
 
-        gfx.setfont(1, "Arial", linuxFontSize(12))
-        gfx.set(0.84, 0.86, 0.90, 1)
+    local function openDeleteModal(kind, step, runtimeDir, sizeText, waitKeyRelease)
+        local isRuntime = (kind == "runtime")
+        local title
         local bodyLines = {
-            setupText("setup_path_label", "Path:") .. " " .. tostring(modal.runtimeDir or ""),
-            setupText("setup_estimated_size_label", "Estimated size:") .. " " .. tostring(modal.sizeText or setupText("setup_unknown_plain", "unknown")),
+            setupText("setup_path_label", "Path:") .. " " .. tostring(runtimeDir or ""),
+            setupText("setup_estimated_size_label", "Estimated size:") .. " " .. tostring(sizeText or setupText("setup_unknown_plain", "unknown")),
             "",
         }
-        if modal.step == 1 then
+        if step == 1 then
+            title = isRuntime and setupText("setup_delete_runtime_title", "Delete runtime - Full reset?") or setupText("setup_delete_models_title", "Delete downloaded models?")
             if isRuntime then
                 bodyLines[#bodyLines + 1] = setupText("setup_delete_runtime_warn_1", "This deletes runtime, .venv, state, logs, and downloaded models.")
                 bodyLines[#bodyLines + 1] = setupText("setup_delete_runtime_warn_2", "This cannot be undone.")
@@ -8696,6 +9482,7 @@ function existingRuntimeSetupMenuTick()
                 bodyLines[#bodyLines + 1] = setupText("setup_delete_models_warn_2", "Models will be downloaded again when needed.")
             end
         else
+            title = setupText("setup_final_confirmation", "Final confirmation")
             if isRuntime then
                 bodyLines[#bodyLines + 1] = setupText("setup_delete_runtime_now", "Delete runtime - Full reset now?")
             else
@@ -8703,80 +9490,43 @@ function existingRuntimeSetupMenuTick()
             end
             bodyLines[#bodyLines + 1] = setupText("setup_delete_reopen_notice", "Setup will reopen with live progress after deletion.")
         end
-        for _, line in ipairs(bodyLines) do
-            gfx.x = tx
-            gfx.y = ty
-            gfx.drawstr(line)
-            ty = ty + linuxLineHeight(16)
-        end
-
-        local bW = math.max(96, linuxLineHeight(88))
-        local bH = math.max(28, linuxLineHeight(26))
-        local bGap = 10
-        local by = my + mh - bH - 12
-        local bx2 = mx + mw - bW - 14
-        local bx1 = bx2 - bGap - bW
-        modalYes = { x = bx1, y = by, w = bW, h = bH }
-        modalNo = { x = bx2, y = by, w = bW, h = bH }
-        drawButton((modal.step == 1) and setupText("yes", "Yes") or setupText("setup_delete_button_label", "Delete"), modalYes.x, modalYes.y, modalYes.w, modalYes.h)
-        drawButton(setupText("cancel", "Cancel"), modalNo.x, modalNo.y, modalNo.w, modalNo.h)
+        local confirmLabel = (step == 1) and setupText("yes", "Yes") or setupText("setup_delete_button_label", "Delete")
+        setupOpenConfirmModal(m, {
+            id = "delete-" .. tostring(kind),
+            kind = kind,
+            step = step,
+            runtimeDir = runtimeDir,
+            sizeText = sizeText,
+            title = title,
+            body = table.concat(bodyLines, "\n"),
+            waitKeyRelease = waitKeyRelease,
+            buttons = {
+                { id = (step == 1) and "yes" or "delete", label = confirmLabel, role = "confirm" },
+                { id = "cancel", label = setupText("cancel", "Cancel"), role = "cancel" },
+            },
+            onConfirm = function(activeModal, reason)
+                if step == 1 then
+                    local keyActivated = ((m.lastKey or 0) == 13 or (m.lastKey or 0) == 32)
+                    openDeleteModal(kind, 2, runtimeDir, sizeText, keyActivated)
+                else
+                    executeConfirmedDelete(activeModal)
+                end
+            end,
+        })
     end
 
     local ch = gfx.getchar()
     if modal then
-        if ch < 0 or ch == 27 then
-            m.confirmModal = nil
-            gfx.update()
-            reaper.defer(existingRuntimeSetupMenuTick)
+        local status = setupHandleConfirmModalInput(m, modal, ch, modalBtnRects)
+        if status == "closed" or m.closed or SETUP_MENU ~= m then
             return
         end
-
-        local mouseDown = (gfx.mouse_cap & 1) == 1
-        local lastModalMouse = m.modalMouseWasDown or false
-        if mouseDown and not lastModalMouse then
-            if modalYes and isMouseIn(modalYes.x, modalYes.y, modalYes.w, modalYes.h) then
-                if modal.step == 1 then
-                    modal.step = 2
-                else
-                    local ok, msg
-                    if modal.kind == "models" then
-                        ok, msg = deleteDownloadedModels(m.runtime, { skipConfirm = true, noDialogs = true })
-                    else
-                        ok, msg = deleteRuntimeBase(m.runtime, { skipConfirm = true, noDialogs = true })
-                    end
-                    m.confirmModal = nil
-                    if modal.kind == "models" then
-                        -- H3 v3: whatever the outcome (done, refused, launch failed) the result goes into a
-                        -- message box (the inline notice wraps to 2 lines) and the menu keeps running. This
-                        -- branch used to `return` without re-scheduling the tick, which ended the loop and
-                        -- closed the Setup window without showing anything.
-                        msgBox("STEMwerk Setup", tostring(msg or "Delete action failed."), ok and 0 or 16)
-                        m.mouseWasDown = true
-                        gfx.update()
-                        reaper.defer(existingRuntimeSetupMenuTick)
-                        return
-                    end
-                    if ok then
-                        local runtime = m.runtime
-                        local separatorScript = m.separatorScript
-                        if msg and msg ~= "" then
-                            msgBox("STEMwerk Setup", tostring(msg), 0)
-                        end
-                        gfx.quit()
-                        SETUP_MENU = nil
-                        verifyExistingSetup(runtime, separatorScript)
-                        return
-                    end
-                    m.noticeText = msg or "Delete action failed."
-                    m.noticeUntil = os.time() + 8
-                end
-            elseif modalNo and isMouseIn(modalNo.x, modalNo.y, modalNo.w, modalNo.h) then
-                m.confirmModal = nil
-            end
+        if m.skipNextMenuDefer then
+            m.skipNextMenuDefer = nil
+            return
         end
-        m.modalMouseWasDown = mouseDown
         gfx.update()
-        reaper.defer(existingRuntimeSetupMenuTick)
+        setupScheduleMenuTick(m)
         return
     end
 
@@ -8811,44 +9561,36 @@ function existingRuntimeSetupMenuTick()
 
     if chosen == "open-logs" then
         openPath(m.runtime.runtimeLogs)
-        reaper.defer(existingRuntimeSetupMenuTick)
+        setupScheduleMenuTick(m)
         return
     end
 
     if chosen == "open-runtime" then
         openPath(m.runtime.base)
-        reaper.defer(existingRuntimeSetupMenuTick)
+        setupScheduleMenuTick(m)
         return
     end
 
     if chosen == "delete-runtime" then
         local ctx = getRuntimeDeleteContext(m.runtime)
-        m.confirmModal = {
-            step = 1,
-            kind = "runtime",
-            runtimeDir = ctx.runtimeDir,
-            sizeText = estimateDirSize(ctx.runtimeDir),
-        }
-        reaper.defer(existingRuntimeSetupMenuTick)
+        openDeleteModal("runtime", 1, ctx.runtimeDir, estimateDirSize(ctx.runtimeDir), false)
+        setupScheduleMenuTick(m)
         return
     end
 
     if chosen == "delete-models" then
         local ctx = getModelsDeleteContext(m.runtime)
-        m.confirmModal = {
-            step = 1,
-            kind = "models",
-            runtimeDir = ctx.modelDir,
-            sizeText = estimateDirSize(ctx.modelDir),
-        }
-        reaper.defer(existingRuntimeSetupMenuTick)
+        openDeleteModal("models", 1, ctx.modelDir, estimateDirSize(ctx.modelDir), false)
+        setupScheduleMenuTick(m)
         return
     end
 
     if chosen then
         local runtime = m.runtime
         local separatorScript = m.separatorScript
-        SETUP_MENU = nil
+        if chosen ~= "optional-models" or OS == "Windows" then
+            setupInvalidateMenu(m)
+        end
         if chosen == "verify" then
             if OS == "Windows" then
                 windowsVerifyStart(runtime, separatorScript, true)
@@ -8869,18 +9611,20 @@ function existingRuntimeSetupMenuTick()
                 runSupportBundleAction()
             end)
         elseif chosen == "optional-models" and OS ~= "Windows" then
-            gfx.quit()
-            reaper.defer(function()
-                OptionalModels.runFlow(runtime, separatorScript)
-            end)
+            OptionalModels.runFlow(runtime, separatorScript)
+            if SETUP_MENU == m and not m.closed then
+                setupScheduleMenuTick(m)
+            end
+            return
         elseif chosen == "cancel" then
             gfx.quit()
         end
         return
     end
 
-    reaper.defer(existingRuntimeSetupMenuTick)
+    setupScheduleMenuTick(m)
 end
+setupRegisterMenuTickCore(existingRuntimeSetupMenuTick)
 
 -- Linux Drum Kit Split labeling (2.3.1.1): "drumsep-runtime" always installs
 -- via the same generic torch wheel (see install_drumsep_runtime in
@@ -9320,12 +10064,113 @@ function OM.askConsent(runtime, row, origin)
     return false
 end
 
--- The card's click handler. Asks one question per model that is not installed;
--- No (or closing the dialog) changes nothing and only writes a log line.
+-- Card flow inside an open Setup window (U1a / F4): steps through catalog rows
+-- via the reusable in-window modal without destroying or recreating gfx.
+function OM.runMenuModal(runtime, separatorScript, query, index)
+    if not SETUP_MENU then return end
+    if not query.ok then
+        OM.appendLog(runtime, "Optional models: model tool unavailable (" .. tostring(query.reason) .. ")")
+        setupOpenConfirmModal(SETUP_MENU, {
+            id = "optional-model-unavailable",
+            kind = "optional-model-info",
+            title = OM.text("optmodel_title"),
+            body = OM.text("optmodel_unavailable_body", { log = OM.logPath(runtime) }),
+            buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+        })
+        return
+    end
+    if #query.rows == 0 then
+        setupOpenConfirmModal(SETUP_MENU, {
+            id = "optional-model-none",
+            kind = "optional-model-info",
+            title = OM.text("optmodel_title"),
+            body = OM.text("optmodel_none_body"),
+            buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+        })
+        return
+    end
+    if index > #query.rows then return end
+    local row = query.rows[index]
+    if row.state == "installed" then
+        setupOpenConfirmModal(SETUP_MENU, {
+            id = "optional-model-details",
+            kind = "optional-model-info",
+            modelId = row.id,
+            title = OM.text("optmodel_title"),
+            body = OM.detailsText(row),
+            buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+            onCancel = function(_, reason)
+                if reason ~= "window-close" then
+                    OM.runMenuModal(runtime, separatorScript, query, index + 1)
+                end
+            end,
+        })
+        return
+    end
+    setupOpenConfirmModal(SETUP_MENU, {
+        id = "optional-model-consent",
+        kind = "optional-model",
+        modelId = row.id,
+        title = OM.consentTitle(row),
+        body = OM.consentText(row),
+        buttons = {
+            { id = "yes", label = setupText("yes", "Yes"), role = "confirm" },
+            { id = "no", label = setupText("no", "No"), role = "cancel" },
+        },
+        onConfirm = function()
+            local pidFile = runtime.runtimeState .. PATH_SEP .. OM.PID_NAME
+            local logFile = OM.logPath(runtime)
+            if linuxPidAlive(pidFile) then
+                setupOpenConfirmModal(SETUP_MENU, {
+                    id = "optional-model-busy",
+                    kind = "optional-model-info",
+                    title = OM.text("optmodel_title"),
+                    body = OM.text("optmodel_busy_body"),
+                    buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+                })
+                return
+            end
+            local scriptPath = PATH_HELPER.getBootstrapScriptPath(INSTALL_ROOT, OS, PATH_SEP)
+            if not fileExists(scriptPath) then
+                ensureDir(runtime.runtimeLogs)
+                OM.appendLog(runtime, "Optional model install not started: bootstrap script missing: " .. tostring(scriptPath))
+                setupOpenConfirmModal(SETUP_MENU, {
+                    id = "optional-model-unavailable",
+                    kind = "optional-model-info",
+                    title = OM.text("optmodel_title"),
+                    body = OM.text("optmodel_unavailable_body", { log = logFile }),
+                    buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+                })
+                return
+            end
+            if setupInvalidateMenu then
+                setupInvalidateMenu(SETUP_MENU)
+            else
+                SETUP_MENU = nil
+            end
+            if gfx and gfx.quit then gfx.quit() end
+            OM.startInstall(runtime, separatorScript, row, row.id)
+        end,
+        onCancel = function(_, reason)
+            OM.appendLog(runtime, "Optional model " .. row.id .. ": not installed (declined in the card consent dialog); nothing was downloaded")
+            if reason ~= "window-close" then
+                OM.runMenuModal(runtime, separatorScript, query, index + 1)
+            end
+        end,
+    })
+end
+
+-- The card's click handler. When a Setup menu window is open (U1a / F4), uses
+-- in-window modals without closing/recreating gfx; when called without a menu
+-- window (direct headless tests), preserves standalone dialogs.
 function OM.runFlow(runtime, separatorScript)
     if OS == "Windows" then return end -- install/repair on Windows belongs to the installer
     local title = OM.text("optmodel_title")
     local query = OM.query(runtime)
+    if SETUP_MENU then
+        OM.runMenuModal(runtime, separatorScript, query, 1)
+        return
+    end
     if not query.ok then
         OM.appendLog(runtime, "Optional models: model tool unavailable (" .. tostring(query.reason) .. ")")
         msgBox(title, OM.text("optmodel_unavailable_body", { log = OM.logPath(runtime) }), 16)
@@ -9708,7 +10553,16 @@ do
         local choices = buildSetupMenuChoices(runtime, storedState)
         refreshSetupMenuChoiceLabels({ choices = choices })
 
+        if SETUP_MENU and setupInvalidateMenu then
+            setupInvalidateMenu(SETUP_MENU)
+        end
+
         SETUP_MENU = {
+            generation      = setupNextMenuGeneration and setupNextMenuGeneration() or 1,
+            closed          = false,
+            activeToken     = nil,
+            nextToken       = 0,
+            inTick          = false,
             runtime         = runtime,
             separatorScript = separatorScript,
             modelDir        = getModelCacheDir(),
@@ -9722,7 +10576,7 @@ do
             choices = choices,
         }
         gfx.init(setupWindowTitle(setupUiLabel()), SETUP_MENU_DEFAULT_W, SETUP_MENU_DEFAULT_H, 0, 120, 80)
-        reaper.defer(existingRuntimeSetupMenuTick)
+        setupScheduleMenuTick(SETUP_MENU)
         return choices
     end
 
@@ -9798,8 +10652,10 @@ do
         setExt("separatorScript", separatorScript)
     end
 
-    -- H3b: one consent question about leftover delete trash, before any Setup window exists.
-    if OS == "Linux" or OS == "macOS" then setupLeftoverTrashOffer(runtime) end
+    -- H3b: pre-window leftover-trash consent only on first-run (before any Setup window exists).
+    if (OS == "Linux" or OS == "macOS") and not runtimeLooksPresent(runtime) then
+        setupLeftoverTrashOffer(runtime)
+    end
 
     if OS == "Windows" then
         startExistingRuntimeSetupMenu(runtime, separatorScript)
@@ -9809,6 +10665,8 @@ do
     if OS == "Linux" or OS == "macOS" then
         if runtimeLooksPresent(runtime) then
             startExistingRuntimeSetupMenu(runtime, separatorScript)
+            -- H3b: present leftover-trash consent inside the Setup window when applicable (U1a).
+            if setupLeftoverTrashOffer then setupLeftoverTrashOffer(runtime) end
             return
         end
 

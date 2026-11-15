@@ -170,6 +170,7 @@ en = {
         setup_leftover_trash_started = "The background cleanup was started.\n\nFolders: <count>\n\nThe disk space is freed when it has finished.",
         setup_leftover_trash_partial = "The background cleanup could be started for <started> of <count> folders.\n\nNot started (still on disk and using space):\n<folders>\n\nSTEMwerk does not retry automatically. It asks again the next time Setup starts if these folders are still there. They can also be removed manually.",
         setup_leftover_trash_changed = "The leftover folders changed or could not be verified after you were asked, so nothing was removed.\n\nIf leftover folders are still there, STEMwerk asks again the next time Setup starts.",
+        setup_leftover_trash_uncertain = "The background cleanup was confirmed started for <started> of <count> folders.\n\nConfirmed not started:\n<not_started>\n\nLaunch outcome uncertain (may still be running in the background):\n<unknown>\n\nNot attempted:\n<not_attempted>\n\nSTEMwerk does not retry automatically. It checks running jobs and remaining folders the next time Setup starts.",
         fx_switch_native_suffix = "Right-click: switch to REAPER Native UI.",
 
         -- Main dialog
@@ -960,6 +961,7 @@ en = {
         setup_leftover_trash_started = "Het opruimen op de achtergrond is gestart.\n\nMappen: <count>\n\nDe schijfruimte komt vrij zodra dat klaar is.",
         setup_leftover_trash_partial = "Het opruimen op de achtergrond kon voor <started> van <count> mappen worden gestart.\n\nNiet gestart (staan nog op schijf en nemen ruimte in):\n<folders>\n\nSTEMwerk probeert het niet automatisch opnieuw. Als deze mappen er nog staan, wordt er de volgende keer dat Setup start opnieuw gevraagd. Ze kunnen ook handmatig worden opgeruimd.",
         setup_leftover_trash_changed = "De restmappen zijn veranderd of konden niet worden gecontroleerd nadat ernaar werd gevraagd, dus er is niets opgeruimd.\n\nAls er nog restmappen zijn, vraagt STEMwerk het opnieuw de volgende keer dat Setup start.",
+        setup_leftover_trash_uncertain = "Voor <started> van <count> mappen is bevestigd dat het opruimen op de achtergrond is gestart.\n\nBevestigd niet gestart:\n<not_started>\n\nStartstatus onzeker (draait mogelijk nog op de achtergrond):\n<unknown>\n\nNiet geprobeerd:\n<not_attempted>\n\nSTEMwerk probeert het niet automatisch opnieuw. Bij de volgende start van Setup worden lopende taken en resterende mappen gecontroleerd.",
         fx_switch_native_suffix = "Rechtsklik: wissel naar REAPER Native UI.",
 
         -- Main dialog
@@ -1750,6 +1752,7 @@ en = {
         setup_leftover_trash_started = "Das Aufräumen im Hintergrund wurde gestartet.\n\nOrdner: <count>\n\nDer Speicherplatz wird frei, sobald es abgeschlossen ist.",
         setup_leftover_trash_partial = "Das Aufräumen im Hintergrund konnte für <started> von <count> Ordnern gestartet werden.\n\nNicht gestartet (liegen noch auf dem Datenträger und belegen Platz):\n<folders>\n\nSTEMwerk versucht es nicht automatisch erneut. Sind diese Ordner noch vorhanden, fragt STEMwerk beim nächsten Start von Setup erneut. Sie können auch manuell entfernt werden.",
         setup_leftover_trash_changed = "Die übrig gebliebenen Ordner haben sich geändert oder konnten nach der Frage nicht überprüft werden, deshalb wurde nichts entfernt.\n\nSind noch übrig gebliebene Ordner vorhanden, fragt STEMwerk beim nächsten Start von Setup erneut.",
+        setup_leftover_trash_uncertain = "Für <started> von <count> Ordnern wurde der Start der Hintergrundbereinigung bestätigt.\n\nBestätigt nicht gestartet:\n<not_started>\n\nStartstatus ungewiss (läuft möglicherweise noch im Hintergrund):\n<unknown>\n\nNicht versucht:\n<not_attempted>\n\nSTEMwerk versucht es nicht automatisch erneut. Beim nächsten Start von Setup werden laufende Aufgaben und verbleibende Ordner geprüft.",
         fx_switch_native_suffix = "Rechtsklick: zu REAPER Native UI wechseln.",
 
         -- Main dialog

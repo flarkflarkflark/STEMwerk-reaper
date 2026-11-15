@@ -179,9 +179,11 @@ local function installStubs(reportedOS, lang, opts)
     }
     gfx = {
         init = function() world.gfxInit = world.gfxInit + 1 end, quit = function() end, update = function() end, set = function() end,
-        rect = function() end, setfont = function() end, drawstr = function() end,
+        rect = function() end, line = function() end, circle = function() end, roundrect = function() end,
+        dock = function() return 0, 120, 80, gfx.w, gfx.h end,
+        setfont = function(_, _, sz) gfx.texth = math.max(8, tonumber(sz) or 14) end, drawstr = function() end,
         measurestr = function(s) return #tostring(s) * 7 end, getchar = function() return 0 end,
-        mouse_wheel = 0, mouse_cap = 0, mouse_x = 0, mouse_y = 0, x = 0, y = 0, w = 560, h = 220,
+        texth = 14, mouse_wheel = 0, mouse_cap = 0, mouse_x = 0, mouse_y = 0, x = 0, y = 0, w = 560, h = 220,
     }
     MAC_ARCH = "arm64"
     SETTINGS = nil          -- a fresh Setup process: no language left over from an earlier scenario
@@ -740,19 +742,19 @@ local function testALaunchFailureIsReportedTruthfullyAndNeverRetried()
     local a = mkTrash(h, "models", "20260101-000000")
     local b = mkTrash(h, "runtime", "20260101-000000")
     world.answer = answerSeq(6, 1)
-    assertf(setupLeftoverTrashOffer(runtimeFor(h)) == "failed", "all launches failed")
-    assertf(counterFail == 2, "each folder launched exactly once, no retry (" .. counterFail .. ")")
+    assertf(setupLeftoverTrashOffer(runtimeFor(h)) == "unknown", "first failed acknowledgement is uncertain")
+    assertf(counterFail == 1, "only first folder attempted, no retry (" .. counterFail .. ")")
     local text = world.boxes[2].text
-    assertf(world.boxes[2].type == 16 and contains(text, "0 of 2") and contains(text, a) and contains(text, b) and contains(text, "does not retry") and contains(text, "asks again the next time Setup starts"), "names the folders that were not started: " .. text)
+    assertf(world.boxes[2].type == 16 and contains(text, "0 of 2") and contains(text, a) and contains(text, b) and contains(text, "does not retry") and contains(text, "checks running jobs and remaining folders the next time Setup starts"), "names uncertain and unattempted folders: " .. text)
     assertf(not contains(text, "was started") and not claimsCompletion(text), "never claims a started or finished cleanup")
     assertf(exists(a) and exists(b), "the files are still there")
-    assertf(contains(readAll(h.audit), "could not be started rc=127 path=" .. a), "audit log tells the truth")
+    assertf(contains(readAll(h.audit), "launch outcome unknown: 127 path=" .. b), "audit log tells the truth")
     assertf(not contains(readAll(h.audit), "Leftover-trash background cleanup started"), "and never says started")
     -- the failure is not an automatic retry: nothing is launched until the user says Yes again at a later start
     world.boxes = {}
     world.answer = answerSeq(7)
-    assertf(setupLeftoverTrashOffer(runtimeFor(h)) == "declined" and counterFail == 2 and #world.boxes == 1, "the next start asks afresh and launches nothing by itself")
-    assertf(setupLeftoverTrashOffer(runtimeFor(h)) == "refused" and counterFail == 2, "a No stops the question for that set")
+    assertf(setupLeftoverTrashOffer(runtimeFor(h)) == "declined" and counterFail == 1 and #world.boxes == 1, "the next start asks afresh and launches nothing by itself")
+    assertf(setupLeftoverTrashOffer(runtimeFor(h)) == "refused" and counterFail == 1, "a No stops the question for that set")
     -- one of two fails
     local n = 0
     installStubs(OSNAME, "en", { execOverride = function(cmd)
@@ -763,7 +765,7 @@ local function testALaunchFailureIsReportedTruthfullyAndNeverRetried()
     local c = mkTrash(h2, "models", "20260101-000000")
     local d = mkTrash(h2, "models", "20260101-000001")
     world.answer = answerSeq(6, 1)
-    assertf(setupLeftoverTrashOffer(runtimeFor(h2)) == "partial", "partial")
+    assertf(setupLeftoverTrashOffer(runtimeFor(h2)) == "unknown", "confirmed earlier start followed by uncertain acknowledgement")
     assertf(contains(world.boxes[2].text, "1 of 2") and contains(world.boxes[2].text, d) and not contains(world.boxes[2].text, c .. "\n"), "only the failed folder is listed: " .. world.boxes[2].text)
     waitFor(function() return not exists(c) end, 20)
     assertf(not exists(c) and exists(d), "the started one is removed, the failed one stays")
@@ -781,9 +783,9 @@ local function testALaunchFailureIsReportedTruthfullyAndNeverRetried()
     e = mkTrash(h3, "models", "20260101-000000")
     world.answer = answerSeq(6, 1)
     local r = setupLeftoverTrashOffer(runtimeFor(h3))
-    assertf(decoy3 and r == "failed", "the launch script's run-time check refuses a symlink (exit 3): " .. tostring(r))
+    assertf(decoy3 and r == "unknown", "the launch script's run-time check refuses a symlink (exit 3): " .. tostring(r))
     assertf(isLink(e) and exists(decoy3 .. "/d1/f1.bin"), "symlink and target untouched")
-    assertf(#world.boxes == 2 and world.boxes[2].type == 16 and contains(world.boxes[2].text, "0 of 1"), "reported as not started")
+    assertf(#world.boxes == 2 and world.boxes[2].type == 16 and contains(world.boxes[2].text, "0 of 1"), "reported as uncertain without inferring the shell exit provenance")
     assertf(world.rets[#world.rets] == 3, "the script exited 3")
     report("a-launch-failure-is-reported-truthfully-and-never-retried")
 end
@@ -960,7 +962,7 @@ local function testConsentIsFreshAfterAFailedPartialOrInterruptedCleanup()
     fillLive(h)
     local a = mkTrash(h, "models", "20260101-000000")
     world.answer = answerSeq(6, 1)
-    assertf(setupLeftoverTrashOffer(runtimeFor(h)) == "failed" and fails == 1, "the launch failed once")
+    assertf(setupLeftoverTrashOffer(runtimeFor(h)) == "unknown" and fails == 1, "the launch failed once")
     assertf(EXT.values.leftoverTrashRefused == nil, "the Yes was not stored")
     local launchesBefore = #rmLaunches()
     restartReaper("en", { execOverride = function(cmd)
@@ -1024,7 +1026,7 @@ local function testConsentIsFreshAfterAFailedPartialOrInterruptedCleanup()
     local p1 = mkTrash(h3, "models", "20260101-000000")
     local p2 = mkTrash(h3, "models", "20260101-000001")
     world.answer = answerSeq(6, 1)
-    assertf(setupLeftoverTrashOffer(runtimeFor(h3)) == "partial", "partial")
+    assertf(setupLeftoverTrashOffer(runtimeFor(h3)) == "unknown", "confirmed earlier start followed by uncertain acknowledgement")
     assertf(waitFor(function() return not exists(p1) end, 20) and exists(p2), "the started folder is gone, the other stays")
     restartReaper("en")
     world.answer = answerSeq(7)
@@ -1150,7 +1152,7 @@ local function testAStaleBusyStateNeverSuppressesTheQuestionForLong()
     world.onBox = function(box) if box.type == 4 then seen = EXT.values.leftoverTrashBusy end end
     setupLeftoverTrashOffer(runtimeFor(h))
     world.onBox = nil
-    assertf(seen == tostring(now) and (EXT.values.leftoverTrashBusy or "") == "", "set to the time while asking, released with an empty value after")
+    assertf(setupLeftoverTrashParseLease(seen).since == now and setupLeftoverTrashParseLease(seen).serial > 0 and (EXT.values.leftoverTrashBusy or "") == "", "unique identity plus timestamp while asking, released with an empty value after")
     assertf(EXT.persist.leftoverTrashBusy == false, "never persisted")
     -- a script hard-killed mid-question leaves the flag set; a REAPER restart clears it (non-persistent ExtState)
     EXT.values.leftoverTrashRefused = nil
@@ -1304,25 +1306,71 @@ local function testTheSetupStartupPathAsksOnceAndKeepsTheNormalFlow()
         assertf(execsMatching("rm -rf") == 0, "no deletion")
         print("TRACE entry-none " .. t)
     end
-    -- (b) leftovers, No: one prompt, the menu starts once, nothing deleted; the next start is quiet
+    local function getMenu()
+        return STEMWERK_SETUP_TEST_HOOKS and STEMWERK_SETUP_TEST_HOOKS.getSetupMenu and STEMWERK_SETUP_TEST_HOOKS.getSetupMenu() or nil
+    end
+
+    -- Drive one modal tick to render button positions and click the requested button id ("yes", "no", "close").
+    local function consumeSingleMenuTick()
+        assertf(#world.deferred == 1 and world.deferred[1] == existingRuntimeSetupMenuTick,
+            "expected exactly one pending menu tick before frame, got " .. tostring(#world.deferred))
+        local tick = table.remove(world.deferred, 1)
+        tick()
+        assertf(#world.deferred == 1 and world.deferred[1] == existingRuntimeSetupMenuTick,
+            "expected menu tick to schedule exactly one successor, got " .. tostring(#world.deferred))
+    end
+
+    local function clickModalButton(buttonId)
+        local m = getMenu()
+        assertf(m ~= nil and m.confirmModal ~= nil, "expected an open SETUP_MENU modal")
+        gfx.mouse_cap, gfx.mouse_x, gfx.mouse_y = 0, 0, 0
+        consumeSingleMenuTick()
+        m = getMenu()
+        local rects = m and m.confirmModal and m.confirmModal.rendered and m.confirmModal.rendered.buttons or {}
+        local target = nil
+        for _, rect in ipairs(rects) do
+            if rect.id == buttonId then target = rect break end
+        end
+        assertf(target ~= nil, "modal button not rendered: " .. tostring(buttonId))
+        gfx.mouse_cap, gfx.mouse_x, gfx.mouse_y = 1, target.x + 2, target.y + 2
+        consumeSingleMenuTick()
+        gfx.mouse_cap, gfx.mouse_x, gfx.mouse_y = 0, 0, 0
+    end
+
+    -- (b) leftovers, No: opens in-window leftover-trash modal, menu starts once, nothing deleted; next start is quiet
     do
         local trash
-        local h = startup("no", function(hh) fillLive(hh); trash = mkTrash(hh, "models", "20260101-000000") end, { 7 })
+        local h = startup("no", function(hh) fillLive(hh); trash = mkTrash(hh, "models", "20260101-000000") end)
+        local m = getMenu()
+        assertf(#world.boxes == 0 and m and m.confirmModal and m.confirmModal.id == "leftover-trash",
+            "existing runtime presents leftover-trash consent inside SETUP_MENU without blocking msgBox")
+        assertf(contains(m.confirmModal.body, "Folders: 1"), "modal body names leftover count")
+        assertf(m.confirmModal.buttons[m.confirmModal.focusedIndex].id == "no", "default focus is No")
+        clickModalButton("no")
         local t = entryTrace(world)
-        assertf(#world.boxes == 1 and world.boxes[1].type == 4 and contains(world.boxes[1].text, "Folders: 1"), "one prompt: " .. t)
-        assertf(world.gfxInit == 1 and #world.deferred == 1 and world.deferred[1] == existingRuntimeSetupMenuTick, "the menu starts exactly once, one tick scheduled: " .. t)
+        assertf(getMenu().confirmModal == nil, "modal closed after No")
+        assertf(world.gfxInit == 1 and #world.deferred == 1 and world.deferred[1] == existingRuntimeSetupMenuTick, "the menu starts once and keeps ticking: " .. t)
         assertf(exists(trash) and #rmLaunches() == 0, "No keeps the folder")
         installStubs(OSNAME, "en", { entry = true, resource = h.root .. "/resource" })
-        assertf(#world.boxes == 0 and world.gfxInit == 1 and #world.deferred == 1, "the second start does not ask again: " .. entryTrace(world))
+        local m2 = getMenu()
+        assertf(#world.boxes == 0 and m2 and m2.confirmModal == nil and world.gfxInit == 1 and #world.deferred == 1,
+            "the second start does not ask again: " .. entryTrace(world))
         print("TRACE entry-no " .. t)
     end
-    -- (c) leftovers, Yes: prompt + report, then the menu once; the cleanup is the guarded launch
+    -- (c) leftovers, Yes: opens in-window leftover-trash modal -> Yes runs guarded cleanup -> in-window result modal
     do
         local trash
-        local h = startup("yes", function(hh) fillLive(hh); trash = mkTrash(hh, "runtime", "20260101-000000") end, { 6, 1 })
+        local h = startup("yes", function(hh) fillLive(hh); trash = mkTrash(hh, "runtime", "20260101-000000") end)
+        local m = getMenu()
+        assertf(#world.boxes == 0 and m and m.confirmModal and m.confirmModal.id == "leftover-trash",
+            "existing runtime presents leftover-trash modal")
+        clickModalButton("yes")
+        assertf(getMenu().confirmModal ~= nil and getMenu().confirmModal.id == "leftover-trash-result",
+            "cleanup started result shown in-window")
+        clickModalButton("close")
         local t = entryTrace(world)
-        assertf(#world.boxes == 2 and world.boxes[1].type == 4 and world.boxes[2].type == 0, "prompt then report: " .. t)
-        assertf(world.gfxInit == 1 and #world.deferred == 1 and world.deferred[1] == existingRuntimeSetupMenuTick, "the menu still starts exactly once: " .. t)
+        assertf(#world.boxes == 0 and getMenu().confirmModal == nil, "no blocking OS boxes used; result modal dismissed: " .. t)
+        assertf(world.gfxInit == 1 and #world.deferred == 1 and world.deferred[1] == existingRuntimeSetupMenuTick, "the menu still started once: " .. t)
         assertf(#rmLaunches() == 1 and rmLaunches()[1].cmd == setupTrashDeleteCommand(trash, h.audit, "runtime"), "one guarded launch")
         assertf(waitFor(function() return not exists(trash) end, 20) and liveIntact(h), "removed, live installation intact")
         print("TRACE entry-yes " .. t)

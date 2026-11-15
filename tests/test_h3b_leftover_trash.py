@@ -37,7 +37,7 @@ needs_lua = pytest.mark.skipif(not LUAS, reason="no Lua interpreter available")
 
 SETUP_TEXT = SETUP.read_text(encoding="utf-8")
 NEW_KEYS = ["setup_leftover_trash_prompt", "setup_leftover_trash_size_unknown", "setup_leftover_trash_started",
-            "setup_leftover_trash_partial", "setup_leftover_trash_changed"]
+            "setup_leftover_trash_partial", "setup_leftover_trash_changed", "setup_leftover_trash_uncertain"]
 
 SLOW_RM = """#!/bin/sh
 # slow rm shim (test only): while $H3B_TMP/slow.flag exists, delete operand folders entry by entry
@@ -131,9 +131,9 @@ def test_the_startup_trace_differs_from_the_baseline_only_by_the_one_prompt(lua,
     assert "TRACE macos no-leftovers boxes=[] defers=1 menuTickDefers=1 gfxInit=1 extWrites=5" in traces, traces
     assert "TRACE linux first-run-declined boxes=[4] defers=0 menuTickDefers=0 gfxInit=0 extWrites=7" in traces, traces
     assert "TRACE macos first-run-declined boxes=[4] defers=0 menuTickDefers=0 gfxInit=0 extWrites=5" in traces, traces
-    # with leftovers: exactly one more box (the question) and three more ExtState writes (busy on, busy off, the answer)
-    assert "TRACE linux leftovers-present boxes=[4] defers=1 menuTickDefers=1 gfxInit=1 extWrites=10" in traces, traces
-    assert "TRACE macos leftovers-present boxes=[4] defers=1 menuTickDefers=1 gfxInit=1 extWrites=8" in traces, traces
+    # with leftovers on existing runtime: no blocking msgBox; opens in-window leftover-trash modal and acquires busy lease
+    assert "TRACE linux leftovers-present boxes=[] defers=1 menuTickDefers=1 gfxInit=1 extWrites=9" in traces, traces
+    assert "TRACE macos leftovers-present boxes=[] defers=1 menuTickDefers=1 gfxInit=1 extWrites=7" in traces, traces
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +208,7 @@ def test_the_messages_never_claim_that_anything_has_already_been_removed_or_fini
     claims = {"en": r"\b(has|have) been (removed|deleted|cleaned)\b|\bwere (removed|deleted)\b|\bcleanup (is|was) (done|finished|complete)",
               "nl": r"\bis (opgeruimd|verwijderd|gewist)\b|\bzijn (opgeruimd|verwijderd|gewist)\b",
               "de": r"\bwurde[n]? (entfernt|gelöscht)\b"}
-    for key in ("setup_leftover_trash_prompt", "setup_leftover_trash_started", "setup_leftover_trash_partial"):
+    for key in ("setup_leftover_trash_prompt", "setup_leftover_trash_started", "setup_leftover_trash_partial", "setup_leftover_trash_uncertain"):
         for code, pattern in claims.items():
             value = _value(_language_block(text, code), key)
             assert not re.search(pattern, value, re.MULTILINE), "%s/%s claims completion: %s" % (code, key, value)
@@ -287,14 +287,14 @@ def test_the_cleanup_revalidates_the_exact_set_before_the_first_launch():
 def test_only_a_refusal_is_remembered_and_a_yes_is_never_stored():
     ask = _function("setupLeftoverTrashAsk")
     assert ask.count("setupLeftoverTrashRememberRefusal(set)") == 1
-    yes = ask[ask.index("answer == 6"):ask.index("appendDeleteAudit(\"Leftover-trash cleanup declined")]
-    assert "Remember" not in yes and "setExt" not in yes and "SetExtState" not in yes, "a Yes writes nothing"
-    assert ask.index("setupLeftoverTrashMeasureKb(set)") < ask.index("msgBox(") < ask.index("answer == 6")
+    accept = ask[ask.index("local function acceptLeftoverTrash"):ask.index("local function declineLeftoverTrash")]
+    assert "Remember" not in accept and "setExt" not in accept and "SetExtState" not in accept, "a Yes writes nothing"
+    assert ask.index("setupLeftoverTrashMeasureKb(set)") < ask.index("setupOpenConfirmModal(") < ask.index("msgBox(") < ask.index("answer == 6")
     assert "leftoverTrashAnswered" not in SETUP_TEXT, "the v1 'answered' memory is gone"
     assert BLOCK_CODE.count('setExt("leftoverTrashRefused"') == 1 and BLOCK_CODE.count("setExt(") == 1
     inner = _function("setupLeftoverTrashOfferInner")
     assert "setupLeftoverTrashMeasureKb" not in inner, "a refused set is never measured"
-    assert inner.index("setupLeftoverTrashPending(runtime)") < inner.index("setupLeftoverTrashIsRefused(set)") < inner.index("pcall(setupLeftoverTrashAsk, runtime, set)")
+    assert inner.index("setupLeftoverTrashPending(runtime)") < inner.index("setupLeftoverTrashIsRefused(set)") < inner.index("pcall(setupLeftoverTrashAsk, runtime, set, lease)")
 
 
 def test_the_refusal_identity_is_path_plus_directory_identity():
@@ -328,13 +328,14 @@ def test_the_disk_usage_must_be_complete_and_exact():
 def test_there_is_exactly_one_entry_point_in_the_setup_start_and_none_elsewhere():
     outside = SETUP_TEXT[:BLOCK_START] + SETUP_TEXT[BLOCK_END:]
     calls = re.findall(r"setupLeftoverTrash\w*\(", outside)
-    assert calls == ["setupLeftoverTrashOffer("], calls
-    call = outside.index("setupLeftoverTrashOffer(runtime)")
-    start = outside.index("startExistingRuntimeSetupMenu(runtime, separatorScript)", call - 400)
-    assert call < start
-    # after the H2 refusal flow, before any platform branch, behind a platform check
-    assert outside.rindex("if runtime.rejectedOverride then", 0, call) < call
-    assert outside[call - 120:call].count('OS == "Linux" or OS == "macOS"') == 1
+    assert calls == ["setupLeftoverTrashOffer(", "setupLeftoverTrashOffer("], calls
+    first_run_call = outside.index("setupLeftoverTrashOffer(runtime)")
+    menu_start = outside.index("startExistingRuntimeSetupMenu(runtime, separatorScript)", first_run_call)
+    existing_call = outside.index("setupLeftoverTrashOffer(runtime)", menu_start)
+    assert first_run_call < menu_start < existing_call
+    # both startup paths sit after the H2 refusal flow and behind a Linux/macOS check
+    assert outside.rindex("if runtime.rejectedOverride then", 0, first_run_call) < first_run_call
+    assert 'not runtimeLooksPresent(runtime)' in outside[first_run_call - 120:first_run_call]
     # never from Repair, the menu tick or the delete flows
     for name in ("existingRuntimeSetupMenuTick", "startLinuxSetup", "linuxSetupTick", "verifyExistingSetup"):
         assert "setupLeftoverTrash" not in _function(name), name
@@ -344,8 +345,10 @@ def test_there_is_exactly_one_entry_point_in_the_setup_start_and_none_elsewhere(
 
 
 def test_no_window_defer_or_mouse_state_is_involved():
-    for token in ("reaper.defer", "gfx.", "mouseWasDown", "SETUP_MENU"):
+    for token in ("reaper.defer", "gfx.", "mouseWasDown"):
         assert token not in BLOCK_CODE, token
+    # H3b may only reference SETUP_MENU to attach its reusable in-window modal (never directly driving gfx/defer)
+    assert "setupOpenConfirmModal(context.menu" in BLOCK_CODE
 
 
 def test_a_failure_inside_never_stops_setup_and_is_never_retried():
@@ -353,11 +356,16 @@ def test_a_failure_inside_never_stops_setup_and_is_never_retried():
     assert "pcall(setupLeftoverTrashOfferInner, runtime)" in offer and offer.count("setupLeftoverTrashOfferInner") == 1
     assert "appendDeleteAudit(" in offer and "return \"error\"" in offer, "logged, never retried"
     inner = _function("setupLeftoverTrashOfferInner")
-    # nothing is touched before there is something to ask: discovery first, ExtState only around a real question
-    assert inner.index("setupLeftoverTrashPending(runtime)") < inner.index("setupLeftoverTrashIsRefused(set)") < inner.index("SetExtState")
-    assert inner.count("reaper.SetExtState(EXT_SECTION") == 2
-    assert 'EXT_SECTION, "leftoverTrashBusy", tostring(os.time()), false)' in inner and 'EXT_SECTION, "leftoverTrashBusy", "", false)' in inner
-    assert "math.abs(os.time() - since) < 600" in inner, "the busy flag is a lease, not a latch"
-    assert inner.index("pcall(setupLeftoverTrashAsk, runtime, set)") < inner.rindex("SetExtState") < inner.index("error(outcome, 0)")
+    # Discovery, liveness and refusal precede any ownership writes; no extra no-leftover state.
+    assert inner.index("setupLeftoverTrashPending(runtime)") < inner.index("setupLeftoverTrashIsRefused(set)") < inner.index("setupLeftoverTrashAcquireLease()")
+    acquire = _function("setupLeftoverTrashAcquireLease")
+    assert acquire.count("reaper.SetExtState(EXT_SECTION") == 2
+    assert '"leftoverTrashLeaseSerial", nextSerial, false)' in acquire
+    assert '"leftoverTrashBusy", lease.raw, false)' in acquire
+    assert 'math.abs(now - lease.since) < 600' in _function("setupLeftoverTrashLeaseFresh")
+    release = _function("setupLeftoverTrashReleaseLease")
+    assert release.index('~= lease.raw then return false') < release.index('"leftoverTrashBusy", "", false)')
+    assert 'return reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") == ""' in release
+    assert inner.index("pcall(setupLeftoverTrashAsk, runtime, set, lease)") < inner.index("setupLeftoverTrashReleaseLease(lease, false)") < inner.index("error(outcome, 0)")
     assert "DeleteExtState" not in BLOCK_CODE, "the busy flag is released with an empty value, not deleted"
-    assert "setExt(" not in inner and "getExt(" not in inner, "the busy flag is never persisted (setExt always persists)"
+    assert "setExt(" not in acquire and "getExt(" not in acquire, "ownership is never persisted"

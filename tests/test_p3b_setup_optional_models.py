@@ -229,12 +229,16 @@ def test_first_run_yes_goes_through_the_shared_consent_and_install_road():
 # ---------------------------------------------------------------------------
 
 def test_the_consent_is_the_only_road_to_an_install():
-    assert OM_BLOCK.count("OM.startInstall(") == 3, "one definition and exactly two calls (the card, the first-run flow)"
+    assert OM_BLOCK.count("OM.startInstall(") == 4, "definition + card in-window modal + standalone card + first-run flow"
     assert re.search(r'if OM\.askConsent\(runtime, row, "card"\) then\s+OM\.startInstall\(runtime, separatorScript, row, row\.id\)', OM_BLOCK), \
-        "the card reaches startInstall only inside the Yes branch of the consent dialog, with the model's own id"
+        "the standalone card reaches startInstall only inside the Yes branch of the consent dialog, with the model's own id"
+    assert re.search(r'id = "optional-model-consent".*?onConfirm = function\(\).*?OM\.startInstall\(runtime, separatorScript, row, row\.id\)', OM_BLOCK, re.DOTALL), \
+        "the in-window menu modal reaches startInstall only inside explicit onConfirm consent with matching row.id"
+    assert re.search(r'elseif chosen == "optional-models" and OS ~= "Windows" then\s+OptionalModels\.runFlow\(runtime, separatorScript\)', SETUP_TEXT), \
+        "card click opens optional-models in-window without calling gfx.quit() first (F4 fix)"
     assert re.search(r'if OM\.askConsent\(runtime, row, "first-run"\) then\s+local nextIndex = index \+ 1\s+OM\.startInstall\(runtime, separatorScript, row, row\.id, function', OM_BLOCK), \
         "so does the first-run flow"
-    assert OM_BLOCK.count("OM.askConsent(") == 3, "definition + the two callers: one consent question for both"
+    assert OM_BLOCK.count("OM.askConsent(") == 3, "definition + the standalone/first-run callers"
     assert OM_BLOCK.count('" --consent " .. quoteArg(consent)') == 1
     assert 'tostring(consent or "") ~= id' in OM_BLOCK, "startInstall refuses a consent that is not the model id"
     assert "OptionalModels.startInstall" not in SETUP_TEXT.replace(OM_BLOCK, ""), "no caller outside the flow"
