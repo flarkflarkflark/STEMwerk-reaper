@@ -7628,6 +7628,7 @@ end
 function O.workerSource()
     return [==[
 # Embedded in Setup_Internal.lua; executed by the existing runtime's isolated Python.
+import errno
 import fcntl
 import json
 import math
@@ -7662,6 +7663,23 @@ def terminate_measurement_group(group, sig):
 home, mode = sys.argv[1:3]
 if mode not in FILES or not os.path.isabs(home) or os.path.normpath(home) != home or home in ("/", "//"):
     raise SystemExit(1)
+# Native Linux ExecProcess closes stdin. Reserve missing stdio before any internal
+# descriptor can occupy 0..2 and later be overwritten by daemon redirection.
+for fd in (0, 1, 2):
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        if exc.errno != errno.EBADF:
+            raise
+        null = os.open(os.devnull, os.O_RDWR)
+        try:
+            if null == fd:
+                os.set_inheritable(fd, True)
+            else:
+                os.dup2(null, fd)
+        finally:
+            if null != fd:
+                os.close(null)
 homefd = os.open(home, os.O_RDONLY | DIRECTORY | NOFOLLOW)
 
 

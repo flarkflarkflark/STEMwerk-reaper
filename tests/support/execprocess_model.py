@@ -11,11 +11,49 @@ usage: execprocess_model.py <timeout_ms> <command line>
   ExecProcess("echo hi") -> "-999"; ExecProcess("/bin/sh -c 'echo a; echo b'") works;
   ExecProcess("/bin/echo a;echo b") -> "a;echo b", i.e. no shell either).
 * stdout and stderr share the capture pipe; the call waits for the process.
+* Linux starts the invoked program with fd 0 genuinely closed (native REAPER 7.84).
+  EXECPROC_STDIN=devnull retains the earlier open-stdin control. Other platform
+  models retain their observed behavior; no macOS closed-stdin claim is made.
 * timeout > 0 and the process is still running: it is terminated, result -1005.
   timeout 0: wait forever.  timeout -1/-2: do not wait, result -1004.
 Prints  "<rc>\n<captured output>"  exactly like ExecProcess returns it.
 """
 import os, signal, subprocess, sys, time
+
+
+def launch(argv, **kwargs):
+    if (os.environ.get("EXECPROC_PLATFORM", "linux") != "linux"
+            or os.environ.get("EXECPROC_STDIN") == "devnull"):
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, **kwargs)
+    # Close stdin only in an isolated launcher, after Popen has installed capture.
+    # No preexec_fn in the runner; exec preserves literal argv and the child PID.
+    readfd, writefd = os.pipe()
+    try:
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-B", os.path.abspath(__file__),
+                 "--linux-child", str(writefd), *argv],
+                stdin=subprocess.DEVNULL, pass_fds=(writefd,), **kwargs)
+        finally:
+            os.close(writefd)
+        error = os.read(readfd, 65536)
+    finally:
+        os.close(readfd)
+    if error:
+        proc.wait()
+        raise OSError(error.decode("utf-8", errors="replace"))
+    return proc
+
+
+def linux_child():
+    errorfd = int(sys.argv[2])
+    os.set_inheritable(errorfd, False)  # EOF on successful exec; no target FD leak.
+    try:
+        os.close(0)
+        os.execvp(sys.argv[3], sys.argv[3:])
+    except OSError as exc:
+        os.write(errorfd, str(exc).encode("utf-8", errors="replace"))
+        os._exit(1)
 
 
 def tokenize(cmd):
@@ -54,12 +92,11 @@ def main():
             f.write(repr(argv) + "\n")
     try:
         if timeout_ms < 0:
-            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+            launch(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   start_new_session=True)
             sys.stdout.write("-1004\n")
             return
-        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT)
+        p = launch(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except OSError as e:
         sys.stdout.write("-1\n%s\n" % e)
         return
@@ -91,4 +128,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--linux-child"]:
+        linux_child()
+    else:
+        main()
