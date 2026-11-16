@@ -13,6 +13,7 @@ from .test_u1a_setup_consent import DEAD_PROXY_ENV, LUAS, needs_lua, provisioner
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = (
+    "unknown_dispatch_audit_fault", "dispatch_formatting_fault",
     "false_after_dispatch", "false_without_evidence", "exception_without_evidence",
     "known_predispatch", "partial_unknown", "origin_retry", "origin_fallback",
     "logging_failure", "lease_unique", "lease_expired", "lease_replaced",

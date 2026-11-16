@@ -246,18 +246,20 @@ def test_the_launch_script_is_built_from_literals_only():
     assert body.count("local script =") == 1
 
 
-def test_the_delete_models_branch_of_the_menu_tick_reschedules_and_shows_a_box():
-    start = SETUP_TEXT.index('if modal.kind == "models" then\n                        -- H3 v3')
-    branch = SETUP_TEXT[start:SETUP_TEXT.index("\n                        return\n", start)]
-    assert "msgBox(" in branch and "reaper.defer(existingRuntimeSetupMenuTick)" in branch
-    assert 'm.noticeText = msg or "Model cache deleted."' not in SETUP_TEXT, "the inline 2-line notice is no longer the only report"
+def test_the_delete_results_remain_in_the_owned_window_and_reschedule():
+    start = SETUP_TEXT.index("    local function executeConfirmedDelete(confirmedModal)")
+    branch = SETUP_TEXT[start:SETUP_TEXT.index("    local function openDeleteModal", start)]
+    assert "setupLeftoverTrashReportSafe(" in branch and "setupScheduleMenuTick(m)" in branch
+    assert "setupLeftoverTrashContext()" in branch and "context = context" in branch
+    assert "msgBox(" not in branch
+    assert 'm.noticeText = msg or "Model cache deleted."' not in SETUP_TEXT
 
 
 def test_both_delete_flows_use_the_guarded_launch_on_every_platform_and_no_bare_program_is_launched():
     assert SETUP_TEXT.count('setupDeleteGuard("models", modelDir, trashPath, runtime)') == 1
     assert SETUP_TEXT.count('setupDeleteGuard("runtime", runtimeDir, trashPath, runtime)') == 1
-    assert SETUP_TEXT.count('setupStartTrashDelete("models", trashPath)') == 1
-    assert SETUP_TEXT.count('setupStartTrashDelete("runtime", trashPath)') == 1
+    assert SETUP_TEXT.count('setupStartTrashDelete("models", trashPath, nil, opts.context)') == 1
+    assert SETUP_TEXT.count('setupStartTrashDelete("runtime", trashPath, nil, opts.context)') == 1
     # the old command shape is gone everywhere (it never started on macOS and was cut off after 1 s on Linux)
     assert 'exec("rm -rf "' not in SETUP_TEXT and ">/dev/null 2>&1 &\", 1000)" not in SETUP_TEXT
     # no platform gate in front of the guard or the launch

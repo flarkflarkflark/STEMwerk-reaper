@@ -476,7 +476,18 @@ local function getHome()
     if OS == "Windows" then
         return os.getenv("USERPROFILE") or "C:\\Users\\Default"
     end
-    return os.getenv("HOME") or "/tmp"
+    local home = os.getenv("HOME") or "/tmp"
+    if home:sub(1, 1) ~= "/" then return home end
+    -- Normalize only redundant POSIX HOME spelling, never targets or symlinks.
+    -- Leave parent traversal intact so the worker and deletion guards refuse it.
+    local parts = {}
+    for part in home:gmatch("[^/]+") do
+        if part == ".." then return home end
+        if part ~= "." then parts[#parts + 1] = part end
+    end
+    -- Exactly two leading separators have implementation-defined POSIX semantics.
+    local prefix = home:sub(1, 2) == "//" and home:sub(3, 3) ~= "/" and "//" or "/"
+    return prefix .. table.concat(parts, "/")
 end
 
 -- Issue #137: a saved runtimeBase that carries another operating system's
@@ -5412,6 +5423,7 @@ function setupChoiceLabel(choiceId)
         ["optional-models"] = "setup_choice_optional_models_label",
         ["delete-models"] = "setup_choice_delete_models_label",
         ["delete-runtime"] = "setup_choice_delete_runtime_label",
+        ["task-status"] = "setup_task_status_label",
         ["cancel"] = "setup_choice_cancel_label",
     })[tostring(choiceId or "")]
     return key and setupText(key, tostring(choiceId or "")) or tostring(choiceId or "")
@@ -5432,6 +5444,7 @@ function setupChoiceSubtitle(choiceId)
         ["optional-models"] = "setup_choice_optional_models_sub",
         ["delete-models"] = "setup_choice_delete_models_sub",
         ["delete-runtime"] = "setup_choice_delete_runtime_sub",
+        ["task-status"] = "setup_task_status_sub",
         ["cancel"] = "setup_choice_cancel_sub",
     })[tostring(choiceId or "")]
     return key and setupText(key, "") or ""
@@ -5452,6 +5465,7 @@ function setupSummaryLabel(choiceId, fallback)
         ["optional-models"] = "setup_summary_optional_models",
         ["delete-models"] = "setup_summary_delete_models",
         ["delete-runtime"] = "setup_summary_delete_runtime",
+        ["task-status"] = "setup_task_status_label",
         ["cancel"] = "setup_summary_cancel",
     })[tostring(choiceId or "")]
     return key and setupText(key, fallback or tostring(choiceId or "")) or tostring(fallback or choiceId or "")
@@ -6524,7 +6538,7 @@ end
 -- /bin/sh -c '<constant script>' sh <trash> <audit log> <label>. The script re-checks the
 -- trash name and that it is a plain directory (no symlink) at the moment it runs, deletes it
 -- in a detached background job and appends the real end of the deletion to the audit log.
-function setupTrashDeleteCommand(trashPath, auditPath, label)
+function setupTrashDeleteCommand(trashPath, auditPath, label, evidenceHome, workerPython, workerCode)
     local pathArg = setupDeleteExecArg(trashPath)
     local auditArg = setupDeleteExecArg(auditPath)
     local labelArg = setupDeleteExecArg(label)
@@ -6536,16 +6550,48 @@ function setupTrashDeleteCommand(trashPath, auditPath, label)
         .. '( rm -rf -- "$t"; r=$?; '
         .. 'printf "%s Delete-%s background cleanup finished rc=%s\\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$k" "$r" >> "$a" ) '
         .. '</dev/null >/dev/null 2>&1 &'
+    if evidenceHome then
+        local homeArg = setupDeleteExecArg(evidenceHome)
+        local pythonArg, codeArg = setupDeleteExecArg(workerPython), setupDeleteExecArg(workerCode)
+        if homeArg and pythonArg and codeArg then
+            -- Optional evidence is confined to a freshly allocated HOME diagnostic directory.
+            -- The H3 guards and its single rm primitive are unchanged. Parameters stay positional.
+            script = 't=$1; a=$2; k=$3; d=$4; '
+                .. 'case "$t" in */state/model-trash/models-*|*/.stemwerk-runtime-trash/runtime-*) ;; *) exit 2;; esac; '
+                .. 'if [ ! -d "$t" ] || [ -L "$t" ]; then exit 3; fi; '
+                .. '( i=$(ls -di -- "$t" 2>/dev/null); i=${i#"${i%%[![:space:]]*}"}; i=${i%% *}; '
+                .. 'if [ -n "$d" ]; then printf "U1B-CLEANUP\\n%s\\n%s\\n%s\\n" "$d" "$k" "$t" > "$d/start-tmp"; mv -- "$d/start-tmp" "$d/running"; fi; '
+                .. 'rm -rf -- "$t"; r=$?; gone=0; if [ ! -e "$t" ] && [ ! -L "$t" ]; then gone=1; fi; '
+                .. 'if [ -n "$d" ]; then printf "U1B-CLEANUP\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n" "$d" "$k" "$t" "$i" "$r" "$gone" > "$d/tmp"; mv -- "$d/tmp" "$d/result"; fi; '
+                .. 'printf "%s Delete-%s background cleanup finished rc=%s\\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$k" "$r" >> "$a" ) '
+                .. '</dev/null >/dev/null 2>&1 & if [ -n "$d" ]; then printf "U1B-JOB\\n%s\\n" "$d"; fi'
+            -- The Python keeper propagates this guarded shell's acknowledgement unchanged.
+            -- Its inherited lock protects the detached writer; cleanup is never signalled.
+            return [=[/bin/sh -c 'exec "$5" -I -S -B -c "$6" "$4" cleanup "$1" "$2" "$3" "$7"' sh ]=]
+                .. pathArg .. " " .. auditArg .. " " .. labelArg .. " " .. homeArg .. " " .. pythonArg .. " " .. codeArg .. " " .. setupDeleteExecArg(script)
+        end
+    end
     return "/bin/sh -c '" .. script .. "' sh " .. pathArg .. " " .. auditArg .. " " .. labelArg
 end
 
 -- Preserve the legacy acknowledgement/rc returns; the third result is the evidence-based
 -- outcome. A nonzero ExecProcess acknowledgement does not prove that its child never ran.
-function setupStartTrashDelete(kind, trashPath)
+function setupStartTrashDelete(kind, trashPath, task, context)
     local cmd = setupTrashDeleteCommand(trashPath, getHome() .. "/.stemwerk_setup_delete.log", kind)
     if not cmd then return false, -1, "not_started" end
-    local rc = exec(cmd, 10000)
-    return rc == 0, rc, rc == 0 and "started" or "unknown"
+    if not task and SETUP_MENU and SetupOperations then
+        task = SetupOperations.newCleanup({kind=kind, path=trashPath}, context or setupLeftoverTrashContext())
+    end
+    if task then
+        cmd = setupTrashDeleteCommand(trashPath, getHome() .. "/.stemwerk_setup_delete.log", kind, getHome(),
+            task.owner.workerPython or SetupOperations.python(task.owner.menu.runtime), SetupOperations.workerCode())
+    end
+    if task then task.dispatchAttempted = true end
+    local callOk, rc, out = pcall(exec, cmd, 10000)
+    if not callOk then rc, out = -1, "" end
+    local outcome = rc == 0 and "started" or "unknown"
+    if task then SetupOperations.launched(task, rc == 0, outcome, out) end
+    return rc == 0, rc, outcome
 end
 
 -- true = symlink, false = not a symlink, nil = could not be decided (callers refuse).
@@ -6747,7 +6793,7 @@ local function deleteDownloadedModels(runtime, opts)
         )
     end
 
-    local sizeText = estimateDirSize(modelDir)
+    local sizeText = opts.noDialogs and setupText("setup_unknown_plain", "unknown") or estimateDirSize(modelDir)
     local empty = dirIsEmpty(modelDir)
     appendSetupLog(runtime, "Delete-models exists: yes", false)
     appendSetupLog(runtime, "Delete-models empty: " .. tostring(empty), false)
@@ -6805,7 +6851,7 @@ local function deleteDownloadedModels(runtime, opts)
         -- ExecProcess runs no shell and (macOS) no PATH search: the background delete goes
         -- through the absolute /bin/sh (see setupTrashDeleteCommand). Never say "deleted"
         -- while it is still running.
-        local started, startRc, launchOutcome = setupStartTrashDelete("models", trashPath)
+        local started, startRc, launchOutcome = setupStartTrashDelete("models", trashPath, nil, opts.context)
         if not started then
             if launchOutcome ~= "not_started" then
                 appendDeleteAudit("Delete-models background launch outcome unknown rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
@@ -6910,7 +6956,7 @@ local function deleteRuntimeBase(runtime, opts)
         )
     end
 
-    local sizeText = estimateDirSize(runtimeDir)
+    local sizeText = opts.noDialogs and setupText("setup_unknown_plain", "unknown") or estimateDirSize(runtimeDir)
     local empty = dirIsEmpty(runtimeDir)
     appendSetupLog(runtime, "Delete-runtime exists: yes", false)
     appendSetupLog(runtime, "Delete-runtime empty: " .. tostring(empty), false)
@@ -6969,12 +7015,15 @@ local function deleteRuntimeBase(runtime, opts)
     end
     ensureDir(trashRoot)
 
+    if opts.context and SetupOperations then
+        opts.context.workerPython = SetupOperations.captureMovedPython(runtime, runtimeDir, trashPath)
+    end
     local moved = os.rename(runtimeDir, trashPath)
     if moved then
         appendDeleteAudit("Delete-runtime moved to trash path=" .. tostring(trashPath))
         -- see deleteDownloadedModels: no shell and no PATH search in ExecProcess, never claim
         -- "deleted" while it runs
-        local started, startRc, launchOutcome = setupStartTrashDelete("runtime", trashPath)
+        local started, startRc, launchOutcome = setupStartTrashDelete("runtime", trashPath, nil, opts.context)
         if not started then
             if launchOutcome ~= "not_started" then
                 appendDeleteAudit("Delete-runtime background launch outcome unknown rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
@@ -7011,7 +7060,7 @@ end
 -- Every candidate must pass setupDeleteGuard (the H3 guard, including the H2 rejected-runtime-base
 -- rule) and the cleanup reuses setupStartTrashDelete (the H3 guarded background launch, whose
 -- script re-checks name shape, plain directory and no symlink when it runs). Discovery is one
--- non-recursive listing per trash parent plus one bounded du; it never deletes anything.
+-- non-recursive listing per trash parent; the interactive du runs in a read-only worker.
 -- Consent lifecycle (v2): a No is remembered for the exact set (path + directory identity); a Yes
 -- authorizes only the targets validated at that moment and is NEVER stored. A cleanup that is still
 -- running (a live H3 job process for that folder) is not offered again and never launched twice; a
@@ -7095,11 +7144,16 @@ function setupLeftoverTrashMeasureKb(set)
     end
     local rc, out = exec("/bin/sh -c 'du -sk -- \"$@\" 2>/dev/null' sh " .. table.concat(args, " "), 6000)
     if rc ~= 0 then return nil end
+    return setupLeftoverTrashParseKb(set, out)
+end
+
+function setupLeftoverTrashParseKb(set, out)
     local sizes, lines = {}, 0
     for line in tostring(out or ""):gmatch("[^\r\n]+") do
         local kb, path = line:match("^(%d+)%s+(/.+)$")
         if not kb or sizes[path] then return nil end
-        sizes[path] = tonumber(kb)
+        sizes[path] = setupLeftoverTrashInteger(kb)
+        if not sizes[path] then return nil end
         lines = lines + 1
     end
     if lines ~= #set then return nil end
@@ -7107,6 +7161,7 @@ function setupLeftoverTrashMeasureKb(set)
     for _, item in ipairs(set) do
         if not sizes[item.path] then return nil end
         total = total + sizes[item.path]
+        if total > 9007199254740990 then return nil end
     end
     return total
 end
@@ -7238,6 +7293,7 @@ function setupLeftoverTrashReport(text, isError, context)
             kind = "leftover-trash-info",
             title = "STEMwerk Setup",
             body = text,
+            onCancel = context.onDismiss,
             replaceModal = m.confirmModal == context.resultModal,
             buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
         })
@@ -7390,7 +7446,11 @@ function setupLeftoverTrashCleanup(runtime, consented, context, mayLaunch)
             for rest = idx, #current do notAttempted[#notAttempted + 1] = current[rest].path end
             break
         end
-        local callOk, ok, rc, launchOutcome = pcall(function() return setupStartTrashDelete(item.kind, item.path) end)
+        local task = SetupOperations and SetupOperations.newCleanup(item, context)
+        local callOk, ok, rc, launchOutcome = pcall(function() return setupStartTrashDelete(item.kind, item.path, task) end)
+        if task and not task.dispatchAttempted then
+            SetupOperations.launched(task, callOk and ok, callOk and launchOutcome or "unknown")
+        end
         local confirmedStarted = callOk and ok == true and (launchOutcome == nil or launchOutcome == "started")
         local confirmedNotStarted = callOk and ok == false and launchOutcome == "not_started"
         if not confirmedStarted and not confirmedNotStarted then
@@ -7416,9 +7476,10 @@ end
 -- The question itself (consent, then the guarded cleanup). Only called with a non-empty set of pending folders that
 -- the user has not refused. A No is remembered; a Yes authorizes only what the cleanup re-validates now and is
 -- never stored (a failed or partial cleanup is therefore offered again at the next Setup start).
-function setupLeftoverTrashAsk(runtime, set, lease)
-    local context = setupLeftoverTrashContext()
-    local kb = setupLeftoverTrashMeasureKb(set)
+function setupLeftoverTrashAsk(runtime, set, lease, measured)
+    local context = measured and measured.context or setupLeftoverTrashContext()
+    local kb
+    if measured then kb = measured.kb else kb = setupLeftoverTrashMeasureKb(set) end
     local size = kb and setupLeftoverTrashFormatKb(kb)
         or setupText("setup_leftover_trash_size_unknown", "unknown (could not be measured quickly)")
     local body = setupDeleteText("setup_leftover_trash_prompt",
@@ -7492,14 +7553,17 @@ function setupLeftoverTrashAsk(runtime, set, lease)
     return declineLeftoverTrash()
 end
 
-function setupLeftoverTrashOfferInner(runtime)
-    local set, activeCount = setupLeftoverTrashPending(runtime)
+function setupLeftoverTrashOfferInner(runtime, options)
+    local set, activeCount, inventory = setupLeftoverTrashPending(runtime)
     if not set then
         appendDeleteAudit("Leftover-trash job state could not be determined (" .. tostring(activeCount) .. "): no question, nothing launched")
         return "unknown"
     end
     if #set == 0 then
         if activeCount > 0 then
+            if SETUP_MENU and SetupOperations then
+                SetupOperations.observeActive(SETUP_MENU, inventory)
+            end
             appendDeleteAudit("Leftover-trash cleanup is still running for " .. activeCount .. " folder(s): no question, no second job")
             return "active"
         end
@@ -7508,23 +7572,668 @@ function setupLeftoverTrashOfferInner(runtime)
     if setupLeftoverTrashIsRefused(set) then return "refused" end
     local lease = setupLeftoverTrashAcquireLease()
     if not lease then return "busy" end
-    local ok, outcome = pcall(setupLeftoverTrashAsk, runtime, set, lease)
+    if SETUP_MENU and SetupOperations then
+        local ok, outcome = pcall(SetupOperations.measure, runtime, set, lease, inventory)
+        if not ok or outcome ~= "measuring" then setupLeftoverTrashReleaseLease(lease, false) end
+        if not ok then error(outcome, 0) end
+        return outcome
+    end
+    local measured = options and options.skipMeasurement and { context = setupLeftoverTrashContext() } or nil
+    local ok, outcome = pcall(setupLeftoverTrashAsk, runtime, set, lease, measured)
     if outcome ~= "modal" then setupLeftoverTrashReleaseLease(lease, false) end
     if not ok then error(outcome, 0) end
     return outcome
 end
 
--- Setup start (Linux and macOS): the single entry point. Runs before any Setup window exists, so no gfx, no defer
--- and no mouse state are involved, and without leftovers it touches nothing (no ExtState, no prompt). A failure in
--- here never stops Setup and is never retried.
-function setupLeftoverTrashOffer(runtime)
+-- Setup start (Linux and macOS): the single entry point. Existing-runtime menus use
+-- U1b asynchronous measurement; pre-window first-run consent deliberately skips measurement. No leftovers means no ownership writes or prompt. Failures never retry cleanup.
+function setupLeftoverTrashOffer(runtime, options)
     if OS ~= "Linux" and OS ~= "macOS" then return "unsupported" end
-    local ok, result = pcall(setupLeftoverTrashOfferInner, runtime)
+    local ok, result = pcall(setupLeftoverTrashOfferInner, runtime, options)
     if not ok then
         pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(result)) end)
         return "error"
     end
     return result
+end
+
+-- U1b: task observation is part of the owned menu tick, never another defer chain.
+-- Diagnostic directories are allocated atomically by mktemp under HOME. They carry
+-- no consent; keeping them after close is safe, and late writers cannot find a new owner.
+do
+SetupOperations = {}
+    local O = SetupOperations
+
+function O.python(runtime)
+    local path = runtime and (runtime.venvPython or (runtime.base and runtime.base .. "/.venv/bin/python")) or ""
+    return fileExists(path) and path or ""
+end
+
+-- Runtime deletion moves its interpreter too. Resolve the base executable before
+-- that move; an unavailable interpreter leaves the legacy guarded launch intact.
+function O.captureMovedPython(runtime, source, destination)
+    local candidate = O.python(runtime)
+    if candidate == "" then return "" end
+    local arg = setupDeleteExecArg(candidate)
+    local code = setupDeleteExecArg("import os,sys;print(os.path.realpath(sys._base_executable))")
+    local ok, rc, out = pcall(exec, arg .. " -I -S -B -c " .. code, 1000)
+    local resolved = ok and rc == 0 and tostring(out):match("^(/[^\r\n]+)\n?$")
+    if resolved and setupDeleteExecArg(resolved) then candidate = resolved end
+    if candidate:sub(1, #source + 1) == source .. "/" then
+        return destination .. candidate:sub(#source + 1)
+    end
+    return candidate
+end
+
+function O.workerSource()
+    return [==[
+# Embedded in Setup_Internal.lua; executed by the existing runtime's isolated Python.
+import fcntl
+import json
+import math
+import os
+import re
+import secrets
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+WORK_SECONDS = 6.0
+GROUP_SECONDS = 8.0
+CLEANUP_RETENTION = 600.0
+STEP = 0.05
+VERSION = 2
+PREFIX = ".stemwerk-setup-"
+FILES = {
+    "measure": {"owner", "lock", "tmp", "sizes", "result"},
+    "cleanup": {"owner", "lock", "start-tmp", "running", "tmp", "result"},
+}
+NOFOLLOW = os.O_NOFOLLOW
+DIRECTORY = os.O_DIRECTORY
+def terminate_measurement_group(group, sig):
+    if os.getpgrp() != group or os.getsid(0) != group:
+        raise RuntimeError("measurement group is not owned by this caller")
+    os.killpg(group, sig)
+
+
+home, mode = sys.argv[1:3]
+if mode not in FILES or not os.path.isabs(home) or os.path.normpath(home) != home or home in ("/", "//"):
+    raise SystemExit(1)
+homefd = os.open(home, os.O_RDONLY | DIRECTORY | NOFOLLOW)
+
+
+def regular(fd, name):
+    s = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    return stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid() and s.st_nlink == 1
+
+
+def reclaim(name, minimum_age):
+    # A durable retired name binds directory identity even if a crash removes owner/lock.
+    retired = re.fullmatch(r"\.stemwerk-setup-retired\.(measure|cleanup)\.([0-9a-f]+)\.([0-9a-f]+)\.([0-9a-f]+)\.([0-9a-f]{16})", name)
+    normal = re.fullmatch(r"\.stemwerk-setup-(measure|cleanup)\.([0-9a-f]{16})", name)
+    if not retired and not normal:
+        return False
+    d = lock = None
+    try:
+        d = os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=homefd)
+        ident = os.fstat(d)
+        if ident.st_uid != os.getuid() or stat.S_IMODE(ident.st_mode) != 0o700:
+            return False
+        kind = (retired or normal).group(1)
+        if retired:
+            expected = tuple(int(retired.group(i), 16) for i in (2, 3, 4))
+            if expected != (ident.st_dev, ident.st_ino, ident.st_uid):
+                return False
+        else:
+            if not regular(d, "owner") or not regular(d, "lock"):
+                return False
+        if "lock" in os.listdir(d):
+            if not regular(d, "lock"):
+                return False
+            lock = os.open("lock", os.O_RDWR | NOFOLLOW, dir_fd=d)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not retired:
+            f = os.open("owner", os.O_RDONLY | NOFOLLOW, dir_fd=d)
+            try:
+                owner = json.loads(os.read(f, 4097))
+            finally:
+                os.close(f)
+            if owner.get("version") != VERSION or owner.get("dir") != home + "/" + name or owner.get("kind") != kind or owner.get("uid") != os.getuid():
+                return False
+            created = owner.get("created")
+            expires = owner.get("expires")
+            if not isinstance(created, (int, float)) or not math.isfinite(created) or created <= 0:
+                return False
+            if not isinstance(expires, (int, float)) or not math.isfinite(expires) or expires <= 0:
+                return False
+            if minimum_age > 0 and time.monotonic() < expires:
+                return False
+        names = os.listdir(d)
+        if not set(names).issubset(FILES[kind]) or not all(regular(d, n) for n in names):
+            return False
+        current = os.stat(name, dir_fd=homefd, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (ident.st_dev, ident.st_ino):
+            return False
+        if not retired:
+            tombstone = ".stemwerk-setup-retired.%s.%x.%x.%x.%s" % (kind, ident.st_dev, ident.st_ino, ident.st_uid, normal.group(2))
+            try:
+                os.stat(tombstone, dir_fd=homefd, follow_symlinks=False)
+                return False  # Never overwrite pre-existing or ambiguous retirement state.
+            except FileNotFoundError:
+                pass
+            os.rename(name, tombstone, src_dir_fd=homefd, dst_dir_fd=homefd)
+            name = tombstone
+        # Only fixed regular diagnostic files; lock goes last. No recursive deletion.
+        for n in sorted(FILES[kind] - {"lock"}) + ["lock"]:
+            if n in names:
+                try:
+                    os.unlink(n, dir_fd=d)
+                except FileNotFoundError:
+                    pass  # Another collector can only retire the same fixed files.
+        current = os.stat(name, dir_fd=homefd, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (ident.st_dev, ident.st_ino):
+            return False
+        os.rmdir(name, dir_fd=homefd)
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    finally:
+        if lock is not None:
+            os.close(lock)
+        if d is not None:
+            os.close(d)
+
+
+# Restart recovery never adopts results. An inherited flock protects every live writer.
+retired = 0
+for entry in os.scandir(homefd):
+    if entry.name.startswith(PREFIX):
+        age = GROUP_SECONDS if entry.name.startswith(PREFIX + "measure.") else CLEANUP_RETENTION
+        if reclaim(entry.name, age):
+            retired += 1
+            if retired >= 32:
+                break
+
+readpipe, writepipe = os.pipe()
+pid = os.fork()
+if pid:
+    os.close(writepipe)
+    os.close(homefd)
+    deadline = time.monotonic() + (0.8 if mode == "measure" else 9.0)
+    data = b""
+    while b"\n" not in data and len(data) <= 65536:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([readpipe], [], [], remaining)[0]:
+            raise SystemExit(1)
+        chunk = os.read(readpipe, 65537 - len(data))
+        if not chunk:
+            raise SystemExit(1)
+        data += chunk
+    ack = json.loads(data)
+    sys.stdout.write(ack[1])
+    raise SystemExit(ack[0] if 0 <= ack[0] <= 255 else 1)
+
+# Detached ownership is kernel-enforced: a private session/process group, never an external PID lookup.
+os.close(readpipe)
+os.setsid()
+group = os.getpgrp()
+null = os.open(os.devnull, os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(null, fd)
+os.close(null)
+started = time.monotonic()
+
+
+
+
+def until(deadline):
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(STEP, remaining))
+
+
+def notify(rc, text):
+    try:
+        os.write(writepipe, (json.dumps([rc, text]) + "\n").encode())
+    except OSError:
+        pass  # The UI may be gone; this never authorizes or retries an action.
+    os.close(writepipe)
+
+
+def retire_when_unlocked(deadline, minimum_age):
+    until(deadline)
+    for _ in range(40):
+        if reclaim(name, minimum_age) or not os.path.exists(dirpath):
+            return
+        time.sleep(STEP)
+
+
+# Arm the group bound before allocating artifacts or launching any descendant.
+if mode == "measure":
+    watchdog = os.fork()
+    if watchdog == 0:
+        os.close(writepipe)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            until(started + WORK_SECONDS)
+            terminate_measurement_group(group, signal.SIGTERM)
+            until(started + GROUP_SECONDS)
+        finally:
+            terminate_measurement_group(group, signal.SIGKILL)
+            os._exit(1)
+
+created_here = False
+dfd = lockfd = None
+try:
+    for attempt in range(16):
+        name = PREFIX + mode + "." + secrets.token_hex(8)
+        try:
+            os.mkdir(name, 0o700, dir_fd=homefd)
+            created_here = True
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise SystemExit(1)
+    dirpath = home + "/" + name
+    dfd = os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=homefd)
+    lockfd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600, dir_fd=dfd)
+    fcntl.flock(lockfd, fcntl.LOCK_EX)
+    f = os.open("owner", os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600, dir_fd=dfd)
+    try:
+        payload = json.dumps(dict(version=VERSION, dir=dirpath, kind=mode, uid=os.getuid(), created=time.time(), group=group, expires=started + (GROUP_SECONDS if mode == "measure" else CLEANUP_RETENTION))).encode()
+        if os.write(f, payload) != len(payload):
+            raise OSError("short artifact-owner write")
+    finally:
+        os.close(f)
+except BaseException:
+    # Only this invocation's just-created construction files; no writer has started.
+    try:
+        if created_here:
+            if dfd is not None:
+                for item in FILES[mode]:
+                    try:
+                        if regular(dfd, item):
+                            os.unlink(item, dir_fd=dfd)
+                    except FileNotFoundError:
+                        pass
+            os.rmdir(name, dir_fd=homefd)
+    except OSError:
+        pass  # Filesystem failures cannot justify broader deletion.
+    raise
+
+if mode == "measure":
+    # Reaper termination cannot remove the deadline. The watchdog is itself a member
+    # of the group it signals: while it lives, that group id cannot belong to anyone else.
+    try:
+        janitor = os.fork()
+    except BaseException:
+        os.close(lockfd)
+        reclaim(name, 0)
+        notify(1, "")
+        os._exit(1)
+    if janitor == 0:
+        os.close(writepipe)
+        os.close(lockfd)
+        os.close(dfd)
+        os.setsid()
+        try:
+            retire_when_unlocked(started + GROUP_SECONDS + STEP, 0)
+        finally:
+            os._exit(0)
+    notify(0, dirpath + "\n")
+    try:
+        p1, p2, *targets = sys.argv[3:]
+        # Same nonrecursive inventory and recursive du as v1, inside the bounded group.
+        script = ('p1=$1; p2=$2; shift 2; inventory() { printf "INVENTORY\\n"; '
+                  'for f in "$p1"/models-* "$p2"/runtime-*; do '
+                  'case "$f" in *[[:cntrl:]]*) continue;; esac; '
+                  'if [ -d "$f" ] && [ ! -L "$f" ]; then QUOTING_STYLE=literal ls -di -- "$f" 2>/dev/null; fi; '
+                  'done; printf "END\\n"; }; inventory; '
+                  'du -sk -- "$@" > sizes 2>/dev/null; r=$?; printf "SIZE\\n%s\\n" "$r"; '
+                  'cat sizes; printf "END\\n"; inventory')
+        os.fchdir(dfd)
+        with open("tmp", "w") as out:
+            out.write("U1B-MEASURE\n" + dirpath + "\n")
+            out.flush()
+            subprocess.run(["/bin/sh", "-c", script, "sh", p1, p2, *targets], stdout=out, stderr=subprocess.DEVNULL, pass_fds=(lockfd,), check=False)
+        os.rename("tmp", "result", src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os._exit(0)  # Watchdog owns residual descendants; janitor owns ephemeral artifacts.
+
+# Cleanup is never timed out or signalled. Only its diagnostic directory is retained.
+try:
+    target, audit, kind, script = sys.argv[3:]
+    proc = subprocess.Popen(["/bin/sh", "-c", script, "sh", target, audit, kind, dirpath], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=(lockfd,))
+    output, _ = proc.communicate()
+    notify(proc.returncode, output.decode("utf-8", errors="replace"))
+except BaseException:
+    try:
+        notify(1, "")
+    except OSError:
+        pass
+finally:
+    os.close(lockfd)
+    os.close(dfd)
+# The shell's detached deletion subshell inherits the lock. Never retire active evidence.
+while True:
+    try:
+        probe = os.open(dirpath + "/lock", os.O_RDWR | NOFOLLOW)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        finally:
+            os.close(probe)
+    except BlockingIOError:
+        time.sleep(STEP)
+    except OSError:
+        os._exit(0)
+retire_when_unlocked(time.monotonic() + CLEANUP_RETENTION, 0)
+os._exit(0)
+]==]
+end
+
+function O.workerCode()
+    -- Encode the readable constant only to cross ExecProcess's quote-only argv parser.
+    local hex = O.workerSource():gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    return 'exec(bytes.fromhex("' .. hex .. '")) # STEMWERK_SETUP_WORKER_V2'
+end
+
+function O.now()
+    if reaper and reaper.time_precise then return reaper.time_precise() end
+    return os.time()
+end
+
+function O.owns(task)
+    return not task.abandoned and setupLeftoverTrashOwnsUi(task.owner)
+end
+
+function O.newTask(kind, context)
+    local m = context.menu
+    if not m or not setupLeftoverTrashOwnsUi(context) then return nil end
+    m.setupTasks = m.setupTasks or {}
+    -- Bound per-frame observation work and retained UI state.
+    if #m.setupTasks >= 32 then return nil end
+    local task = { identity = {}, kind = kind, owner = context, state = "pending", startedAt = O.now() }
+    task.id = tostring(m.generation) .. ":" .. tostring(#m.setupTasks + 1)
+    m.setupTasks[#m.setupTasks + 1] = task
+    return task
+end
+
+function O.read(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local ok, text = pcall(function() return f:read(65537) end)
+    pcall(function() f:close() end)
+    if not ok or not text or #text > 65536 then return false end
+    return text
+end
+
+function O.cancel(task)
+    if task.kind ~= "measure" or task.settled then return end
+    task.settled, task.state = true, "cancelled"
+    setupLeftoverTrashReleaseLease(task.lease, false)
+end
+
+function O.invalidate(m)
+    for _, task in ipairs(m.setupTasks or {}) do
+        O.cancel(task)
+        task.abandoned = true
+    end
+end
+
+function O.inventory(text, expected)
+    local found = {}
+    for line in text:gmatch("[^\n]+") do
+        local inode, path = line:match("^%s*(%d+) (/.+)$")
+        if not inode then return false end
+        local parent, leaf = path:match("^(.*)/([^/]+)$")
+        local kind = parent and parent:match("/state/model%-trash$") and "models"
+            or parent and parent:match("/%.stemwerk%-runtime%-trash$") and "runtime"
+        if kind then
+            local pattern = "^" .. kind .. "%-%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d"
+            if leaf:match(pattern .. "$") or leaf:match(pattern .. "%-%d+$") then
+                found[#found + 1] = { path = path, kind = kind, inode = inode }
+            end
+        end
+    end
+    table.sort(found, function(a,b) return a.path < b.path end)
+    return setupLeftoverTrashSameSet(expected, found)
+end
+
+function O.measureResult(task, text)
+    if type(text) ~= "string" then return nil, false end
+    local id, before, rc, sizes, after = text:match("^U1B%-MEASURE\n([^\n]+)\nINVENTORY\n(.-)END\nSIZE\n(%d+)\n(.-)END\nINVENTORY\n(.-)END\n$")
+    if not id or id ~= task.dir then return nil, false end
+    if not O.inventory(before, task.inventory) or not O.inventory(after, task.inventory) then return nil, true end
+    if rc ~= "0" then return nil, false end
+    return setupLeftoverTrashParseKb(task.set, sizes), false
+end
+
+function O.finishMeasure(task, text, timedOut)
+    if task.settled or not O.owns(task) then return end
+    task.settled = true -- consume before formatting, modal callbacks, or any possible reentry
+    local kb, changed = O.measureResult(task, text)
+    local m = task.owner.menu
+    -- An unrelated modal on the same menu cannot be replaced by this result.
+    if m.confirmModal ~= task.modal then
+        task.state = "cancelled"
+        setupLeftoverTrashReleaseLease(task.lease, false)
+        return
+    end
+    m.confirmModal = nil
+    if changed then
+        task.state = "failed"
+        setupLeftoverTrashReleaseLease(task.lease, false)
+        setupLeftoverTrashReportSafe(setupText("setup_leftover_trash_changed", "The leftover folders changed; nothing was removed."), true, task.owner)
+        return
+    end
+    task.state = timedOut and "outcome_unknown" or "awaiting_consent"
+    local ok, result = pcall(setupLeftoverTrashAsk, task.runtime, task.set, task.lease, { kb = kb, context = task.owner })
+    if ok and result == "modal" and O.owns(task) and m.confirmModal and m.confirmModal.id == "leftover-trash" then
+        m.confirmModal.measurementTask = task
+        if task.missingPython then
+            m.confirmModal.body = m.confirmModal.body .. "\n\n" .. setupText("setup_task_python_unavailable", "Runtime Python is unavailable, so the size could not be measured. No cleanup has been started.")
+        end
+    end
+    if not ok or result ~= "modal" then
+        setupLeftoverTrashReleaseLease(task.lease, false)
+        task.state = "failed"
+        pcall(function() appendDeleteAudit("Measurement consent presentation failed: " .. tostring(result)) end)
+        setupLeftoverTrashReportSafe(setupText("setup_task_outcome_unknown", "Outcome unknown. No automatic retry."), true, task.owner)
+    end
+end
+
+function O.measure(runtime, set, lease, inventory)
+    local context = setupLeftoverTrashContext()
+    local task = O.newTask("measure", context)
+    if not task then return "busy" end
+    task.set, task.inventory, task.runtime, task.lease = {}, {}, runtime, lease
+    -- Freeze each identity; neither caller mutation nor display state changes the request.
+    for _, item in ipairs(set) do task.set[#task.set+1] = {path=item.path, kind=item.kind, inode=item.inode} end
+    for _, item in ipairs(inventory or set) do task.inventory[#task.inventory+1] = {path=item.path, kind=item.kind, inode=item.inode} end
+    task.deadline = O.now() + 6
+    local locations = setupLeftoverTrashLocations(runtime)
+    local args = { setupDeleteExecArg(getHome()), setupDeleteExecArg(locations[1].parent), setupDeleteExecArg(locations[2].parent) }
+    for _, item in ipairs(task.set) do args[#args+1] = setupDeleteExecArg(item.path) end
+    if #args ~= 3 + #set then O.cancel(task); return "error" end
+    -- The existing runtime provides portable POSIX process groups and inherited locks.
+    -- Code is constant; validated paths remain argv. No new production module is installed.
+    local pythonArg, codeArg = setupDeleteExecArg(O.python(runtime)), setupDeleteExecArg(O.workerCode())
+    if not codeArg then O.cancel(task); return "error" end
+    task.state = "measuring"
+    local opened = setupOpenConfirmModal(context.menu, {
+        id = "leftover-trash-measure", kind = "leftover-trash-measure", title = "STEMwerk Setup",
+        body = setupText("setup_task_measuring", "Measuring leftover folders… No files are changed. The read-only worker has a time limit. Cancel discards its result."),
+        buttons = {{ id = "cancel", label = setupText("cancel", "Cancel"), role = "cancel" }},
+        onCancel = function() O.cancel(task) end,
+    })
+    if not opened then O.cancel(task); return "busy" end
+    task.modal = context.menu.confirmModal
+    if not pythonArg then
+        task.missingPython = true
+        O.finishMeasure(task, false, true)
+        return "measuring"
+    end
+    local ok, rc, out = pcall(exec, pythonArg .. " -I -S -B -c " .. codeArg .. " " .. args[1] .. " measure " .. table.concat(args, " ", 2), 1000)
+    local dir = ok and rc == 0 and tostring(out):match("^([^\n]+)\n?$")
+    local prefix = getHome() .. "/.stemwerk-setup-measure."
+    if dir and dir:sub(1,#prefix) == prefix and dir:sub(#prefix+1):match("^%w+$") then
+        task.dir = dir
+    else
+        O.finishMeasure(task, false, true)
+    end
+    return "measuring"
+end
+
+function O.newCleanup(item, context)
+    local task = O.newTask("cleanup", context)
+    if not task then return nil end
+    task.path, task.targetKind, task.inode = item.path, item.kind, item.inode
+    task.deadline = O.now() + 600
+    local m = context.menu
+    for _, choice in ipairs(m.choices) do if choice.id == "task-status" then return task end end
+    table.insert(m.choices, #m.choices, {id="task-status", accent={0.22,0.62,0.70}})
+    return task
+end
+
+function O.observeActive(m, set)
+    local context = setupLeftoverTrashContext()
+    if context.menu ~= m then return end
+    for _, item in ipairs(set or {}) do
+        local task = O.newCleanup(item, context)
+        if task then
+            task.kind, task.state, task.settled = "cleanup_observation", "running", true
+        end
+    end
+    O.showStatus(m)
+end
+
+function O.launched(task, acknowledged, outcome, out)
+    if not task or task.settled then return end
+    task.launchOutcome = outcome
+    task.state = outcome == "started" and acknowledged == true and "dispatch_confirmed"
+        or outcome == "not_started" and "failed" or "outcome_unknown"
+    local dir = tostring(out or ""):match("^U1B%-JOB\n([^\n]+)\n$")
+    local prefix = getHome() .. "/.stemwerk-setup-cleanup."
+    if dir and dir:sub(1,#prefix) == prefix and dir:sub(#prefix+1):match("^%w+$") then task.dir = dir end
+    if outcome == "not_started" then task.settled = true end
+end
+
+function O.pollCleanup(task)
+    if O.now() >= task.deadline then
+        task.settled, task.state = true, "outcome_unknown"
+        return
+    end
+    if not task.dir then
+        task.settled, task.state = true, "outcome_unknown"
+        return
+    end
+    local text = O.read(task.dir .. "/result")
+    if text == nil then
+        local running = O.read(task.dir .. "/running")
+        if not O.owns(task) then return end
+        if running == "U1B-CLEANUP\n" .. task.dir .. "\n" .. task.targetKind .. "\n" .. task.path .. "\n" then
+            -- A job-specific start record establishes that work began; it does not
+            -- prove current process liveness. Keep dispatch confirmed without live evidence.
+            task.observedStart = true
+        elseif running ~= nil then
+            task.settled, task.state = true, "outcome_unknown"
+        end
+        return
+    end
+    local id, kind, path, inode, rc, removed
+    if type(text) == "string" then
+        id, kind, path, inode, rc, removed = text:match(
+            "^U1B%-CLEANUP\n([^\n]+)\n([^\n]+)\n([^\n]+)\n(%d+)\n(%d+)\n([01])\n$")
+    end
+    if not O.owns(task) then return end
+    task.settled = true
+    if not id or id ~= task.dir or kind ~= task.targetKind or path ~= task.path or (task.inode and inode ~= task.inode) then
+        task.state = "outcome_unknown"
+    elseif rc == "0" and removed == "1" then
+        task.state = "completed_successfully"
+    else
+        task.state = "failed"
+    end
+end
+
+function O.statusText(m)
+    local lines = {setupText("setup_task_cleanup_note", "Dispatched cleanup cannot be cancelled here. No operation is retried automatically.")}
+    for _, task in ipairs(m.setupTasks or {}) do
+        if (task.kind == "cleanup" or task.kind == "cleanup_observation") and O.owns(task) then
+            local activity = not task.settled and task.state == "dispatch_confirmed" and (" " .. ({"|", "/", "-", "\\"})[math.floor(O.now()*4)%4+1]) or ""
+            lines[#lines+1] = "\n" .. task.path .. "\n" .. setupText("setup_task_" .. task.state, task.state) .. activity
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
+function O.showStatus(m)
+    if SETUP_MENU ~= m or m.closed then return false end
+    local opened = setupOpenConfirmModal(m, {
+        id="setup-task-status", title="STEMwerk Setup", body=O.statusText(m),
+        buttons={{id="close",label=setupText("close","Close"),role="cancel"}},
+    })
+    if opened then m.taskStatusModal = m.confirmModal end
+    return opened
+end
+
+function O.present(m)
+    if m.closed or SETUP_MENU ~= m then return end
+    if m.taskStatusModal and m.confirmModal == m.taskStatusModal then
+        m.taskStatusModal.body = O.statusText(m)
+    end
+    for _, task in ipairs(m.setupTasks or {}) do
+        if task.kind == "measure" and not task.settled and m.confirmModal == task.modal then
+            task.modal.body = setupText("setup_task_measuring", "Measuring leftover folders… No files are changed. The read-only worker has a time limit. Cancel discards its result.")
+                .. " " .. ({"|", "/", "-", "\\"})[math.floor(O.now()*4)%4+1]
+        elseif task.kind == "cleanup" and O.owns(task) then
+            local context = task.owner
+            if context.resultModal and m.confirmModal == context.resultModal then
+                context.statusBase = context.statusBase or context.resultModal.body
+                context.resultModal.body = context.statusBase .. "\n\n" .. O.statusText(m)
+            end
+        end
+    end
+end
+
+function O.poll(m)
+    if m.closed or SETUP_MENU ~= m or m.pollingSetupTasks then return end
+    m.pollingSetupTasks = true
+    local tasks = m.setupTasks or {}
+    for _ = 1, math.min(4, #tasks) do
+        m.setupTaskCursor = (m.setupTaskCursor or 0) % #tasks + 1
+        local task = tasks[m.setupTaskCursor]
+        if O.owns(task) and not task.settled then
+            local ok, err = pcall(function()
+                if task.kind == "measure" then
+                    -- Deadline takes precedence over even a late, valid record.
+                    if O.now() >= task.deadline then O.finishMeasure(task, nil, true)
+                    else
+                        local text = task.dir and O.read(task.dir .. "/result")
+                        if text ~= nil then O.finishMeasure(task, text, false) end
+                    end
+                elseif O.pollCleanup then O.pollCleanup(task) end
+            end)
+            if not ok then
+                task.settled, task.state = true, "outcome_unknown"
+                if task.kind == "measure" then
+                    setupLeftoverTrashReleaseLease(task.lease, false)
+                    if m.confirmModal == task.modal then m.confirmModal = nil end
+                end
+                pcall(function() appendDeleteAudit("Setup task observation failed: " .. tostring(err)) end)
+            end
+        end
+    end
+    pcall(O.present, m)
+    m.pollingSetupTasks = false
+end
 end
 
 local function clearTransientSetupState(runtime)
@@ -8293,6 +9002,7 @@ end
         if not m then
             return
         end
+        if SetupOperations then SetupOperations.invalidate(m) end
         m.closed = true
         m.activeToken = nil
         m.inTick = false
@@ -8702,6 +9412,30 @@ end)()
 function existingRuntimeSetupMenuTick()
     local m = setupEnterOwnedMenuTick()
     if not m then return end
+    local inputModal, ch = m.confirmModal, gfx.getchar()
+    local inputHandled = false
+    m.lastKey = ch
+    if inputModal and inputModal.measurementTask and not inputModal.firstVisible and (ch == 27 or ch < 0) then
+        local task = inputModal.measurementTask
+        inputModal.onCancel = function()
+            task.state = "cancelled"
+            setupLeftoverTrashReleaseLease(task.lease, false)
+        end
+        local status = setupHandleConfirmModalInput(m, inputModal, ch, nil)
+        if status == "closed" or m.closed or SETUP_MENU ~= m then return end
+        inputHandled = true
+    end
+    if not inputHandled and inputModal and inputModal.kind == "leftover-trash-measure" then
+        -- Visible measuring controls own this event. Unrendered controls are not armed;
+        -- window close/Escape still withdraw the read-only request immediately.
+        if inputModal.rendered or ch == 27 or ch < 0 then
+            local status = setupHandleConfirmModalInput(m, inputModal, ch, inputModal.rendered and inputModal.rendered.buttons)
+            if status == "closed" or m.closed or SETUP_MENU ~= m then return end
+        end
+        inputHandled = true
+    end
+    if SetupOperations then SetupOperations.poll(m) end
+    if m.closed or SETUP_MENU ~= m then return end
     refreshSetupMenuChoiceLabels(m)
     enforceSetupWindowMinimum(m)
     local w, h = gfx.w, gfx.h
@@ -9423,45 +10157,28 @@ function existingRuntimeSetupMenuTick()
     end
 
     local function executeConfirmedDelete(confirmedModal)
+        local context = setupLeftoverTrashContext()
         local ok, msg
         if confirmedModal.kind == "models" then
-            ok, msg = deleteDownloadedModels(m.runtime, { skipConfirm = true, noDialogs = true })
+            ok, msg = deleteDownloadedModels(m.runtime, { skipConfirm = true, noDialogs = true, context = context })
         else
-            ok, msg = deleteRuntimeBase(m.runtime, { skipConfirm = true, noDialogs = true })
+            ok, msg = deleteRuntimeBase(m.runtime, { skipConfirm = true, noDialogs = true, context = context })
         end
         m.confirmModal = nil
-        do
-            local modal = confirmedModal
-            if modal.kind == "models" then
-                        -- H3 v3: whatever the outcome (done, refused, launch failed) the result goes into a
-                        -- message box (the inline notice wraps to 2 lines) and the menu keeps running. This
-                        -- branch used to `return` without re-scheduling the tick, which ended the loop and
-                        -- closed the Setup window without showing anything.
-                        msgBox("STEMwerk Setup", tostring(msg or "Delete action failed."), ok and 0 or 16)
-                        m.mouseWasDown = true
-                        m.skipNextMenuDefer = true
-                        gfx.update()
-                        if setupScheduleMenuTick then
-                            setupScheduleMenuTick(m)
-                        else
-                            reaper.defer(existingRuntimeSetupMenuTick)
-                        end
-                        return
+        if SETUP_MENU ~= m or m.closed then return end
+        if confirmedModal.kind == "runtime" and ok then
+            context.onDismiss = function(_, reason)
+                if reason == "window-close" or not setupLeftoverTrashOwnsUi(context) then return end
+                gfx.quit()
+                setupInvalidateMenu(m)
+                verifyExistingSetup(m.runtime, m.separatorScript)
             end
         end
-        if ok then
-            local runtime = m.runtime
-            local separatorScript = m.separatorScript
-            if msg and msg ~= "" then
-                msgBox("STEMwerk Setup", tostring(msg), 0)
-            end
-            gfx.quit()
-            setupInvalidateMenu(m)
-            verifyExistingSetup(runtime, separatorScript)
-            return
-        end
-        m.noticeText = msg or "Delete action failed."
-        m.noticeUntil = os.time() + 8
+        setupLeftoverTrashReportSafe(tostring(msg or "Delete action failed."), not ok, context)
+        m.mouseWasDown = true
+        m.skipNextMenuDefer = true
+        setupScheduleMenuTick(m)
+        return
     end
 
     local function openDeleteModal(kind, step, runtimeDir, sizeText, waitKeyRelease)
@@ -9515,9 +10232,16 @@ function existingRuntimeSetupMenuTick()
         })
     end
 
-    local ch = gfx.getchar()
-    if modal then
-        local status = setupHandleConfirmModalInput(m, modal, ch, modalBtnRects)
+    if modal or inputModal then
+        -- A poll-created successor renders this frame but cannot inherit its predecessor's event.
+        local status
+        local inputArmed = not modal or not modal.measurementTask or modal.firstVisible
+        if modal and not inputArmed then
+            modal.waitKeyRelease, modal.waitMouseRelease = true, true
+        end
+        if not inputHandled and modal == inputModal and inputArmed then
+            status = setupHandleConfirmModalInput(m, modal, ch, modalBtnRects)
+        end
         if status == "closed" or m.closed or SETUP_MENU ~= m then
             return
         end
@@ -9526,6 +10250,7 @@ function existingRuntimeSetupMenuTick()
             return
         end
         gfx.update()
+        if modal and m.confirmModal == modal then modal.firstVisible = true end
         setupScheduleMenuTick(m)
         return
     end
@@ -9559,6 +10284,12 @@ function existingRuntimeSetupMenuTick()
 
     gfx.update()
 
+    if chosen == "task-status" then
+        SetupOperations.showStatus(m)
+        setupScheduleMenuTick(m)
+        return
+    end
+
     if chosen == "open-logs" then
         openPath(m.runtime.runtimeLogs)
         setupScheduleMenuTick(m)
@@ -9573,14 +10304,14 @@ function existingRuntimeSetupMenuTick()
 
     if chosen == "delete-runtime" then
         local ctx = getRuntimeDeleteContext(m.runtime)
-        openDeleteModal("runtime", 1, ctx.runtimeDir, estimateDirSize(ctx.runtimeDir), false)
+        openDeleteModal("runtime", 1, ctx.runtimeDir, setupText("setup_unknown_plain", "unknown"), false)
         setupScheduleMenuTick(m)
         return
     end
 
     if chosen == "delete-models" then
         local ctx = getModelsDeleteContext(m.runtime)
-        openDeleteModal("models", 1, ctx.modelDir, estimateDirSize(ctx.modelDir), false)
+        openDeleteModal("models", 1, ctx.modelDir, setupText("setup_unknown_plain", "unknown"), false)
         setupScheduleMenuTick(m)
         return
     end
@@ -10654,7 +11385,8 @@ do
 
     -- H3b: pre-window leftover-trash consent only on first-run (before any Setup window exists).
     if (OS == "Linux" or OS == "macOS") and not runtimeLooksPresent(runtime) then
-        setupLeftoverTrashOffer(runtime)
+        -- No owned menu exists yet: show unknown size instead of blocking first-run consent.
+        setupLeftoverTrashOffer(runtime, { skipMeasurement = true })
     end
 
     if OS == "Windows" then

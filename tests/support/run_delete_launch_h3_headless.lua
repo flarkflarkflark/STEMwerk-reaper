@@ -752,15 +752,19 @@ local function testTheSetupWindowStaysOpenAfterDeleteModels()
         session.tick(1, pos.x + 2, pos.y + 2)
         -- 1) the menu loop continues (the tick re-schedules itself) and nothing closes the window
         assertf(session.reschedulesTheTick(), label .. ": the menu tick is re-scheduled (the window must not close by itself)")
-        assertf(setupMenu() ~= nil and session.rec.quits == 0 and setupMenu().confirmModal == nil, label .. ": window and menu state are kept")
-        -- 2) the truthful result is shown in a message box
-        assertf(#world.boxes == 1 and contains(world.boxes[1].text, want) and world.boxes[1].type == boxType,
-            label .. ": one message box with the result (" .. want .. "): " .. tostring(world.boxes[1] and world.boxes[1].text))
-        assertf(outcome == "refused" or not claimsCompletion(world.boxes[1].text), label .. ": the box never claims completion")
-        -- 3) a button still held down after the box is not a new click
-        session.tick(1, session.rec.text[setupText("setup_choice_delete_runtime_label", "Delete runtime...")].x + 2,
-            session.rec.text[setupText("setup_choice_delete_runtime_label", "Delete runtime...")].y + 2)
-        assertf(setupMenu().confirmModal == nil, label .. ": a held mouse button does not open the next dialog")
+        assertf(setupMenu() ~= nil and session.rec.quits == 0 and setupMenu().confirmModal ~= nil, label .. ": window and menu state are kept")
+        -- U1b keeps the truthful result in the originating, scrollable window.
+        local resultModal = setupMenu().confirmModal
+        assertf(#world.boxes == 0 and contains(resultModal.body, want), label .. ": in-window result: " .. resultModal.body)
+        assertf(outcome == "refused" or not claimsCompletion(resultModal.body), label .. ": dispatch is not completion")
+        -- A held mouse cannot click through the result into another destructive action.
+        local underlying = session.rec.text[setupText("setup_choice_delete_runtime_label", "Delete runtime...")]
+        assertf(underlying ~= nil, "underlying runtime card position is known")
+        session.tick(1, underlying.x + 2, underlying.y + 2)
+        assertf(setupMenu().confirmModal == resultModal, label .. ": held mouse preserves result")
+        session.tick(0)
+        session.click(setupText("close", "Close"))
+        assertf(setupMenu().confirmModal == nil, label .. ": Close returns to same menu")
         session.tick(0)
         assertf(session.reschedulesTheTick() and session.rec.quits == 0, label .. ": the loop keeps running")
         if outcome == "done" then
@@ -780,7 +784,9 @@ local function testDeleteRuntimeStillHandsOverToTheVerifyFlow()
     session.tick(0)
     local pos = session.rec.text[setupText("setup_delete_button_label", "Delete")]
     session.tick(1, pos.x + 2, pos.y + 2)
-    assertf(#world.boxes == 1 and contains(world.boxes[1].text, "still being deleted in the background"), "runtime: the result box")
+    assertf(#world.boxes == 0 and setupMenu().confirmModal and contains(setupMenu().confirmModal.body, "still being deleted in the background"), "runtime: result in originating window")
+    session.tick(0)
+    session.click(setupText("close", "Close"))
     assertf(session.rec.quits == 1 and setupMenu() == nil and session.verified() ~= nil and not session.reschedulesTheTick(),
         "runtime: the intended hand-over (gfx.quit, verify flow, no more menu ticks)")
     waitFor(function() return finishedLine(h, "runtime") end, 20)

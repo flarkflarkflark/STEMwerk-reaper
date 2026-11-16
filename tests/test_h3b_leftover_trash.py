@@ -219,7 +219,7 @@ def test_the_messages_never_claim_that_anything_has_already_been_removed_or_fini
 # ---------------------------------------------------------------------------
 
 BLOCK_START = SETUP_TEXT.index("-- H3b: leftover trash of the released delete defect.")
-BLOCK_END = SETUP_TEXT.index("\nend\n", SETUP_TEXT.index("function setupLeftoverTrashOffer(runtime)")) + 5
+BLOCK_END = SETUP_TEXT.index("\nend\n", SETUP_TEXT.index("function setupLeftoverTrashOffer(")) + 5
 BLOCK = SETUP_TEXT[BLOCK_START:BLOCK_END]
 BLOCK_CODE = "\n".join(line for line in BLOCK.splitlines() if not line.lstrip().startswith("--"))
 
@@ -294,7 +294,7 @@ def test_only_a_refusal_is_remembered_and_a_yes_is_never_stored():
     assert BLOCK_CODE.count('setExt("leftoverTrashRefused"') == 1 and BLOCK_CODE.count("setExt(") == 1
     inner = _function("setupLeftoverTrashOfferInner")
     assert "setupLeftoverTrashMeasureKb" not in inner, "a refused set is never measured"
-    assert inner.index("setupLeftoverTrashPending(runtime)") < inner.index("setupLeftoverTrashIsRefused(set)") < inner.index("pcall(setupLeftoverTrashAsk, runtime, set, lease)")
+    assert inner.index("setupLeftoverTrashPending(runtime)") < inner.index("setupLeftoverTrashIsRefused(set)") < inner.index("pcall(setupLeftoverTrashAsk, runtime, set, lease, measured)")
 
 
 def test_the_refusal_identity_is_path_plus_directory_identity():
@@ -319,7 +319,7 @@ def test_job_state_comes_from_a_live_process_list_with_constant_script_and_fails
 
 
 def test_the_disk_usage_must_be_complete_and_exact():
-    measure = _function("setupLeftoverTrashMeasureKb")
+    measure = _function("setupLeftoverTrashMeasureKb") + _function("setupLeftoverTrashParseKb")
     assert "local rc, out = exec(" in measure and "if rc ~= 0 then return nil end" in measure
     assert "if not kb or sizes[path] then return nil end" in measure and "if lines ~= #set then return nil end" in measure
     assert measure.count(", 6000)") == 1, "the bounded timeout is unchanged"
@@ -327,21 +327,21 @@ def test_the_disk_usage_must_be_complete_and_exact():
 
 def test_there_is_exactly_one_entry_point_in_the_setup_start_and_none_elsewhere():
     outside = SETUP_TEXT[:BLOCK_START] + SETUP_TEXT[BLOCK_END:]
-    calls = re.findall(r"setupLeftoverTrash\w*\(", outside)
+    calls = re.findall(r"setupLeftoverTrashOffer\(", outside)
     assert calls == ["setupLeftoverTrashOffer(", "setupLeftoverTrashOffer("], calls
-    first_run_call = outside.index("setupLeftoverTrashOffer(runtime)")
+    first_run_call = outside.index("setupLeftoverTrashOffer(runtime, { skipMeasurement = true })")
     menu_start = outside.index("startExistingRuntimeSetupMenu(runtime, separatorScript)", first_run_call)
     existing_call = outside.index("setupLeftoverTrashOffer(runtime)", menu_start)
     assert first_run_call < menu_start < existing_call
     # both startup paths sit after the H2 refusal flow and behind a Linux/macOS check
     assert outside.rindex("if runtime.rejectedOverride then", 0, first_run_call) < first_run_call
-    assert 'not runtimeLooksPresent(runtime)' in outside[first_run_call - 120:first_run_call]
+    assert 'not runtimeLooksPresent(runtime)' in outside[first_run_call - 250:first_run_call]
     # never from Repair, the menu tick or the delete flows
     for name in ("existingRuntimeSetupMenuTick", "startLinuxSetup", "linuxSetupTick", "verifyExistingSetup"):
-        assert "setupLeftoverTrash" not in _function(name), name
+        assert "setupLeftoverTrashOffer(" not in _function(name), name
     for name in ("deleteDownloadedModels", "deleteRuntimeBase"):
         body = SETUP_TEXT[SETUP_TEXT.index("local function %s(" % name):]
-        assert "setupLeftoverTrash" not in body[:body.index("\nend\n")], name
+        assert "setupLeftoverTrashOffer(" not in body[:body.index("\nend\n")], name
 
 
 def test_no_window_defer_or_mouse_state_is_involved():
@@ -353,7 +353,7 @@ def test_no_window_defer_or_mouse_state_is_involved():
 
 def test_a_failure_inside_never_stops_setup_and_is_never_retried():
     offer = _function("setupLeftoverTrashOffer")
-    assert "pcall(setupLeftoverTrashOfferInner, runtime)" in offer and offer.count("setupLeftoverTrashOfferInner") == 1
+    assert "pcall(setupLeftoverTrashOfferInner, runtime, options)" in offer and offer.count("setupLeftoverTrashOfferInner") == 1
     assert "appendDeleteAudit(" in offer and "return \"error\"" in offer, "logged, never retried"
     inner = _function("setupLeftoverTrashOfferInner")
     # Discovery, liveness and refusal precede any ownership writes; no extra no-leftover state.
@@ -366,6 +366,9 @@ def test_a_failure_inside_never_stops_setup_and_is_never_retried():
     release = _function("setupLeftoverTrashReleaseLease")
     assert release.index('~= lease.raw then return false') < release.index('"leftoverTrashBusy", "", false)')
     assert 'return reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") == ""' in release
-    assert inner.index("pcall(setupLeftoverTrashAsk, runtime, set, lease)") < inner.index("setupLeftoverTrashReleaseLease(lease, false)") < inner.index("error(outcome, 0)")
+    standalone = inner[inner.index("local ok, outcome = pcall(setupLeftoverTrashAsk, runtime, set, lease, measured)"):]
+    assert standalone.index("pcall(setupLeftoverTrashAsk, runtime, set, lease, measured)") < standalone.index("setupLeftoverTrashReleaseLease(lease, false)") < standalone.index("error(outcome, 0)")
+    asynchronous = inner[inner.index("if SETUP_MENU and SetupOperations then"):inner.index("local ok, outcome = pcall(setupLeftoverTrashAsk")]
+    assert asynchronous.index("pcall(SetupOperations.measure") < asynchronous.index("setupLeftoverTrashReleaseLease(lease, false)") < asynchronous.index("error(outcome, 0)")
     assert "DeleteExtState" not in BLOCK_CODE, "the busy flag is released with an empty value, not deleted"
     assert "setExt(" not in acquire and "getExt(" not in acquire, "ownership is never persisted"

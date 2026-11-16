@@ -118,7 +118,7 @@ local function mkHome(label, withRuntime)
     envMap.HOME = home
     envMap.XDG_DATA_HOME = xdg
     if withRuntime ~= false then
-        writeFile(base .. "/.venv/bin/python", "#!/bin/sh\nexit 0\n")
+        writeFile(base .. "/.venv/bin/python", "#!/bin/sh\ncase \"$*\" in *STEMWERK_SETUP_WORKER_V2*) exec \"${U1A_PYTHON:-${H3B_PYTHON:-$H3_PYTHON}}\" \"$@\";; esac\nexit 0\n")
         realExecute("chmod 755 " .. q(base .. "/.venv/bin/python"))
         writeFile(logs .. "/audio_separator_process.py", "# stub")
         writeFile(models .. "/model_a.onnx", "weights")
@@ -131,6 +131,44 @@ local function mkHome(label, withRuntime)
         root = root, home = home, xdg = xdg, base = base, models = models, state = state, logs = logs,
         audit = home .. "/.stemwerk_setup_delete.log", resource = root .. "/resource",
     }
+end
+
+-- Drive the real owned callback until U1b measurement leaves its pending modal.
+-- This is a test-only wait: production never sleeps or polls in a loop.
+local function awaitSetupMeasurement(instance)
+    local e = instance or _G
+    for _ = 1, 250 do
+        local m = e.STEMWERK_SETUP_TEST_HOOKS.getSetupMenu()
+        if not m or not m.confirmModal then return end
+        if m.confirmModal.id ~= "leftover-trash-measure" then
+            -- Legacy consent scenarios await an actionable question: let the real owned
+            -- callback observe physical release after the successor's first visible frame.
+            if m.confirmModal.measurementTask then
+                local fn = m.tickFn
+                for i, queued in ipairs(world.deferred) do
+                    if queued == fn then table.remove(world.deferred, i); break end
+                end
+                world.nextKey = 0; e.gfx.mouse_cap = 0
+                fn()
+            end
+            return
+        end
+        realExecute("sleep 0.02")
+        local fn = m.tickFn
+        for i, queued in ipairs(world.deferred) do
+            if queued == fn then table.remove(world.deferred, i); break end
+        end
+        world.nextKey = 0; e.gfx.mouse_cap = 0
+        fn()
+    end
+    error("measurement did not settle")
+end
+
+local function offerAndAwait(runtime, instance)
+    local e = instance or _G
+    local outcome = e.setupLeftoverTrashOffer(runtime)
+    if outcome == "measuring" then awaitSetupMeasurement(e); return "modal" end
+    return outcome
 end
 
 local function installStubs(reportedOS, opts)
@@ -262,6 +300,7 @@ local function installStubs(reportedOS, opts)
     }
     SETTINGS = nil
     assertf(pcall(dofile, TARGET), "dofile TARGET failed")
+    if opts.entry then awaitSetupMeasurement() end
     if setLanguage and opts.lang then setLanguage(opts.lang) end
     if not opts.entry then
         world.boxes, world.execs, world.deferred, world.events = {}, {}, {}, {}
@@ -729,7 +768,7 @@ end
 local function test18_noDestructiveOpWithoutConsent()
     local h = openMenu("Other", { label = "u1a-18" })
     local trash = mkTrash(h, "models", "20260101-101010")
-    setupLeftoverTrashOffer(runtimeObj(h))
+    offerAndAwait(runtimeObj(h))
     runTick(9, 0) -- move focus to Yes, do NOT confirm
     runTick(27, 0) -- Esc
     assertf(exists(trash) and exists(h.models .. "/model_a.onnx"), "leftovers & models untouched after Esc")
@@ -757,8 +796,8 @@ local function test19_deleteModelsAndRuntimeRetainH3Safety()
     runTick(0, 0)
     local bDel = modalBtn("delete")
     runTick(0, 1, bDel.x + 2, bDel.y + 2)
-    local msg = (#world.boxes >= 1 and world.boxes[#world.boxes].text) or ""
-    assertf(#world.boxes >= 1 and world.boxes[#world.boxes].type == 16 and contains(msg, "Nothing was deleted"), "H3 guard refused symlink target: " .. msg)
+    local msg = menu().confirmModal and menu().confirmModal.body or ""
+    assertf(#world.boxes == 0 and contains(msg, "Nothing was deleted"), "H3 guard refused symlink target: " .. msg)
     assertf(exists(realTarget), "outside model target untouched")
 
     -- Symlink runtime dir must also be refused by Delete Runtime guard after Yes -> Delete
@@ -773,7 +812,7 @@ local function test19_deleteModelsAndRuntimeRetainH3Safety()
     runTick(0, 0)
     local bDel2 = modalBtn("delete")
     runTick(0, 1, bDel2.x + 2, bDel2.y + 2)
-    assertf(contains(menu().noticeText or "", "Nothing was deleted"), "H3 guard refused symlink runtime: " .. tostring(menu().noticeText))
+    assertf(contains(menu().confirmModal and menu().confirmModal.body or "", "Nothing was deleted"), "H3 guard refused symlink runtime: " .. tostring(menu().noticeText))
     assertf(exists(rtTarget .. "/.venv/bin"), "outside runtime target untouched")
     print("PASS u1a-19-delete-models-and-runtime-retain-h3-safety")
 end
@@ -890,7 +929,7 @@ local function test26_activeCleanupCannotBeRelaunchedByUi()
     -- Simulate repeated ticks and even fresh offer check while active
     runTick(13, 0)
     assertf(menu().confirmModal == nil, "Close dismissed result")
-    assertf(setupLeftoverTrashOffer(rt) == "active", "active cleanup blocks re-offer")
+    assertf(offerAndAwait(rt) == "active", "active cleanup blocks re-offer")
     assertf(rmCount == 1, "no second launch while active")
     print("PASS u1a-26-active-cleanup-cannot-be-relaunched-by-ui")
 end
@@ -988,7 +1027,7 @@ local function test28_r1HeldKeyAndRepeatSafety()
     assertf(menu().confirmModal.buttons[menu().confirmModal.focusedIndex].id == "delete", "Tab focuses Delete after release")
     sendKeyFrame(13, true)
     world.heldKeys[13] = false
-    assertf(menu().confirmModal == nil and #world.boxes == 1 and not exists(h.models .. "/model_a.onnx"),
+    assertf(menu().confirmModal and menu().confirmModal.id == "leftover-trash-result" and #world.boxes == 0 and not exists(h.models .. "/model_a.onnx"),
         "distinct fresh Enter after physical release confirms stage 2 Delete")
 
     -- (b) Held Space (32) across Delete Runtime stage 1 -> stage 2 + empty queue + Left arrow + repeat Space must NOT delete or cancel
@@ -1020,7 +1059,7 @@ end
 local function test29_r2SingleMenuLoopOwnership()
     -- (a) Worker becomes active between consent modal preflight check and OM.startInstall re-check
     local h = openMenu("Other", { label = "u1a-29-pid-race" })
-    writeFile(INSTALL .. "/STEMwerk_Bootstrap_Linux.sh", "#!/bin/sh\nexit 0\n")
+    writeFile(INSTALL .. "/STEMwerk_Bootstrap_Linux.sh", "#!/bin/sh\ncase \"$*\" in *STEMWERK_SETUP_WORKER_V2*) exec \"${U1A_PYTHON:-${H3B_PYTHON:-$H3_PYTHON}}\" \"$@\";; esac\nexit 0\n")
     clickCard(setupText("setup_choice_optional_models_label", "Optional models"))
     local bYes = modalBtn("yes")
     local oldOpen, oldExecute = io.open, os.execute
@@ -1099,7 +1138,7 @@ local function test30_r3DeferredCallbackExceptionContainment()
     -- (a) Exception before any launch (setupLeftoverTrashPending throws inside deferred Yes callback)
     local h, rt = openMenu("Other", { label = "u1a-30-pre" })
     local trash = mkTrash(h, "models", "20260808-010101")
-    assertf(setupLeftoverTrashOffer(rt) == "modal", "leftover trash modal opened")
+    assertf(offerAndAwait(rt) == "modal", "leftover trash modal opened")
     runTick(0, 0)
     local bYes = modalBtn("yes")
     local origPending = setupLeftoverTrashPending
@@ -1129,7 +1168,7 @@ local function test30_r3DeferredCallbackExceptionContainment()
     local h2, rt2 = openMenu("Other", { label = "u1a-30-partial" })
     local t1 = mkTrash(h2, "models", "20260808-020201")
     local t2 = mkTrash(h2, "models", "20260808-020202")
-    assertf(setupLeftoverTrashOffer(rt2) == "modal", "leftover modal opened for 2 folders")
+    assertf(offerAndAwait(rt2) == "modal", "leftover modal opened for 2 folders")
     runTick(0, 0)
     local bYes2 = modalBtn("yes")
     local origStart = setupStartTrashDelete
@@ -1157,7 +1196,7 @@ local function test30_r3DeferredCallbackExceptionContainment()
     -- (c) Exception during onCancel (declineLeftoverTrash throws) + generic modal callback exception
     local h3, rt3 = openMenu("Other", { label = "u1a-30-cancel" })
     mkTrash(h3, "models", "20260808-030303")
-    assertf(setupLeftoverTrashOffer(rt3) == "modal", "leftover modal opened")
+    assertf(offerAndAwait(rt3) == "modal", "leftover modal opened")
     runTick(0, 0)
     local bNo = modalBtn("no")
     local origRemember = setupLeftoverTrashRememberRefusal
@@ -1320,7 +1359,7 @@ local function test31_v3R1GenerationBoundMenuOwnership()
         h.state = h.base .. "/state"
         menu().runtime.runtimeState = h.state
         realExecute("mkdir -p " .. q(h.state))
-        writeFile(INSTALL .. "/STEMwerk_Bootstrap_Linux.sh", "#!/bin/sh\nexit 0\n")
+        writeFile(INSTALL .. "/STEMwerk_Bootstrap_Linux.sh", "#!/bin/sh\ncase \"$*\" in *STEMWERK_SETUP_WORKER_V2*) exec \"${U1A_PYTHON:-${H3B_PYTHON:-$H3_PYTHON}}\" \"$@\";; esac\nexit 0\n")
 
         local function stepFrame(key, cap, x, y)
             world.nextKey = key or 0
@@ -1376,7 +1415,7 @@ local function test32_v3R2TruthfulCleanupOutcomes()
         for i = 1, count do
             paths[i] = mkTrash(h, "models", string.format("20260909-01%04d", i))
         end
-        assertf(setupLeftoverTrashOffer(rt) == "modal", "leftover trash modal opened")
+        assertf(offerAndAwait(rt) == "modal", "leftover trash modal opened")
         runTick(0, 0)
         return h, rt, paths
     end
@@ -1431,7 +1470,7 @@ local function test32_v3R2TruthfulCleanupOutcomes()
         local rem = setupLeftoverTrashPending(rt)
         assertf(type(rem) == "table" and #rem == 1 and rem[1].path == paths[2],
             "fresh discovery finds only remaining folder paths[2]")
-        assertf(setupLeftoverTrashOffer(rt) == "modal", "remaining unstarted folder offered freshly on next run")
+        assertf(offerAndAwait(rt) == "modal", "remaining unstarted folder offered freshly on next run")
         assertf(contains(menu().confirmModal.body, "Folders: 1"),
             "fresh offer prompt reflects 1 remaining folder: " .. tostring(menu().confirmModal.body))
     end
@@ -1504,7 +1543,7 @@ local function test32_v3R2TruthfulCleanupOutcomes()
         runTick(0, 1, bClose.x + 2, bClose.y + 2)
         runTick(0, 0)
         local rem = setupLeftoverTrashPending(rt)
-        local nextOffer = setupLeftoverTrashOffer(rt)
+        local nextOffer = offerAndAwait(rt)
         if afterEarlier then
             assertf(type(rem) == "table" and #rem == 1 and rem[1].path == paths[3],
                 "fresh H3b discovery finds only remaining unattempted folder paths[3]")
@@ -1542,7 +1581,7 @@ local function test33_v3R3DiagnosticContainmentAndLeaseOwnership()
         rt.runtimeState = h.state
         realExecute("mkdir -p " .. q(h.state))
         local t = mkTrash(h, "models", "20261010-010101")
-        assertf(setupLeftoverTrashOffer(rt) == "modal", "leftover trash modal opened")
+        assertf(offerAndAwait(rt) == "modal", "leftover trash modal opened")
         runTick(0, 0)
         return h, rt, t
     end
@@ -1688,7 +1727,7 @@ local function test33_v3R3DiagnosticContainmentAndLeaseOwnership()
         -- Advance clock past 600s lease expiry; instance B opens consent and acquires a newer lease
         os.time = function() return t0 + 601 end
         local bInst = loadIsolatedInstance(h)
-        assertf(bInst.setupLeftoverTrashOffer(rt) == "modal", "B acquires newer lease after A expiry")
+        assertf(offerAndAwait(rt, bInst) == "modal", "B acquires newer lease after A expiry")
         local bLease = EXT.values.leftoverTrashBusy
         assertf(setupLeftoverTrashParseLease(bLease).since == t0 + 601 and setupLeftoverTrashParseLease(bLease).serial ~= setupLeftoverTrashParseLease(aLease).serial, "B lease is distinct from A lease")
 
@@ -1701,7 +1740,7 @@ local function test33_v3R3DiagnosticContainmentAndLeaseOwnership()
 
         -- Instance C attempting to offer while B is still pending must be blocked as "busy"!
         local cInst = loadIsolatedInstance(h)
-        assertf(cInst.setupLeftoverTrashOffer(rt) == "busy",
+        assertf(offerAndAwait(rt, cInst) == "busy",
             "S5 fixed: C is blocked by B's surviving lease")
 
         -- When B itself declines (Esc), B owns bLease so B cleanly releases leftoverTrashBusy

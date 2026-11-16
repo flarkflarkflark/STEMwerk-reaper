@@ -22,7 +22,7 @@ local function v4fresh(label, count)
     for i = 1, count or 1 do
         paths[i] = mkTrash(h, "models", string.format("20261115-08%04d", i))
     end
-    assertf(setupLeftoverTrashOffer(rt) == "modal", "fresh consent opened")
+    assertf(offerAndAwait(rt) == "modal", "fresh consent opened")
     v4frame()
     return h, rt, paths
 end
@@ -203,7 +203,7 @@ local function v4lease(mode)
         else
             now = now + 601
         end
-        assertf(b.setupLeftoverTrashOffer(rt) == "modal", "second independent script owns fresh consent")
+        assertf(offerAndAwait(rt,b) == "modal", "second independent script owns fresh consent")
         assertf(EXT.values.leftoverTrashBusy ~= lease, "independent questions need unique identities even at identical timestamps")
         lease = EXT.values.leftoverTrashBusy
         assertf(EXT.persist.leftoverTrashBusy == false, "busy ownership is never persisted")
@@ -265,7 +265,7 @@ function v4cases.issuance_invalid()
         realExecute("mkdir -p " .. q(h.state))
         local path = mkTrash(h, "models", "20261115-090002")
         EXT.values.leftoverTrashLeaseSerial = invalid
-        local outcome = setupLeftoverTrashOffer(rt)
+        local outcome = offerAndAwait(rt)
         assertf(outcome ~= "modal" and menu().confirmModal == nil, "malformed issuance counter cannot create consent ownership: " .. invalid)
         assertf(EXT.values.leftoverTrashLeaseSerial == invalid and (EXT.values.leftoverTrashBusy or "") == "", "invalid counter is not reset or converted into a lease")
         assertf(exists(path), "invalid counter never dispatches")
@@ -282,9 +282,9 @@ function v4cases.legacy_lease()
     os.time = function() return now end
     EXT.values.leftoverTrashBusy = tostring(now)
     local writes = EXT.writes
-    assertf(setupLeftoverTrashOffer(rt) == "busy" and EXT.writes == writes, "fresh legacy lease stays busy without replacement writes")
+    assertf(offerAndAwait(rt) == "busy" and EXT.writes == writes, "fresh legacy lease stays busy without replacement writes")
     EXT.values.leftoverTrashBusy = tostring(now - 601)
-    assertf(setupLeftoverTrashOffer(rt) == "modal", "expired legacy lease permits fresh consent")
+    assertf(offerAndAwait(rt) == "modal", "expired legacy lease permits fresh consent")
     assertf(EXT.values.leftoverTrashBusy ~= tostring(now - 601) and EXT.persist.leftoverTrashBusy == false, "fresh question replaces expired legacy ownership transiently")
     assertf(exists(path), "legacy recovery does not launch without explicit consent")
     os.time = clock
@@ -293,7 +293,7 @@ end
 function v4cases.no_leftover_writes()
     local _, rt = openMenu("Other", { label = "v4-no-leftovers" })
     local writes = EXT.writes
-    assertf(setupLeftoverTrashOffer(rt) == "none", "no leftover outcome preserved")
+    assertf(offerAndAwait(rt) == "none", "no leftover outcome preserved")
     assertf(EXT.writes == writes, "no leftovers performs no ownership or persistence writes")
 end
 
@@ -301,7 +301,7 @@ function v4cases.refusal_and_no_retry()
     local _, rt, paths = v4fresh("refusal")
     v4frame(27)
     assertf(EXT.persist.leftoverTrashRefused == true and EXT.values.leftoverTrashRefused ~= "", "No persists refusal")
-    assertf(setupLeftoverTrashOffer(rt) == "refused" and exists(paths[1]), "same refused set stays untouched")
+    assertf(offerAndAwait(rt) == "refused" and exists(paths[1]), "same refused set stays untouched")
     local _, _, other = v4fresh("no-yes-memory")
     local persistedBefore = {}
     for key, persisted in pairs(EXT.persist) do
@@ -366,14 +366,14 @@ function v4cases.origin_changed_during_measurement()
     realExecute("mkdir -p " .. q(h.state))
     local path = mkTrash(h, "models", "20261115-091000")
     local first, second, question = menu(), nil, nil
-    setupLeftoverTrashMeasureKb = function()
+    SetupOperations.read = function()
         OptionalModels.reopenMenu(rt, "fake.py")
         second = menu()
         setupOpenConfirmModal(second, { id = "new-owner", body = "Keep B's consent" })
         question = second.confirmModal
         return 1
     end
-    assertf(setupLeftoverTrashOffer(rt) == "busy", "stale measured offer cannot acquire new UI ownership")
+    assertf(offerAndAwait(rt) == "modal", "async offer opened only on original UI")
     assertf(first.closed and second.confirmModal == question and second.noticeText == nil and exists(path), "measurement cannot move original question into B")
     -- The invalidated menu's already queued callback is harmless; only B can continue.
     local stale = table.remove(world.deferred, 1)
@@ -413,7 +413,7 @@ function v4cases.expired_lease_active_cleanup()
         if contains(cmd, "ps -A -o args=") then return "0\nrm -rf -- " .. paths[1] .. "\n" end
         return original(cmd, timeout)
     end
-    assertf(setupLeftoverTrashOffer(rt) == "active" and EXT.writes == writes, "live process suppresses reacquisition despite lease expiry")
+    assertf(offerAndAwait(rt) == "active" and EXT.writes == writes, "live process suppresses reacquisition despite lease expiry")
     setupStartTrashDelete = function() calls = calls + 1; return true, 0 end
     v4yes()
     assertf(calls == 0 and exists(paths[1]), "expired old consent cannot dispatch even when no successor took its lease")
@@ -440,7 +440,7 @@ function v4cases.refusal_release_fault()
         return original(section, key, value, persist)
     end
     v4frame(27)
-    assertf(EXT.persist.leftoverTrashRefused == true and setupLeftoverTrashOffer(rt) == "refused" and exists(paths[1]), "No persists even if lease release fails")
+    assertf(EXT.persist.leftoverTrashRefused == true and offerAndAwait(rt) == "refused" and exists(paths[1]), "No persists even if lease release fails")
 end
 
 function v4cases.launcher_ack_contract()
@@ -453,6 +453,44 @@ function v4cases.launcher_ack_contract()
         assertf(status == (raw == "0\n" and "started" or "unknown"), "only acknowledged success proves started; shell exits alone prove no absence of dispatch")
         assertf(ack == (rc == 0), "existing acknowledgement and rc contract preserved")
     end
+end
+
+-- Report 45 P1.10 / R12: audit failure after an uncertain real dispatch.
+function v4cases.unknown_dispatch_audit_fault()
+    local _, _, paths = v4fresh("r12", 2)
+    local original, realOpen, calls, failing = reaper.ExecProcess, io.open, 0, false
+    io.open = function(path, mode)
+        if failing and mode == "a" then error("audit write exception") end
+        return realOpen(path, mode)
+    end
+    reaper.ExecProcess = function(cmd, timeout)
+        if contains(cmd, "rm -rf --") then
+            calls = calls + 1
+            original(cmd, timeout)
+            failing = true
+            return "-1005\n"
+        end
+        return original(cmd, timeout)
+    end
+    local body = v4yes()
+    reaper.ExecProcess, io.open = original, realOpen
+    assertf(calls == 1 and waitFor(function() return not exists(paths[1]) end, 5) and exists(paths[2]), "one real dispatch; remainder untouched")
+    v4unknown(body, paths[1])
+    assertf(contains(body, "Not attempted:\n" .. paths[2]), "R12 preserves the unattempted remainder")
+end
+
+-- Report 45 P1.13 / R17: formatting failure cannot erase established outcomes.
+function v4cases.dispatch_formatting_fault()
+    local _, _, paths = v4fresh("r17", 2)
+    local original = setupDeleteText
+    setupDeleteText = function(key, fallback, vars)
+        if key == "setup_leftover_trash_started" or key == "setup_leftover_trash_uncertain" or key == "setup_leftover_trash_partial" then error("translation failure") end
+        return original(key, fallback, vars)
+    end
+    local body = v4yes()
+    setupDeleteText = original
+    assertf(waitFor(function() return not exists(paths[1]) and not exists(paths[2]) end, 5), "both real targets dispatched")
+    assertf(contains(body, "background cleanup was started") and not contains(body, "nothing was removed"), "R17 preserves dispatch evidence: " .. body)
 end
 
 local v4case = assert(arg[1], "contract case required")

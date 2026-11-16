@@ -220,7 +220,8 @@ local function fillLive(h)
     realExecute("mkdir -p " .. q(h.base .. "/state") .. " " .. q(h.base .. "/logs") .. " " .. q(h.base .. "/models") .. " " .. q(h.base .. "/.venv/bin"))
     writeFile(h.base .. "/state/bootstrap.env", "STATUS=ok\n")
     writeFile(h.base .. "/models/live.onnx", "live model")
-    writeFile(h.base .. "/.venv/bin/python", "#!/bin/sh\n")
+    writeFile(h.base .. "/.venv/bin/python", "#!/bin/sh\ncase \"$*\" in *STEMWERK_SETUP_WORKER_V2*) exec \"${U1A_PYTHON:-${H3B_PYTHON:-$H3_PYTHON}}\" \"$@\";; esac\nexit 0\n")
+    realExecute("chmod 755 " .. q(h.base .. "/.venv/bin/python"))
 end
 local function liveIntact(h)
     return exists(h.base .. "/models/live.onnx") and exists(h.base .. "/state/bootstrap.env") and exists(h.base .. "/.venv/bin/python")
@@ -1320,6 +1321,16 @@ local function testTheSetupStartupPathAsksOnceAndKeepsTheNormalFlow()
             "expected menu tick to schedule exactly one successor, got " .. tostring(#world.deferred))
     end
 
+    local function awaitMeasurement()
+        for _=1,250 do
+            local m=getMenu()
+            if not m or not m.confirmModal or m.confirmModal.id~="leftover-trash-measure" then return end
+            realExecute("sleep 0.02")
+            consumeSingleMenuTick()
+        end
+        error("measurement did not settle")
+    end
+
     local function clickModalButton(buttonId)
         local m = getMenu()
         assertf(m ~= nil and m.confirmModal ~= nil, "expected an open SETUP_MENU modal")
@@ -1341,6 +1352,7 @@ local function testTheSetupStartupPathAsksOnceAndKeepsTheNormalFlow()
     do
         local trash
         local h = startup("no", function(hh) fillLive(hh); trash = mkTrash(hh, "models", "20260101-000000") end)
+        awaitMeasurement()
         local m = getMenu()
         assertf(#world.boxes == 0 and m and m.confirmModal and m.confirmModal.id == "leftover-trash",
             "existing runtime presents leftover-trash consent inside SETUP_MENU without blocking msgBox")
@@ -1361,6 +1373,7 @@ local function testTheSetupStartupPathAsksOnceAndKeepsTheNormalFlow()
     do
         local trash
         local h = startup("yes", function(hh) fillLive(hh); trash = mkTrash(hh, "runtime", "20260101-000000") end)
+        awaitMeasurement()
         local m = getMenu()
         assertf(#world.boxes == 0 and m and m.confirmModal and m.confirmModal.id == "leftover-trash",
             "existing runtime presents leftover-trash modal")
@@ -1371,7 +1384,7 @@ local function testTheSetupStartupPathAsksOnceAndKeepsTheNormalFlow()
         local t = entryTrace(world)
         assertf(#world.boxes == 0 and getMenu().confirmModal == nil, "no blocking OS boxes used; result modal dismissed: " .. t)
         assertf(world.gfxInit == 1 and #world.deferred == 1 and world.deferred[1] == existingRuntimeSetupMenuTick, "the menu still started once: " .. t)
-        assertf(#rmLaunches() == 1 and rmLaunches()[1].cmd == setupTrashDeleteCommand(trash, h.audit, "runtime"), "one guarded launch")
+        assertf(#rmLaunches() == 1 and rmLaunches()[1].cmd == setupTrashDeleteCommand(trash, h.audit, "runtime", h.home, SetupOperations.python(runtimeFor(h)), SetupOperations.workerCode()), "one guarded launch")
         assertf(waitFor(function() return not exists(trash) end, 20) and liveIntact(h), "removed, live installation intact")
         print("TRACE entry-yes " .. t)
     end
