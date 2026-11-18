@@ -14408,19 +14408,22 @@ local function runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath)
             logFile:close()
         end
     else
+        -- This command is intentionally interpreted by /bin/sh, not ExecProcess.
+        local shellArg = WORKFLOW.quotePosixShellArg
         local cmd = string.format(
-            '%s -y -hide_banner -nostats -loglevel error -i "%s" -ss %.6f -t %.6f -ar 44100 -ac 2 "%s"',
-            quoteArg(ffmpegBin), sourceFile, offsetSec, durationSec, outputPath
+            '%s -y -hide_banner -nostats -loglevel error -i %s -ss %.6f -t %.6f -ar 44100 -ac 2 %s',
+            shellArg(ffmpegBin), shellArg(sourceFile), offsetSec, durationSec, shellArg(outputPath)
         )
-        -- On Unix, os.execute uses /bin/sh so redirection works.
-        local ok, _, code = os.execute(cmd .. ' >"' .. logPath .. '" 2>&1')
-        if ok == true then exitCode = 0
+        local ok, _, code = os.execute(cmd .. ' >' .. shellArg(logPath) .. ' 2>&1')
+        if ok == true or ok == 0 then exitCode = 0
         elseif type(code) == "number" then exitCode = code
+        elseif type(ok) == "number" then exitCode = ok >= 256 and math.floor(ok / 256) or -1
         end
     end
 
     local sz = fileSizeBytes(outputPath)
-    local ok = (sz and sz > 1024)
+    -- POSIX needs a clean exit status (a stale output file is not success); Windows keeps its original gate.
+    local ok = ((OS == "Windows" or exitCode == 0) and sz and sz > 1024)
     return ok, logPath, exitCode
 end
 
@@ -21031,6 +21034,8 @@ end
 -- Start a separation process for one job (no window, just background process)
 -- segmentSize: optional, defaults to 25 for parallel, 40 for sequential
 _sep.startSeparationProcessForJob = function(job, segmentSize)
+    -- This local binding is confined to this launcher; Windows keeps its existing parser.
+    local quoteArg = OS == "Windows" and quoteArg or WORKFLOW.quotePosixShellArg
     local trustedWindowsRuntime = nil
     if OS == "Windows" then
         trustedWindowsRuntime = getTrustedWindowsRuntimeState()
@@ -21294,7 +21299,7 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
         -- show which detection route ran and why no override was applied.
         local gfx1031ExportSource = gfx1031OverrideSource ~= "not_linux" and gfx1031OverrideSource ~= "not_applicable"
         local launcherPath = job.trackDir .. PATH_SEP .. "run_bg.sh"
-        local script = io.open(launcherPath, "w")
+        local script = WORKFLOW.openPosixLauncher(launcherPath)
           if script then
               script:write("#!/bin/sh\n")
               script:write("PY=" .. quoteArg(PYTHON_PATH) .. "\n")
@@ -21369,9 +21374,12 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
             script:write('    echo ERROR > "$DONE"\n')
             script:write('  fi\n')
             script:write(") &\n")
-            script:close()
+            local closed, closeError = script:close()
+            if not closed then
+                return WORKFLOW.failPosixLaunch(doneFile, exitCodeFile, closeError)
+            end
 
-            local cmd = "sh " .. quoteArg(launcherPath) .. suppressStderr()
+            local cmd = "/bin/sh " .. quoteArg(launcherPath) .. suppressStderr()
             debugLog("Starting job " .. tostring(job.index) .. " (async): " .. cmd)
             os.execute(cmd)
         else

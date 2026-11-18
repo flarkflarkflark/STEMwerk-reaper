@@ -1017,6 +1017,7 @@ def _run_launcher(
         .replace("__LAUNCHER__", _launcher_chunk())
         .replace("__QUOTE_ARG__", _production_quote_arg())
     )
+    harness = "dofile([==[" + str(ROOT / "scripts/reaper/_internal/STEMwerk_Workflow.lua") + "]==])\n" + harness
     env = {k: v for k, v in __import__("os").environ.items() if not k.startswith(("HSA_", "STEMWERK_"))}
     if user_env:
         env["HSA_OVERRIDE_GFX_VERSION"] = user_env

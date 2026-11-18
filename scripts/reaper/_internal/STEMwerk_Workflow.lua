@@ -178,6 +178,50 @@ local function refreshProgressActivityFromFiles()
     end
 end
 
+-- Only for /bin/sh commands and generated POSIX scripts, never Windows parsers.
+function WORKFLOW.quotePosixShellArg(value)
+    local text = tostring(value or "")
+    if text:find("%z") then
+        error("POSIX workflow arguments cannot contain NUL bytes", 2)
+    end
+    return "'" .. text:gsub("'", "'\"'\"'") .. "'"
+end
+
+-- Keep a write failure sticky: a later successful close cannot validate a partial launcher.
+function WORKFLOW.openPosixLauncher(path)
+    local file = io.open(path, "w")
+    if not file then return nil end
+    local failed = nil
+    return {
+        write = function(_, ...)
+            local ok, err = file:write(...)
+            if not ok then failed = err or "launcher write failed" end
+            return ok, err
+        end,
+        close = function()
+            local ok, err = file:close()
+            if failed then return nil, failed end
+            return ok, err
+        end,
+    }
+end
+
+function WORKFLOW.failPosixLaunch(doneFile, exitCodeFile, reason)
+    debugLog("POSIX launcher construction failed before dispatch: " .. tostring(reason))
+    SW_LOG.writeExitCode(exitCodeFile, -1)
+    local done = io.open(doneFile, "w")
+    if done then done:write("ERROR\n"); done:close() end
+    -- Second result: is the ERROR marker really readable? A stale or unwritable done.txt
+    -- must never be mistaken for a published failure status.
+    local published = false
+    local check = io.open(doneFile, "r")
+    if check then
+        published = (check:read("*l") == "ERROR")
+        check:close()
+    end
+    return false, published
+end
+
 function WORKFLOW.configure(ctx)
     for k, v in pairs(ctx) do C[k] = v end
 end
@@ -702,21 +746,21 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
         local requestedStage2ModelArg = tostring((runOptions and runOptions.requestedStage2Model) or "")
         local pythonCmd = string.format(
             '%s -u %s %s %s --model %s --device %s',
-            C.quoteArg(PYTHON_PATH),
-            C.quoteArg(SEPARATOR_SCRIPT),
-            C.quoteArg(inputFile),
-            C.quoteArg(outputDir),
-            C.quoteArg(modelArg),
-            C.quoteArg(deviceArg)
+            WORKFLOW.quotePosixShellArg(PYTHON_PATH),
+            WORKFLOW.quotePosixShellArg(SEPARATOR_SCRIPT),
+            WORKFLOW.quotePosixShellArg(inputFile),
+            WORKFLOW.quotePosixShellArg(outputDir),
+            WORKFLOW.quotePosixShellArg(modelArg),
+            WORKFLOW.quotePosixShellArg(deviceArg)
         )
         if workflowModeArg ~= "" then
-            pythonCmd = pythonCmd .. " --workflow-mode " .. C.quoteArg(workflowModeArg)
+            pythonCmd = pythonCmd .. " --workflow-mode " .. WORKFLOW.quotePosixShellArg(workflowModeArg)
         end
         if workflowSourceArg ~= "" then
-            pythonCmd = pythonCmd .. " --workflow-source " .. C.quoteArg(workflowSourceArg)
+            pythonCmd = pythonCmd .. " --workflow-source " .. WORKFLOW.quotePosixShellArg(workflowSourceArg)
         end
         if requestedStage2ModelArg ~= "" then
-            pythonCmd = pythonCmd .. " --requested-stage2-model " .. C.quoteArg(requestedStage2ModelArg)
+            pythonCmd = pythonCmd .. " --requested-stage2-model " .. WORKFLOW.quotePosixShellArg(requestedStage2ModelArg)
         end
         C.progressState.lastCmd = pythonCmd
         SW_LOG.logExecResult("LAUNCH: " .. pythonCmd, nil, "")
@@ -736,16 +780,16 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
         local gfx1031ExportSource = gfx1031OverrideSource ~= "not_linux" and gfx1031OverrideSource ~= "not_applicable"
 
         local launcherPath = outputDir .. PATH_SEP .. "run_bg.sh"
-        local script = io.open(launcherPath, "w")
+        local script = WORKFLOW.openPosixLauncher(launcherPath)
         if script then
               script:write("#!/bin/sh\n")
-              script:write("PY=" .. C.quoteArg(PYTHON_PATH) .. "\n")
-              script:write("SEP=" .. C.quoteArg(SEPARATOR_SCRIPT) .. "\n")
+              script:write("PY=" .. WORKFLOW.quotePosixShellArg(PYTHON_PATH) .. "\n")
+              script:write("SEP=" .. WORKFLOW.quotePosixShellArg(SEPARATOR_SCRIPT) .. "\n")
             if OS == "macOS" then
                 local ffmpegPath = FFMPEG_PATH or getExtStateValue("ffmpegPath") or getExtStateValue("FFMPEG_PATH")
                 if ffmpegPath and ffmpegPath ~= "" then
-                    script:write("FFMPEG_PATH=" .. C.quoteArg(ffmpegPath) .. "\n")
-                    script:write("IMAGEIO_FFMPEG_EXE=" .. C.quoteArg(ffmpegPath) .. "\n")
+                    script:write("FFMPEG_PATH=" .. WORKFLOW.quotePosixShellArg(ffmpegPath) .. "\n")
+                    script:write("IMAGEIO_FFMPEG_EXE=" .. WORKFLOW.quotePosixShellArg(ffmpegPath) .. "\n")
                     script:write("export FFMPEG_PATH IMAGEIO_FFMPEG_EXE\n")
                     script:write("FFMPEG_DIR=$(dirname \"$FFMPEG_PATH\")\n")
                     script:write("PATH=\"$FFMPEG_DIR:${PATH}\"\n")
@@ -770,25 +814,25 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
                     cmd = 'cscript //nologo "' .. vbsPath .. '"'
                 end
             else
-            script:write("IN=" .. C.quoteArg(inputFile) .. "\n")
-            script:write("OUT=" .. C.quoteArg(outputDir) .. "\n")
+            script:write("IN=" .. WORKFLOW.quotePosixShellArg(inputFile) .. "\n")
+            script:write("OUT=" .. WORKFLOW.quotePosixShellArg(outputDir) .. "\n")
             script:write("STEMWERK_PROCESSING_MAY_DOWNLOAD=no\n")
-            script:write("STEMWERK_RUN_ID=" .. C.quoteArg(runIdArg) .. "\n")
-            script:write("STEMWERK_JOB_ID=" .. C.quoteArg(jobIdArg) .. "\n")
-            script:write("STEMWERK_RUN_DIR_NAME=" .. C.quoteArg(runDirNameArg) .. "\n")
-            script:write("STEMWERK_RUN_STARTED_UTC=" .. C.quoteArg(runStartedUtcArg) .. "\n")
+            script:write("STEMWERK_RUN_ID=" .. WORKFLOW.quotePosixShellArg(runIdArg) .. "\n")
+            script:write("STEMWERK_JOB_ID=" .. WORKFLOW.quotePosixShellArg(jobIdArg) .. "\n")
+            script:write("STEMWERK_RUN_DIR_NAME=" .. WORKFLOW.quotePosixShellArg(runDirNameArg) .. "\n")
+            script:write("STEMWERK_RUN_STARTED_UTC=" .. WORKFLOW.quotePosixShellArg(runStartedUtcArg) .. "\n")
             script:write("export STEMWERK_PROCESSING_MAY_DOWNLOAD STEMWERK_RUN_ID STEMWERK_JOB_ID STEMWERK_RUN_DIR_NAME STEMWERK_RUN_STARTED_UTC\n")
             script:write("unset PYTHONPATH PYTHONHOME\n")
-            script:write("MODEL=" .. C.quoteArg(modelArg) .. "\n")
-            script:write("DEVICE=" .. C.quoteArg(deviceArg) .. "\n")
-            script:write("WORKFLOW_MODE=" .. C.quoteArg(workflowModeArg) .. "\n")
-            script:write("WORKFLOW_SOURCE=" .. C.quoteArg(workflowSourceArg) .. "\n")
-            script:write("REQUESTED_STAGE2_MODEL=" .. C.quoteArg(requestedStage2ModelArg) .. "\n")
-            script:write("STDOUT=" .. C.quoteArg(stdoutFile) .. "\n")
-            script:write("STDERR=" .. C.quoteArg(logFile) .. "\n")
-            script:write("DONE=" .. C.quoteArg(doneFile) .. "\n")
-            script:write("PIDFILE=" .. C.quoteArg(pidFile) .. "\n")
-            script:write("EXITCODE=" .. C.quoteArg(exitCodeFile) .. "\n")
+            script:write("MODEL=" .. WORKFLOW.quotePosixShellArg(modelArg) .. "\n")
+            script:write("DEVICE=" .. WORKFLOW.quotePosixShellArg(deviceArg) .. "\n")
+            script:write("WORKFLOW_MODE=" .. WORKFLOW.quotePosixShellArg(workflowModeArg) .. "\n")
+            script:write("WORKFLOW_SOURCE=" .. WORKFLOW.quotePosixShellArg(workflowSourceArg) .. "\n")
+            script:write("REQUESTED_STAGE2_MODEL=" .. WORKFLOW.quotePosixShellArg(requestedStage2ModelArg) .. "\n")
+            script:write("STDOUT=" .. WORKFLOW.quotePosixShellArg(stdoutFile) .. "\n")
+            script:write("STDERR=" .. WORKFLOW.quotePosixShellArg(logFile) .. "\n")
+            script:write("DONE=" .. WORKFLOW.quotePosixShellArg(doneFile) .. "\n")
+            script:write("PIDFILE=" .. WORKFLOW.quotePosixShellArg(pidFile) .. "\n")
+            script:write("EXITCODE=" .. WORKFLOW.quotePosixShellArg(exitCodeFile) .. "\n")
             script:write("PY_SITE=$(\"$PY\" -c \"import sysconfig; print(sysconfig.get_paths().get('purelib',''))\")\n")
             script:write("if [ -n \"$PY_SITE\" ]; then\n")
             script:write("  for d in \"$PY_SITE\"/nvidia/*/lib \"$PY_SITE\"/nvidia/*/lib64; do\n")
@@ -803,11 +847,11 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             script:write("fi\n")
             if gfx1031OverrideValue or gfx1031ExportSource then
                 if gfx1031OverrideValue then
-                    script:write("HSA_OVERRIDE_GFX_VERSION=" .. C.quoteArg(gfx1031OverrideValue) .. "\n")
+                    script:write("HSA_OVERRIDE_GFX_VERSION=" .. WORKFLOW.quotePosixShellArg(gfx1031OverrideValue) .. "\n")
                     script:write("export HSA_OVERRIDE_GFX_VERSION\n")
                 end
-                script:write("STEMWERK_GFX1031_OVERRIDE_SOURCE=" .. C.quoteArg(tostring(gfx1031OverrideSource or "")) .. "\n")
-                script:write("STEMWERK_GFX1031_DETECTION_DETAIL=" .. C.quoteArg(tostring(gfx1031OverrideDetail or "")) .. "\n")
+                script:write("STEMWERK_GFX1031_OVERRIDE_SOURCE=" .. WORKFLOW.quotePosixShellArg(tostring(gfx1031OverrideSource or "")) .. "\n")
+                script:write("STEMWERK_GFX1031_DETECTION_DETAIL=" .. WORKFLOW.quotePosixShellArg(tostring(gfx1031OverrideDetail or "")) .. "\n")
                 script:write("export STEMWERK_GFX1031_OVERRIDE_SOURCE STEMWERK_GFX1031_DETECTION_DETAIL\n")
             end
             script:write("(\n")
@@ -828,9 +872,23 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             script:write('    echo ERROR > "$DONE"\n')
             script:write('  fi\n')
             script:write(") &\n")
-            script:close()
+            local closed, closeError = script:close()
+            if not closed then
+                -- Never dispatch a partial launcher. A bare return lets the progress loop consume the
+                -- published ERROR marker and show the failure; false (already reported) is only for
+                -- the case where no terminal status could be published, so report it here.
+                local _, published = WORKFLOW.failPosixLaunch(doneFile, exitCodeFile, closeError)
+                if published then return end
+                C.showMessage("Separation Failed",
+                    "The background launcher could not be created, so no separation was started.\n\n"
+                    .. "Reason: " .. tostring(closeError)
+                    .. "\nFolder: " .. tostring(outputDir)
+                    .. "\nDebug log: " .. tostring(C.progressState.execLogPath or SW_LOG.getLogPath())
+                    .. "\n\nThe source audio was not changed.", "error", false)
+                return false
+            end
 
-            local cmd = "sh " .. C.quoteArg(launcherPath) .. C.suppressStderr()
+            local cmd = "/bin/sh " .. WORKFLOW.quotePosixShellArg(launcherPath) .. C.suppressStderr()
             debugLog("Executing (background) launcher: " .. cmd)
             os.execute(cmd)
             end -- if OS == "Windows"
@@ -838,39 +896,39 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             -- If we couldn't write the launcher, fall back to a direct foreground run (old behavior).
             local extraArgs = ""
             if workflowModeArg ~= "" then
-                extraArgs = extraArgs .. " --workflow-mode " .. C.quoteArg(workflowModeArg)
+                extraArgs = extraArgs .. " --workflow-mode " .. WORKFLOW.quotePosixShellArg(workflowModeArg)
             end
             if workflowSourceArg ~= "" then
-                extraArgs = extraArgs .. " --workflow-source " .. C.quoteArg(workflowSourceArg)
+                extraArgs = extraArgs .. " --workflow-source " .. WORKFLOW.quotePosixShellArg(workflowSourceArg)
             end
             if requestedStage2ModelArg ~= "" then
-                extraArgs = extraArgs .. " --requested-stage2-model " .. C.quoteArg(requestedStage2ModelArg)
+                extraArgs = extraArgs .. " --requested-stage2-model " .. WORKFLOW.quotePosixShellArg(requestedStage2ModelArg)
             end
             local gfx1031OverridePrefix = ""
             if gfx1031OverrideValue then
-                gfx1031OverridePrefix = "HSA_OVERRIDE_GFX_VERSION=" .. C.quoteArg(gfx1031OverrideValue) .. " "
+                gfx1031OverridePrefix = "HSA_OVERRIDE_GFX_VERSION=" .. WORKFLOW.quotePosixShellArg(gfx1031OverrideValue) .. " "
             end
             if gfx1031OverrideValue or gfx1031ExportSource then
                 gfx1031OverridePrefix = gfx1031OverridePrefix
-                    .. "STEMWERK_GFX1031_OVERRIDE_SOURCE=" .. C.quoteArg(tostring(gfx1031OverrideSource or "")) .. " "
-                    .. "STEMWERK_GFX1031_DETECTION_DETAIL=" .. C.quoteArg(tostring(gfx1031OverrideDetail or "")) .. " "
+                    .. "STEMWERK_GFX1031_OVERRIDE_SOURCE=" .. WORKFLOW.quotePosixShellArg(tostring(gfx1031OverrideSource or "")) .. " "
+                    .. "STEMWERK_GFX1031_DETECTION_DETAIL=" .. WORKFLOW.quotePosixShellArg(tostring(gfx1031OverrideDetail or "")) .. " "
             end
             local cmd = gfx1031OverridePrefix .. string.format(
                 'STEMWERK_PROCESSING_MAY_DOWNLOAD=no STEMWERK_RUN_ID=%s STEMWERK_JOB_ID=%s STEMWERK_RUN_DIR_NAME=%s STEMWERK_RUN_STARTED_UTC=%s %s -u %s %s %s --model %s --device %s%s >%s 2>%s && echo DONE > %s',
-                C.quoteArg(runIdArg),
-                C.quoteArg(jobIdArg),
-                C.quoteArg(runDirNameArg),
-                C.quoteArg(runStartedUtcArg),
-                C.quoteArg(PYTHON_PATH),
-                C.quoteArg(SEPARATOR_SCRIPT),
-                C.quoteArg(inputFile),
-                C.quoteArg(outputDir),
-                C.quoteArg(modelArg),
-                C.quoteArg(deviceArg),
+                WORKFLOW.quotePosixShellArg(runIdArg),
+                WORKFLOW.quotePosixShellArg(jobIdArg),
+                WORKFLOW.quotePosixShellArg(runDirNameArg),
+                WORKFLOW.quotePosixShellArg(runStartedUtcArg),
+                WORKFLOW.quotePosixShellArg(PYTHON_PATH),
+                WORKFLOW.quotePosixShellArg(SEPARATOR_SCRIPT),
+                WORKFLOW.quotePosixShellArg(inputFile),
+                WORKFLOW.quotePosixShellArg(outputDir),
+                WORKFLOW.quotePosixShellArg(modelArg),
+                WORKFLOW.quotePosixShellArg(deviceArg),
                 extraArgs,
-                C.quoteArg(stdoutFile),
-                C.quoteArg(logFile),
-                C.quoteArg(doneFile)
+                WORKFLOW.quotePosixShellArg(stdoutFile),
+                WORKFLOW.quotePosixShellArg(logFile),
+                WORKFLOW.quotePosixShellArg(doneFile)
             )
             debugLog("Unix launcher write failed; executing (foreground) command: " .. cmd)
             local ok, _, code = os.execute(cmd)
@@ -1355,8 +1413,11 @@ function WORKFLOW.runSeparation(inputFile, outputDir, model)
         end
     else
         cmd = string.format(
-            '"%s" -u "%s" "%s" "%s" --model %s >"%s" 2>"%s"',
-            PYTHON_PATH, SEPARATOR_SCRIPT, inputFile, outputDir, model, stdoutFile, logFile
+            '%s -u %s %s %s --model %s >%s 2>%s',
+            WORKFLOW.quotePosixShellArg(PYTHON_PATH), WORKFLOW.quotePosixShellArg(SEPARATOR_SCRIPT),
+            WORKFLOW.quotePosixShellArg(inputFile), WORKFLOW.quotePosixShellArg(outputDir),
+            WORKFLOW.quotePosixShellArg(model), WORKFLOW.quotePosixShellArg(stdoutFile),
+            WORKFLOW.quotePosixShellArg(logFile)
         )
     end
 
