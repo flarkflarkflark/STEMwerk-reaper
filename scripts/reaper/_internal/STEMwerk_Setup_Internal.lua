@@ -312,21 +312,74 @@ local function exec(cmd, timeoutMs)
     return (ok == true or ok == 0) and 0 or 1, ""
 end
 
+-- POSIX execution boundary for Optional Models, Setup launch and desktop opening.
+-- Only constant programs are accepted by callers. Values cross both ExecProcess's
+-- quote grouping and a real shell as inert data; printf decodes octal exactly once.
+function setupPosixArgvCommand(script, args)
+    if type(args) ~= "table" or #args == 0 then return nil end
+    local parts = {}
+    for _, value in ipairs(args) do
+        if type(value) ~= "string" or value:find("%z") then return nil end
+        if value == "" then
+            parts[#parts + 1] = '""'
+        elseif not value:find("[^A-Za-z0-9_./:=+, %-]") then
+            parts[#parts + 1] = value:find(" ", 1, true) and ('"' .. value .. '"') or value
+        else
+            local encoded = value:gsub(".", function(c) return string.format("\\0%03o", c:byte()) end)
+            parts[#parts + 1] = setupDeleteExecArg(encoded)
+        end
+    end
+    -- Rotate each decoded argument to the tail; the sentinel retains trailing LF.
+    local decoder = 'n=$#; while [ "$n" -gt 0 ]; do p=$(printf "%bX" "$1"); p=${p%X}; shift; set -- "$@" "$p"; n=$((n-1)); done; '
+    local program = setupDeleteExecArg(decoder .. script)
+    if not program then return nil end
+    return "/bin/sh -c " .. program .. " sh " .. table.concat(parts, " ")
+end
+
+function setupPosixCapture(command, timeoutMs)
+    if type(command) ~= "string" or command == "" or command:find("%z") then return -1, "" end
+    if reaper and reaper.ExecProcess then
+        local ok, result = pcall(reaper.ExecProcess, command, timeoutMs or 5000)
+        if not ok then return -1, "" end
+        local rc, out = parseExecProcessResult(result)
+        return rc or -1, out
+    end
+    -- Choose this backend only when the native API is absent, never after dispatch.
+    local ok, h = pcall(io.popen, command .. ' 2>&1; r=$?; printf "\\nSTEMWERK_POSIX_RC=%s\\n" "$r"')
+    if not ok or not h then return -1, "" end
+    local readOk, content = pcall(h.read, h, "*a")
+    local closeOk, status = pcall(h.close, h)
+    if not readOk or not closeOk then return -1, "" end
+    local out, rc = (content or ""):match("^(.*)\nSTEMWERK_POSIX_RC=(%d+)\n$")
+    if not rc or (status ~= true and tonumber(rc) == 0) then return -1, out or "" end
+    return tonumber(rc), out
+end
+
+function setupPosixLaunch(command, timeoutMs)
+    local rc, out = setupPosixCapture(command, timeoutMs)
+    return rc == 0 and out == "launched", rc
+end
+
 -- Start a long-running worker in the background and record its pid.
 -- reaper.ExecProcess on Linux does NOT run a shell: it only splits the command
 -- line on spaces and quotes, so "... </dev/null >log 2>&1 & echo $! > pid" reaches
 -- the worker as plain arguments, the worker runs in the foreground and
 -- ExecProcess waits for it (and terminates it when the timeout runs out, 20 s for
--- the old callers). The shell operators therefore live inside ONE single-quoted
--- script handed to /bin/sh -c; the log, the pid file and the worker command line
--- are positional arguments ($1, $2, then "$@"), so no path is ever re-parsed by a
--- shell. Returns at once (the script ends right after the "&") and the worker
--- keeps running. os.execute (macOS deferred launch) runs the same string in a
--- real shell with the same result. appendLog selects ">>" instead of ">".
-function setupBackgroundCommand(workerArgs, logFile, pidFile, appendLog)
+-- the old callers). The shell operators therefore live inside ONE constant
+-- script handed to /bin/sh -c; the log, the pid file and the worker argv are
+-- positional arguments ($1, $2, then "$@"), so no path is ever re-parsed by a
+-- shell. workerArgv is a table of literal arguments (program first); every
+-- element travels through setupPosixArgvCommand, byte-exact on both ExecProcess
+-- and a real shell. Returns at once (the script ends right after the "&") and
+-- the worker keeps running. appendLog selects ">>" instead of ">".
+-- nil = an argument cannot be transported (refuse before any dispatch).
+function setupBackgroundCommand(workerArgv, logFile, pidFile, appendLog)
     local redirect = appendLog and ">>" or ">"
-    local script = 'l=$1; p=$2; shift 2; "$@" </dev/null ' .. redirect .. '"$l" 2>&1 & echo $! > "$p"'
-    return "/bin/sh -c '" .. script .. "' sh " .. quoteArg(logFile) .. " " .. quoteArg(pidFile) .. " " .. workerArgs
+    local argv = { logFile, pidFile }
+    for _, value in ipairs(workerArgv or {}) do
+        argv[#argv + 1] = value
+    end
+    return setupPosixArgvCommand('l=$1; p=$2; shift 2; "$@" </dev/null ' .. redirect .. '"$l" 2>&1 & echo $! > "$p"', argv)
 end
 
 local function execCapture(cmd, timeoutMs)
@@ -4430,47 +4483,55 @@ local function copyToClipboard(text)
 end
 
 local function openPath(path)
-    if not path or path == "" then return end
+    -- Refuse invalid input before ANY dispatch, native API included: a NUL byte
+    -- cannot cross execve, and a missing path can only produce a broken launch.
+    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+    -- Supported targets are existing local files/directories and http(s) URLs.
+    if not path:find("^https?://") and not pathExists(path) then return false end
+    -- The SWS native opener gets the path exactly once, verbatim. Its outcome is
+    -- never second-guessed by a shell fallback, not even when it reports failure
+    -- or throws: the desktop application may already have been launched.
     if reaper and reaper.CF_ShellExecute then
-        reaper.CF_ShellExecute(path)
-        return
+        pcall(reaper.CF_ShellExecute, path)
+        return true
     end
-    if OS == "macOS" then
-        tryExec("open " .. quoteArg(path) .. " >/dev/null 2>&1 &")
-        return
-    end
-    if OS == "Linux" then
-        tryExec("xdg-open " .. quoteArg(path) .. " >/dev/null 2>&1 &")
-    end
+    local opener = (OS == "macOS") and "/usr/bin/open" or (OS == "Linux") and "xdg-open" or nil
+    if not opener then return false end
+    -- One literal positional argument, launched detached. The "launched"
+    -- acknowledgement only proves the wrapper ran, never that the desktop
+    -- application finished; a failed/ambiguous dispatch is never retried.
+    return setupPosixLaunch(setupPosixArgvCommand(
+        '"$1" "$2" </dev/null >/dev/null 2>&1 & printf launched', { opener, path }), 5000)
 end
 
 function openCapabilitiesPath(path)
-    local capPath = trim(path or "")
-    if capPath == "" then
+    if type(path) ~= "string" or path == "" or path:find("%z") then
         msgBox("STEMwerk Setup", "Capabilities path is empty.", 0)
         return false
     end
+    -- POSIX filenames may legitimately start or end with whitespace; keep them
+    -- literal. Windows keeps its historical trim.
+    local capPath = (OS == "Windows") and trim(path) or path
     if not fileExists(capPath) then
         msgBox("STEMwerk Setup", "Capabilities file not found:\n\n" .. tostring(capPath), 0)
         return false
     end
     if OS == "macOS" then
-        if tryExec("open -R " .. quoteArg(capPath) .. " >/dev/null 2>&1 &") then
+        if setupPosixLaunch(setupPosixArgvCommand('"$1" -R "$2" </dev/null >/dev/null 2>&1 & printf launched', { "/usr/bin/open", capPath }), 5000) then
             return true
         end
         local capDir = capPath:match("^(.*)[/\\][^/\\]+$") or ""
-        if capDir ~= "" and tryExec("open " .. quoteArg(capDir) .. " >/dev/null 2>&1 &") then
+        if capDir ~= "" and setupPosixLaunch(setupPosixArgvCommand('"$1" "$2" </dev/null >/dev/null 2>&1 & printf launched', { "/usr/bin/open", capDir }), 5000) then
             return true
         end
         if reaper and reaper.CF_ShellExecute then
-            reaper.CF_ShellExecute(capPath)
+            pcall(reaper.CF_ShellExecute, capPath)
             return true
         end
         msgBox("STEMwerk Setup", "Could not open/reveal capabilities file:\n\n" .. tostring(capPath), 0)
         return false
     end
-    openPath(capPath)
-    return true
+    return openPath(capPath)
 end
 
 local function isWindowsPythonAliasPath(path)
@@ -6096,11 +6157,10 @@ function linuxSetupTick()
     end
 
     if LINUX_SETUP.launchPending and LINUX_SETUP.launchCmd then
-        if OS == "macOS" then
-            tryExec(LINUX_SETUP.launchCmd)
-        else
-            exec(LINUX_SETUP.launchCmd, 20000)
-        end
+        -- One bounded dispatch on both POSIX platforms: the command is a
+        -- constant /bin/sh wrapper with positional arguments, so the native API
+        -- needs no shell and an ambiguous result is never retried.
+        setupPosixCapture(LINUX_SETUP.launchCmd, 20000)
         LINUX_SETUP.launchPending = false
     end
 
@@ -8936,28 +8996,41 @@ startLinuxSetup = function(runtime, separatorScript, mode)
         return
     end
 
-    local envPrefix = linuxEnvPrefix()
+    -- Linux-only environment prefix as literal argv tokens (empty elsewhere).
+    local envArgs = {}
+    for token in linuxEnvPrefix():gmatch("%S+") do
+        envArgs[#envArgs + 1] = token
+    end
     local cmd
     if fileExists(launcherPath) then
-        cmd = envPrefix .. '/bin/sh ' .. quoteArg(launcherPath)
-            .. " --runtime-base " .. quoteArg(runtime.base)
-            .. " --state-file " .. quoteArg(stateFile)
-            .. " --log-file " .. quoteArg(logFile)
-            .. " --mode " .. quoteArg(mode)
-            .. " --pid-file " .. quoteArg(pidFile)
-            .. " --bootstrap-script " .. quoteArg(scriptPath)
-    else
-        local worker = envPrefix .. '/bin/sh ' .. quoteArg(scriptPath)
-            .. " --runtime-base " .. quoteArg(runtime.base)
-            .. " --state-file " .. quoteArg(stateFile)
-            .. " --log-file " .. quoteArg(logFile)
-            .. " --mode " .. quoteArg(mode)
-        if OS == "Linux" then
-            -- reaper.ExecProcess has no shell: the redirects and the pid capture need the wrapper
-            cmd = setupBackgroundCommand(worker, logFile, pidFile, false)
-        else
-            cmd = worker .. " </dev/null >" .. quoteArg(logFile) .. " 2>&1 & echo $! > " .. quoteArg(pidFile)
+        local argv = {}
+        for _, token in ipairs(envArgs) do argv[#argv + 1] = token end
+        for _, token in ipairs({ "/bin/sh", launcherPath,
+                "--runtime-base", runtime.base, "--state-file", stateFile, "--log-file", logFile,
+                "--mode", mode, "--pid-file", pidFile, "--bootstrap-script", scriptPath }) do
+            argv[#argv + 1] = token
         end
+        cmd = setupPosixArgvCommand('exec "$@"', argv)
+    else
+        local worker = {}
+        for _, token in ipairs(envArgs) do worker[#worker + 1] = token end
+        for _, token in ipairs({ "/bin/sh", scriptPath,
+                "--runtime-base", runtime.base, "--state-file", stateFile, "--log-file", logFile,
+                "--mode", mode }) do
+            worker[#worker + 1] = token
+        end
+        -- reaper.ExecProcess has no shell: the redirects and the pid capture need the wrapper
+        cmd = setupBackgroundCommand(worker, logFile, pidFile, false)
+    end
+    if not cmd then
+        PATH_HELPER.writeEnvFile(guardPath, {
+            STATUS = "failed",
+            REASON = "launch_encoding",
+            SCRIPT_PATH = scriptPath,
+            UPDATED_AT = os.time(),
+        })
+        msgBox("STEMwerk Setup", "Could not start the setup worker for this path:\n\n" .. tostring(runtime.base), 0)
+        return
     end
 
     PATH_HELPER.writeEnvFile(guardPath, {
@@ -8968,7 +9041,7 @@ startLinuxSetup = function(runtime, separatorScript, mode)
     })
     local launchPending = (OS == "macOS")
     if not launchPending then
-        exec(cmd, 20000)
+        setupPosixCapture(cmd, 20000)
     end
     gfx.init(setupWindowTitle(setupUiLabel()), SETUP_MENU_DEFAULT_W, SETUP_MENU_DEFAULT_H, 0, 120, 80)
     LINUX_SETUP = {
@@ -10793,12 +10866,21 @@ function OM.readOnlyCommand(runtime, mode)
     if runtime and runtime.venvPython and fileExists(runtime.venvPython) then
         python = runtime.venvPython
     end
-    return "env PYTHONDONTWRITEBYTECODE=1 " .. quoteArg(python) .. " -I -B " .. quoteArg(OM.provisionerPath()) .. " " .. mode
+    -- Literal positional argv: the venv python path and the provisioner path
+    -- are data, never re-parsed by a shell, on every platform. nil = the
+    -- command cannot be transported (refuse before any dispatch).
+    return setupPosixArgvCommand('exec "$@"',
+        { "env", "PYTHONDONTWRITEBYTECODE=1", python, "-I", "-B", OM.provisionerPath(), mode })
 end
 
 function OM.runReadOnly(runtime, mode)
     if mode ~= "list" and mode ~= "status" then return {}, nil end
-    local _, out = execCapture(OM.readOnlyCommand(runtime, mode), 60000)
+    local cmd = OM.readOnlyCommand(runtime, mode)
+    if not cmd then return {}, nil end
+    -- One bounded dispatch, no shell fallback after an empty/failed/ambiguous
+    -- result: a nonzero exit is a failure even when the output parses.
+    local rc, out = setupPosixCapture(cmd, 60000)
+    if rc ~= 0 then return {}, nil end
     local events = OM.parseLines(out)
     return events, OM.lastResult(events)
 end
@@ -11118,21 +11200,30 @@ function OM.startInstall(runtime, separatorScript, row, consent, cont)
     OM.appendLog(runtime, OM.RUN_MARKER .. " " .. tostring(os.time()) .. " model=" .. id .. " ===")
 
     -- Direct (launcher-less) form: the model id and the consent travel as explicit
-    -- arguments, so the launcher need not know them. The worker is started through
-    -- setupBackgroundCommand (reaper.ExecProcess has no shell, see there): it returns
-    -- at once, the worker keeps running and its pid lands in the pid file.
-    local cmd = setupBackgroundCommand("/bin/sh " .. quoteArg(scriptPath)
-        .. " --runtime-base " .. quoteArg(runtime.base)
-        .. " --state-file " .. quoteArg(stateFile)
-        .. " --log-file " .. quoteArg(logFile)
-        .. " --mode " .. quoteArg(OM.MODE)
-        .. " --model " .. quoteArg(id)
-        .. " --consent " .. quoteArg(consent), logFile, pidFile, true)
+    -- positional arguments, so the launcher need not know them. The worker is
+    -- started through setupBackgroundCommand (reaper.ExecProcess has no shell,
+    -- see there): it returns at once, the worker keeps running and its pid lands
+    -- in the pid file. Every path travels byte-exact, however unusual it is.
+    local cmd = setupBackgroundCommand({
+        "/bin/sh", scriptPath,
+        "--runtime-base", runtime.base,
+        "--state-file", stateFile,
+        "--log-file", logFile,
+        "--mode", OM.MODE,
+        "--model", id,
+        "--consent", consent,
+    }, logFile, pidFile, true)
+    if not cmd then
+        OM.appendLog(runtime, "Optional model install not started: the launch arguments cannot be transported for: " .. tostring(runtime.base))
+        msgBox(OM.text("optmodel_title"), OM.text("optmodel_unavailable_body", { log = logFile }), 16)
+        OM.after(runtime, separatorScript, cont)
+        return false
+    end
 
     local launchPending = (OS == "macOS")
     local launchRc = nil
     if not launchPending then
-        launchRc = exec(cmd, OM.LAUNCH_TIMEOUT_MS)
+        launchRc = setupPosixCapture(cmd, OM.LAUNCH_TIMEOUT_MS)
         if launchRc ~= 0 then
             OM.appendLog(runtime, "Optional model " .. id .. ": launch returned " .. tostring(launchRc))
         end
@@ -11227,7 +11318,12 @@ function OM.tick()
     local s = OPTIONAL_MODEL_INSTALL
     if not s then return end
     if s.launchPending then
-        tryExec(s.launchCmd)
+        -- Deferred macOS launch: the same bounded positional-argv dispatch as
+        -- the immediate path, exactly once, with its outcome logged.
+        local launchRc = setupPosixCapture(s.launchCmd, OM.LAUNCH_TIMEOUT_MS)
+        if launchRc ~= 0 then
+            OM.appendLog(s.runtime, "Optional model " .. tostring(s.row.id) .. ": launch returned " .. tostring(launchRc))
+        end
         s.launchPending = false
     end
     local state = parseStateFile(s.stateFile)

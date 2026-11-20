@@ -1686,7 +1686,10 @@ def test_setup_open_capabilities_uses_dedicated_reveal_helper_and_safe_quoting()
     setup_internal = Path("scripts/reaper/_internal/STEMwerk_Setup_Internal.lua").read_text()
 
     assert "function openCapabilitiesPath(path)" in setup_internal
-    assert 'tryExec("open -R " .. quoteArg(capPath) .. " >/dev/null 2>&1 &")' in setup_internal
+    # the reveal launches /usr/bin/open -R with the path as one literal positional
+    # argument through the POSIX argv boundary; no shell re-parses it
+    assert 'setupPosixArgvCommand(\'"$1" -R "$2" </dev/null >/dev/null 2>&1 & printf launched\', { "/usr/bin/open", capPath })' in setup_internal
+    assert 'quoteArg(capPath)' not in setup_internal
     assert 'msgBox("STEMwerk Setup", "Capabilities file not found:\\n\\n" .. tostring(capPath), 0)' in setup_internal
     assert "openCapabilitiesPath(LINUX_SETUP.capFile)" in setup_internal
 

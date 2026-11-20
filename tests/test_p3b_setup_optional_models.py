@@ -239,7 +239,7 @@ def test_the_consent_is_the_only_road_to_an_install():
     assert re.search(r'if OM\.askConsent\(runtime, row, "first-run"\) then\s+local nextIndex = index \+ 1\s+OM\.startInstall\(runtime, separatorScript, row, row\.id, function', OM_BLOCK), \
         "so does the first-run flow"
     assert OM_BLOCK.count("OM.askConsent(") == 3, "definition + the standalone/first-run callers"
-    assert OM_BLOCK.count('" --consent " .. quoteArg(consent)') == 1
+    assert OM_BLOCK.count('"--consent", consent,') == 1, "the consent travels as one explicit positional argument"
     assert 'tostring(consent or "") ~= id' in OM_BLOCK, "startInstall refuses a consent that is not the model id"
     assert "OptionalModels.startInstall" not in SETUP_TEXT.replace(OM_BLOCK, ""), "no caller outside the flow"
     assert SETUP_TEXT.count("OptionalModels.runFlow(") == 1, "the card's click handler is the only entry"
@@ -544,13 +544,15 @@ def _lua_function_source(name_pattern: str, end_marker: str) -> str:
     return SETUP_TEXT[start:SETUP_TEXT.index(end_marker, start) + len(end_marker)]
 
 
-def _background_command(lua: str, tmp_path: Path, worker_args: str, log: Path, pid: Path, append: bool) -> str:
+def _background_command(lua: str, tmp_path: Path, worker_argv: list, log: Path, pid: Path, append: bool) -> str:
     """The production helper, extracted from the real source and evaluated by the interpreter."""
-    quote = _lua_function_source("quoteArg = function(s)", "\nend\n")
+    exec_arg = _lua_function_source("function setupDeleteExecArg(", "\nend\n")
+    argv_helpers = SETUP_TEXT[SETUP_TEXT.index("function setupPosixArgvCommand("):SETUP_TEXT.index("-- Start a long-running worker")]
     helper = _lua_function_source("function setupBackgroundCommand(", "\nend\n")
+    lua_argv = "{%s}" % ", ".join(json.dumps(a) for a in worker_argv)
     script = tmp_path / "bgcmd.lua"
-    script.write_text("local quoteArg\n%s\n%s\nio.write(setupBackgroundCommand(%s, %s, %s, %s))\n" % (
-        quote, helper, json.dumps(worker_args), json.dumps(str(log)), json.dumps(str(pid)), "true" if append else "false"),
+    script.write_text("%s\n%s\n%s\nio.write(setupBackgroundCommand(%s, %s, %s, %s))\n" % (
+        exec_arg, argv_helpers, helper, lua_argv, json.dumps(str(log)), json.dumps(str(pid)), "true" if append else "false"),
         encoding="utf-8")
     proc = subprocess.run([lua, str(script)], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
@@ -570,7 +572,7 @@ def test_background_command_returns_at_once_records_the_pid_and_the_worker_keeps
     worker.write_text("#!/bin/sh\necho \"worker started: $1\"\nsleep 3\necho finished > \"%s\"\n" % done, encoding="utf-8")
     log, pid = spaced / "run.log", spaced / "run.pid"
     log.write_text("earlier run\n", encoding="utf-8")
-    cmd = _background_command(lua, tmp_path, '/bin/sh "%s" "an argument"' % worker, log, pid, append)
+    cmd = _background_command(lua, tmp_path, ["/bin/sh", str(worker), "an argument"], log, pid, append)
     argv = shlex.split(cmd)   # what reaper.ExecProcess does: split on spaces and quotes, no shell
     assert argv[:2] == ["/bin/sh", "-c"], cmd
     started = time.monotonic()
@@ -594,8 +596,9 @@ def test_no_launch_in_the_model_flow_or_the_linux_fallback_relies_on_shell_opera
     assert "setupBackgroundCommand(" in OM_BLOCK
     assert "& echo $!" not in OM_BLOCK, "the model flow must not hand shell operators to reaper.ExecProcess"
     assert "exec(cmd, 20000)" not in OM_BLOCK, "the worker launch must not wait 20 s for (and then terminate) the worker"
-    fallback = SETUP_TEXT[SETUP_TEXT.index("local worker = envPrefix"):]
+    fallback = SETUP_TEXT[SETUP_TEXT.index("local worker = {}"):]
     fallback = fallback[:fallback.index("PATH_HELPER.writeEnvFile(guardPath")]
-    assert 'if OS == "Linux" then' in fallback and "setupBackgroundCommand(worker, logFile, pidFile, false)" in fallback
+    assert "setupBackgroundCommand(worker, logFile, pidFile, false)" in fallback
+    assert '" </dev/null >"' not in fallback, "no bare shell-operator launch is left in the launcher-less branch"
     # exactly one place builds the shell script
     assert SETUP_TEXT.count('"$@" </dev/null') == 1
