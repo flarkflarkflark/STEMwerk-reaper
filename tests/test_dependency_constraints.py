@@ -1999,8 +1999,11 @@ def test_rebuild_venv_canonicalization_rejects_crash_text_as_path():
     assert 'lower:find("error", 1, true)' in script
     assert 'return nil, "canonical_multiline_output"' in script
     assert 'return nil, "canonical_not_absolute"' in script
-    assert "function stemwerkSetupDirectShellCapture(cmd)" in script
-    assert 'return nil, canonErr or "canonical_invalid_output"' in script
+    assert "function stemwerkSetupDirectShellCapture(cmd)" not in script
+    assert "return stemwerkSetupCanonicalOutputToPath(out)" in script
+    canonical = script.split("local function canonicalizeDir(path)", 1)[1].split("local function canonicalizeParentAndJoin", 1)[0]
+    assert "setupPosixFilesystemCapture(" in canonical
+    assert "execCapture(" not in canonical and "io.popen(" not in canonical
 
 
 def test_rebuild_venv_safety_reports_canonical_failure_without_using_raw_output_as_path():

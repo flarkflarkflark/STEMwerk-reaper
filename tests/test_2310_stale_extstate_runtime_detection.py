@@ -62,22 +62,23 @@ def _lua_global_function(source: str, name: str) -> str:
 
 
 def _slice_from(source: str, start: int) -> str:
+    # Ignore data in short strings and line comments when counting Lua blocks.
+    tokens = re.compile(
+        r"""--[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(function|if|for|while|end)\b""",
+        re.DOTALL,
+    )
     depth = 0
-    pos = start
     opened = False
-    while True:
-        m = re.search(r"\b(function|if|for|while|end)\b", source[pos:])
-        if not m:
-            raise AssertionError(source[start:start + 40])
-        word = m.group(1)
-        pos = pos + m.end()
+    for token in tokens.finditer(source, start):
+        word = token.group(1)
         if word in ("function", "if", "for", "while"):
             depth += 1
             opened = True
         elif word == "end":
             depth -= 1
             if opened and depth == 0:
-                return source[start:pos]
+                return source[start:token.end()]
+    raise AssertionError(source[start:start + 40])
 
 
 _DEPS = (
@@ -413,3 +414,16 @@ def test_genuine_existing_runtime_reaches_existing_runtime_menu(tmp_path: Path, 
         f"a genuinely existing runtime failed to route to the existing-runtime menu: {out}"
     )
     assert out["CALLED_FIRST_TIME_PROMPT"] == "false", out
+
+
+
+def test_lua_function_extraction_ignores_keywords_in_comments_and_strings():
+    function = (
+        "local function sample()\n"
+        "    -- for while function if\n"
+        "    local text = 'for while function if'\n"
+        "    if text then return text end\n"
+        "end"
+    )
+    source = function + "\n\nlocal function sibling()\n    return 1\nend\n"
+    assert _lua_function(source, "sample") == function

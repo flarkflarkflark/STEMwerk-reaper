@@ -131,6 +131,10 @@ local function installStubs(reportedOS, lang, opts)
     opts = opts or {}
     PLATFORM = tostring(reportedOS):find("OSX") and "macos" or "linux"
     world = { boxes = {}, execs = {}, timeouts = {}, rets = {}, resource = opts.resource or (TMP .. "/resource-" .. counter) }
+    -- A real REAPER resource directory exists independently of its optional install.
+    -- Materialize only this harness's synthetic resource and Scripts parent.
+    assertf(world.resource:sub(1, #TMP + 1) == TMP .. "/", "resource must stay in the sandbox")
+    realExecute("mkdir -p " .. q(world.resource .. "/Scripts"))
     OPTIONAL_MODEL_INSTALL = nil
     OptionalModels = nil
     STEMWERK_SETUP_HEADLESS_TEST = true
@@ -571,9 +575,9 @@ local function testWeirdPathsAreHandledOrRefusedSafely()
         { "space", "my data", "deleted" },
         { "unicode", "Müzik ☃ 音楽", "deleted" },
         { "single quote and space", "o'brien data", "deleted" },
-        { "double quote and space", 'say "hi" data', "refused" },
-        { "single quote only", "o'brien", "refused" },
-        { "double quote only", 'say"hi', "refused" },
+        { "double quote and space", 'say "hi" data', "deleted" },
+        { "single quote only", "o'brien", "deleted" },
+        { "double quote only", 'say"hi', "deleted" },
         { "both quote kinds", "it's \"x\" data", "refused" },
         { "newline", "line\nbreak", "refused" },
     }
@@ -597,8 +601,7 @@ local function testWeirdPathsAreHandledOrRefusedSafely()
                 assertf(waitFor(function() return finishedLine(h, kind) end, 20), label .. ": completed")
                 assertf(count(trashRoot) == 1, label .. ": trash fully removed")
             else
-                -- "refused": the pre-existing helpers (quoteArg escapes a double quote with a backslash, which
-                -- ExecProcess does not process) or the new guard stop it; every outcome says "Nothing was deleted"
+                -- Mixed quotes and newlines remain outside the guarded deletion argument contract.
                 assertf(contains(msg, "Nothing was deleted"), label .. ": says nothing was deleted: " .. tostring(msg))
                 local intact, why = untouched(h, kind)
                 assertf(intact and not anyRmLaunch(), label .. ": nothing moved, nothing launched: " .. tostring(why))

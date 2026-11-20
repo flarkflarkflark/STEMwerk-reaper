@@ -3,6 +3,7 @@
 
 local LANGUAGES = {
 en = {
+        setup_directory_creation_failed = "Could not create or use the required directory:\n\n<path>\n\nCheck the path and write permissions. Setup stopped.",
         setup_task_measuring = "Measuring leftover folders… No files are changed. The read-only worker has a time limit. Cancel discards its result.",
         setup_task_python_unavailable = "Runtime Python is unavailable, so the size could not be measured. No cleanup has been started.",
         setup_task_pending = "Pending",
@@ -808,6 +809,7 @@ en = {
         fx_disable = "Disable visual effects",
     },
     nl = {
+        setup_directory_creation_failed = "De vereiste map kan niet worden aangemaakt of gebruikt:\n\n<path>\n\nControleer het pad en de schrijfrechten. Setup is gestopt.",
         setup_task_measuring = "Overgebleven mappen meten… Er worden geen bestanden gewijzigd. De alleen-lezen worker heeft een tijdslimiet. Annuleren verwerpt het resultaat.",
         setup_task_python_unavailable = "Runtime-Python is niet beschikbaar; de grootte kon daarom niet worden gemeten. Er is geen opruimactie gestart.",
         setup_task_pending = "In afwachting",
@@ -1613,6 +1615,7 @@ en = {
         fx_disable = "Visuele effecten uitschakelen",
     },
     de = {
+        setup_directory_creation_failed = "Das erforderliche Verzeichnis konnte nicht erstellt oder verwendet werden:\n\n<path>\n\nPrüfen Sie den Pfad und die Schreibberechtigungen. Setup wurde angehalten.",
         setup_task_measuring = "Verbliebene Ordner werden gemessen… Dateien werden nicht geändert. Der schreibgeschützte Worker hat ein Zeitlimit. Abbrechen verwirft sein Ergebnis.",
         setup_task_python_unavailable = "Runtime-Python ist nicht verfügbar; die Größe konnte daher nicht gemessen werden. Es wurde keine Bereinigung gestartet.",
         setup_task_pending = "Ausstehend",

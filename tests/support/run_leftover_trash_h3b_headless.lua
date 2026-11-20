@@ -141,6 +141,10 @@ local function installStubs(reportedOS, lang, opts)
     PLATFORM = tostring(reportedOS):find("OSX") and "macos" or "linux"
     world = { boxes = {}, execs = {}, timeouts = {}, rets = {}, deferred = {}, gfxInit = 0, resource = opts.resource or (TMP .. "/resource-" .. counter),
               answer = opts.answer, onBox = nil }
+    -- A real REAPER resource directory exists independently of its optional install.
+    -- Materialize only this harness's synthetic resource and Scripts parent.
+    assertf(world.resource:sub(1, #TMP + 1) == TMP .. "/", "resource must stay in the sandbox")
+    realExecute("mkdir -p " .. q(world.resource .. "/Scripts"))
     OPTIONAL_MODEL_INSTALL = nil
     OptionalModels = nil
     STEMWERK_SETUP_HEADLESS_TEST = (not opts.entry) or nil

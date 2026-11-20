@@ -199,7 +199,7 @@ local function normalizePlatformPath(path, preserveTrailing)
     if preserveTrailing then
         return value
     end
-    return value:gsub("[/\\]+$", "")
+    return value:gsub(OS == "Windows" and "[/\\]+$" or "/+$", "")
 end
 
 local function launchMainStemwerkScript()
@@ -450,25 +450,110 @@ pathExists = function(path)
 end
 
 ensureDir = function(path)
-    if not path or path == "" then return false end
-    local quoted = quoteArg(path)
+    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
     if OS == "Windows" then
-        os.execute("mkdir " .. quoted .. " 2>nul")
-    else
-        os.execute("mkdir -p " .. quoted .. " 2>/dev/null")
+        -- The Windows shell route belongs to S1b.5; retain its existing behavior.
+        os.execute("mkdir " .. quoteArg(path) .. " 2>nul")
+        return true
     end
-    return true
+    if setupDirectoryExists(path) then return true end
+    if reaper and reaper.RecursiveCreateDirectory then
+        local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+        -- REAPER returns a positive integer on success, zero on failure (not a boolean).
+        return ok and type(result) == "number" and result > 0 and setupDirectoryExists(path)
+    end
+    local rc, out = setupPosixFilesystemCapture(
+        'case "$1" in /*) ;; *) set -- "./$1";; esac; mkdir -p -- "$1" && [ -d "$1" ] && printf directory', path, 5000)
+    return rc == 0 and out == "directory" and setupDirectoryExists(path)
 end
 
 local function ensureWritableDir(path)
-    if not path or path == "" then return false end
-    ensureDir(path)
-    local testPath = path .. PATH_SEP .. ".stemwerk_write_test"
+    if not ensureDir(path) then return false end
+    if OS == "Windows" then
+        local f = io.open(path .. PATH_SEP .. ".stemwerk_write_test", "w")
+        if not f then return false end
+        local wrote, closed = f:write("ok"), f:close()
+        local removed = os.remove(path .. PATH_SEP .. ".stemwerk_write_test")
+        return wrote ~= nil and closed ~= nil and removed ~= nil
+    end
+    -- mkdir is exclusive for this probe: never open an existing file or symlink.
+    local probe = path .. PATH_SEP .. ".stemwerk_write_test_" .. tostring({}):gsub("[^%w]", "")
+    local rc, out = setupPosixFilesystemCapture(
+        'case "$1" in /*) ;; *) set -- "./$1";; esac; mkdir -- "$1" && printf created', probe, 5000)
+    if rc ~= 0 or out ~= "created" then return false end
+    local testPath = probe .. PATH_SEP .. "write"
     local f = io.open(testPath, "w")
-    if not f then return false end
-    f:write("ok")
-    f:close()
-    os.remove(testPath)
+    if not f then os.remove(probe); return false end
+    local wrote = f:write("ok")
+    local closed = f:close()
+    local removed = os.remove(testPath)
+    local removedDir = os.remove(probe)
+    return wrote ~= nil and closed ~= nil and removed ~= nil and removedDir ~= nil
+end
+
+-- Filesystem-only execution contract. Select the backend before dispatch, never retry
+-- an empty/failed/ambiguous acknowledgement. The shell program is constant at each call;
+-- paths are positional data. ExecProcess and a shell have different argument grammars.
+-- Globals avoid adding active locals to the Setup application chunk.
+function setupPosixFilesystemCapture(script, path, timeoutMs)
+    if OS == "Windows" or type(path) ~= "string" or path == "" or path:find("%z") then return -1, "" end
+    local pathArg = setupDeleteExecArg(path)
+    if reaper and reaper.ExecProcess then
+        if not pathArg then
+            -- Transport otherwise unrepresentable bytes as ASCII octal data. The
+            -- constant decoder preserves trailing newlines using a final sentinel.
+            local encoded = path:gsub(".", function(c) return string.format("\\0%03o", c:byte()) end)
+            pathArg = setupDeleteExecArg(encoded)
+            script = 'p=$(printf "%bX" "$1"); p=${p%X}; set -- "$p"; ' .. script
+        end
+        local scriptArg = setupDeleteExecArg(script)
+        if not pathArg or not scriptArg then return -1, "" end
+        local ok, result = pcall(reaper.ExecProcess, "/bin/sh -c " .. scriptArg .. " sh " .. pathArg, timeoutMs or 5000)
+        if not ok then return -1, "" end
+        local rc, out = parseExecProcessResult(result)
+        return rc or -1, out
+    end
+    -- API-absent/headless fallback only; native REAPER always keeps its timeout
+    -- and descriptor contract. Never re-dispatch after an ExecProcess result.
+    local function shellArg(value) return "'" .. value:gsub("'", "'\\''") .. "'" end
+    local command = "/bin/sh -c " .. shellArg(script) .. " sh " .. shellArg(path)
+        .. ' 2>&1; r=$?; printf "\\nSTEMWERK_FS_RC=%s\\n" "$r"'
+    local ok, h = pcall(io.popen, command)
+    if not ok or not h then return -1, "" end
+    local readOk, content = pcall(h.read, h, "*a")
+    local closeOk, status = pcall(h.close, h)
+    if not readOk or not closeOk then return -1, "" end
+    -- LuaJIT's pclose does not expose child exit status; require our own trailer.
+    local out, rc = (content or ""):match("^(.*)\nSTEMWERK_FS_RC=(%d+)\n$")
+    if not rc or (status ~= true and tonumber(rc) == 0) then return -1, out or "" end
+    return tonumber(rc), out
+end
+
+function setupDirectoryExists(path)
+    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+    -- A /.-suffix can be opened only through a directory, never a regular file.
+    -- This read-only postcondition needs neither a shell nor a probe write.
+    local f = io.open(path .. "/.", "r")
+    if f then f:close(); return true end
+    -- Read permission is not needed to use a writable/searchable directory.
+    -- A failed open is not evidence that an existing object is a regular file.
+    if not pathExists(path) then return false end
+    local rc, out = setupPosixFilesystemCapture('[ -d "$1" ] && printf directory', path, 4000)
+    return rc == 0 and out == "directory"
+end
+
+
+function setupDirectoryCreationFailed(path)
+    local text = setupText("setup_directory_creation_failed",
+        "Could not create or use the required directory:\n\n<path>\n\nCheck the path and write permissions. Setup stopped.")
+    msgBox("STEMwerk Setup", (text:gsub("<path>", function() return tostring(path or "") end)), 16)
+    return false
+end
+
+function setupPrepareRuntimeDirectories(runtime)
+    for _, path in ipairs({runtime.runtimeState, runtime.runtimeLogs}) do
+        if not ensureDir(path) then return setupDirectoryCreationFailed(path) end
+    end
     return true
 end
 
@@ -527,7 +612,11 @@ local function getRuntimeBase()
     if override ~= "" then
         local origin = setupForeignRuntimeBaseOrigin(OS, override)
         if not origin then
-            return (normalizePlatformPath(override, false))
+            local base = normalizePlatformPath(override, false)
+            if base == "" or base:find("%z") or (OS ~= "Windows" and pathExists(base) and not setupDirectoryExists(base)) then
+                return base, nil, false
+            end
+            return base
         end
         -- Refused, never rewritten: the saved value is left untouched. The default
         -- below is only reported (no directory is created); the caller decides.
@@ -558,11 +647,11 @@ local function getRuntimeBase()
             return base
         end
     end
-    return (normalizePlatformPath(candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), false))
+    return (normalizePlatformPath(candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), false)), nil, false
 end
 
 local function getRuntimePaths()
-    local rawBase, rejectedOverride = getRuntimeBase()
+    local rawBase, rejectedOverride, directoryWritable = getRuntimeBase()
     local base = normalizePlatformPath(rawBase, false)
     local runtimeRoot = base
     local runtimeState = base .. PATH_SEP .. "state"
@@ -572,6 +661,7 @@ local function getRuntimePaths()
     return {
         base = base,
         rejectedOverride = rejectedOverride,
+        directoryWritable = directoryWritable,
         runtimeRoot = runtimeRoot,
         runtimeState = runtimeState,
         runtimeLogs = runtimeLogs,
@@ -2433,8 +2523,9 @@ end
 local function runBootstrap(runtime)
     local stateFile = runtime.runtimeState .. PATH_SEP .. "bootstrap.env"
     local logFile = runtime.runtimeLogs .. PATH_SEP .. "bootstrap.log"
-    ensureDir(runtime.runtimeState)
-    ensureDir(runtime.runtimeLogs)
+    if not setupPrepareRuntimeDirectories(runtime) then
+        return false, stateFile, logFile, { STATUS = "error", ERROR = "directory_creation_failed" }
+    end
 
     if OS == "Windows" then
         return false, stateFile, logFile, {
@@ -2900,8 +2991,7 @@ function startWindowsSetup(runtime, separatorScript, mode, reuseWindow)
     local pidFile = runtime.runtimeState .. PATH_SEP .. ((isDrumsepRuntime and "drumsep_runtime.pid") or (isDrumsepCudaRuntime and "drumsep_cuda_runtime.pid") or (isDrumsepRocmRuntime and "drumsep_rocm_runtime.pid") or (isDrumsepDirectmlRuntime and "drumsep_directml_runtime.pid") or (isReadyToGoVerify and "ready_to_go_verify.pid") or "bootstrap.pid")
     local scriptPath = PATH_HELPER.getBootstrapScriptPath(INSTALL_ROOT, OS, PATH_SEP)
     local guardPath = PATH_HELPER.getBootstrapGuardPath(runtime.runtimeState, PATH_SEP)
-    ensureDir(runtime.runtimeState)
-    ensureDir(runtime.runtimeLogs)
+    if not setupPrepareRuntimeDirectories(runtime) then return false end
 
     local busy, scriptInUse = isBootstrapBusy(guardPath, pidFile)
     if busy then
@@ -3477,8 +3567,9 @@ local function performPostBootstrap(runtime, stateFile, logFile, bootstrapSucces
     if publish then
     -- Creating the state directory is publication, not verification: a
     -- Check-only run must not mkdir it on an otherwise clean machine.
-    ensureDir(runtime.runtimeState)
-    local wroteCaps, capsErr = writeCapabilities(capPath, {
+    local wroteCaps, capsErr = false, "directory_creation_failed"
+    if ensureDir(runtime.runtimeState) then
+    wroteCaps, capsErr = writeCapabilities(capPath, {
         profile = profile,
         backend = backend,
         backendReason = backendReason,
@@ -3552,6 +3643,7 @@ local function performPostBootstrap(runtime, stateFile, logFile, bootstrapSucces
         normalStemsSupported = normalStemsSupported,
         envJson = envJson,
     }, deviceOut)
+    end
     if not wroteCaps then
         local lf = io.open(logFile, "a")
         if lf then
@@ -4133,8 +4225,7 @@ local function windowsVerifyTick()
 end
 
 local function windowsVerifyStart(runtime, separatorScript, reuseWindow)
-    ensureDir(runtime.runtimeState)
-    ensureDir(runtime.runtimeLogs)
+    if not setupPrepareRuntimeDirectories(runtime) then return false end
     if not reuseWindow then
         gfx.init(setupWindowTitle("Windows"), 900, 620, 0, 140, 100)
     end
@@ -6293,7 +6384,7 @@ do
 
 local function appendSetupLog(runtime, line, replace)
     if not runtime or not runtime.runtimeLogs then return end
-    ensureDir(runtime.runtimeLogs)
+    if not ensureDir(runtime.runtimeLogs) then return false end
     local logFile = runtime.runtimeLogs .. PATH_SEP .. "bootstrap.log"
     local mode = replace and "w" or "a"
     local f = io.open(logFile, mode)
@@ -6303,25 +6394,27 @@ local function appendSetupLog(runtime, line, replace)
 end
 
 local function removeDirRecursive(path)
-    if not path or path == "" or OS == "Windows" then
+    if type(path) ~= "string" or path == "" or OS == "Windows" then
         return false, "unsupported_or_empty_path", -1, ""
     end
-    local cmd = "rm -rf " .. quoteArg(path)
-    local rc, out = execCapture(cmd, 120000)
-    out = trim(out or "")
-    if rc == 0 and not pathExists(path) then
+    path = path:gsub("/+$", "")
+    if not setupDeleteExecArg(path) or path:sub(1, 1) ~= "/" or path == "/"
+        or (path .. "/"):find("/%.%.?/") then
+        return false, "invalid_path", -1, ""
+    end
+    local rc, out = setupPosixFilesystemCapture(
+        'if [ -L "$1" ] || [ ! -d "$1" ]; then exit 2; fi; '
+        .. 'rm -rf -- "$1" && [ ! -e "$1" ] && [ ! -L "$1" ] && printf removed', path, 120000)
+    if rc == 0 and out == "removed" and not pathExists(path) then
         return true, nil, rc, out
     end
-    if rc == 0 and pathExists(path) then
-        return false, "path_still_exists_after_delete", rc, out
-    end
-    return false, "rm_failed", rc, out
+    return false, "rm_failed_or_unverified", rc, out
 end
 
 local function normalizePathForSafety(path)
-    local p = resolvePath(path or "")
+    local p = (OS ~= "Windows" and type(path) == "string" and path:sub(1, 1) == "/") and path or resolvePath(path or "")
     if p == "" then return "" end
-    p = p:gsub("\\", "/")
+    if OS == "Windows" then p = p:gsub("\\", "/") end
     local prefix = ""
     local rest = p
     if rest:match("^//%?/UNC/") then
@@ -6343,17 +6436,15 @@ end
 function stemwerkSetupCanonicalOutputToPath(out)
     local text = tostring(out or "")
     if text == "" then return nil, "canonical_empty" end
-    local lines = {}
-    for line in text:gmatch("[^\r\n]+") do
-        local trimmed = trim(line or "")
-        if trimmed ~= "" then
-            lines[#lines + 1] = trimmed
-        end
+    -- pwd emits one line. Strip only its terminator, never literal path whitespace.
+    local line = text:gsub("\r?\n$", "")
+    if line == "" then return nil, "canonical_empty" end
+    if line:find("[\r\n]") then return nil, "canonical_multiline_output" end
+    -- A physical POSIX pwd result is absolute and contains no dot segments.
+    -- Never reinterpret malformed output relative to the script installation.
+    if OS ~= "Windows" and (line:sub(1, 1) ~= "/" or (line .. "/"):find("/%.%.?/")) then
+        return nil, "canonical_not_absolute_or_physical"
     end
-    if #lines ~= 1 then
-        return nil, "canonical_multiline_output"
-    end
-    local line = lines[1]
     local lower = line:lower()
     if lower:find("terminate called", 1, true)
         or lower:find("traceback", 1, true)
@@ -6370,23 +6461,9 @@ function stemwerkSetupCanonicalOutputToPath(out)
     return canon, nil
 end
 
-function stemwerkSetupDirectShellCapture(cmd)
-    if OS == "Windows" then return nil, "" end
-    local h = io.popen(cmd .. " 2>&1")
-    if not h then return nil, "" end
-    local content = h:read("*a") or ""
-    local ok, _, code = h:close()
-    local rc = 1
-    if ok == true then
-        rc = 0
-    elseif type(code) == "number" then
-        rc = code
-    end
-    return rc, content
-end
-
 local function canonicalizeDir(path)
-    local raw = resolvePath(path or "")
+    if type(path) ~= "string" or path:find("%z") then return nil, "invalid_path" end
+    local raw = (OS ~= "Windows" and path:sub(1, 1) == "/") and normalizePlatformPath(path, false) or resolvePath(path or "")
     if raw == "" then return nil, "empty_path" end
     if not pathExists(raw) then return nil, "path_missing" end
     if OS == "Windows" then
@@ -6397,34 +6474,13 @@ local function canonicalizeDir(path)
         end
         return canon, nil
     end
-    local cmd = 'cd ' .. quoteArg(raw) .. ' >/dev/null 2>&1 && pwd -P'
-    local rc, out = execCapture(cmd, 4000)
-    if rc == 0 then
-        local canon, canonErr = stemwerkSetupCanonicalOutputToPath(out)
-        if canon then
-            return canon, nil
-        end
-        if OS ~= "Windows" then
-            local directRc, directOut = stemwerkSetupDirectShellCapture(cmd)
-            if directRc == 0 then
-                local directCanon = stemwerkSetupCanonicalOutputToPath(directOut)
-                if directCanon then
-                    return directCanon, nil
-                end
-            end
-        end
-        return nil, canonErr or "canonical_invalid_output"
+    if raw:find("%z") or raw:find("[\r\n]") then
+        return nil, "canonical_invalid_path"
     end
-    if OS ~= "Windows" then
-        local directRc, directOut = stemwerkSetupDirectShellCapture(cmd)
-        if directRc == 0 then
-            local directCanon = stemwerkSetupCanonicalOutputToPath(directOut)
-            if directCanon then
-                return directCanon, nil
-            end
-        end
-    end
-    return nil, "canonical_resolution_failed"
+    local rc, out = setupPosixFilesystemCapture(
+        'case "$1" in /*) ;; *) set -- "./$1";; esac; cd -P -- "$1" 2>/dev/null && pwd -P', raw, 4000)
+    if rc ~= 0 then return nil, "canonical_resolution_failed" end
+    return stemwerkSetupCanonicalOutputToPath(out)
 end
 
 local function canonicalizeParentAndJoin(path)
@@ -6452,13 +6508,27 @@ end
 
 local function getCanonicalReaperResourcePath()
     local rp = PATH_HELPER and PATH_HELPER.getReaperResourcePath and PATH_HELPER.getReaperResourcePath(OS, PATH_SEP) or ""
-    if rp == "" then return nil end
+    if type(rp) ~= "string" or rp == "" then return nil, "canonical_resource_unavailable" end
     return canonicalizeDir(rp)
 end
 
 local function getCanonicalScriptsInstallPath()
     local canonical = PATH_HELPER and PATH_HELPER.getCanonicalInstallRoot and PATH_HELPER.getCanonicalInstallRoot(OS, PATH_SEP) or ""
-    if canonical == "" then return nil end
+    -- An unavailable lookup is not proof that the protected location is absent.
+    if canonical == "" then return nil, "canonical_scripts_unavailable" end
+    if type(canonical) ~= "string" then return nil, "canonical_scripts_invalid" end
+    if OS ~= "Windows" and PATH_HELPER and PATH_HELPER.joinPath and PATH_HELPER.getReaperResourcePath then
+        local rp = PATH_HELPER.getReaperResourcePath(OS, PATH_SEP)
+        if type(rp) == "string" and rp:find("\\", 1, true)
+            and canonical == PATH_HELPER.joinPath(PATH_SEP, rp, "Scripts", "STEMwerk-reaper") then
+            -- The shared join treats backslashes as Windows separators. Preserve
+            -- literal POSIX bytes for this known canonical layout, locally only.
+            canonical = rp:gsub("/+$", "") .. "/Scripts/STEMwerk-reaper"
+        end
+    end
+    if pathExists(canonical) then return canonicalizeDir(canonical) end
+    -- A genuinely absent leaf is safe to protect via its physical existing
+    -- parent. Failure to resolve that parent is never treated as absence.
     return canonicalizeParentAndJoin(canonical)
 end
 
@@ -6480,14 +6550,17 @@ local function validateCanonicalDeleteTarget(targetPath, expectedPath, label, al
         return false, "target_mismatch", targetCanon, expectedCanon
     end
     local homeCanon = canonicalizeDir(getHome())
+    if not homeCanon then return false, "canonical_home_failed", targetCanon, expectedCanon end
     if homeCanon and targetCanon == homeCanon then
         return false, "forbidden_home_path", targetCanon, expectedCanon
     end
     local resourceCanon = getCanonicalReaperResourcePath()
+    if not resourceCanon then return false, "canonical_resource_failed", targetCanon, expectedCanon end
     if resourceCanon and (targetCanon == resourceCanon or startsWithPath(targetCanon, resourceCanon)) then
         return false, "forbidden_resource_path", targetCanon, expectedCanon
     end
-    local scriptsCanon = getCanonicalScriptsInstallPath()
+    local scriptsCanon, scriptsErr = getCanonicalScriptsInstallPath()
+    if not scriptsCanon or scriptsErr then return false, "canonical_scripts_failed", targetCanon, expectedCanon end
     if scriptsCanon and (targetCanon == scriptsCanon or startsWithPath(targetCanon, scriptsCanon)) then
         return false, "forbidden_scripts_path", targetCanon, expectedCanon
     end
@@ -6684,20 +6757,19 @@ function setupDeleteText(key, fallback, values)
 end
 
 local function dirIsEmpty(path)
-    if not path or path == "" then return true end
-    local rc, out = execCapture("find " .. quoteArg(path) .. " -mindepth 1 -print -quit", 4000)
-    if rc ~= 0 then
-        return true
-    end
-    return trim(out or "") == ""
+    if type(path) ~= "string" then return nil end
+    path = path:gsub("/+$", "")
+    local rc, out = setupPosixFilesystemCapture(
+        'case "$1" in /*) ;; *) set -- "./$1";; esac; [ -d "$1" ] && [ ! -L "$1" ] && '
+        .. 'find "$1" -mindepth 1 -print -quit && printf "\\ninspected"', path, 4000)
+    if rc ~= 0 or not out:match("\ninspected$") then return nil end
+    return out == "\ninspected"
 end
 
 local function estimateDirSize(path)
-    if not path or path == "" then return "unknown" end
-    local rc, out = execCapture("du -sh " .. quoteArg(path), 6000)
-    if rc ~= 0 then
-        return "unknown"
-    end
+    local rc, out = setupPosixFilesystemCapture(
+        'case "$1" in /*) ;; *) set -- "./$1";; esac; du -sh -- "$1"', path, 6000)
+    if rc ~= 0 then return "unknown" end
     local first = trim((out or ""):match("^(%S+)") or "")
     return first ~= "" and first or "unknown"
 end
@@ -6795,6 +6867,11 @@ local function deleteDownloadedModels(runtime, opts)
 
     local sizeText = opts.noDialogs and setupText("setup_unknown_plain", "unknown") or estimateDirSize(modelDir)
     local empty = dirIsEmpty(modelDir)
+    if empty == nil then
+        return fail(setupDeleteText("setup_delete_trash_refused",
+            "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
+            { path = modelDir, reason = "directory_inspection_failed" }), 16)
+    end
     appendSetupLog(runtime, "Delete-models exists: yes", false)
     appendSetupLog(runtime, "Delete-models empty: " .. tostring(empty), false)
     appendSetupLog(runtime, "Delete-models estimated size: " .. tostring(sizeText), false)
@@ -6828,7 +6905,6 @@ local function deleteDownloadedModels(runtime, opts)
     local trashRoot = (runtime and runtime.runtimeState or (baseDir .. PATH_SEP .. "state")) .. PATH_SEP .. "model-trash"
     local trashPath, trashErr = uniqueTrashPath(trashRoot, "models")
     if not trashPath then
-        ensureDir(trashRoot)
         appendSetupLog(runtime, "Delete-models aborted: unable to allocate trash path (" .. tostring(trashErr) .. ")", false)
         appendDeleteAudit("Delete-models aborted trash reason=" .. tostring(trashErr))
         return fail("Unable to allocate a safe trash destination for models.\n\nNothing was deleted.", 16)
@@ -6841,13 +6917,19 @@ local function deleteDownloadedModels(runtime, opts)
             "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
             { path = modelDir, reason = guardReason }), 16)
     end
-    ensureDir(trashRoot)
+    if not ensureDir(trashRoot) then
+        return fail(setupDeleteText("setup_directory_creation_failed",
+            "Could not create or use the required directory:\n\n<path>\n\nCheck the path and write permissions. Setup stopped.",
+            { path = trashRoot }), 16)
+    end
 
     local moved = os.rename(modelDir, trashPath)
     if moved then
         appendSetupLog(runtime, "Delete-models moved to trash path: " .. tostring(trashPath), false)
         appendDeleteAudit("Delete-models moved to trash path=" .. tostring(trashPath))
-        ensureDir(modelDir)
+        if not ensureDir(modelDir) then
+            appendDeleteAudit("Delete-models: replacement cache directory could not be created")
+        end
         -- ExecProcess runs no shell and (macOS) no PATH search: the background delete goes
         -- through the absolute /bin/sh (see setupTrashDeleteCommand). Never say "deleted"
         -- while it is still running.
@@ -6958,6 +7040,11 @@ local function deleteRuntimeBase(runtime, opts)
 
     local sizeText = opts.noDialogs and setupText("setup_unknown_plain", "unknown") or estimateDirSize(runtimeDir)
     local empty = dirIsEmpty(runtimeDir)
+    if empty == nil then
+        return fail(setupDeleteText("setup_delete_trash_refused",
+            "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
+            { path = runtimeDir, reason = "directory_inspection_failed" }), 16)
+    end
     appendSetupLog(runtime, "Delete-runtime exists: yes", false)
     appendSetupLog(runtime, "Delete-runtime empty: " .. tostring(empty), false)
     appendSetupLog(runtime, "Delete-runtime estimated size: " .. tostring(sizeText), false)
@@ -7001,7 +7088,6 @@ local function deleteRuntimeBase(runtime, opts)
     local trashRoot = parent .. "/.stemwerk-runtime-trash"
     local trashPath, trashErr = uniqueTrashPath(trashRoot, "runtime")
     if not trashPath then
-        ensureDir(trashRoot)
         appendDeleteAudit("Delete-runtime aborted trash reason=" .. tostring(trashErr))
         return fail("Unable to allocate a safe trash destination for runtime.\n\nNothing was deleted.", 16)
     end
@@ -7013,7 +7099,11 @@ local function deleteRuntimeBase(runtime, opts)
             "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
             { path = runtimeDir, reason = guardReason }), 16)
     end
-    ensureDir(trashRoot)
+    if not ensureDir(trashRoot) then
+        return fail(setupDeleteText("setup_directory_creation_failed",
+            "Could not create or use the required directory:\n\n<path>\n\nCheck the path and write permissions. Setup stopped.",
+            { path = trashRoot }), 16)
+    end
 
     if opts.context and SetupOperations then
         opts.context.workerPython = SetupOperations.captureMovedPython(runtime, runtimeDir, trashPath)
@@ -8730,8 +8820,7 @@ startLinuxSetup = function(runtime, separatorScript, mode)
     local pidFile = runtime.runtimeState .. PATH_SEP .. ((isDrumsepRuntime and "drumsep_runtime.pid") or (isDrumsepRocmRuntime and "drumsep_rocm_runtime.pid") or "bootstrap.pid")
     local capFile = runtime.runtimeState .. PATH_SEP .. "capabilities.env"
     local guardPath = PATH_HELPER.getBootstrapGuardPath(runtime.runtimeState, PATH_SEP)
-    ensureDir(runtime.runtimeState)
-    ensureDir(runtime.runtimeLogs)
+    if not setupPrepareRuntimeDirectories(runtime) then return false end
 
     clearTransientSetupState(runtime)
     if mode == "drumsep-runtime" then
@@ -10779,7 +10868,7 @@ function OM.logPath(runtime)
 end
 
 function OM.appendLog(runtime, line)
-    ensureDir(runtime.runtimeLogs)
+    if not ensureDir(runtime.runtimeLogs) then return false end
     local f = io.open(OM.logPath(runtime), "a")
     if not f then return end
     f:write(tostring(line or "") .. "\n")
@@ -10881,7 +10970,6 @@ function OM.runMenuModal(runtime, separatorScript, query, index)
             end
             local scriptPath = PATH_HELPER.getBootstrapScriptPath(INSTALL_ROOT, OS, PATH_SEP)
             if not fileExists(scriptPath) then
-                ensureDir(runtime.runtimeLogs)
                 OM.appendLog(runtime, "Optional model install not started: bootstrap script missing: " .. tostring(scriptPath))
                 setupOpenConfirmModal(SETUP_MENU, {
                     id = "optional-model-unavailable",
@@ -11003,8 +11091,10 @@ function OM.startInstall(runtime, separatorScript, row, consent, cont)
     local stateFile = runtime.runtimeState .. PATH_SEP .. OM.STATE_NAME
     local pidFile = runtime.runtimeState .. PATH_SEP .. OM.PID_NAME
     local logFile = OM.logPath(runtime)
-    ensureDir(runtime.runtimeState)
-    ensureDir(runtime.runtimeLogs)
+    if not setupPrepareRuntimeDirectories(runtime) then
+        OM.after(runtime, separatorScript, cont)
+        return false
+    end
 
     if linuxPidAlive(pidFile) then
         msgBox(OM.text("optmodel_title"), OM.text("optmodel_busy_body"), 0)
@@ -11392,6 +11482,10 @@ do
         reaper.DeleteExtState(EXT_SECTION, "runtimeBase", true)
         runtime = getRuntimePaths()
         if runtime.rejectedOverride then return end
+    end
+    if runtime.directoryWritable == false then
+        setupDirectoryCreationFailed(runtime.base)
+        return
     end
     if OS ~= "macOS" then
         setExt("runtimeBase", runtime.base)
