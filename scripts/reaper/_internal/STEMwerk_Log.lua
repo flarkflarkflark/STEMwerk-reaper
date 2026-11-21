@@ -17,18 +17,23 @@ function SW_LOG.getCacheBase()
     return os.getenv("XDG_CACHE_HOME") or ((os.getenv("HOME") or "/tmp") .. "/.cache")
 end
 
+local function sw_directoryExists(path)
+    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+    local f = io.open(path .. "/.", "r")
+    if f then f:close(); return true end
+    return false
+end
+
 function SW_LOG.ensureDir(path)
-    if not path or path == "" then return end
+    if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
+    if sw_directoryExists(path) then return true end
     if reaper and reaper.RecursiveCreateDirectory then
-        reaper.RecursiveCreateDirectory(path, 0)
-        return true
+        local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+        return ok and type(result) == "number" and result > 0 and sw_directoryExists(path)
     end
-    if SW_LOG.isWindows() then
-        os.execute('mkdir "' .. path .. '" 2>nul')
-    else
-        os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
-    end
-    return true
+    if SW_LOG.isWindows() then return false end
+    os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
+    return sw_directoryExists(path)
 end
 
 function SW_LOG.getLogDir()
@@ -180,27 +185,42 @@ function SW_LOG.logExecResult(cmd, rc, out)
     return logPath
 end
 
+local function sw_quoteWindowsCrt(value)
+    if value == nil then return nil end
+    local s = tostring(value)
+    if s:find("%z") or s:find("[\r\n]") then return nil end
+    local out = { '"' }
+    local slashes = 0
+    for i = 1, #s do
+        local c = s:sub(i, i)
+        if c == "\\" then
+            slashes = slashes + 1
+        elseif c == '"' then
+            out[#out + 1] = string.rep("\\", slashes * 2 + 1) .. '"'
+            slashes = 0
+        else
+            out[#out + 1] = string.rep("\\", slashes) .. c
+            slashes = 0
+        end
+    end
+    out[#out + 1] = string.rep("\\", slashes * 2) .. '"'
+    return table.concat(out)
+end
+
 function SW_LOG.wrapCmdForWindows(cmd)
-    local lower = tostring(cmd or ""):lower()
+    if type(cmd) ~= "string" or cmd == "" or cmd:find("%z") or cmd:find("[\r\n]") then return nil end
+    local lower = cmd:lower()
     if lower:match("^%s*cmd%.exe") or lower:match("^%s*cmd%s") then
-        if lower:find("/c", 1, true) then
-            return cmd
-        end
+        if lower:find("/c", 1, true) then return cmd end
     end
-    local c = tostring(cmd or "")
+    local c = cmd
     if not c:match('^%s*"') then
-        local exe, rest = c:match("^%s*([^%s]+)%s*(.*)$")
-        if exe then
-            if rest ~= "" then
-                c = '"' .. exe .. '" ' .. rest
-            else
-                c = '"' .. exe .. '"'
-            end
-        end
+        local lead, exe, rest = c:match("^(%s*)([^%s]+)%s*(.*)$")
+        local quotedExe = sw_quoteWindowsCrt(exe)
+        if not quotedExe then return nil end
+        c = (lead or "") .. quotedExe .. (rest ~= "" and (" " .. rest) or "")
     end
-    if not c:find("2>&1", 1, true) then
-        c = c .. " 2>&1"
-    end
+    if not c:find("2>&1", 1, true) then c = c .. " 2>&1" end
     return 'cmd.exe /S /C "' .. c .. '"'
 end
 
@@ -209,11 +229,21 @@ function SW_LOG.commandNeedsWindowsShell(cmd)
     local lower = c:lower()
     if lower == "" then return false end
     if lower:match("^%s*cmd%.exe") or lower:match("^%s*cmd%s") then return true end
-    if c:find(">", 1, true) or c:find("<", 1, true) or c:find("|", 1, true) then return true end
-    if c:find("&&", 1, true) or c:find("&", 1, true) then return true end
     if c:find("%ERRORLEVEL%", 1, true) then return true end
-    if lower:find(" if errorlevel ", 1, true) then return true end
-    if lower:find(" copy ", 1, true) then return true end
+    local quoted = false
+    local slashes = 0
+    for i = 1, #c do
+        local char = c:sub(i, i)
+        if char == "\\" then
+            slashes = slashes + 1
+        elseif char == '"' then
+            if slashes % 2 == 0 then quoted = not quoted end
+            slashes = 0
+        else
+            if not quoted and (char == ">" or char == "<" or char == "|" or char == "&") then return true end
+            slashes = 0
+        end
+    end
     return false
 end
 

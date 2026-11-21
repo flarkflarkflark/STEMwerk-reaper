@@ -77,6 +77,12 @@ local function newSetupEnv(reportedOS)
         get_action_context = function() return "", "" end,
         ExecProcess = function(cmd) ctx.execs[#ctx.execs + 1] = tostring(cmd); return nil end,
         time_precise = function() return os.clock() end,
+        RecursiveCreateDirectory = function(path, ignored)
+            assert(ignored == 0)
+            local quoted = "'" .. tostring(path):gsub("'", "'\\''") .. "'"
+            local ok = REAL_OS_EXECUTE("mkdir -p -- " .. quoted)
+            return (ok == true or ok == 0) and 1 or 0
+        end,
     }
     local g = { w = 1260, h = 904, x = 0, y = 0, mouse_x = 0, mouse_y = 0, mouse_cap = 0, mouse_wheel = 0, texth = 14 }
     g.measurestr = function(s) return #tostring(s) * 7, 14 end

@@ -146,17 +146,21 @@ local function pathExists(path)
 end
 
 local function ensureDir(path)
-    if not path or path == "" then return false end
+    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+    if OS == "Windows" and path:find("[\r\n]") then return false end
+    local function exists()
+        local f = io.open(path .. "/.", "r")
+        if f then f:close(); return true end
+        return false
+    end
+    if exists() then return true end
     if reaper and reaper.RecursiveCreateDirectory then
-        reaper.RecursiveCreateDirectory(path, 0)
-        return pathExists(path)
+        local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+        return ok and type(result) == "number" and result > 0 and exists()
     end
-    if OS == "Windows" then
-        os.execute('mkdir "' .. tostring(path):gsub('"', '""') .. '" 2>nul')
-    else
-        os.execute("mkdir -p " .. "'" .. tostring(path):gsub("'", "'\\''") .. "' >/dev/null 2>&1")
-    end
-    return pathExists(path)
+    if OS == "Windows" then return false end
+    os.execute("mkdir -p " .. "'" .. tostring(path):gsub("'", "'\\''") .. "' >/dev/null 2>&1")
+    return exists()
 end
 
 local function readFile(path, mode)
@@ -186,16 +190,36 @@ end
 local function quoteArg(arg)
     arg = tostring(arg or "")
     if OS == "Windows" then
-        return '"' .. arg:gsub('"', '""') .. '"'
+        if arg:find("%z") or arg:find("[\r\n]") then return nil end
+        local out = { '"' }
+        local slashes = 0
+        for i = 1, #arg do
+            local c = arg:sub(i, i)
+            if c == "\\" then
+                slashes = slashes + 1
+            elseif c == '"' then
+                out[#out + 1] = string.rep("\\", slashes * 2 + 1) .. '"'
+                slashes = 0
+            else
+                out[#out + 1] = string.rep("\\", slashes) .. c
+                slashes = 0
+            end
+        end
+        out[#out + 1] = string.rep("\\", slashes * 2) .. '"'
+        return table.concat(out)
     end
     if arg == "" then return "''" end
     return "'" .. arg:gsub("'", "'\\''") .. "'"
 end
 
 local function buildCommand(exe, args)
-    local parts = { quoteArg(exe) }
+    local quotedExe = quoteArg(exe)
+    if not quotedExe then return nil, "invalid process executable" end
+    local parts = { quotedExe }
     for i = 1, #(args or {}) do
-        parts[#parts + 1] = quoteArg(args[i])
+        local quotedArg = quoteArg(args[i])
+        if not quotedArg then return nil, "invalid process argument at index " .. tostring(i) end
+        parts[#parts + 1] = quotedArg
     end
     return table.concat(parts, " ")
 end
@@ -233,6 +257,7 @@ local function execCapture(cmd, timeoutMs)
         local rc, out = parseExecProcessResult(reaper.ExecProcess(cmd, timeoutMs or 8000))
         return tonumber(rc) or -1, out or ""
     end
+    if OS == "Windows" then return -1, "" end
     return execCapturePipe(cmd)
 end
 
@@ -246,7 +271,8 @@ local function buildShellCommand(cmd, timeoutMs)
 end
 
 local function execCommand(exe, args, timeoutMs)
-    local cmd = buildCommand(exe, args or {})
+    local cmd, commandError = buildCommand(exe, args or {})
+    if not cmd then return -1, commandError or "invalid process command" end
     if OS ~= "Windows" then
         local shellCmd = buildShellCommand(cmd, timeoutMs)
         local rc, out = execCapturePipe(shellCmd)
@@ -255,7 +281,9 @@ local function execCommand(exe, args, timeoutMs)
         end
         if reaper and reaper.ExecProcess then
             local sh = fileExists("/bin/sh") and "/bin/sh" or "sh"
-            return execCapture(buildCommand(sh, {"-lc", shellCmd}), timeoutMs)
+            local fallbackCmd, fallbackError = buildCommand(sh, {"-lc", shellCmd})
+            if not fallbackCmd then return -1, fallbackError or "invalid fallback command" end
+            return execCapture(fallbackCmd, timeoutMs)
         end
         return rc, out
     end
@@ -267,18 +295,20 @@ local function execPowerShell(script, timeoutMs)
 end
 
 local function openPath(path)
-    if not path or path == "" then return end
+    if not path or path == "" then return false end
     if reaper and reaper.CF_ShellExecute then
         reaper.CF_ShellExecute(path)
-        return
+        return true
     end
+    local rc, out
     if OS == "Windows" then
-        execCommand("explorer.exe", {path}, 1000)
+        rc, out = execCommand("explorer.exe", {path}, 1000)
     elseif OS == "macOS" then
-        execCommand("open", {path}, 1000)
+        rc, out = execCommand("open", {path}, 1000)
     else
-        execCommand("xdg-open", {path}, 1000)
+        rc, out = execCommand("xdg-open", {path}, 1000)
     end
+    return rc ~= -1, out
 end
 
 local function basename(path)

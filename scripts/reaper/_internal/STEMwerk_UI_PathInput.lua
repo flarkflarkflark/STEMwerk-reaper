@@ -38,12 +38,69 @@ local function _trim(s)
     return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+local function _utf16Le(value)
+    local out = {}
+    local i = 1
+    while i <= #value do
+        local a = value:byte(i)
+        local cp, count
+        if a < 0x80 then
+            cp, count = a, 1
+        elseif a >= 0xC2 and a <= 0xDF then
+            cp, count = a - 0xC0, 2
+        elseif a >= 0xE0 and a <= 0xEF then
+            cp, count = a - 0xE0, 3
+        elseif a >= 0xF0 and a <= 0xF4 then
+            cp, count = a - 0xF0, 4
+        else
+            return nil
+        end
+        if i + count - 1 > #value then return nil end
+        for j = 2, count do
+            local b = value:byte(i + j - 1)
+            if not b or b < 0x80 or b > 0xBF then return nil end
+            cp = cp * 0x40 + (b - 0x80)
+        end
+        if (count == 2 and cp < 0x80) or (count == 3 and cp < 0x800)
+            or (count == 4 and cp < 0x10000) or cp > 0x10FFFF
+            or (cp >= 0xD800 and cp <= 0xDFFF) then return nil end
+        if cp <= 0xFFFF then
+            out[#out + 1] = string.char(cp % 256, math.floor(cp / 256))
+        else
+            cp = cp - 0x10000
+            local high = 0xD800 + math.floor(cp / 0x400)
+            local low = 0xDC00 + (cp % 0x400)
+            out[#out + 1] = string.char(high % 256, math.floor(high / 256), low % 256, math.floor(low / 256))
+        end
+        i = i + count
+    end
+    return table.concat(out)
+end
+
+local function _base64(value)
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local out = {}
+    for i = 1, #value, 3 do
+        local a, b, c = value:byte(i, i + 2)
+        local n = a * 65536 + (b or 0) * 256 + (c or 0)
+        local i1 = math.floor(n / 262144) % 64
+        local i2 = math.floor(n / 4096) % 64
+        local i3 = math.floor(n / 64) % 64
+        local i4 = n % 64
+        out[#out + 1] = alphabet:sub(i1 + 1, i1 + 1) .. alphabet:sub(i2 + 1, i2 + 1)
+            .. (b and alphabet:sub(i3 + 1, i3 + 1) or "=")
+            .. (c and alphabet:sub(i4 + 1, i4 + 1) or "=")
+    end
+    return table.concat(out)
+end
+
 local function _browseForFolderWindowsFallback(initialPath)
     if not _isWindows() or type(reaper.ExecProcess) ~= "function" then
         return nil
     end
 
     local start = _trim(initialPath)
+    if start:find("%z") or start:find("[\r\n]") then return nil end
     local escStart = start:gsub("'", "''")
     local ps = table.concat({
         "[void][Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms');",
@@ -56,8 +113,9 @@ local function _browseForFolderWindowsFallback(initialPath)
         "  Write-Output $dlg.SelectedPath",
         "}"
     }, " ")
-
-    local cmd = 'powershell -NoProfile -STA -Command "' .. ps:gsub('"', '\\"') .. '"'
+    local utf16 = _utf16Le(ps)
+    if not utf16 then return nil end
+    local cmd = "powershell -NoProfile -STA -EncodedCommand " .. _base64(utf16)
     local out = reaper.ExecProcess(cmd, 120000)
     if type(out) ~= "string" or out == "" then
         return nil

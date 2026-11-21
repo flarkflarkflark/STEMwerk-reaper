@@ -146,9 +146,33 @@ $argList = @(
     "-LogFile", $logFile
 )
 
-$quoted = $argList | ForEach-Object {
-    if ($_ -match "\s") { '"' + ($_ -replace '"', '""') + '"' } else { $_ }
+function ConvertTo-WindowsCrtArgument([AllowNull()][string]$Value) {
+    if ($null -eq $Value) { $Value = "" }
+    if ($Value.IndexOf([char]0) -ge 0 -or $Value.IndexOf([char]13) -ge 0 -or $Value.IndexOf([char]10) -ge 0) {
+        throw "Process arguments cannot contain NUL, CR, or LF."
+    }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $backslashes = 0
+    foreach ($char in $Value.ToCharArray()) {
+        if ($char -eq [char]92) {
+            $backslashes++
+        } elseif ($char -eq [char]34) {
+            [void]$builder.Append(('\' * (2 * $backslashes + 1)))
+            [void]$builder.Append('"')
+            $backslashes = 0
+        } else {
+            [void]$builder.Append(('\' * $backslashes))
+            [void]$builder.Append($char)
+            $backslashes = 0
+        }
+    }
+    [void]$builder.Append(('\' * (2 * $backslashes)))
+    [void]$builder.Append('"')
+    return $builder.ToString()
 }
+
+$quoted = @($argList | ForEach-Object { ConvertTo-WindowsCrtArgument $_ })
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = "powershell.exe"

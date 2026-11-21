@@ -525,6 +525,32 @@ function GetTaskDetailMessage([string]$Description, [double]$ElapsedSeconds) {
     return ""
 }
 
+function ConvertTo-WindowsCrtArgument([AllowNull()][string]$Value) {
+    if ($null -eq $Value) { $Value = "" }
+    if ($Value.IndexOf([char]0) -ge 0 -or $Value.IndexOf([char]13) -ge 0 -or $Value.IndexOf([char]10) -ge 0) {
+        throw "Process arguments cannot contain NUL, CR, or LF."
+    }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $backslashes = 0
+    foreach ($char in $Value.ToCharArray()) {
+        if ($char -eq [char]92) {
+            $backslashes++
+        } elseif ($char -eq [char]34) {
+            [void]$builder.Append(('\' * (2 * $backslashes + 1)))
+            [void]$builder.Append('"')
+            $backslashes = 0
+        } else {
+            [void]$builder.Append(('\' * $backslashes))
+            [void]$builder.Append($char)
+            $backslashes = 0
+        }
+    }
+    [void]$builder.Append(('\' * (2 * $backslashes)))
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
 function RunHidden([string]$File, [string[]]$Arguments, [string]$Description) {
     if ([string]::IsNullOrWhiteSpace($File)) { return 1 }
     try {
@@ -536,9 +562,7 @@ function RunHidden([string]$File, [string[]]$Arguments, [string]$Description) {
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         if ($Arguments) {
-            $quoted = $Arguments | ForEach-Object {
-                if ($_ -match "\s") { '"' + ($_ -replace '"', '""') + '"' } else { $_ }
-            }
+            $quoted = @($Arguments | ForEach-Object { ConvertTo-WindowsCrtArgument $_ })
             $psi.Arguments = ($quoted -join " ")
         }
         if (-not [string]::IsNullOrWhiteSpace($Description)) {

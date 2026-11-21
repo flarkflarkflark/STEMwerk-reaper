@@ -612,6 +612,7 @@ function DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, now, opt
             if not C.fileExists(benchScript) then return nil end
         end
         local idx = tonumber((d.id or ""):match("%d+$")) or 0
+        if not (C.quoteArg(PYTHON_PATH) and C.quoteArg(benchScript)) then return nil end
         local cmd = C.quoteArg(PYTHON_PATH) .. " -u " .. C.quoteArg(benchScript) .. " --size 800 --iters 1 --dml-device " .. tostring(idx)
         local rc, out = execCapture(cmd, 20000)
         if rc ~= 0 then return nil end
@@ -683,15 +684,20 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
         return os.getenv("TMPDIR") or "/tmp"
     end
     local function makeDirEarly(path)
+        if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
+        local function exists()
+            local f = io.open(path .. "/.", "r")
+            if f then f:close(); return true end
+            return false
+        end
+        if exists() then return true end
         if reaper and reaper.RecursiveCreateDirectory then
-            reaper.RecursiveCreateDirectory(path, 0)
-            return
+            local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+            return ok and type(result) == "number" and result > 0 and exists()
         end
-        if OS == "Windows" then
-            os.execute('mkdir "' .. path .. '" 2>nul')
-        else
-            os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
-        end
+        if OS == "Windows" then return false end
+        os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
+        return exists()
     end
     local function uniqueProbeDir()
         local t = (reaper and reaper.time_precise) and reaper.time_precise() or os.clock() or 0
@@ -700,7 +706,10 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
     end
 
     local probeDir = uniqueProbeDir()
-    makeDirEarly(probeDir)
+    if not makeDirEarly(probeDir) then
+        RUNTIME_DEVICE_PROBE_DEBUG = "directory_creation_failed"
+        return false
+    end
 
     local outFile = probeDir .. C.PATH_SEP .. "probe_out.txt"
     local doneFile = probeDir .. C.PATH_SEP .. "done.txt"
@@ -753,61 +762,89 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
             return false
         end
 
+        local errFile = probeDir .. C.PATH_SEP .. "probe_error.txt"
+        for _, value in ipairs({ PYTHON_PATH, SEPARATOR_SCRIPT, outFile, rcFile, doneFile, psPath, vbsPath, errFile }) do
+            if type(value) ~= "string" or value:find("%z") or value:find("[\r\n]") then
+                psScript:close()
+                vbsFile:close()
+                RUNTIME_DEVICE_PROBE.active = false
+                return false
+            end
+        end
+        local quotedSeparator = C.quoteArg(SEPARATOR_SCRIPT)
+        if not quotedSeparator then
+            psScript:close()
+            vbsFile:close()
+            RUNTIME_DEVICE_PROBE.active = false
+            return false
+        end
         psScript:write("$ErrorActionPreference='Stop'\n")
         psScript:write("$py='" .. escPsSingle(PYTHON_PATH) .. "'\n")
-        psScript:write("$sep='" .. escPsSingle(SEPARATOR_SCRIPT) .. "'\n")
         psScript:write("$out='" .. escPsSingle(outFile) .. "'\n")
+        psScript:write("$err='" .. escPsSingle(errFile) .. "'\n")
         psScript:write("$rc='" .. escPsSingle(rcFile) .. "'\n")
         psScript:write("$done='" .. escPsSingle(doneFile) .. "'\n")
         psScript:write("$outLast='" .. escPsSingle(C.script_path .. "probe_out_last.txt") .. "'\n")
         psScript:write("$rcLast='" .. escPsSingle(C.script_path .. "probe_rc_last.txt") .. "'\n")
-        psScript:write("$cmd1='\"' + $py + '\" -u \"' + $sep + '\" --list-devices-machine > \"' + $out + '\" 2>&1'\n")
-        psScript:write("$cmd2='\"' + $py + '\" -u \"' + $sep + '\" --list-devices > \"' + $out + '\" 2>&1'\n")
+        psScript:write("$args1=@('-u','" .. escPsSingle(quotedSeparator) .. "','--list-devices-machine')\n")
+        psScript:write("$args2=@('-u','" .. escPsSingle(quotedSeparator) .. "','--list-devices')\n")
+        psScript:write("function Invoke-Probe([string[]]$Arguments) {\n")
+        psScript:write("  Remove-Item -LiteralPath $out,$err -Force -ErrorAction SilentlyContinue\n")
+        psScript:write("  $p=Start-Process -FilePath $py -ArgumentList $Arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err\n")
+        psScript:write("  $p.WaitForExit()\n")
+        psScript:write("  if (Test-Path -LiteralPath $err) { Get-Content -LiteralPath $err | Add-Content -LiteralPath $out }\n")
+        psScript:write("  return [int]$p.ExitCode\n")
+        psScript:write("}\n")
         psScript:write("$exitCode=1\n")
         psScript:write("try {\n")
-        psScript:write("  Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue\n")
-        psScript:write("  cmd.exe /d /c $cmd1\n")
-        psScript:write("  $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }\n")
-        psScript:write("  if ($exitCode -ne 0) {\n")
-        psScript:write("    Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue\n")
-        psScript:write("    cmd.exe /d /c $cmd2\n")
-        psScript:write("    $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }\n")
-        psScript:write("  }\n")
+        psScript:write("  $exitCode=Invoke-Probe $args1\n")
+        psScript:write("  if ($exitCode -ne 0) { $exitCode=Invoke-Probe $args2 }\n")
         psScript:write("} catch {\n")
         psScript:write("  ($_ | Out-String) | Out-File -LiteralPath $out -Encoding utf8\n")
-        psScript:write("  if ($null -eq $exitCode) { $exitCode = 1 }\n")
+        psScript:write("  $exitCode=1\n")
         psScript:write("}\n")
         psScript:write("if (-not (Test-Path -LiteralPath $out)) { '' | Out-File -LiteralPath $out -Encoding utf8 }\n")
-        psScript:write("Set-Content -Path $rc -Value $exitCode -Encoding ascii\n")
-        psScript:write("Set-Content -Path $done -Value 'DONE' -Encoding ascii\n")
+        psScript:write("Set-Content -LiteralPath $rc -Value $exitCode -Encoding ascii\n")
+        psScript:write("Set-Content -LiteralPath $done -Value 'DONE' -Encoding ascii\n")
         psScript:write("Copy-Item -LiteralPath $out -Destination $outLast -Force -ErrorAction SilentlyContinue\n")
         psScript:write("Copy-Item -LiteralPath $rc -Destination $rcLast -Force -ErrorAction SilentlyContinue\n")
-        psScript:close()
+        if not psScript:close() then
+            vbsFile:close()
+            RUNTIME_DEVICE_PROBE.active = false
+            return false
+        end
 
-        local psCmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File ' .. C.quoteArg(psPath)
-
-        vbsFile:write('Set sh = CreateObject("WScript.Shell")' .. "\n")
-        vbsFile:write('cmd = "' .. escVbs(psCmd) .. '"' .. "\n")
-        vbsFile:write('sh.Run cmd, 0, False' .. "\n")
-        vbsFile:close()
+        local quotedPsPath = C.quoteArg(psPath)
+        local quotedVbsPath = C.quoteArg(vbsPath)
+        local quotedPowerShell = C.quoteArg("powershell.exe")
+        local quotedWscript = C.quoteArg("wscript.exe")
+        if not (quotedPsPath and quotedVbsPath and quotedPowerShell and quotedWscript) then
+            vbsFile:close()
+            RUNTIME_DEVICE_PROBE.active = false
+            return false
+        end
+        local psCmd = quotedPowerShell .. " -NoProfile -ExecutionPolicy Bypass -File " .. quotedPsPath
+        vbsFile:write('Set sh = CreateObject("WScript.Shell")\n')
+        vbsFile:write('cmd = "' .. escVbs(psCmd) .. '"\n')
+        vbsFile:write('sh.Run cmd, 0, False\n')
+        if not vbsFile:close() then
+            RUNTIME_DEVICE_PROBE.active = false
+            return false
+        end
 
         local dbgPath = C.script_path .. "probe_debug_last.txt"
         local dbgF = io.open(dbgPath, "w")
         if dbgF then
-            dbgF:write("--- PowerShell launcher (for device probe) ---\n")
-            dbgF:write(psCmd .. "\n\n")
-            dbgF:write("--- VBS wrapper content (will run wscript) ---\n")
-            local vbsContent = 'Set sh = CreateObject("WScript.Shell")\n' .. 'cmd = "' .. escVbs(psCmd) .. '"\n' .. 'sh.Run cmd, 0, False\n'
-            dbgF:write(vbsContent .. "\n")
+            dbgF:write("--- PowerShell launcher (for device probe) ---\n" .. psCmd .. "\n")
             dbgF:close()
         end
 
-        local wscriptCmd = 'wscript "' .. vbsPath .. '"'
+        local wscriptCmd = quotedWscript .. " " .. quotedVbsPath
         if reaper.ExecProcess then
             reaper.ExecProcess(wscriptCmd, -1)
         else
-            local h = io.popen(wscriptCmd)
-            if h then h:close() end
+            RUNTIME_DEVICE_PROBE.active = false
+            return false
         end
     else
         local launcherPath = probeDir .. C.PATH_SEP .. "run_bg.sh"
@@ -991,6 +1028,7 @@ function DEVICE_RUNTIME.refreshRuntimeDevices(force)
         if out ~= "" then
             return rc, out
         end
+        if OS == "Windows" then return rc, out end
         local h = io.popen(cmd .. " 2>&1")
         if h then
             local content = h:read("*a") or ""
@@ -1010,6 +1048,10 @@ function DEVICE_RUNTIME.refreshRuntimeDevices(force)
         return rc, out
     end
 
+    if not (C.quoteArg(PYTHON_PATH) and C.quoteArg(SEPARATOR_SCRIPT)) then
+        RUNTIME_DEVICE_PROBE_DEBUG = "probe_command_invalid"
+        return
+    end
     local cmd1 = C.quoteArg(PYTHON_PATH) .. " -u " .. C.quoteArg(SEPARATOR_SCRIPT) .. " --list-devices-machine"
     debugLog("  probe cmd1=" .. cmd1)
     local rc1, out1 = execCapture(cmd1, PROBE_TIMEOUT_MS)
@@ -1083,15 +1125,20 @@ if env.get('directml_possible'):
             return os.getenv("TMPDIR") or "/tmp"
         end
         local function makeDirEarly(path)
+            if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
+            local function exists()
+                local f = io.open(path .. "/.", "r")
+                if f then f:close(); return true end
+                return false
+            end
+            if exists() then return true end
             if reaper and reaper.RecursiveCreateDirectory then
-                reaper.RecursiveCreateDirectory(path, 0)
-                return
+                local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+                return ok and type(result) == "number" and result > 0 and exists()
             end
-            if OS == "Windows" then
-                os.execute('mkdir "' .. path .. '" 2>nul')
-            else
-                os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
-            end
+            if OS == "Windows" then return false end
+            os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
+            return exists()
         end
         local function uniqueProbeDir()
             local t = (reaper and reaper.time_precise) and reaper.time_precise() or os.clock() or 0
@@ -1100,12 +1147,21 @@ if env.get('directml_possible'):
         end
 
         local probeDir = uniqueProbeDir()
-        makeDirEarly(probeDir)
+        if not makeDirEarly(probeDir) then
+            RUNTIME_DEVICE_PROBE_DEBUG = "directory_creation_failed"
+            RUNTIME_DEVICES = DEVICE_RUNTIME.runtimeDeviceSafeList()
+            RUNTIME_DEVICE_NOTE_KEY = "device_note_probe_failed"
+            return
+        end
         local probePath = probeDir .. C.PATH_SEP .. "stemwerk_probe_devices.py"
         local f = io.open(probePath, "w")
         if f then
             f:write(py)
             f:close()
+        end
+        if not (C.quoteArg(PYTHON_PATH) and C.quoteArg(probePath)) then
+            RUNTIME_DEVICE_PROBE_DEBUG = "probe_command_invalid"
+            return
         end
         local cmd3 = C.quoteArg(PYTHON_PATH) .. " " .. C.quoteArg(probePath)
         debugLog("  probe cmd3=" .. cmd3)

@@ -387,7 +387,7 @@ WINDOWS_GPU_NAMES = nil
 WINDOWS_GPU_NAME_STATUS = nil
 
 local function canRunPython(pythonCmd)
-    if not pythonCmd or pythonCmd == "" then return false end
+    if not pythonCmd or pythonCmd == "" or not quoteArg(pythonCmd) then return false end
     local runnable = false
 
     -- If the user provided an absolute path, check if file exists
@@ -415,31 +415,7 @@ local function canRunPython(pythonCmd)
         local cmd = quoteArg(pythonCmd) .. " --version"
         local rc, out = execProcess(cmd, 12000)
         debugLog("canRunPython: cmd=" .. tostring(cmd) .. " rc=" .. tostring(rc) .. " out=" .. tostring(out))
-        if rc == 0 then
-            -- Some ExecProcess implementations return a successful rc but no captured output.
-            -- Try a popen fallback to capture stdout/stderr; if that isn't available, treat rc==0 as success.
-            if out and out:find("Python") then
-                runnable = true
-            elseif OS == "Windows" then
-                local captureCmd = SW_LOG.isWindows() and SW_LOG.wrapCmdForWindows(cmd) or (cmd .. " 2>&1")
-                local h = io.popen(captureCmd)
-                if h then
-                    local content = h:read("*a") or ""
-                    local ok, _, code = h:close()
-                    debugLog("canRunPython popen rc=" .. tostring(code) .. " outLen=" .. tostring(#content))
-                    if content and content:find("Python") then
-                        runnable = true
-                    end
-                end
-                if not runnable then
-                    -- No output but exit code 0 -> treat as runnable
-                    runnable = true
-                end
-            else
-                -- On Unix, use exit code as primary indicator
-                runnable = true
-            end
-        end
+        if rc == 0 then runnable = true end
     end
 
     -- Final fallback for Unix shells if ExecProcess is problematic
@@ -509,7 +485,9 @@ function canRunFfmpeg(path)
     local function tryPath(p)
         if not p or p == "" then return false end
         if isAbsolutePath(p) and not fileExists(p) then return false end
-        local cmd = quoteArg(p) .. " -version"
+        local quotedPath = quoteArg(p)
+        if not quotedPath then return false end
+        local cmd = quotedPath .. " -version"
         local rc, out = execProcess(cmd, 8000)
         if rc == 0 then
             local store = p
@@ -651,24 +629,18 @@ function canRunFfmpeg(path)
     end
 
     local function listDirs(pattern)
-        local baseTemp = (SW_LOG and SW_LOG.getTempBase and SW_LOG.getTempBase()) or os.getenv("TEMP") or os.getenv("TMP") or "C:\\Windows\\Temp"
-        local outPath = baseTemp .. "\\STEMwerk_dir_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)) .. ".txt"
-        local cmd = 'cmd.exe /S /C dir /b /ad ' .. quoteArg(pattern) .. ' > ' .. quoteArg(outPath)
-        if DEBUG.enabled then
-            debugLog("canRunFfmpeg: dir cmd=" .. tostring(cmd))
-        end
-        execHidden(cmd)
-        local f = io.open(outPath, "r")
-        if not f then return nil end
-        local out = f:read("*a") or ""
-        f:close()
-        os.remove(outPath)
-        if out == "" then return nil end
+        if not (reaper and reaper.EnumerateSubdirectories) then return nil end
+        local base, mask = tostring(pattern):match("^(.*)[/\\]([^/\\]+)$")
+        if not base or base == "" or base:find("%z") or base:find("[\r\n]") then return nil end
+        local prefix = mask:match("^(.-)%*$")
+        if not prefix then return nil end
         local dirs = {}
-        for line in out:gmatch("[^\r\n]+") do
-            if line and line ~= "" and not line:match("[Ff]ile Not Found") then
-                dirs[#dirs + 1] = line
-            end
+        local index = 0
+        while true do
+            local name = reaper.EnumerateSubdirectories(base, index)
+            if not name then break end
+            if name:sub(1, #prefix) == prefix then dirs[#dirs + 1] = name end
+            index = index + 1
         end
         if #dirs == 0 then return nil end
         return dirs
@@ -712,7 +684,10 @@ function checkNumpyCompat(pythonPath)
     local sep = PATH_SEP or (OS == "Windows" and "\\" or "/")
     local outPath = tempBase .. sep .. "STEMwerk_numpy_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)) .. ".txt"
     local py = "import numpy,sys; f=open('" .. escapePythonString(outPath) .. "','w'); f.write(numpy.__version__); f.close()"
-    local cmd = quoteArg(pythonPath) .. " -c " .. quoteArg(py)
+    local quotedPython = quoteArg(pythonPath)
+    local quotedPy = quoteArg(py)
+    if not (quotedPython and quotedPy) then return false, "Unable to detect NumPy version: invalid process path." end
+    local cmd = quotedPython .. " -c " .. quotedPy
     local rc, out = execProcess(cmd, 12000)
     out = out or ""
     local ver = nil
@@ -777,8 +752,9 @@ local function findPython()
             f:write("python override: " .. tostring(resolved) .. "\n")
             f:write("fileExists: " .. tostring(fileExists(resolved)) .. "\n")
             -- Attempt to run via reaper.ExecProcess if available
-            if reaper and reaper.ExecProcess then
-                local raw = reaper.ExecProcess(quoteArg(resolved) .. " --version", 8000)
+            local quotedResolved = quoteArg(resolved)
+            if reaper and reaper.ExecProcess and quotedResolved then
+                local raw = reaper.ExecProcess(quotedResolved .. " --version", 8000)
                 local rc, out = nil, ""
                 if type(raw) == "string" then
                     local firstLine, rest = raw:match("^([^\r\n]*)\r?\n?(.*)$")
@@ -787,17 +763,22 @@ local function findPython()
                 end
                 f:write("ExecProcess rc=" .. tostring(rc) .. " outLen=" .. tostring(out and #out or 0) .. "\n")
                 f:write("ExecProcess out:\n" .. tostring(out) .. "\n")
+            elseif not quotedResolved then
+                f:write("ExecProcess skipped: invalid process path\n")
             end
-            -- Try io.popen (may be blocked in some environments)
-            local okOut = nil
-            local h = io.popen('"' .. tostring(resolved) .. '" --version 2>&1')
-            if h then
-                okOut = h:read("*a") or ""
-                local ok, _, code = h:close()
-                f:write("io.popen rc=" .. tostring(code) .. " outLen=" .. tostring(#okOut) .. "\n")
-                f:write("io.popen out:\n" .. tostring(okOut) .. "\n")
+            if OS == "Windows" then
+                f:write("io.popen skipped on Windows; ExecProcess is the direct-process diagnostic boundary\n")
             else
-                f:write("io.popen not available\n")
+                local okOut = nil
+                local h = io.popen('"' .. tostring(resolved) .. '" --version 2>&1')
+                if h then
+                    okOut = h:read("*a") or ""
+                    local ok, _, code = h:close()
+                    f:write("io.popen rc=" .. tostring(code) .. " outLen=" .. tostring(#okOut) .. "\n")
+                    f:write("io.popen out:\n" .. tostring(okOut) .. "\n")
+                else
+                    f:write("io.popen not available\n")
+                end
             end
             f:close()
         end
@@ -14392,6 +14373,9 @@ local function runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath)
 
     local exitCode = nil
     if OS == "Windows" then
+        if not (quoteArg(ffmpegBin) and quoteArg(sourceFile) and quoteArg(outputPath)) then
+            return false, logPath, nil
+        end
         local cmd = string.format(
             '%s -y -hide_banner -nostats -loglevel error -i %s -ss %.6f -t %.6f -ar 44100 -ac 2 %s',
             quoteArg(ffmpegBin),
@@ -17161,13 +17145,14 @@ WORKFLOW.configure({
     getExtStateValue              = getExtStateValue,
     isAbsolutePath                = isAbsolutePath,
     quoteArg                      = quoteArg,
+    writeWindowsProcessLauncher   = SYSTEM.writeWindowsProcessLauncher,
     shellQuoteSingle              = shellQuoteSingle,
     execProcess                   = execProcess,
     directExecProcess             = function(cmd, timeout)
         return SYSTEM.parseExecProcessResult(reaper.ExecProcess(cmd, timeout))
     end,
     validatorWindowsQuote         = function(value)
-        return '"' .. tostring(value):gsub('"', '\\"') .. '"'
+        return quoteArg(value)
     end,
     validatorScript               = script_path .. "_internal/stemwerk_wav_validation.py",
     canRunPython                  = canRunPython,
@@ -21153,6 +21138,19 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
     if isDrumKitJob and workflowSourceArg == DKS_WORKFLOW.SOURCE_DIRECT and requestedStage2ModelArg ~= "" then
         modelArg = requestedStage2ModelArg
     end
+    local commandValues = {
+        PYTHON_PATH, SEPARATOR_SCRIPT, job.inputFile, job.trackDir, modelArg, deviceArg,
+        workflowModeArg, workflowSourceArg, requestedStage2ModelArg,
+    }
+    for _, value in ipairs(commandValues) do
+        if not quoteArg(value) then
+            debugLog("Invalid Windows process argument; job was not started")
+            SW_LOG.writeExitCode(exitCodeFile, -1)
+            local df = io.open(doneFile, "w")
+            if df then df:write("ERROR\n"); df:close() end
+            return false
+        end
+    end
     local pythonCmd = string.format(
         '%s -u %s %s %s --model %s --device %s',
         quoteArg(PYTHON_PATH),
@@ -21189,108 +21187,50 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
     end
 
     if OS == "Windows" then
-        -- Windows: hidden PowerShell runner (async) that also writes pid.txt and done.txt.
-        local vbsPath = job.trackDir .. PATH_SEP .. ("run_hidden_job_" .. tostring(job.index or 0) .. ".vbs")
-        local vbsFile = io.open(vbsPath, "w")
-        if vbsFile then
-            local function escPS(s)
-                s = tostring(s or "")
-                s = s:gsub("'", "''")
-                return s
-            end
-            local python = escPS(PYTHON_PATH)
-            local sep = escPS(SEPARATOR_SCRIPT)
-            local inF = escPS(job.inputFile)
-            local outD = escPS(job.trackDir)
-            local m = escPS(modelArg)
-            local dev = escPS(deviceArg)
-            local workflowMode = escPS(workflowModeArg)
-            local workflowSource = escPS(workflowSourceArg)
-            local requestedStage2Model = escPS(requestedStage2ModelArg)
-            local stdoutF = escPS(stdoutFile)
-            local stderrF = escPS(logFile)
-            local pidF = escPS(pidFile)
-            local doneF = escPS(doneFile)
-            local exitF = escPS(exitCodeFile)
-            local logPath = escPS(execLogPath)
-            local jobTagEsc = escPS(jobTag)
-            local runIdEsc = escPS(runIdArg)
-            local jobIdEsc = escPS(jobIdArg)
-            local runDirNameEsc = escPS(runDirNameArg)
-            local runStartedUtcEsc = escPS(runStartedUtcArg)
-
-            local psInner =
-                "$py='" .. python .. "';" ..
-                "$sep='" .. sep .. "';" ..
-                "$in='" .. inF .. "';" ..
-                "$out='" .. outD .. "';" ..
-                "$model='" .. m .. "';" ..
-                "$dev='" .. dev .. "';" ..
-                "$logPath='" .. logPath .. "';" ..
-                "$jobTag='" .. jobTagEsc .. "';" ..
-                "$env:STEMWERK_LOG_PATH=$logPath;" ..
-                "$env:STEMWERK_JOB_TAG=$jobTag;" ..
-                "$env:STEMWERK_PROCESSING_MAY_DOWNLOAD='no';" ..
-                "$env:STEMWERK_RUN_ID='" .. runIdEsc .. "';" ..
-                "$env:STEMWERK_JOB_ID='" .. jobIdEsc .. "';" ..
-                "$env:STEMWERK_RUN_DIR_NAME='" .. runDirNameEsc .. "';" ..
-                "$env:STEMWERK_RUN_STARTED_UTC='" .. runStartedUtcEsc .. "';" ..
-                "Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue;" ..
-                "Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue;" ..
-                "$dq=[char]34;" ..
-                "$sepq=$dq + $sep + $dq;" ..
-                "$inq=$dq + $in + $dq;" ..
-                "$outq=$dq + $out + $dq;" ..
-                "$modelq=$dq + $model + $dq;" ..
-                "$devq=$dq + $dev + $dq;" ..
-                "$wm='" .. workflowMode .. "';" ..
-                "$ws='" .. workflowSource .. "';" ..
-                "$s2='" .. requestedStage2Model .. "';" ..
-                "$args=@('-u',$sepq,$inq,$outq,'--model',$modelq,'--device',$devq);" ..
-                "if ($wm -ne '') { $args += @('--workflow-mode',($dq + $wm + $dq)) };" ..
-                "if ($ws -ne '') { $args += @('--workflow-source',($dq + $ws + $dq)) };" ..
-                "if ($s2 -ne '') { $args += @('--requested-stage2-model',($dq + $s2 + $dq)) };" ..
-                "$p = Start-Process -FilePath $py -ArgumentList $args -WorkingDirectory '" .. outD .. "' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput '" .. stdoutF .. "' -RedirectStandardError '" .. stderrF .. "';" ..
-                " Set-Content -Path '" .. pidF .. "' -Value $p.Id -Encoding ascii;" ..
-                " $ec=$p.ExitCode; Set-Content -Path '" .. exitF .. "' -Value $ec -Encoding ascii;" ..
-                " if ($ec -eq 0) { Set-Content -Path '" .. doneF .. "' -Value 'DONE' -Encoding ascii } else { Set-Content -Path '" .. doneF .. "' -Value 'ERROR' -Encoding ascii }"
-
-            vbsFile:write('Set sh = CreateObject("WScript.Shell")\n')
-            vbsFile:write('cmd = "powershell -NoProfile -ExecutionPolicy Bypass -Command ""' .. psInner .. '"""\n')
-            vbsFile:write('sh.Run cmd, 0, False\n')
-            vbsFile:close()
-
-            local wscriptCmd = 'wscript "' .. vbsPath .. '"'
-            debugLog('Starting job ' .. tostring(job.index) .. ' (async): ' .. wscriptCmd)
-            if reaper.ExecProcess then
-                reaper.ExecProcess(wscriptCmd, -1)
-            else
-                local handle = io.popen(wscriptCmd)
-                if handle then handle:close() end
-            end
+        local launcherName = "run_hidden_job_" .. tostring(job.index or 0)
+        local launcher, err = SYSTEM.writeWindowsProcessLauncher({
+            pythonPath = PYTHON_PATH,
+            runIdVariable = "STEMWERK_RUN_ID",
+            pythonPathCleanup = "Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue;",
+            processStart = "Start-Process -FilePath $py -ArgumentList $args",
+            separatorScript = SEPARATOR_SCRIPT,
+            inputFile = job.inputFile,
+            outputDir = job.trackDir,
+            model = modelArg,
+            device = deviceArg,
+            workflowMode = workflowModeArg,
+            workflowSource = workflowSourceArg,
+            requestedStage2Model = requestedStage2ModelArg,
+            stdoutFile = stdoutFile,
+            stderrFile = logFile,
+            pidFile = pidFile,
+            doneFile = doneFile,
+            exitCodeFile = exitCodeFile,
+            execLogPath = execLogPath,
+            jobTag = jobTag,
+            runId = runIdArg,
+            jobId = jobIdArg,
+            runDirName = runDirNameArg,
+            runStartedUtc = runStartedUtcArg,
+            psPath = job.trackDir .. PATH_SEP .. launcherName .. ".ps1",
+            vbsPath = job.trackDir .. PATH_SEP .. launcherName .. ".vbs",
+        })
+        if not launcher then
+            debugLog("Windows launcher creation failed: " .. tostring(err))
+            SW_LOG.writeExitCode(exitCodeFile, -1)
+            local df = io.open(doneFile, "w")
+            if df then df:write("ERROR\n"); df:close() end
+            return false
+        end
+        debugLog('Starting job ' .. tostring(job.index) .. ' (async): ' .. launcher.command)
+        if reaper.ExecProcess then
+            reaper.ExecProcess(launcher.command, -1)
         else
-            -- Fallback: run in foreground (old behavior)
-            local cmd = string.format(
-                'set STEMWERK_PROCESSING_MAY_DOWNLOAD=no && set STEMWERK_RUN_ID=%s && set STEMWERK_JOB_ID=%s && set STEMWERK_RUN_DIR_NAME=%s && set STEMWERK_RUN_STARTED_UTC=%s && %s -u %s %s %s --model %s --device %s%s >%s 2>%s && echo DONE >%s',
-                runIdArg,
-                jobIdArg,
-                runDirNameArg,
-                runStartedUtcArg,
-                quoteArg(PYTHON_PATH),
-                quoteArg(SEPARATOR_SCRIPT),
-                quoteArg(job.inputFile),
-                quoteArg(job.trackDir),
-                quoteArg(modelArg),
-                quoteArg(deviceArg),
-                (workflowModeArg ~= "" and (" --workflow-mode " .. quoteArg(workflowModeArg)) or "")
-                    .. (workflowSourceArg ~= "" and (" --workflow-source " .. quoteArg(workflowSourceArg)) or "")
-                    .. (requestedStage2ModelArg ~= "" and (" --requested-stage2-model " .. quoteArg(requestedStage2ModelArg)) or ""),
-                quoteArg(stdoutFile),
-                quoteArg(logFile),
-                quoteArg(doneFile)
-            )
-            debugLog('Job ' .. tostring(job.index) .. ' launcher write failed; executing (foreground): ' .. tostring(cmd))
-            os.execute(cmd)
+            debugLog("Windows launcher dispatch unavailable")
+            SW_LOG.writeExitCode(exitCodeFile, -1)
+            local df = io.open(doneFile, "w")
+            if df then df:write("ERROR\n"); df:close() end
+            return false
         end
     else
         -- Unix: background sh launcher that writes pid.txt and done.txt.

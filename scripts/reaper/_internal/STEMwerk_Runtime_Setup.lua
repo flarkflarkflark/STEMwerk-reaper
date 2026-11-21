@@ -422,14 +422,24 @@ local function refreshRuntimeState()
 end
 
 function M.ensureWritableDir(path)
-    if not path or path == "" then return false end
+    if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
 
     if C.SW_LOG and C.SW_LOG.ensureDir then
-        C.SW_LOG.ensureDir(path)
+        if not C.SW_LOG.ensureDir(path) then return false end
     else
-        local quoted = (type(C.quoteArg) == "function" and C.quoteArg(path)) or ('"' .. tostring(path) .. '"')
+        local quoted
+        if type(C.quoteArg) == "function" then
+            quoted = C.quoteArg(path)
+            if not quoted then return false end
+        else
+            quoted = '"' .. tostring(path) .. '"'
+        end
         if isWindowsPlatform() then
-            os.execute("mkdir " .. quoted .. " 2>nul")
+            if not (reaper and reaper.RecursiveCreateDirectory) then return false end
+            local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+            local probe = io.open(path .. (C.PATH_SEP or "\\") .. ".", "r")
+            if probe then probe:close() end
+            if not ok or type(result) ~= "number" or result <= 0 or not probe then return false end
         elseif supportsInReaperSetup() then
             os.execute("mkdir -p " .. quoted .. " 2>/dev/null")
         else
@@ -626,7 +636,13 @@ function M.resolveCommandPath(cmd)
 
     local execProcess = C.execProcess
     local quoteArg = C.quoteArg
-    local q = type(quoteArg) == "function" and quoteArg(cmd) or ('"' .. tostring(cmd) .. '"')
+    local q
+    if type(quoteArg) == "function" then
+        q = quoteArg(cmd)
+        if not q then return nil end
+    else
+        q = '"' .. tostring(cmd) .. '"'
+    end
     if C.OS == "Windows" then
         if type(execProcess) == "function" then
             local rc, out = execProcess("where " .. q, 8000)

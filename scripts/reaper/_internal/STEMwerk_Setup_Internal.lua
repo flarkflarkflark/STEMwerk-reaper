@@ -279,7 +279,33 @@ local function runSetFfmpegPathAction()
     return true
 end
 
+function quoteWindowsArg(s)
+    if s == nil then return nil end
+    s = tostring(s)
+    if s:find("%z") or s:find("[\r\n]") then return nil end
+    local quote = s == "" or s:find("%s") or s:find('["&%%%^%(%)!;,=\'$`<>|]')
+        or s:find("\\$") or s:find("[\128-\255]")
+    if not quote then return s end
+    local out = { '"' }
+    local slashes = 0
+    for i = 1, #s do
+        local c = s:sub(i, i)
+        if c == "\\" then
+            slashes = slashes + 1
+        elseif c == '"' then
+            out[#out + 1] = string.rep("\\", slashes * 2 + 1) .. '"'
+            slashes = 0
+        else
+            out[#out + 1] = string.rep("\\", slashes) .. c
+            slashes = 0
+        end
+    end
+    out[#out + 1] = string.rep("\\", slashes * 2) .. '"'
+    return table.concat(out)
+end
+
 quoteArg = function(s)
+    if OS == "Windows" then return quoteWindowsArg(s) end
     s = tostring(s)
     if s:find('"') then
         s = s:gsub('"', '\\"')
@@ -388,14 +414,6 @@ local function execCapture(cmd, timeoutMs)
     if out ~= "" then
         return rc, out
     end
-    if OS == "Windows" then
-        local wrapped = 'cmd.exe /d /c ' .. quoteArg(cmd .. ' 2>&1')
-        local rc2, out2 = exec(wrapped, timeoutMs or 20000)
-        out2 = out2 or ""
-        if out2 ~= "" then
-            return rc2, out2
-        end
-    end
     if OS ~= "Windows" then
         local h = io.popen(cmd .. " 2>&1")
         if h then
@@ -436,44 +454,12 @@ local function directRuntimeDeviceProbe(pythonPath)
         return nil, nil
     end
 
-    local py = [[
-import json, importlib.util
-env = {}
-try:
-    import torch
-    env['torch'] = getattr(torch, '__version__', '')
-    env['cuda_available'] = bool(torch.cuda.is_available())
-    env['cuda_count'] = int(torch.cuda.device_count()) if env['cuda_available'] else 0
-    env['cuda_names'] = [torch.cuda.get_device_name(i) for i in range(env['cuda_count'])] if env['cuda_available'] else []
-    try:
-        env['mps_available'] = bool(getattr(torch.backends, 'mps', None) is not None and torch.backends.mps.is_available())
-    except Exception:
-        env['mps_available'] = False
-except Exception as e:
-    env['torch_error'] = str(e)
-    env['cuda_available'] = False
-    env['cuda_count'] = 0
-    env['cuda_names'] = []
-    env['mps_available'] = False
-env['directml_possible'] = importlib.util.find_spec('torch_directml') is not None
-print('STEMWERK_ENV_JSON ' + json.dumps(env, ensure_ascii=False))
-for i, n in enumerate(env.get('cuda_names', [])):
-    print(f'STEMWERK_CUDA_DEVICE\tcuda:{i}\t{n}')
-if env.get('mps_available'):
-    print('STEMWERK_MPS_DEVICE\tmps\tApple MPS')
-if env.get('directml_possible'):
-    try:
-        import torch_directml
-        c = torch_directml.device_count()
-        for i in range(c):
-            print(f'STEMWERK_DML_DEVICE\tdirectml:{i}\tDirectML GPU {i}')
-        if c == 1:
-            print('STEMWERK_DML_ALIAS\tdirectml\tdirectml:0')
-    except Exception:
-        pass
-]]
+    local py = "exec(\"\\nimport json, importlib.util\\nenv = {}\\ntry:\\n    import torch\\n    env['torch'] = getattr(torch, '__version__', '')\\n    env['cuda_available'] = bool(torch.cuda.is_available())\\n    env['cuda_count'] = int(torch.cuda.device_count()) if env['cuda_available'] else 0\\n    env['cuda_names'] = [torch.cuda.get_device_name(i) for i in range(env['cuda_count'])] if env['cuda_available'] else []\\n    try:\\n        env['mps_available'] = bool(getattr(torch.backends, 'mps', None) is not None and torch.backends.mps.is_available())\\n    except Exception:\\n        env['mps_available'] = False\\nexcept Exception as e:\\n    env['torch_error'] = str(e)\\n    env['cuda_available'] = False\\n    env['cuda_count'] = 0\\n    env['cuda_names'] = []\\n    env['mps_available'] = False\\nenv['directml_possible'] = importlib.util.find_spec('torch_directml') is not None\\nprint('STEMWERK_ENV_JSON ' + json.dumps(env, ensure_ascii=False))\\nfor i, n in enumerate(env.get('cuda_names', [])):\\n    print(f'STEMWERK_CUDA_DEVICE\\\\tcuda:{i}\\\\t{n}')\\nif env.get('mps_available'):\\n    print('STEMWERK_MPS_DEVICE\\\\tmps\\\\tApple MPS')\\nif env.get('directml_possible'):\\n    try:\\n        import torch_directml\\n        c = torch_directml.device_count()\\n        for i in range(c):\\n            print(f'STEMWERK_DML_DEVICE\\\\tdirectml:{i}\\\\tDirectML GPU {i}')\\n        if c == 1:\\n            print('STEMWERK_DML_ALIAS\\\\tdirectml\\\\tdirectml:0')\\n    except Exception:\\n        pass\\n\")"
 
     local prefix = linuxEnvPrefix()
+    local quotedPython = quoteArg(pythonPath)
+    local quotedPy = quoteArg(py)
+    if not (quotedPython and quotedPy) then return nil, nil end
     local cmd = prefix .. quoteArg(pythonPath) .. " -B -c " .. quoteArg(py)
     local rc, out = execCapture(cmd, 30000)
     out = out or ""
@@ -504,12 +490,13 @@ end
 
 ensureDir = function(path)
     if type(path) ~= "string" or path == "" or path:find("%z") then return false end
-    if OS == "Windows" then
-        -- The Windows shell route belongs to S1b.5; retain its existing behavior.
-        os.execute("mkdir " .. quoteArg(path) .. " 2>nul")
-        return true
-    end
+    if OS == "Windows" and path:find("[\r\n]") then return false end
     if setupDirectoryExists(path) then return true end
+    if OS == "Windows" then
+        if not (reaper and reaper.RecursiveCreateDirectory) then return false end
+        local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+        return ok and type(result) == "number" and result > 0 and setupDirectoryExists(path)
+    end
     if reaper and reaper.RecursiveCreateDirectory then
         local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
         -- REAPER returns a positive integer on success, zero on failure (not a boolean).
@@ -1359,11 +1346,16 @@ local function runCommandWithProbe(path, suffix, expectPattern, timeoutMs)
     if not path or path == "" then return false end
     if not fileExists(path) then return false end
 
-    local cmd = quoteArg(path) .. suffix
+    local quotedPath = quoteArg(path)
+    if not quotedPath then return false end
+    local cmd = quotedPath .. suffix
     if OS ~= "Linux" then
         local rc, out = exec(cmd, timeoutMs or 12000)
         if rc == 0 then
             return true
+        end
+        if OS == "Windows" then
+            return expectPattern ~= nil and tostring(out or ""):find(expectPattern, 1, true) ~= nil
         end
 
         local h = io.popen(cmd .. " 2>&1")
@@ -1437,6 +1429,9 @@ end
 local function pythonVersionText(path)
     path = resolvePath(path)
     if path == "" or not fileExists(path) then return "" end
+    local quotedPath = quoteArg(path)
+    local quotedScript = quoteArg("import platform; print(platform.python_version())")
+    if not (quotedPath and quotedScript) then return "" end
     local cmd = quoteArg(path) .. " -B -c " .. quoteArg("import platform; print(platform.python_version())")
     local rc, out = execProcess(cmd, 12000)
     if tonumber(rc) ~= 0 then return "" end
@@ -1465,93 +1460,14 @@ function checkPinnedTorchRuntime(path)
         result.driftReason = "python_missing"
         return result
     end
-    local script = [=[
-import sys
-
-def core(ver):
-    return str(ver).split("+", 1)[0]
-
-def parse_major_minor(ver):
-    try:
-        parts = core(ver).split(".")
-        return int(parts[0]), int(parts[1])
-    except Exception:
-        return 999, 999
-
-try:
-    import torch
-    torch_ver = core(getattr(torch, "__version__", ""))
-except Exception as exc:
-    print("TORCH_VERSION=")
-    print("TORCHAUDIO_VERSION=")
-    print("TORCH_SUPPORTED=no")
-    print("TORCHAUDIO_PRESENT=no")
-    print("RUNTIME_DRIFT_DETECTED=yes")
-    print("RUNTIME_DRIFT_REASON=torch_import_failed")
-    sys.exit(1)
-
-try:
-    import torchaudio
-    torchaudio_ver = core(getattr(torchaudio, "__version__", ""))
-    torchaudio_present = "yes"
-except Exception:
-    torchaudio_ver = "missing"
-    torchaudio_present = "no"
-
-try:
-    import numpy, numba
-    @numba.njit
-    def _stemwerk_numba_probe(x):
-        return x + 1
-    numpy_numba_ok = _stemwerk_numba_probe(1) == 2
-except Exception:
-    numpy_numba_ok = False
-
-major, minor = parse_major_minor(torch_ver)
-torch_supported = (major, minor) < (2, 6)
-allow_rocm7_gfx1201 = False
-if not torch_supported:
-    try:
-        hip = getattr(getattr(torch, "version", None), "hip", None)
-        cuda_available = bool(torch.cuda.is_available())
-        cuda_count = int(torch.cuda.device_count()) if cuda_available else 0
-        names = []
-        if cuda_available:
-            for i in range(cuda_count):
-                try:
-                    names.append(str(torch.cuda.get_device_name(i)))
-                except Exception:
-                    pass
-        dev_text = "|".join(names).lower()
-        allow_rocm7_gfx1201 = (
-            (major, minor) == (2, 10)
-            and hip is not None
-            and cuda_available
-            and cuda_count > 0
-            and ("rx 9070" in dev_text or "gfx1201" in dev_text)
-        )
-    except Exception:
-        allow_rocm7_gfx1201 = False
-if allow_rocm7_gfx1201:
-    torch_supported = True
-reason = ""
-if not torch_supported:
-    reason = "torch_too_new_for_demucs"
-elif torchaudio_present != "yes":
-    reason = "torchaudio_missing_for_demucs"
-elif torchaudio_ver != torch_ver:
-    reason = "torchaudio_version_mismatch"
-elif not numpy_numba_ok:
-    reason = "numpy_numba_runtime_probe_failed"
-
-print("TORCH_VERSION=" + str(torch_ver))
-print("TORCHAUDIO_VERSION=" + str(torchaudio_ver))
-print("TORCH_SUPPORTED=" + ("yes" if torch_supported else "no"))
-print("TORCHAUDIO_PRESENT=" + torchaudio_present)
-print("RUNTIME_DRIFT_DETECTED=" + ("yes" if reason else "no"))
-print("RUNTIME_DRIFT_REASON=" + reason)
-sys.exit(0 if not reason else 1)
-]=]
+    local script = [=[exec('\nimport sys\n\ndef core(ver):\n    return str(ver).split("+", 1)[0]\n\ndef parse_major_minor(ver):\n    try:\n        parts = core(ver).split(".")\n        return int(parts[0]), int(parts[1])\n    except Exception:\n        return 999, 999\n\ntry:\n    import torch\n    torch_ver = core(getattr(torch, "__version__", ""))\nexcept Exception as exc:\n    print("TORCH_VERSION=")\n    print("TORCHAUDIO_VERSION=")\n    print("TORCH_SUPPORTED=no")\n    print("TORCHAUDIO_PRESENT=no")\n    print("RUNTIME_DRIFT_DETECTED=yes")\n    print("RUNTIME_DRIFT_REASON=torch_import_failed")\n    sys.exit(1)\n\ntry:\n    import torchaudio\n    torchaudio_ver = core(getattr(torchaudio, "__version__", ""))\n    torchaudio_present = "yes"\nexcept Exception:\n    torchaudio_ver = "missing"\n    torchaudio_present = "no"\n\ntry:\n    import numpy, numba\n    @numba.njit\n    def _stemwerk_numba_probe(x):\n        return x + 1\n    numpy_numba_ok = _stemwerk_numba_probe(1) == 2\nexcept Exception:\n    numpy_numba_ok = False\n\nmajor, minor = parse_major_minor(torch_ver)\ntorch_supported = (major, minor) < (2, 6)\nallow_rocm7_gfx1201 = False\nif not torch_supported:\n    try:\n        hip = getattr(getattr(torch, "version", None), "hip", None)\n        cuda_available = bool(torch.cuda.is_available())\n        cuda_count = int(torch.cuda.device_count()) if cuda_available else 0\n        names = []\n        if cuda_available:\n            for i in range(cuda_count):\n                try:\n                    names.append(str(torch.cuda.get_device_name(i)))\n                except Exception:\n                    pass\n        dev_text = "|".join(names).lower()\n        allow_rocm7_gfx1201 = (\n            (major, minor) == (2, 10)\n            and hip is not None\n            and cuda_available\n            and cuda_count > 0\n            and ("rx 9070" in dev_text or "gfx1201" in dev_text)\n        )\n    except Exception:\n        allow_rocm7_gfx1201 = False\nif allow_rocm7_gfx1201:\n    torch_supported = True\nreason = ""\nif not torch_supported:\n    reason = "torch_too_new_for_demucs"\nelif torchaudio_present != "yes":\n    reason = "torchaudio_missing_for_demucs"\nelif torchaudio_ver != torch_ver:\n    reason = "torchaudio_version_mismatch"\nelif not numpy_numba_ok:\n    reason = "numpy_numba_runtime_probe_failed"\n\nprint("TORCH_VERSION=" + str(torch_ver))\nprint("TORCHAUDIO_VERSION=" + str(torchaudio_ver))\nprint("TORCH_SUPPORTED=" + ("yes" if torch_supported else "no"))\nprint("TORCHAUDIO_PRESENT=" + torchaudio_present)\nprint("RUNTIME_DRIFT_DETECTED=" + ("yes" if reason else "no"))\nprint("RUNTIME_DRIFT_REASON=" + reason)\nsys.exit(0 if not reason else 1)\n')]=]
+    local quotedPath = quoteArg(path)
+    local quotedScript = quoteArg(script)
+    if not (quotedPath and quotedScript) then
+        result.driftReason = "python_path_invalid"
+        result.error = "torch_runtime_probe_failed"
+        return result
+    end
     local cmd = quoteArg(path) .. " -B -c " .. quoteArg(script)
     local rc, out = execProcess(cmd, 15000)
     local text = tostring(out or "")
@@ -1616,6 +1532,10 @@ local function canImportAudioSeparator(path)
     path = resolvePath(path)
     if not path or path == "" then return false end
     if not fileExists(path) then return false end
+    local quotedPath = quoteArg(path)
+    local quotedFullProbe = quoteArg("import audio_separator; import onnxruntime; from audio_separator.separator import Separator")
+    local quotedLightProbe = quoteArg("import audio_separator; import onnxruntime")
+    if not (quotedPath and quotedFullProbe and quotedLightProbe) then return false end
     local fullCmd = quoteArg(path) .. " -B -c " .. quoteArg("import audio_separator; import onnxruntime; from audio_separator.separator import Separator")
     if OS == "macOS" then
         local rc = select(1, exec(fullCmd, 15000))
@@ -1643,6 +1563,9 @@ local function canImportStemwerkCore(path)
     path = resolvePath(path)
     if not path or path == "" then return false end
     if not fileExists(path) then return false end
+    local quotedPath = quoteArg(path)
+    local quotedProbe = quoteArg("import stemwerk_core")
+    if not (quotedPath and quotedProbe) then return false end
     local cmd = quoteArg(path) .. " -B -c " .. quoteArg("import stemwerk_core")
     if OS ~= "Linux" then
         local rc = select(1, exec(cmd, 15000))
@@ -1836,6 +1759,9 @@ local function probeRuntimeDevices(pythonPath, separatorScript)
         return nil, nil, "separator_missing"
     end
 
+    if not (quoteArg(pythonPath) and quoteArg(separatorScript)) then
+        return nil, nil, "device_probe_command_invalid"
+    end
     local prefix = linuxEnvPrefix()
     local cmd1 = prefix .. quoteArg(pythonPath) .. " -B -u " .. quoteArg(separatorScript) .. " --list-devices-machine"
     local rc1, out1 = execCapture(cmd1, 30000)
@@ -2461,10 +2387,14 @@ local function recoverStaleBootstrapGuard(guardPath, pidFile)
 end
 
 local function isWindowsProcessAlive(pid)
-    if not pid then
-        return false
-    end
-    local cmd = "tasklist /FI " .. quoteArg("PID eq " .. tostring(pid)) .. " /NH /FO CSV 2>nul"
+    if type(pid) ~= "number" and type(pid) ~= "string" then return false end
+    if type(pid) == "string" and not pid:match("^[1-9]%d*$") then return false end
+    local numericPid = tonumber(pid)
+    if not numericPid or numericPid <= 0 or numericPid == math.huge or numericPid ~= math.floor(numericPid) then return false end
+    local pidText = tostring(numericPid)
+    local filter = quoteArg("PID eq " .. pidText)
+    if not filter then return false end
+    local cmd = "tasklist /FI " .. filter .. " /NH /FO CSV 2>nul"
     local h = io.popen(cmd)
     if not h then
         return false
@@ -3069,24 +2999,30 @@ function startWindowsSetup(runtime, separatorScript, mode, reuseWindow)
     else
         powershellPath = "powershell.exe"
     end
-    local cmd = powershellPath
+    for _, value in ipairs({ powershellPath, scriptPath, runtime.base, stateFile, logFile, pidFile, launchMode }) do
+        if not quoteArg(value) then
+            msgBox("STEMwerk Setup", "Could not launch Windows setup task: an argument contains an invalid control character.", 16)
+            return false
+        end
+    end
+    local cmd = quoteArg(powershellPath)
         .. " -NoProfile -ExecutionPolicy Bypass -Command "
-        .. psSingleQuote(
+        .. quoteArg(
             "$p = Start-Process -FilePath " .. psSingleQuote(powershellPath)
             .. " -ArgumentList @("
-            .. psSingleQuote("-NoProfile") .. ","
-            .. psSingleQuote("-ExecutionPolicy") .. ","
-            .. psSingleQuote("Bypass") .. ","
-            .. psSingleQuote("-File") .. ","
-            .. psSingleQuote(scriptPath) .. ","
-            .. psSingleQuote("-RuntimeBase") .. ","
-            .. psSingleQuote(runtime.base) .. ","
-            .. psSingleQuote("-StateFile") .. ","
-            .. psSingleQuote(stateFile) .. ","
-            .. psSingleQuote("-LogFile") .. ","
-            .. psSingleQuote(logFile) .. ","
-            .. psSingleQuote("-Mode") .. ","
-            .. psSingleQuote(launchMode)
+            .. psSingleQuote(quoteArg("-NoProfile")) .. ","
+            .. psSingleQuote(quoteArg("-ExecutionPolicy")) .. ","
+            .. psSingleQuote(quoteArg("Bypass")) .. ","
+            .. psSingleQuote(quoteArg("-File")) .. ","
+            .. psSingleQuote(quoteArg(scriptPath)) .. ","
+            .. psSingleQuote(quoteArg("-RuntimeBase")) .. ","
+            .. psSingleQuote(quoteArg(runtime.base)) .. ","
+            .. psSingleQuote(quoteArg("-StateFile")) .. ","
+            .. psSingleQuote(quoteArg(stateFile)) .. ","
+            .. psSingleQuote(quoteArg("-LogFile")) .. ","
+            .. psSingleQuote(quoteArg(logFile)) .. ","
+            .. psSingleQuote(quoteArg("-Mode")) .. ","
+            .. psSingleQuote(quoteArg(launchMode))
             .. ") -WindowStyle Hidden -PassThru; "
             .. "[System.IO.File]::WriteAllText(" .. psSingleQuote(pidFile) .. ", [string]$p.Id, [System.Text.Encoding]::ASCII)"
         )
@@ -3903,8 +3839,12 @@ end
 
 local function runPipInstall(pythonPath, package, logFile)
     if not pythonPath or pythonPath == "" or not package or package == "" then return false end
+    local quotedPython = quoteArg(pythonPath)
+    if not quotedPython then return false end
     local cmd = quoteArg(pythonPath) .. " -m pip install " .. package
     if logFile and logFile ~= "" then
+        local quotedLog = quoteArg(logFile)
+        if not quotedLog then return false end
         cmd = cmd .. " >> " .. quoteArg(logFile) .. " 2>&1"
     end
     local rc = select(1, exec(cmd, 180000))

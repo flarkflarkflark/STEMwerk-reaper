@@ -617,6 +617,19 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             debugLog("normal_workflow_command_device=" .. tostring(deviceArg))
         end
         local requestedStage2ModelArg = tostring((runOptions and runOptions.requestedStage2Model) or "")
+        local commandValues = {
+            PYTHON_PATH, SEPARATOR_SCRIPT, inputFile, outputDir, model, deviceArg,
+            workflowModeArg, workflowSourceArg, requestedStage2ModelArg,
+        }
+        for _, value in ipairs(commandValues) do
+            if not C.quoteArg(value) then
+                debugLog("Invalid Windows process argument; separation was not started")
+                SW_LOG.writeExitCode(exitCodeFile, -1)
+                local df = io.open(doneFile, "w")
+                if df then df:write("ERROR\n"); df:close() end
+                return false
+            end
+        end
         local pythonCmd = string.format(
             '%s -u %s %s %s --model %s --device %s',
             C.quoteArg(PYTHON_PATH),
@@ -643,91 +656,49 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             debugLog("  device=" .. tostring(deviceArg))
         end
 
-        -- Write a tiny VBS launcher that runs PowerShell invisibly via wscript
-        -- PowerShell will Start-Process the Python worker and write its PID to pidFile
-        local vbsPath = outputDir .. PATH_SEP .. "run_hidden.vbs"
-        local vbsFile = io.open(vbsPath, "w")
-        if vbsFile then
-            local function escPS(s)
-                s = tostring(s or "")
-                s = s:gsub("'", "''")
-                return s
-            end
-            local python = escPS(PYTHON_PATH)
-            local sep = escPS(SEPARATOR_SCRIPT)
-            local inF = escPS(inputFile)
-            local outD = escPS(outputDir)
-            local m = escPS(model)
-            local dev = escPS(deviceArg)
-            local workflowMode = escPS(workflowModeArg)
-            local workflowSource = escPS(workflowSourceArg)
-            local requestedStage2Model = escPS(requestedStage2ModelArg)
-            local stdoutF = escPS(stdoutFile)
-            local stderrF = escPS(logFile)
-            local pidF = escPS(pidFile)
-            local doneF = escPS(doneFile)
-            local exitF = escPS(exitCodeFile)
-            local logPath = escPS(execLogPath)
-            local jobTagEsc = escPS(jobTag)
-            local runIdEsc = escPS(runIdArg)
-            local jobIdEsc = escPS(jobIdArg)
-            local runDirNameEsc = escPS(runDirNameArg)
-            local runStartedUtcEsc = escPS(runStartedUtcArg)
-
-            -- Build the PowerShell command that Start-Process the Python worker and writes PID
-            local psInner =
-                "$py='" .. python .. "';" ..
-                "$sep='" .. sep .. "';" ..
-                "$in='" .. inF .. "';" ..
-                "$out='" .. outD .. "';" ..
-                "$model='" .. m .. "';" ..
-                "$dev='" .. dev .. "';" ..
-                "$logPath='" .. logPath .. "';" ..
-                "$jobTag='" .. jobTagEsc .. "';" ..
-                "$env:STEMWERK_LOG_PATH=$logPath;" ..
-                "$env:STEMWERK_JOB_TAG=$jobTag;" ..
-                "$env:STEMWERK_PROCESSING_MAY_DOWNLOAD='no';" ..
-                "$env:STEMWERK_RUN_ID='" .. runIdEsc .. "';" ..
-                "$env:STEMWERK_JOB_ID='" .. jobIdEsc .. "';" ..
-                "$env:STEMWERK_RUN_DIR_NAME='" .. runDirNameEsc .. "';" ..
-                "$env:STEMWERK_RUN_STARTED_UTC='" .. runStartedUtcEsc .. "';" ..
-                "Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue;" ..
-                "Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue;" ..
-                "$dq=[char]34;" ..
-                "$sepq=$dq + $sep + $dq;" ..
-                "$inq=$dq + $in + $dq;" ..
-                "$outq=$dq + $out + $dq;" ..
-                "$modelq=$dq + $model + $dq;" ..
-                "$devq=$dq + $dev + $dq;" ..
-                "$wm='" .. workflowMode .. "';" ..
-                "$ws='" .. workflowSource .. "';" ..
-                "$s2='" .. requestedStage2Model .. "';" ..
-                "$args=@('-u',$sepq,$inq,$outq,'--model',$modelq,'--device',$devq);" ..
-                "if ($wm -ne '') { $args += @('--workflow-mode',($dq + $wm + $dq)) };" ..
-                "if ($ws -ne '') { $args += @('--workflow-source',($dq + $ws + $dq)) };" ..
-                "if ($s2 -ne '') { $args += @('--requested-stage2-model',($dq + $s2 + $dq)) };" ..
-                "$p = Start-Process -FilePath $py -ArgumentList $args -WorkingDirectory '" .. outD .. "' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput '" .. stdoutF .. "' -RedirectStandardError '" .. stderrF .. "'; " ..
-                "Set-Content -Path '" .. pidF .. "' -Value $p.Id -Encoding ascii; " ..
-                "$ec=$p.ExitCode; Set-Content -Path '" .. exitF .. "' -Value $ec -Encoding ascii; " ..
-                "if ($ec -eq 0) { Set-Content -Path '" .. doneF .. "' -Value 'DONE' -Encoding ascii } else { Set-Content -Path '" .. doneF .. "' -Value 'ERROR' -Encoding ascii }"
-
-            -- VBS: create shell and run PowerShell command invisibly (0 = hidden window)
-            vbsFile:write('Set sh = CreateObject("WScript.Shell")\n')
-            vbsFile:write('cmd = "powershell -NoProfile -ExecutionPolicy Bypass -Command ""' .. psInner .. '"""\n')
-            vbsFile:write('sh.Run cmd, 0, False\n')
-            vbsFile:close()
+        local launcher, err = C.writeWindowsProcessLauncher({
+            pythonPath = PYTHON_PATH,
+            runIdVariable = "STEMWERK_RUN_ID",
+            pythonPathCleanup = "Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue;",
+            processStart = "Start-Process -FilePath $py -ArgumentList $args",
+            separatorScript = SEPARATOR_SCRIPT,
+            inputFile = inputFile,
+            outputDir = outputDir,
+            model = model,
+            device = deviceArg,
+            workflowMode = workflowModeArg,
+            workflowSource = workflowSourceArg,
+            requestedStage2Model = requestedStage2ModelArg,
+            stdoutFile = stdoutFile,
+            stderrFile = logFile,
+            pidFile = pidFile,
+            doneFile = doneFile,
+            exitCodeFile = exitCodeFile,
+            execLogPath = execLogPath,
+            jobTag = jobTag,
+            runId = runIdArg,
+            jobId = jobIdArg,
+            runDirName = runDirNameArg,
+            runStartedUtc = runStartedUtcArg,
+            psPath = outputDir .. PATH_SEP .. "run_hidden.ps1",
+            vbsPath = outputDir .. PATH_SEP .. "run_hidden.vbs",
+        })
+        if not launcher then
+            debugLog("Windows launcher creation failed: " .. tostring(err))
+            SW_LOG.writeExitCode(exitCodeFile, -1)
+            local df = io.open(doneFile, "w")
+            if df then df:write("ERROR\n"); df:close() end
+            return false
         end
-
-        local wscriptCmd = 'wscript "' .. vbsPath .. '"'
         if reaper.ExecProcess then
-            debugLog('Calling reaper.ExecProcess: ' .. wscriptCmd)
-            reaper.ExecProcess(wscriptCmd, -1)
-            debugLog('reaper.ExecProcess called')
+            debugLog('Calling reaper.ExecProcess: ' .. launcher.command)
+            reaper.ExecProcess(launcher.command, -1)
         else
-            debugLog('Calling io.popen for: ' .. wscriptCmd)
-            local handle = io.popen(wscriptCmd)
-            if handle then handle:close() end
-            debugLog('io.popen returned')
+            debugLog("Windows launcher dispatch unavailable")
+            SW_LOG.writeExitCode(exitCodeFile, -1)
+            local df = io.open(doneFile, "w")
+            if df then df:write("ERROR\n"); df:close() end
+            return false
         end
     else
         -- Unix: run in background so REAPER stays responsive and the progress window can update.
@@ -796,24 +767,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
                     script:write("export PATH\n")
                 end
             end
-            if OS == "Windows" then
-                local vbsPath = outputDir .. PATH_SEP .. "run_hidden.vbs"
-                local vbsFile = io.open(vbsPath, "w")
-                if vbsFile then
-                    local logPath = SW_LOG and SW_LOG.getLogPath and SW_LOG.getLogPath() or ""
-                    local jobTag = "single"
-                    -- Append CLI args for log path and job tag
-                    local pythonCmd = string.format(
-                        '"%s" -u "%s" "%s" "%s" --model %s --stemwerk-log-path "%s" --stemwerk-job-tag "%s"',
-                        PYTHON_PATH, SEPARATOR_SCRIPT, inputFile, outputDir, model, logPath, jobTag
-                    )
-                    pythonCmd = pythonCmd:gsub('"', '""')
-                    vbsFile:write('Set WshShell = CreateObject("WScript.Shell")\n')
-                    vbsFile:write('WshShell.Run "cmd /c ' .. pythonCmd .. ' >""' .. stdoutFile .. '"" 2>""' .. logFile .. '""", 0, True\n')
-                    vbsFile:close()
-                    cmd = 'cscript //nologo "' .. vbsPath .. '"'
-                end
-            else
+            do
             script:write("IN=" .. WORKFLOW.quotePosixShellArg(inputFile) .. "\n")
             script:write("OUT=" .. WORKFLOW.quotePosixShellArg(outputDir) .. "\n")
             script:write("STEMWERK_PROCESSING_MAY_DOWNLOAD=no\n")
@@ -891,7 +845,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             local cmd = "/bin/sh " .. WORKFLOW.quotePosixShellArg(launcherPath) .. C.suppressStderr()
             debugLog("Executing (background) launcher: " .. cmd)
             os.execute(cmd)
-            end -- if OS == "Windows"
+            end
         else
             -- If we couldn't write the launcher, fall back to a direct foreground run (old behavior).
             local extraArgs = ""
@@ -1393,24 +1347,35 @@ function WORKFLOW.runSeparation(inputFile, outputDir, model)
 
     local cmd
     if OS == "Windows" then
-        local vbsPath = outputDir .. PATH_SEP .. "run_hidden.vbs"
-        local vbsFile = io.open(vbsPath, "w")
-        if vbsFile then
-            local logPath = SW_LOG and SW_LOG.getLogPath and SW_LOG.getLogPath() or ""
-            local jobTag = "single"
-            local pythonCmd = string.format(
-                '"%s" -u "%s" "%s" "%s" --model %s',
-                PYTHON_PATH, SEPARATOR_SCRIPT, inputFile, outputDir, model
-            )
-            pythonCmd = pythonCmd:gsub('"', '""')
-            -- Prepend set commands for env vars
-            local envPrefix = 'set STEMWERK_LOG_PATH=' .. logPath .. ' && set STEMWERK_JOB_TAG=' .. jobTag .. ' && set STEMWERK_PROCESSING_MAY_DOWNLOAD=no && '
-            envPrefix = envPrefix:gsub('"', '""')
-            vbsFile:write('Set WshShell = CreateObject("WScript.Shell")\n')
-            vbsFile:write('WshShell.Run "cmd /c ' .. envPrefix .. pythonCmd .. ' >""' .. stdoutFile .. '"" 2>""' .. logFile .. '""", 0, True\n')
-            vbsFile:close()
-            cmd = 'cscript //nologo "' .. vbsPath .. '"'
+        local launcher, err = C.writeWindowsProcessLauncher({
+            pythonPath = PYTHON_PATH,
+            runIdVariable = "STEMWERK_RUN_ID",
+            pythonPathCleanup = "Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue;",
+            processStart = "Start-Process -FilePath $py -ArgumentList $args",
+            separatorScript = SEPARATOR_SCRIPT,
+            inputFile = inputFile,
+            outputDir = outputDir,
+            model = model,
+            device = "auto",
+            stdoutFile = stdoutFile,
+            stderrFile = logFile,
+            pidFile = outputDir .. PATH_SEP .. "legacy_pid.txt",
+            doneFile = outputDir .. PATH_SEP .. "legacy_done.txt",
+            exitCodeFile = outputDir .. PATH_SEP .. "legacy_exit_code.txt",
+            execLogPath = SW_LOG and SW_LOG.getLogPath and SW_LOG.getLogPath() or "",
+            jobTag = "single",
+            runId = "",
+            jobId = "single",
+            runDirName = "",
+            runStartedUtc = "",
+            psPath = outputDir .. PATH_SEP .. "run_hidden.ps1",
+            vbsPath = outputDir .. PATH_SEP .. "run_hidden.vbs",
+            wait = true,
+        })
+        if not launcher then
+            return nil, "Could not create the Windows separation launcher: " .. tostring(err)
         end
+        cmd = launcher.command
     else
         cmd = string.format(
             '%s -u %s %s %s --model %s >%s 2>%s',
@@ -1421,7 +1386,14 @@ function WORKFLOW.runSeparation(inputFile, outputDir, model)
         )
     end
 
-    os.execute(cmd)
+    if OS == "Windows" then
+        if not (reaper and reaper.ExecProcess) then
+            return nil, "Windows process dispatch is unavailable; no separation was started."
+        end
+        reaper.ExecProcess(cmd, 0)
+    else
+        os.execute(cmd)
+    end
 
     local stems = {}
     for _, stem in ipairs(STEMS) do
