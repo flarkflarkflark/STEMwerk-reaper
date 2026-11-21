@@ -1733,13 +1733,6 @@ PY
   return 1
 }
 
-linux_torch_install_args() {
-  printf 'torch==%s torchvision==%s torchaudio==%s' \
-    "${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}}" \
-    "${ACTIVE_TORCHVISION_VERSION:-${PINNED_TORCHVISION_VERSION}}" \
-    "${ACTIVE_TORCHAUDIO_VERSION:-${PINNED_TORCHAUDIO_VERSION}}"
-}
-
 bundled_main_has_required_torch_stack() {
   _dir="$(bundled_main_wheelhouse_dir || true)"
   [ -n "${_dir}" ] || return 1
@@ -1763,39 +1756,46 @@ install_linux_torch_stack() {
   _index="${2:-}"
   _pip_rc=1
   TORCH_STACK_INSTALLED_THIS_RUN=0
+  # Build the pinned torch stack as literal positional arguments. POSIX sh has
+  # no arrays; quoted positional parameters preserve each specifier exactly,
+  # without word splitting or a second shell parse. Never assemble these into
+  # a string for re-interpretation.
+  set -- "torch==${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}}" \
+    "torchvision==${ACTIVE_TORCHVISION_VERSION:-${PINNED_TORCHVISION_VERSION}}" \
+    "torchaudio==${ACTIVE_TORCHAUDIO_VERSION:-${PINNED_TORCHAUDIO_VERSION}}"
   log_step "Uninstalling existing torch/vision/audio before ${_mode} torch install"
   "${VENV_PY}" -m pip uninstall -y torch torchvision torchaudio >> "${LOG_FILE}" 2>&1 || true
   case "${_mode}" in
     cpu)
       log_step "Torch source index: https://download.pytorch.org/whl/cpu (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
       if bundled_main_has_required_torch_stack; then
-        pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir $(linux_torch_install_args) >> "${LOG_FILE}" 2>&1
+        pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir "$@" >> "${LOG_FILE}" 2>&1
         _pip_rc=$?
       else
         log_step "Bundled main wheelhouse does not contain the requested torch stack; using CPU index fallback"
-        eval "\"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir --index-url https://download.pytorch.org/whl/cpu $(linux_torch_install_args)" >> "${LOG_FILE}" 2>&1
+        "${VENV_PY}" -m pip install --upgrade --force-reinstall --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "$@" >> "${LOG_FILE}" 2>&1
         _pip_rc=$?
       fi
       ;;
     rocm)
       log_step "Torch source index: ${_index} (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
       if bundled_main_has_required_torch_stack; then
-        pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir $(linux_torch_install_args) >> "${LOG_FILE}" 2>&1
+        pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir "$@" >> "${LOG_FILE}" 2>&1
         _pip_rc=$?
       else
         log_step "Bundled main wheelhouse does not contain the requested torch stack; using ROCm index fallback"
-        eval "\"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir --index-url \"${_index}\" $(linux_torch_install_args)" >> "${LOG_FILE}" 2>&1
+        "${VENV_PY}" -m pip install --upgrade --force-reinstall --no-cache-dir --index-url "${_index}" "$@" >> "${LOG_FILE}" 2>&1
         _pip_rc=$?
       fi
       ;;
     cuda)
       log_step "Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
       if bundled_main_has_required_torch_stack; then
-        pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir $(linux_torch_install_args) >> "${LOG_FILE}" 2>&1
+        pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir "$@" >> "${LOG_FILE}" 2>&1
         _pip_rc=$?
       else
         log_step "Bundled main wheelhouse does not contain the requested torch stack; using default pip index fallback"
-        eval "\"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir $(linux_torch_install_args)" >> "${LOG_FILE}" 2>&1
+        "${VENV_PY}" -m pip install --upgrade --force-reinstall --no-cache-dir "$@" >> "${LOG_FILE}" 2>&1
         _pip_rc=$?
       fi
       ;;
