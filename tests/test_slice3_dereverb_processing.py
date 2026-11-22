@@ -30,6 +30,7 @@ import logging
 import os
 import sys
 import types
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
@@ -1078,9 +1079,13 @@ def test_runtime_modules_loaded_by_the_route_are_packaged_for_windows_and_macos(
         assert (SCRIPT.parent / "_internal" / module).is_file()
 
 
-def test_published_reapack_index_is_not_modified_by_this_slice():
-    index = (ROOT / "index.xml").read_text(encoding="utf-8")
-    assert "stemwerk_model_catalog.py" not in index and "stemwerk_wav_validation.py" not in index
+def test_reapack_index_ships_processing_support_modules():
+    index = ET.parse(ROOT / "index.xml")
+    sources = {source.get("file") for source in index.findall(".//source")}
+    assert {
+        "../_internal/stemwerk_model_catalog.py",
+        "../_internal/stemwerk_wav_validation.py",
+    } <= sources
 
 
 # ===========================================================================

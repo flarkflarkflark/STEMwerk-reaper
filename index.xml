@@ -73,6 +73,7 @@ STEMwerk 2.3.0.6 - Narrow corrective runtime hotfix
         <source file="../STEMwerk_Drum_Kit_Split.lua" type="script">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/STEMwerk_Drum_Kit_Split.lua</source>
         <source file="../STEMwerk_Bass_Only.lua" type="script">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/STEMwerk_Bass_Only.lua</source>
         <source file="../STEMwerk_Karaoke.lua" type="script">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/STEMwerk_Karaoke.lua</source>
+        <source file="../STEMwerk_De-Reverb.lua" type="script" main="main">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/548b33901e215fa80f1b610c671531c3e60572b9/scripts/reaper/STEMwerk_De-Reverb.lua</source>
 
         <source file="../STEMwerk_Bootstrap_Windows.ps1" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/STEMwerk_Bootstrap_Windows.ps1</source>
         <source file="../STEMwerk_Bootstrap_macOS.sh" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/STEMwerk_Bootstrap_macOS.sh</source>
@@ -82,6 +83,8 @@ STEMwerk 2.3.0.6 - Narrow corrective runtime hotfix
 
         <source file="../_internal/STEMwerk_Devices.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_Devices.lua</source>
         <source file="../_internal/STEMwerk_DKS_Import.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_DKS_Import.lua</source>
+        <source file="../_internal/STEMwerk_Dereverb_Import.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/548b33901e215fa80f1b610c671531c3e60572b9/scripts/reaper/_internal/STEMwerk_Dereverb_Import.lua</source>
+        <source file="../_internal/STEMwerk_Dereverb_Workflow.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/548b33901e215fa80f1b610c671531c3e60572b9/scripts/reaper/_internal/STEMwerk_Dereverb_Workflow.lua</source>
         <source file="../_internal/STEMwerk_DrumKit_Workflow.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_DrumKit_Workflow.lua</source>
         <source file="../_internal/STEMwerk_ExtState.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_ExtState.lua</source>
         <source file="../_internal/STEMwerk_Glue_Helpers.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_Glue_Helpers.lua</source>
@@ -100,6 +103,9 @@ STEMwerk 2.3.0.6 - Narrow corrective runtime hotfix
         <source file="../_internal/STEMwerk_Settings.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_Settings.lua</source>
         <source file="../_internal/STEMwerk_Setup_Internal.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_Setup_Internal.lua</source>
         <source file="../_internal/stemwerk_drumsep_process.py" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/stemwerk_drumsep_process.py</source>
+        <source file="../_internal/stemwerk_model_catalog.py" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/548b33901e215fa80f1b610c671531c3e60572b9/scripts/reaper/_internal/stemwerk_model_catalog.py</source>
+        <source file="../_internal/stemwerk_model_provision.py" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/548b33901e215fa80f1b610c671531c3e60572b9/scripts/reaper/_internal/stemwerk_model_provision.py</source>
+        <source file="../_internal/stemwerk_wav_validation.py" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/548b33901e215fa80f1b610c671531c3e60572b9/scripts/reaper/_internal/stemwerk_wav_validation.py</source>
         <source file="../_internal/stemwerk_samplerate_guard.py" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/stemwerk_samplerate_guard.py</source>
         <source file="../_internal/STEMwerk_System.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_System.lua</source>
         <source file="../_internal/STEMwerk_Timing.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_Timing.lua</source>

@@ -11,7 +11,7 @@ Coverage:
   * optional-model behaviour: absent assets do not fail; missing YAML with CKPT
   * offline, read-only integrity verification
   * packaging manifests ship the module (Windows/macOS); Linux auto-includes
-  * ReaPack index is NOT modified by Slice 1 (deferred to release prep)
+  * ReaPack index ships the catalog module on an immutable ref
   * tools/release_gate.py --check passes on the patched tree
 """
 
@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import re
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -230,15 +232,21 @@ def test_packaging_manifests_reference_module():
             f"{p.name} does not ship stemwerk_model_catalog.py"
 
 
-def test_reapack_index_not_modified_by_slice1():
-    # The published 2.3.1.3 ReaPack entry must remain untouched by Slice 1.
-    # Indexing the new module is deferred to release preparation as a NEW,
-    # immutable package/version entry; no floating refs may be introduced.
-    text = (ROOT / "index.xml").read_text(encoding="utf-8")
-    assert "stemwerk_model_catalog" not in text, \
-        "Slice 1 must not modify the published ReaPack index"
-    assert "STEMwerk-reaper/main/" not in text, \
-        "no floating 'main' refs may exist in the published ReaPack index"
+def test_reapack_index_ships_catalog_on_immutable_ref():
+    index = ET.parse(ROOT / "index.xml")
+    source = index.find(".//source[@file='../_internal/stemwerk_model_catalog.py']")
+    assert source is not None
+    url = (source.text or "").strip()
+    match = re.fullmatch(
+        r"https://raw\.githubusercontent\.com/[^/]+/[^/]+/([^/]+)/"
+        r"scripts/reaper/_internal/stemwerk_model_catalog\.py",
+        url,
+    )
+    assert match, url
+    ref = match[1]
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    assert ref != "v2.3.1.3", url
+    assert re.fullmatch(r"[0-9a-fA-F]{40}", ref) or ref == f"v{version}", url
 
 
 def test_release_gate_passes_on_patched_tree():

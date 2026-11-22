@@ -69,6 +69,7 @@ required	common	scripts/reaper/STEMwerk.lua
 required	common	scripts/reaper/STEMwerk_AI_Separate.lua
 required	common	scripts/reaper/STEMwerk_All_Stems.lua
 required	common	scripts/reaper/STEMwerk_Bass_Only.lua
+required	common	scripts/reaper/STEMwerk_De-Reverb.lua
 required	common	scripts/reaper/STEMwerk_Drum_Kit_Split.lua
 required	common	scripts/reaper/STEMwerk_Drums_Only.lua
 required	common	scripts/reaper/STEMwerk_Explode_Takes.lua
@@ -78,6 +79,8 @@ required	common	scripts/reaper/STEMwerk_Set_FFmpegPath.lua
 required	common	scripts/reaper/STEMwerk_Setup_Toolbar.lua
 required	common	scripts/reaper/STEMwerk_Vocals_Only.lua
 required	common	scripts/reaper/_internal/STEMwerk_DKS_Import.lua
+required	common	scripts/reaper/_internal/STEMwerk_Dereverb_Import.lua
+required	common	scripts/reaper/_internal/STEMwerk_Dereverb_Workflow.lua
 required	common	scripts/reaper/_internal/STEMwerk_Devices.lua
 required	common	scripts/reaper/_internal/STEMwerk_DrumKit_Workflow.lua
 required	common	scripts/reaper/_internal/STEMwerk_ExtState.lua
@@ -105,6 +108,9 @@ required	common	scripts/reaper/_internal/STEMwerk_UI_Window.lua
 required	common	scripts/reaper/_internal/STEMwerk_Window.lua
 required	common	scripts/reaper/_internal/STEMwerk_Workflow.lua
 required	common	scripts/reaper/_internal/stemwerk_drumsep_process.py
+required	common	scripts/reaper/_internal/stemwerk_model_catalog.py
+required	common	scripts/reaper/_internal/stemwerk_model_provision.py
+required	common	scripts/reaper/_internal/stemwerk_wav_validation.py
 required	common	scripts/reaper/assets/toolbar_icons/strips_180x60/stemwerk_all_stems_180x60.png
 required	common	scripts/reaper/assets/toolbar_icons/strips_180x60/stemwerk_bass_only_180x60.png
 required	common	scripts/reaper/assets/toolbar_icons/strips_180x60/stemwerk_drums_only_180x60.png

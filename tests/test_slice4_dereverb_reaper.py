@@ -244,35 +244,24 @@ def test_multi_item_rejection_present():
 
 
 # ---------------------------------------------------------------------------
-# Release gate: the two new Lua modules are dofile'd from STEMwerk.lua and are
-# NOT yet registered in index.xml / production_payload_contract.txt (those
-# files are intentionally untouched per the Slice 4 constraints; their
-# registration is a deferred release-prep item). The gate must therefore flag
-# EXACTLY those two deferred files and nothing else -- no other regression.
+# Release gate: the offline CLI must pass every section without warnings.
 # ---------------------------------------------------------------------------
 
-def test_release_gate_flags_only_deferred_reapack_registration():
-    gate = ROOT / "tools" / "release_gate.py"
-    assert gate.exists(), "release_gate.py missing"
+def test_release_gate_passes_all_sections_without_warnings():
     proc = subprocess.run(
-        [sys.executable, "-B", str(gate), "--check"],
+        [sys.executable, "-B", str(ROOT / "tools" / "release_gate.py"), "--check"],
         capture_output=True,
         text=True,
         cwd=str(ROOT),
         timeout=120,
     )
     out = proc.stdout
-    # The only failing section is C (runtime dependency completeness).
-    assert "[FAIL] C. Runtime dependency completeness" in out
-    # The missing payload deps are exactly the two deferred Dereverb modules.
-    assert "scripts/reaper/_internal/STEMwerk_Dereverb_Import.lua" in out
-    assert "scripts/reaper/_internal/STEMwerk_Dereverb_Workflow.lua" in out
-    # No OTHER section may fail.
-    fail_sections = [line for line in out.splitlines() if line.startswith("[FAIL]")]
-    assert fail_sections == ["[FAIL] C. Runtime dependency completeness"], f"unexpected failing sections: {fail_sections}"
-    # The immutable-ref and payload-completeness gates still pass.
-    assert "[PASS] G. Immutable payload ref gate" in out
-    assert "[PASS] B. ReaPack payload completeness" in out
+    assert proc.returncode == 0, f"{out}\n{proc.stderr}"
+    lines = out.splitlines()
+    passed = sorted(line.split(maxsplit=2)[1] for line in lines if line.startswith("[PASS] "))
+    assert passed == ["A.", "B.", "C.", "D.", "E.", "F.", "G."], out
+    assert not any(line.startswith(("[FAIL]", "[WARN]")) for line in lines), out
+    assert lines[-1] == "SUMMARY: PASS (0 warning section(s))", out
 
 
 if __name__ == "__main__":
