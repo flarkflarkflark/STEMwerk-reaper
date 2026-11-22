@@ -164,6 +164,15 @@ end
 local realOpen = io.open
 if true then
   -- Failure injection at the Lua file boundary for the first launcher only.
+  local done0 = P.launcher0:gsub("run_bg.sh$", "done.txt")
+  if P.inject == 'done-write' or P.inject == 'done-close' then
+    local realFailPosixLaunch = WORKFLOW.failPosixLaunch
+    WORKFLOW.failPosixLaunch = function(...)
+      local ok, published = realFailPosixLaunch(...)
+      say('FAILPOSIX', tostring(ok), tostring(published))
+      return ok, published
+    end
+  end
   io.open = function(path, mode)
     local f, e = realOpen(path, mode)
     if f and path == P.launcher0 and mode == 'w' then
@@ -179,7 +188,22 @@ if true then
         close = function()
           local ok, err = f:close()
           if not ok then say('CLOSEFAIL') end
-          if P.inject == 'close' then say('CLOSEFAIL'); return nil, 'injected close failure' end
+          if P.inject == 'close' or P.inject == 'done-write' or P.inject == 'done-close' then
+            say('CLOSEFAIL'); return nil, 'injected close failure'
+          end
+          return ok, err
+        end,
+      }
+    end
+    if f and path == done0 and mode == 'w' and (P.inject == 'done-write' or P.inject == 'done-close') then
+      return {
+        write = function()
+          if P.inject == 'done-write' then return nil, 'injected done write failure' end
+          return true
+        end,
+        close = function()
+          local ok, err = f:close()
+          if P.inject == 'done-close' then return nil, 'injected done close failure' end
           return ok, err
         end,
       }
@@ -266,7 +290,7 @@ def run_launch(tmp_path, lua, route, outdirs, *, inject=None, fsize=None, env_ex
         fields = line.split('\t')
         tag = fields[0]
         if tag == 'PHASE':
-            phase = int(fields[1]); phases[phase] = {'events': [], 'messages': [], 'imports': 0, 'execs': []}
+            phase = int(fields[1]); phases[phase] = {'events': [], 'messages': [], 'imports': 0, 'execs': [], 'fail_posix': []}
         elif tag == 'RESULT':
             phases[int(fields[1])]['result'] = {'ret': fields[2], 'ret2': fields[3], 'active': fields[4],
                                                  'pumped': int(fields[5].split('=')[1]), 'queue': int(fields[6].split('=')[1])}
@@ -277,6 +301,8 @@ def run_launch(tmp_path, lua, route, outdirs, *, inject=None, fsize=None, env_ex
             cur['events'].append(tag)
             if tag == 'SHOWMESSAGE':
                 cur['messages'].append((bytes.fromhex(fields[1]).decode(), bytes.fromhex(fields[2]).decode()))
+            elif tag == 'FAILPOSIX':
+                cur['fail_posix'].append((fields[1], fields[2]))
             elif tag == 'IMPORT':
                 cur['imports'] += 1
             elif tag == 'EXEC':
@@ -416,6 +442,22 @@ def test_unpublishable_status_is_reported_immediately_without_waiting(tmp_path, 
     # The next valid operation still works and imports only its own output.
     assert len(two['execs']) == 1 and len(facts['worker_runs']) == 1 and two['imports'] == 1
     assert (second / 'done.txt').read_text().strip() == 'DONE' and facts['source_intact']
+
+
+@pytest.mark.parametrize('lua', LUAS)
+@pytest.mark.parametrize('inject', ['done-write', 'done-close'])
+def test_empty_done_file_after_open_is_not_published_and_is_reported_immediately(tmp_path, lua, inject):
+    first = outdir(tmp_path, 'empty-done')
+    facts = run_launch(tmp_path, lua, 'single-ui', [first], inject=inject)
+    one = assert_clean_failure(facts, first)
+    assert one['fail_posix'] == [('false', 'false')]
+    assert (first / 'done.txt').exists() and (first / 'done.txt').read_bytes() == b''
+    assert (first / 'exit_code.txt').read_text().strip() == '-1'
+    assert one['result']['active'] == 'active=false'
+    assert [title for title, _ in one['messages']] == ['Separation Failed']
+    assert 'Reason:' in one['messages'][0][1]
+    assert one['events'].count('DEFER') == 0 and 'WINDOW_OPEN' not in one['events']
+    assert one['imports'] == 0
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason='permission bits do not bind root')
@@ -574,9 +616,10 @@ POSIX_ROWS = [
 
 
 @pytest.mark.parametrize('lua', LUAS)
+@pytest.mark.parametrize('platform', ['Linux', 'macOS'])
 @pytest.mark.parametrize('row', POSIX_ROWS, ids=[r[0] for r in POSIX_ROWS])
-def test_posix_success_requires_a_zero_exit_status_and_usable_output(tmp_path, lua, row):
+def test_posix_success_requires_a_zero_exit_status_and_usable_output(tmp_path, lua, platform, row):
     _, stub_exit, written, stale, sig, (kind, ok, rc) = row
-    got = run_ffmpeg(tmp_path, lua, 'Linux', stale=stale, stub_write=written, stub_exit=stub_exit, stub_signal=sig)
+    got = run_ffmpeg(tmp_path, lua, platform, stale=stale, stub_write=written, stub_exit=stub_exit, stub_signal=sig)
     assert (got['kind'], got['ok'], got['rc']) == (kind, ok, rc)
     assert got['exec_calls'] == 1 and got['win_calls'] == 0

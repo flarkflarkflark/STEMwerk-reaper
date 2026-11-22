@@ -36,22 +36,32 @@ sys.exit(int(os.environ.get('PROBE_EXIT','0')))
     wrapper = '#!/bin/sh\nexec ' + str(sys.executable) + ' -I ' + str(helper) + ' "$@"\n'
     for path in (base / '.venv/bin/python', tmp_path / 'bin/open', tmp_path / 'bin/xdg-open'):
         path.write_text(wrapper); path.chmod(0o700)
-    bootstrap = install / 'STEMwerk_Bootstrap_macOS.sh'
-    bootstrap.write_text('''#!/bin/sh
+    bootstrap_body = '''#!/bin/sh
 ''' + str(sys.executable) + ' -I ' + str(helper) + ''' "$@"
 while [ "$#" -gt 0 ]; do
  if [ "$1" = --state-file ]; then shift; state=$1; fi
  shift
 done
 printf 'STATUS=ok\\nOPTIONAL_MODEL_EXIT=0\\n' > "$state"
-''')
+'''
+    for name in ('STEMwerk_Bootstrap_macOS.sh', 'STEMwerk_Bootstrap_Linux.sh'):
+        bootstrap = install / name
+        bootstrap.write_text(bootstrap_body); bootstrap.chmod(0o700)
     return install, base, record
 
 
 def probe(tmp_path, lua, scenario, *, name='runtime', platform='macos', **extra):
     install, base, record = prepare(tmp_path, name)
+    if scenario == 'start_linux_setup':
+        launcher = install / 'STEMwerk_Bootstrap_Linux_Launcher.sh'
+        if extra.get('PROBE_WITH_LAUNCHER') == '1':
+            launcher.write_text('#!/bin/sh\nexec ' + str(sys.executable) + ' -I ' + str(tmp_path / 'record.py') + ' "$@"\n')
+            launcher.chmod(0o700)
+        else:
+            launcher.unlink(missing_ok=True)
     env = dict(os.environ, HOME=str(tmp_path / 'home'), XDG_CACHE_HOME=str(tmp_path / 'cache'),
                XDG_DATA_HOME='', PROBE_BASE=str(base), PROBE_RECORD=str(record),
+               PROBE_STATE_DIR=str(base / 'state'), PROBE_LOG_DIR=str(base / 'logs'),
                EXECPROC_PLATFORM=platform, PATH=str(tmp_path / 'bin') + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin'))
     for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
         env[k] = 'http://127.0.0.1:1'
@@ -185,3 +195,37 @@ def test_install_failed_dispatch_continues_once_without_retry(tmp_path, lua, rep
     row, rows, _, _ = probe(tmp_path, lua, 'install', PROBE_REPLY=reply)
     assert row['started'] and not row['active'] and row['continued'] == 1, row
     assert row['execs'] == 1 and row['shells'] == 0 and not rows, (row, rows)
+
+
+@pytest.mark.parametrize('lua', ENGINES)
+def test_om_start_nul_fails_closed_and_still_continues(tmp_path, lua):
+    row, rows, _, _ = probe(tmp_path, lua, 'om_start_nul', PROBE_NUL_BASE=1)
+    assert row['started'] is False and row['active'] is False, row
+    assert row['continued'] == 1 and row['boxes'] == 1, row
+    assert row['execs'] == 0 and row['shells'] == 0 and not rows, (row, rows)
+
+
+@pytest.mark.parametrize('lua', ENGINES)
+@pytest.mark.parametrize('platform', ['macos', 'linux'])
+@pytest.mark.parametrize('with_launcher', [False, True])
+def test_start_linux_setup_dispatches_once_and_preserves_runtime_base(tmp_path, lua, platform, with_launcher):
+    name = 'runtime ' + ('with launcher ' if with_launcher else '') + platform
+    row, rows, base, _ = probe(tmp_path, lua, 'start_linux_setup', name=name, platform=platform,
+                              PROBE_WITH_LAUNCHER=int(with_launcher))
+    if platform == 'macos':
+        assert row['after_start_execs'] == 0 and row['launch_pending_before_tick'] is True, row
+        assert row['after_tick1_execs'] > 0 and row['launch_pending_after_tick1'] is False, row
+    else:
+        assert row['after_start_execs'] == 1 and row['launch_pending_before_tick'] is False, row
+        assert row['after_tick1_execs'] == 1, row
+    assert row['after_start_shells'] == 0, row
+    assert len(rows) == 1 and rows[0][rows[0].index('--runtime-base') + 1] == str(base), (row, rows)
+
+
+@pytest.mark.parametrize('lua', ENGINES)
+def test_start_linux_setup_nul_writes_failed_guard_without_dispatch(tmp_path, lua):
+    row, rows, base, _ = probe(tmp_path, lua, 'start_linux_setup', PROBE_NUL_BASE=1)
+    guard = (base / 'state/bootstrap.guard').read_text()
+    assert row['has_linux_setup'] is False and row['boxes'] == 1, row
+    assert row['execs'] == 0 and row['shells'] == 0 and not rows, (row, rows)
+    assert 'STATUS=failed' in guard and 'REASON=launch_encoding' in guard, guard

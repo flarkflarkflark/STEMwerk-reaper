@@ -47,9 +47,45 @@ loaded=true
 result.boxes=0
 if os.getenv('PROBE_API_ABSENT') then reaper.ExecProcess=nil end
 local base=assert(os.getenv('PROBE_BASE'))
-local runtime={base=base,runtimeState=base .. '/state',runtimeLogs=base .. '/logs',venvPython=base .. '/.venv/bin/python',venvDir=base .. '/.venv'}
+if os.getenv('PROBE_NUL_BASE') then base=base .. '\0invalid' end
+local runtime={
+    base=base,
+    runtimeState=os.getenv('PROBE_STATE_DIR') or (base .. '/state'),
+    runtimeLogs=os.getenv('PROBE_LOG_DIR') or (base .. '/logs'),
+    venvPython=base .. '/.venv/bin/python',
+    venvDir=base .. '/.venv'
+}
 local OM=assert(OptionalModels)
-if scenario == 'readonly' then
+local function findUpvalue(fn,targetName)
+    for i=1,200 do
+        local name,value=debug.getupvalue(fn,i)
+        if not name then break end
+        if name == targetName then return value end
+    end
+    return nil
+end
+if scenario == 'start_linux_setup' then
+    local start=startLinuxSetup or findUpvalue(linuxSetupTick,'startLinuxSetup')
+    assert(type(start) == 'function','startLinuxSetup is reachable')
+    start(runtime,'synthetic-separator.py','repair')
+    local setup=findUpvalue(linuxSetupTick,'LINUX_SETUP')
+    result.after_start_execs=result.execs
+    result.after_start_shells=result.shells
+    result.has_linux_setup=setup ~= nil
+    result.launch_pending_before_tick=setup and setup.launchPending or false
+    if setup then
+        linuxSetupTick()
+        setup=findUpvalue(linuxSetupTick,'LINUX_SETUP')
+        result.after_tick1_execs=result.execs
+        result.launch_pending_after_tick1=setup and setup.launchPending or false
+        linuxSetupTick()
+        result.after_tick2_execs=result.execs
+    end
+elseif scenario == 'om_start_nul' then
+    local cont=function() result.continued=result.continued+1 end
+    result.started=OM.startInstall(runtime,'synthetic-separator',{id='dereverb',name='Synthetic'},'dereverb',cont)
+    result.active=OPTIONAL_MODEL_INSTALL ~= nil
+elseif scenario == 'readonly' then
     local events, last = OM.runReadOnly(runtime,'list')
     result.events=#events
     result.accepted=last ~= nil and last.status == 'ok'

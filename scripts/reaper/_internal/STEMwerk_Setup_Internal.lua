@@ -6445,18 +6445,22 @@ function stemwerkSetupCanonicalOutputToPath(out)
     if OS ~= "Windows" and (line:sub(1, 1) ~= "/" or (line .. "/"):find("/%.%.?/")) then
         return nil, "canonical_not_absolute_or_physical"
     end
-    local lower = line:lower()
-    if lower:find("terminate called", 1, true)
-        or lower:find("traceback", 1, true)
-        or lower:find("error", 1, true) then
-        return nil, "canonical_error_output"
-    end
     local canon = normalizePathForSafety(line)
     if canon == "" then
         return nil, "canonical_empty"
     end
     if not isAbsolutePath(canon) then
         return nil, "canonical_not_absolute"
+    end
+    local lower = line:lower()
+    if lower:find("terminate called", 1, true)
+        or lower:find("traceback", 1, true)
+        or lower:find("error", 1, true) then
+        local existingDirectory = OS ~= "Windows" and type(setupDirectoryExists) == "function"
+            and setupDirectoryExists(canon)
+        if not existingDirectory then
+            return nil, "canonical_error_output"
+        end
     end
     return canon, nil
 end
@@ -6517,8 +6521,9 @@ local function getCanonicalScriptsInstallPath()
     -- An unavailable lookup is not proof that the protected location is absent.
     if canonical == "" then return nil, "canonical_scripts_unavailable" end
     if type(canonical) ~= "string" then return nil, "canonical_scripts_invalid" end
+    local rp
     if OS ~= "Windows" and PATH_HELPER and PATH_HELPER.joinPath and PATH_HELPER.getReaperResourcePath then
-        local rp = PATH_HELPER.getReaperResourcePath(OS, PATH_SEP)
+        rp = PATH_HELPER.getReaperResourcePath(OS, PATH_SEP)
         if type(rp) == "string" and rp:find("\\", 1, true)
             and canonical == PATH_HELPER.joinPath(PATH_SEP, rp, "Scripts", "STEMwerk-reaper") then
             -- The shared join treats backslashes as Windows separators. Preserve
@@ -6527,6 +6532,17 @@ local function getCanonicalScriptsInstallPath()
         end
     end
     if pathExists(canonical) then return canonicalizeDir(canonical) end
+    if OS ~= "Windows" and rp ~= nil then
+        if type(rp) ~= "string" or rp == "" then return nil, "canonical_scripts_unavailable" end
+        local scriptsDir = rp:gsub("/+$", "") .. "/Scripts"
+        local expected = scriptsDir .. "/STEMwerk-reaper"
+        if normalizePathForSafety(canonical) == normalizePathForSafety(expected) and not pathExists(scriptsDir) then
+            local canonRp, err = canonicalizeDir(rp)
+            if not canonRp then return nil, err or "canonical_scripts_failed" end
+            local protected = canonRp:gsub("/+$", "") .. "/Scripts/STEMwerk-reaper"
+            return normalizePathForSafety(protected), nil
+        end
+    end
     -- A genuinely absent leaf is safe to protect via its physical existing
     -- parent. Failure to resolve that parent is never treated as absence.
     return canonicalizeParentAndJoin(canonical)
