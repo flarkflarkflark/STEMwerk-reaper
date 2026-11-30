@@ -1468,7 +1468,7 @@ SETTINGS = {
     darkMode = true,           -- Dark/Light theme toggle
     themePreset = "reaper_native", -- Default: REAPER Native. User can switch to Visual via [UI].
     parallelProcessing = true, -- Process multiple tracks in parallel (uses more GPU memory)
-    language = "en",           -- UI language: en, nl, de
+    language = "en",           -- UI language: en, nl, de, es
     visualFX = true,           -- Enable/disable visual effects (procedural art backgrounds)
     tooltips = true,           -- Global tooltip toggle
     keepTempFiles = false,     -- Keep temp audio/work files after a run (logs always preserved)
@@ -8430,7 +8430,7 @@ local function drawMessageWindow()
             saveSettings()
         end
         if langHover and mouseDown and not messageWindowState.wasMouseDown and controlsOpacity > 0.3 then
-            local langs = {"en", "nl", "de"}
+            local langs = {"en", "nl", "de", "es"}
             local currentIdx = 1
             for i, l in ipairs(langs) do if l == SETTINGS.language then currentIdx = i break end end
             setLanguage(langs[(currentIdx % #langs) + 1])
@@ -12413,7 +12413,7 @@ function renderTopRightControls(ctx)
             saveSettings()
         end
         if mouseDown and not GUI.wasMouseDown then
-            local langs = {"en", "nl", "de"}
+            local langs = {"en", "nl", "de", "es"}
             local currentIdx = 1
             for i, l in ipairs(langs) do
                 if l == SETTINGS.language then currentIdx = i break end
@@ -16323,7 +16323,7 @@ function drawProgressWindow()
             SETTINGS.tooltips = not SETTINGS.tooltips; saveSettings()
         end
         if langHover and mouseDown and not progressState.wasMouseDown and controlsOpacity > 0.3 then
-            local langs = {"en", "nl", "de"}
+            local langs = {"en", "nl", "de", "es"}
             local currentIdx = 1
             for i, l in ipairs(langs) do if l == SETTINGS.language then currentIdx = i break end end
             setLanguage(langs[(currentIdx % #langs) + 1]); saveSettings()
@@ -21669,7 +21669,7 @@ function drawMultiTrackProgressWindow()
                     SETTINGS.tooltips = not SETTINGS.tooltips; saveSettings()
                 end
                 if mouseDown and not multiTrackQueue.wasMouseDown then
-                    local langs = {"en", "nl", "de"}
+                    local langs = {"en", "nl", "de", "es"}
                     local currentIdx = 1
                     for i, l in ipairs(langs) do if l == SETTINGS.language then currentIdx = i; break end end
                     setLanguage(langs[(currentIdx % #langs) + 1]); saveSettings()

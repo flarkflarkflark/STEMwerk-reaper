@@ -16,7 +16,7 @@ def parse_lua_language_file(file_path: Path) -> Dict[str, Set[str]]:
     current_lang = None
     current_keys = set()
     
-    # Pattern to match language blocks: en = {, nl = {, de = {
+    # Pattern to match language blocks: en = {, nl = {, de = {, es = {
     lang_pattern = re.compile(r'^\s*(\w+)\s*=\s*\{', re.MULTILINE)
     # Pattern to match key assignments: key = "value",
     key_pattern = re.compile(r'^\s*(\w+)\s*=\s*"', re.MULTILINE)
@@ -46,8 +46,9 @@ def parse_lua_language_file(file_path: Path) -> Dict[str, Set[str]]:
             if key_match:
                 current_keys.add(key_match.group(1))
             
-            # End of language block
-            if brace_depth == 0:
+            # End of language block (the final block also closes LANGUAGES
+            # on the same line, taking the depth below zero).
+            if brace_depth <= 0:
                 in_language_block = False
                 languages[current_lang] = current_keys
     
@@ -55,8 +56,8 @@ def parse_lua_language_file(file_path: Path) -> Dict[str, Set[str]]:
 
 
 def test_all_languages_present():
-    """Test that en, nl, de languages are all defined."""
-    lang_file = Path(__file__).parent.parent.parent / "i18n" / "languages.lua"
+    """Test that en, nl, de, es languages are all defined."""
+    lang_file = Path(__file__).parent / "languages.lua"
     
     if not lang_file.exists():
         print(f"✗ Language file not found: {lang_file}")
@@ -64,7 +65,7 @@ def test_all_languages_present():
     
     languages = parse_lua_language_file(lang_file)
     
-    expected_langs = {'en', 'nl', 'de'}
+    expected_langs = {'en', 'nl', 'de', 'es'}
     found_langs = set(languages.keys())
     
     if expected_langs != found_langs:
@@ -82,7 +83,7 @@ def test_all_languages_present():
 
 def test_language_completeness():
     """Test that all languages have the same set of keys."""
-    lang_file = Path(__file__).parent.parent.parent / "i18n" / "languages.lua"
+    lang_file = Path(__file__).parent / "languages.lua"
     languages = parse_lua_language_file(lang_file)
     
     # Use English as reference
@@ -117,7 +118,7 @@ def test_language_completeness():
 
 def test_critical_keys_present():
     """Test that critical UI keys are present in all languages."""
-    lang_file = Path(__file__).parent.parent.parent / "i18n" / "languages.lua"
+    lang_file = Path(__file__).parent / "languages.lua"
     languages = parse_lua_language_file(lang_file)
     
     critical_keys = {
@@ -143,7 +144,7 @@ def test_critical_keys_present():
 
 def test_language_coverage():
     """Generate coverage report for all languages."""
-    lang_file = Path(__file__).parent.parent.parent / "i18n" / "languages.lua"
+    lang_file = Path(__file__).parent / "languages.lua"
     languages = parse_lua_language_file(lang_file)
     
     if 'en' not in languages:

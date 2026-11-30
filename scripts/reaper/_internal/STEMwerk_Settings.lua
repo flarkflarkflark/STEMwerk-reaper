@@ -17,14 +17,17 @@ local function normalizeLanguageCode(value)
 
     if v:find("nl", 1, true) == 1 then return "nl" end
     if v:find("de", 1, true) == 1 then return "de" end
+    if v:find("es", 1, true) == 1 then return "es" end
     if v:find("en", 1, true) == 1 then return "en" end
 
     if v:find("dutch", 1, true) or v:find("neder", 1, true) then return "nl" end
     if v:find("german", 1, true) or v:find("deutsch", 1, true) then return "de" end
+    if v:find("spanish", 1, true) or v:find("espa", 1, true) then return "es" end
     if v:find("english", 1, true) then return "en" end
 
     if v:find("nl_", 1, true) or v:find("_nl", 1, true) or v:find("nl-", 1, true) then return "nl" end
     if v:find("de_", 1, true) or v:find("_de", 1, true) or v:find("de-", 1, true) then return "de" end
+    if v:find("es_", 1, true) or v:find("_es", 1, true) or v:find("es-", 1, true) then return "es" end
     if v:find("en_", 1, true) or v:find("_en", 1, true) or v:find("en-", 1, true) then return "en" end
 
     return nil

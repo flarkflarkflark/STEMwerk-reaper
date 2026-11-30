@@ -6,8 +6,8 @@
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
 --
 -- TODO(v2.2.2.3+):
--- - Expand language support beyond EN/NL/DE.
--- - Target additional languages: Chinese, Russian, Spanish, French, Portuguese,
+-- - Expand language support beyond EN/NL/DE/ES.
+-- - Target additional languages: Chinese, Russian, French, Portuguese,
 --   Korean, Italian, Finnish, Vietnamese.
 -- - Make STEMwerk Setup window multilingual.
 -- - Add/use setup language selector.
@@ -616,7 +616,7 @@ function loadSetupUiSettings()
         SETTINGS.themePreset = normalizeThemePreset(SETTINGS.themePreset)
     end
     local language = tostring(getExt("language") or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
-    if language == "nl" or language == "de" or language == "en" then
+    if language == "nl" or language == "de" or language == "es" or language == "en" then
         SETTINGS.language = language
     end
     local visualFX = getExt("visualFX")
@@ -642,7 +642,7 @@ end
 
 function setLanguage(code)
     local lang = tostring(code or "en"):lower()
-    if lang ~= "nl" and lang ~= "de" then
+    if lang ~= "nl" and lang ~= "de" and lang ~= "es" then
         lang = "en"
     end
     SETTINGS.language = lang
@@ -7180,7 +7180,7 @@ startLinuxSetup = function(runtime, separatorScript, mode)
         -- Reuse the same localized keys the main STEMwerk.lua GUI already
         -- uses for this identical policy (showIntelMacDksPolicyBlock) instead
         -- of a separate English-only message: setupText() resolves through
-        -- the same STEMwerk_I18N.lua/languages.lua dictionary, so EN/NL/DE
+        -- the same STEMwerk_I18N.lua/languages.lua dictionary, so EN/NL/DE/ES
         -- all come from the existing translations, not a new Setup-only copy.
         local title = setupText("drumsep_intel_mac_unsupported_title", "Drum Kit Split unavailable on Intel Mac")
         local body = setupText(

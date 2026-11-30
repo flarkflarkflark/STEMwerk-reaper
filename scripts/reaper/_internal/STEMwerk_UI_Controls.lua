@@ -55,7 +55,7 @@ local function drawUtilityThemeToggle(themeX, themeY, themeSize, hover, alpha)
 end
 
 local function cycleLanguageSetting(setLanguageFn)
-    local langs = {"en", "nl", "de"}
+    local langs = {"en", "nl", "de", "es"}
     local currentIdx = 1
     for i, l in ipairs(langs) do
         if l == SETTINGS.language then
