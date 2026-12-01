@@ -971,7 +971,7 @@ def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False)
                 state = {}
             if state.get("PROVISIONING_ATTEMPT_ID") == record["ATTEMPT_ID"]:
                 record.update(BOOTSTRAP_STATUS=state.get("STATUS", "unknown"),
-                              BOOTSTRAP_STATUS_REASON=state.get("STATUS_REASON", "unknown"))
+                              BOOTSTRAP_STATUS_REASON=state.get("STATUS_REASON", ""))
         record.update(FINISHED_UTC=now(), LOG_END_BYTES=log.stat().st_size if log.exists() else 0)
         write_provisioning_attempt(base, record)
 

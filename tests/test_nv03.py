@@ -77,7 +77,8 @@ def lua_table(value):
 
 
 def run_receipt_lua(tmp_path, receipt, *, linked=(), runtime_state=None, component=None,
-                    session='', expected=None, fatal=False, tail='', collect=False, prepare=None):
+                    session='', expected=None, fatal=False, tail='', collect=False, prepare=None,
+                    sources=None):
     base = tmp_path / 'runtime'
     history = base / 'state/provisioning_attempts'
     history.mkdir(parents=True, exist_ok=True)
@@ -135,7 +136,7 @@ local function classifyOnnxFallback(_, _, healthy) return {runtimeHealthy=health
     script += functions
     script += '\nlocal base=' + json.dumps(str(base))
     script += '\nlocal bundle=' + json.dumps(str(bundle)) + '\n'
-    script += '\nlocal context={runtimeBase=base,sources=' + lua_table(dict.fromkeys(SOURCE_KEYS, 'b' * 64)) + ',now="2026-12-01T23:59:59Z",safeFile=PROVISIONING.safeFile}\n'
+    script += '\nlocal context={runtimeBase=base,sources=' + lua_table(sources or dict.fromkeys(SOURCE_KEYS, 'b' * 64)) + ',now="2026-12-01T23:59:59Z",safeFile=PROVISIONING.safeFile}\n'
     # Collection uses a single source-hashing context; replace only for synthetic receipts.
     script += 'PROVISIONING.context=function(_) return context end\n' if collect else ''
     script += 'local runtimeState=' + lua_table(runtime_state or {}) + '\n'
@@ -387,3 +388,37 @@ def test_direct_child_verdict_requires_consistent_parent(tmp_path, changes, expe
     parent, child, state = attempt_pair()
     parent.update(changes)
     run_receipt_lua(tmp_path, child, linked=[parent], runtime_state=state, expected=expected)
+
+
+def test_real_source_hash_context_matches_producer(tmp_path):
+    actual = setup.new_provisioning_attempt(tmp_path / 'producer', 'component-apply', 'cpu', 'normal_stems')
+    sources = {key: actual[key] for key in SOURCE_KEYS}
+    tail = '''
+local actual=PROVISIONING.context(base)
+for key,hash in pairs(context.sources) do assert(actual.sources[key] == hash,key) end
+'''
+    run_receipt_lua(tmp_path / 'check', receipt_fixture(), tail=tail, sources=sources)
+
+
+def test_generated_apply_receipt_passes_full_classifier(tmp_path, monkeypatch):
+    base, cache = tmp_path / 'producer', tmp_path / 'models'
+    cache.mkdir()
+    monkeypatch.setattr(setup, 'asset_status', lambda *_: 'ok')
+    monkeypatch.setattr(setup, 'detected_amd', lambda: [])
+    monkeypatch.setattr(setup, 'detected_cuda', lambda: [])
+    monkeypatch.setattr(setup, 'verify_models', lambda *_: None)
+    probes = {}
+    monkeypatch.setattr(setup, 'runtime_probes', lambda *_: probes)
+    def process(base, cache, mode, backend, **kw):
+        (base / 'state/bootstrap.env').write_text(
+            f"PROVISIONING_ATTEMPT_ID={kw['attempt_id']}\nSTATUS=ok\n")
+        probes['main'] = {'cpu': True}
+    monkeypatch.setattr(setup, '_bootstrap_process', process)
+    plan = setup.make_plan(['normal_stems'], cache, 'Linux', 'x86_64')
+    assert setup.apply_selection(base, cache, plan, 'Linux', 'x86_64', 'cpu', None, lambda _: None) == {}
+    parent = setup.read_attempt(base / 'state/provisioning_attempt.env')
+    assert parent['CHILD_ATTEMPT_ID'] in parent['CHILD_ATTEMPT_IDS']
+    child = setup.read_attempt(base / 'state/provisioning_attempts' / (parent['CHILD_ATTEMPT_ID'] + '.env'))
+    state = setup.read_attempt(base / 'state/bootstrap.env')
+    run_receipt_lua(tmp_path / 'check', parent, linked=[child], runtime_state=state,
+        sources={key: parent[key] for key in SOURCE_KEYS}, expected='provisioned_not_inference_verified')
