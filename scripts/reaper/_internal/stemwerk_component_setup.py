@@ -174,12 +174,18 @@ def cuda_stack_available(*, require_device=True):
             return False
         if not require_device:
             return True
-        if not torch.cuda.is_available():
-            return False
-        return any(is_cuda_qualified_adapter({
-            "name": torch.cuda.get_device_name(i),
-            "compute_capability": ".".join(map(str, torch.cuda.get_device_capability(i))),
-        }) for i in range(torch.cuda.device_count()))
+        # Load the canonical device policy directly: importing stemwerk_core's
+        # package initializer also imports downstream separation dependencies.
+        # Device discovery itself uses only stdlib and torch, and retains the
+        # worker's UUID, memory, cubin compatibility and namespace checks.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "_stemwerk_setup_devices",
+            HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py")
+        devices = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(devices)
+        return any(is_cuda_qualified_adapter(adapter)
+                   for adapter in devices.discover_cuda_devices())
     except (Exception, SystemExit):
         return False
 

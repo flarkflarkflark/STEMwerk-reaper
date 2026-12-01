@@ -79,6 +79,11 @@ def fake_cuda(monkeypatch, *, defect=None):
     torch.cuda = SimpleNamespace(is_available=lambda: defect != 'missing_gpu', device_count=lambda: 1,
         get_device_name=lambda _: 'Other GPU' if defect == 'adapter' else 'NVIDIA GeForce RTX 3060 Laptop GPU',
         get_device_capability=lambda _: (8, 6))
+    torch.cuda.init = lambda: None
+    torch.cuda.get_arch_list = lambda: ['sm_86']
+    torch.cuda.get_device_properties = lambda _: SimpleNamespace(
+        name=torch.cuda.get_device_name(0), major=8, minor=6,
+        uuid='GPU-12345678-1234-1234-1234-123456789abc', total_memory=6 * 1024**3)
     monkeypatch.setitem(sys.modules, 'torch', torch)
     def version(name):
         if name == 'audio-separator':
