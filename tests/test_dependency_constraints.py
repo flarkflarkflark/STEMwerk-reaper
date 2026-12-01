@@ -3747,6 +3747,7 @@ def test_drumsep_runtime_selector_reports_missing_for_stale_ok_without_existing_
 
 
 def test_direct_dks_preflight_rewrites_dead_ckpt_url_and_downloads_assets(tmp_path, monkeypatch):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_audio_separator_process_module()
     # This test exercises catalog/URL resolution with synthetic fixture bytes,
     # not asset-content integrity (see tests/test_drumsep_asset_integrity.py
@@ -3829,6 +3830,7 @@ def test_direct_dks_preflight_rewrites_dead_ckpt_url_and_downloads_assets(tmp_pa
 
 
 def test_direct_dks_preflight_fetches_authoritative_catalog_when_download_checks_are_missing(tmp_path, monkeypatch):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_audio_separator_process_module()
     # Fixture-bytes test, not an integrity test -- see comment on the
     # sibling test above.
@@ -4065,6 +4067,7 @@ def test_direct_dks_preflight_allows_linux_rocm_runtime_with_six_output_capable_
 
 
 def test_direct_dks_preflight_reports_source_and_target_on_download_failure(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_audio_separator_process_module()
     model_cache_dir = tmp_path / "model cache with spaces"
     repo_checks = tmp_path / "download_checks.json"
@@ -4117,6 +4120,7 @@ def test_direct_dks_preflight_reports_source_and_target_on_download_failure(tmp_
 
 
 def test_direct_dks_preflight_reports_yaml_schema_details_on_invalid_yaml(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_audio_separator_process_module()
     # This test is about YAML schema validation, not asset-content integrity;
     # disable the pinned-hash gate so the deliberately-invalid-schema fixture

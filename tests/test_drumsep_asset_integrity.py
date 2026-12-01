@@ -99,6 +99,7 @@ def _stub_authoritative_catalog(module, monkeypatch):
 
 
 def test_checkpoint_and_yaml_matching_hashes_are_accepted(tmp_path, monkeypatch):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_module()
     monkeypatch.setattr(module, "_find_repo_download_checks_path", lambda: None)
     _stub_authoritative_catalog(module, monkeypatch)
@@ -126,6 +127,7 @@ def test_checkpoint_and_yaml_matching_hashes_are_accepted(tmp_path, monkeypatch)
 
 
 def test_checkpoint_mismatched_hash_is_rejected_and_not_persisted(tmp_path, monkeypatch):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_module()
     monkeypatch.setattr(module, "_find_repo_download_checks_path", lambda: None)
     _stub_authoritative_catalog(module, monkeypatch)
@@ -156,6 +158,7 @@ def test_checkpoint_mismatched_hash_is_rejected_and_not_persisted(tmp_path, monk
 
 
 def test_yaml_mismatched_hash_is_rejected_and_not_persisted(tmp_path, monkeypatch):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_module()
     monkeypatch.setattr(module, "_find_repo_download_checks_path", lambda: None)
     _stub_authoritative_catalog(module, monkeypatch)
@@ -203,6 +206,7 @@ def test_cached_file_with_wrong_hash_is_evicted_not_reused(tmp_path, monkeypatch
 
 
 def test_preflight_redownloads_after_evicting_bad_cache(tmp_path, monkeypatch):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_module()
     monkeypatch.setattr(module, "_find_repo_download_checks_path", lambda: None)
     _stub_authoritative_catalog(module, monkeypatch)
