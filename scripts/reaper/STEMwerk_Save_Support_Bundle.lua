@@ -2747,7 +2747,7 @@ local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLo
     local provisioningFatalErrors = provisioning.currentFailure and 1 or 0
     local seenAttempts = { [provisioning.receipt.ATTEMPT_ID or ""] = true }
     -- An optional success must not hide a still-failing main provisioning attempt.
-    for _, component in ipairs({"normal_stems", "drum_separation"}) do
+    for _, component in ipairs({"normal_stems", "drum_separation", "vocals_hq", "vocal_dereverb"}) do
         local item = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, component)
         appendKey(lines, "provisioning_" .. component .. "_health", item.status)
         appendKey(lines, "provisioning_" .. component .. "_attempt_id", item.receipt.ATTEMPT_ID or "none")

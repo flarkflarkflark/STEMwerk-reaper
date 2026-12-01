@@ -395,3 +395,54 @@ pip_install_with_scope main {str(fake)!r} -c exact-cuda-constraints audio-separa
     args = calls.read_text()
     assert f'--find-links {selected}' in args and f'--find-links {bundled}' in args
     assert '--index-url' not in args
+
+
+def test_model_only_component_failure_has_provisioning_provenance(tmp_path, monkeypatch):
+    base, cache = tmp_path / 'base', tmp_path / 'models'; cache.mkdir()
+    monkeypatch.setattr(setup, 'asset_status', lambda *_: 'missing')
+    monkeypatch.setattr(setup, 'runtime_probes', lambda *_: {})
+    monkeypatch.setattr(setup, 'detected_amd', lambda: [])
+    monkeypatch.setattr(setup, 'detected_cuda', lambda: [])
+    def fail(*args): raise ValueError('model_integrity_failed')
+    monkeypatch.setattr(setup, 'verify_models', fail)
+    monkeypatch.setattr(setup, 'bootstrap', lambda *a, **k: pytest.fail('must not bootstrap after model failure'))
+    plan = setup.make_plan(['normal_stems'], cache, 'Linux', 'x86_64')
+    assert setup.apply_selection(base, cache, plan, 'Linux', 'x86_64', 'cpu', None, lambda _: None) == {'normal_stems': 'model_integrity_failed'}
+    receipt = read_env(base / 'state/provisioning_latest_normal_stems.env')
+    assert receipt['STATUS'] == 'failed' and receipt['STATUS_REASON'] == 'model_integrity_failed'
+    assert receipt['MODE'] == 'component-apply'
+
+
+def test_verify_only_bootstrap_does_not_publish_provisioning_attempt(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup, '_bootstrap_process', lambda *a, **k: 'ok')
+    assert setup.bootstrap(tmp_path, tmp_path / 'models', 'drumsep-verify-only', 'cpu') == 'ok'
+    assert not (tmp_path / 'state').exists()
+
+
+@pytest.mark.parametrize('selected_bucket,expected', [('cu128', True), ('cpu', False), ('rocm7.0', False), (None, False)])
+def test_real_local_resolver_requires_exact_selected_cuda_wheel(tmp_path, selected_bucket, expected):
+    # pip download against synthetic wheels only: no index, installation, torch import or model load.
+    import zipfile
+    from tests.test_stage_i3_modular_provisioning import _build_wheel
+    pypi = tmp_path / 'pypi'; pypi.mkdir()
+    audio = _build_wheel(pypi, 'audio-separator', '0.23.0', 'py3', 'none', 'any')
+    with zipfile.ZipFile(audio) as z:
+        files = {name: z.read(name) for name in z.namelist()}
+    metadata = next(name for name in files if name.endswith('/METADATA'))
+    files[metadata] += b'Requires-Dist: torch\n'
+    with zipfile.ZipFile(audio, 'w') as z:
+        for name, value in files.items(): z.writestr(name, value)
+    for bucket, ver in [('cu128', '2.10.0+cu128'), ('cpu', '2.10.0+cpu'), ('rocm7.0', '2.10.0+rocm7.0')]:
+        _build_wheel(tmp_path / bucket, 'torch', ver, 'py3', 'none', 'any')
+    _build_wheel(pypi, 'torch', '2.10.0', 'py3', 'none', 'any')
+    constraints = tmp_path / 'constraints'; constraints.write_text('torch==2.10.0+cu128\n')
+    args = [sys.executable, '-B', '-m', 'pip', 'download', '--no-index', '--no-cache-dir', '--only-binary=:all:',
+            '--find-links', str(pypi), '-c', str(constraints), '--dest', str(tmp_path / 'result')]
+    if selected_bucket: args += ['--find-links', str(tmp_path / selected_bucket)]
+    p = subprocess.run([*args, 'audio-separator==0.23.0'], capture_output=True, text=True,
+        env={**os.environ, 'PIP_CONFIG_FILE': os.devnull, 'PIP_DISABLE_PIP_VERSION_CHECK': '1'})
+    assert (p.returncode == 0) == expected, p.stdout + p.stderr
+    if expected:
+        assert len(list((tmp_path / 'result').glob('torch-2.10.0+cu128-*.whl'))) == 1
+    else:
+        assert 'torch' in p.stdout + p.stderr

@@ -867,17 +867,26 @@ def write_provisioning_attempt(base, record):
                 temp.unlink(missing_ok=True)
 
 
-def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False):
-    # This receipt records provisioning, never model readiness or inference.
+def new_provisioning_attempt(base, mode, backend, component):
     log = base / "logs/components.log"
     now = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    record = {"SCHEMA": 1, "ATTEMPT_ID": uuid.uuid4().hex, "MODE": mode,
-              "COMPONENT": "normal_stems" if mode == "component-main" else "drum_separation",
+    return {"SCHEMA": 1, "ATTEMPT_ID": uuid.uuid4().hex, "MODE": mode,
+              "COMPONENT": component,
               "BACKEND": backend, "STARTED_UTC": now(), "FINISHED_UTC": "",
               "STATUS": "running", "STATUS_REASON": "", "EXIT_CODE": "",
               "LOG_NAME": "components.log", "LOG_START_BYTES": log.stat().st_size if log.exists() else 0,
               "LOG_END_BYTES": "", "SOURCE_SHA256": hashlib.sha256(
                   (HERE.parent / "STEMwerk_Bootstrap_Linux.sh").read_bytes()).hexdigest()}
+
+
+def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False):
+    # This receipt records provisioning, never model readiness or inference.
+    if mode not in {"component-main", "drumsep-runtime", "drumsep-rocm-runtime"}:
+        return _bootstrap_process(base, cache, mode, backend, drum_source=drum_source, verify_cpu=verify_cpu)
+    log = base / "logs/components.log"
+    now = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    record = new_provisioning_attempt(base, mode, backend,
+        "normal_stems" if mode == "component-main" else "drum_separation")
     write_provisioning_attempt(base, record)
     try:
         result = _bootstrap_process(base, cache, mode, backend, drum_source=drum_source,
@@ -1047,6 +1056,8 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         targets = ["drum_separation"] if plan_only else plan["components"]
         for cid in targets:
             target_backend = component_backend(cid, effective_backend)
+            attempt = new_provisioning_attempt(base, "component-verify" if verify_only else "component-apply", target_backend, cid)
+            write_provisioning_attempt(base, attempt)
             try:
                 if cid == "drum_separation":
                     receipts = dict(state.get("drum_verification", {}))
@@ -1106,6 +1117,21 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                             receipts.pop(target)
             state = {**state, "selected": sorted(selected), "owned": sorted(owned)}
             save_state(base, state)
+            # Include model-only failures and the component's final verification,
+            # not just failures that reached the runtime bootstrap subprocess.
+            active = base / "state/provisioning_attempt.env"
+            child = dict(line.split("=", 1) for line in active.read_text(encoding="utf-8").splitlines() if "=" in line)
+            if child.get("ATTEMPT_ID") != attempt["ATTEMPT_ID"] and child.get("COMPONENT") == cid:
+                attempt["CHILD_ATTEMPT_ID"] = child["ATTEMPT_ID"]
+                for key in ("BOOTSTRAP_STATUS", "BOOTSTRAP_STATUS_REASON"):
+                    if key in child:
+                        attempt[key] = child[key]
+            log = base / "logs/components.log"
+            attempt.update(STATUS="failed" if cid in errors else "ok", STATUS_REASON=errors.get(cid, "component_verified"),
+                           EXIT_CODE=1 if cid in errors else 0,
+                           FINISHED_UTC=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                           LOG_END_BYTES=log.stat().st_size if log.exists() else 0)
+            write_provisioning_attempt(base, attempt)
             if cid not in errors:
                 emit({"event": "component_ready", "component": cid, "backend": target_backend})
             elif cid == "normal_stems":
