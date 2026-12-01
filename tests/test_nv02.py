@@ -455,6 +455,9 @@ def test_strict_probe_reports_device_failure_without_false_version_error(tmp_pat
     policy = ModuleType('stemwerk_component_setup')
     policy.cuda_stack_available = lambda *, require_device=True: not require_device
     policy.cuda_runtime_available = lambda *, require_device=True: not require_device
+    policy.evaluate_main_runtime_dependencies = lambda **kwargs: {
+        'ok': True, 'errors': [], 'missing_imports': [],
+    }
     monkeypatch.setitem(sys.modules, 'stemwerk_component_setup', policy)
     monkeypatch.setenv('STEMWERK_BACKEND', 'cuda'); monkeypatch.setenv('STEMWERK_SETUP_INTERNAL', str(tmp_path))
     with pytest.raises(SystemExit) as exc: exec(compile(code, '<strict-probe>', 'exec'), {})

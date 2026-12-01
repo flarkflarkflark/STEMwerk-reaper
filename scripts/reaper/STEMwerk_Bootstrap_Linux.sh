@@ -510,16 +510,24 @@ probe_main_runtime_ready() {
     printf "missing|python_missing"
     return 1
   }
-  _probe="$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" STEMWERK_BACKEND="${_backend}" "${_py}" - <<'PY' 2>/dev/null || true
+  _probe="$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" STEMWERK_BACKEND="${_backend}" "${_py}" -I -B - <<'PY' 2>/dev/null || true
 import os
+import sys
 
 backend = os.environ.get("STEMWERK_BACKEND", "cpu")
 errors = []
-for mod_name in ("audio_separator", "onnxruntime", "stemwerk_core", "torchaudio"):
-    try:
-        __import__(mod_name)
-    except Exception as exc:
-        errors.append(mod_name + "_import_failed:" + str(exc))
+sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+from stemwerk_component_setup import (
+    cuda_runtime_available,
+    cuda_stack_available,
+    evaluate_main_runtime_dependencies,
+)
+dep_report = evaluate_main_runtime_dependencies(
+    profile="cuda" if backend == "cuda" else None,
+    scope="main",
+)
+if not dep_report["ok"]:
+    errors.extend(dep_report["errors"])
 try:
     import torch
     ver = str(getattr(torch, "__version__", "0.0.0"))
@@ -549,11 +557,7 @@ try:
     )
     allow_cuda = False
     if backend == "cuda":
-        import sys
-        sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
-        from stemwerk_component_setup import cuda_stack_available
         allow_cuda = cuda_stack_available(require_device=False)
-        from stemwerk_component_setup import cuda_runtime_available
         if allow_cuda and not cuda_runtime_available(require_device=False):
             errors.append("cuda_component_dependencies_incomplete")
         if allow_cuda and not cuda_stack_available():
@@ -1078,14 +1082,17 @@ verify_audio_separator_runtime_deps() {
     BACKEND_DEPS_REASON="${BACKEND_DEPS_REASON:-missing_venv_python}"
     return 1
   fi
-  _probe="$("${VENV_PY}" - <<'PY' 2>/dev/null || true
-import importlib
-errors = []
-try:
-    import audio_separator  # noqa: F401
-except Exception as exc:
-    errors.append("audio_separator:" + str(exc))
-for name in (
+  _probe="$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" "${VENV_PY}" -I -B - <<'PY' 2>/dev/null || true
+import os
+import sys
+
+sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+from stemwerk_component_setup import (
+    AUDIO_SEPARATOR_RUNTIME_IMPORTS,
+    evaluate_main_runtime_dependencies,
+)
+
+expected_contract = set((
     "beartype",
     "diffq",
     "einops",
@@ -1103,15 +1110,16 @@ for name in (
     "six",
     "tqdm",
     "yaml",
-):
-    try:
-        importlib.import_module(name)
-    except Exception as exc:
-        errors.append(name + ":" + str(exc))
-if errors:
-    print("missing|" + ";".join(errors))
-else:
+))
+if not expected_contract.issubset(AUDIO_SEPARATOR_RUNTIME_IMPORTS):
+    print("missing|shared_contract_incomplete")
+    raise SystemExit(0)
+
+report = evaluate_main_runtime_dependencies(scope="audio_separator")
+if report["ok"]:
     print("ok")
+else:
+    print("missing|" + ";".join(report["errors"]))
 PY
 )"
   case "${_probe}" in
@@ -3037,6 +3045,61 @@ PY
       if [ "${audio_repair_rc}" -eq 0 ]; then
         verify_audio_separator_runtime_deps || audio_repair_rc=1
       fi
+      if [ "${audio_repair_rc}" -ne 0 ] && ! audio_dependency_failure_is_deterministic "${audio_install_log}"; then
+        _targeted_repair_plan="$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" "${VENV_PY}" -I -B - <<'PY' 2>/dev/null || true
+import os
+import sys
+
+sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+from stemwerk_component_setup import (
+    evaluate_main_runtime_dependencies,
+    repair_targets_for_main_dependencies,
+)
+
+plan = repair_targets_for_main_dependencies(
+    evaluate_main_runtime_dependencies(scope="audio_separator")
+)
+for pkg in plan["force_reinstall_no_deps"]:
+    print("reinstall|" + pkg)
+for pkg in plan["install_packages"]:
+    print("install|" + pkg)
+PY
+)"
+        if [ -n "${_targeted_repair_plan}" ]; then
+          log_step "Attempting targeted non-torch package repair for broken imports or metadata"
+          : > "${audio_install_log}" || true
+          _target_rc=0
+          while IFS='|' read -r _repair_kind _repair_pkg; do
+            [ -n "${_repair_pkg}" ] || continue
+            if [ "${managed_diffq_required}" -eq 1 ] && [ "${_repair_pkg}" = "diffq" ]; then
+              if ! install_managed_diffq_wheel; then
+                _target_rc=1
+              fi
+              continue
+            fi
+            if [ "${_repair_kind}" = "reinstall" ]; then
+              if [ -n "${CONSTRAINTS_FILE}" ]; then
+                pip_install_with_scope main "${VENV_PY}" -c "${CONSTRAINTS_FILE}" --force-reinstall --no-deps "${_repair_pkg}" >> "${audio_install_log}" 2>&1 || _target_rc=1
+              else
+                pip_install_with_scope main "${VENV_PY}" --force-reinstall --no-deps "${_repair_pkg}" >> "${audio_install_log}" 2>&1 || _target_rc=1
+              fi
+            else
+              if [ -n "${CONSTRAINTS_FILE}" ]; then
+                pip_install_with_scope main "${VENV_PY}" -c "${CONSTRAINTS_FILE}" "${_repair_pkg}" >> "${audio_install_log}" 2>&1 || _target_rc=1
+              else
+                pip_install_with_scope main "${VENV_PY}" "${_repair_pkg}" >> "${audio_install_log}" 2>&1 || _target_rc=1
+              fi
+            fi
+          done <<EOF
+${_targeted_repair_plan}
+EOF
+          cat "${audio_install_log}" >> "${LOG_FILE}" 2>/dev/null || true
+          if [ "${_target_rc}" -eq 0 ]; then
+            audio_repair_rc=0
+            verify_audio_separator_runtime_deps || audio_repair_rc=1
+          fi
+        fi
+      fi
       audio_install_rc="${audio_repair_rc}"
     fi
     if [ "${audio_install_rc}" -ne 0 ]; then
@@ -3082,7 +3145,18 @@ PY
 
       log_stage "Checking/installing ONNX Runtime"
       onnx_install_rc=0
-      if ! "${VENV_PY}" -c "import onnxruntime" >/dev/null 2>&1; then
+      if ! STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" "${VENV_PY}" -I -B - <<'PY' >/dev/null 2>&1
+import os
+import sys
+
+import onnxruntime  # noqa: F401
+sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+from stemwerk_component_setup import evaluate_distribution_consistency
+
+if not evaluate_distribution_consistency(required_roots=("onnxruntime",))["ok"]:
+    raise SystemExit(1)
+PY
+      then
         log_step "Installing ${ONNX_PACKAGE}"
         if [ -n "${CONSTRAINTS_FILE}" ]; then
           pip_install_with_scope main "${VENV_PY}" -c "${CONSTRAINTS_FILE}" "${ONNX_PACKAGE}" >> "${LOG_FILE}" 2>&1 || onnx_install_rc=$?
@@ -3141,54 +3215,34 @@ if [ -n "${PYTHON}" ] && [ -n "${VENV_PY}" ]; then
   if ! verify_audio_separator_runtime_deps; then
     set_status "deps_failed" "audio_separator_install_failed"
   fi
-  RUNTIME_VERIFY_PROBE=$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" STEMWERK_BACKEND="${BACKEND}" "${VENV_PY}" - <<'PY'
+  RUNTIME_VERIFY_PROBE=$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" STEMWERK_BACKEND="${BACKEND}" "${VENV_PY}" -I -B - <<'PY'
 import os
 import sys
+
 backend = os.environ.get("STEMWERK_BACKEND", "cpu")
 errors = []
+sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+from stemwerk_component_setup import (
+    cuda_runtime_available,
+    cuda_stack_available,
+    evaluate_main_runtime_dependencies,
+)
 try:
     import numpy as np
     if int(str(getattr(np, "__version__", "0")).split(".", 1)[0]) >= 2:
         errors.append("numpy_major_gte_2")
 except Exception as exc:
     errors.append("numpy_import_failed:" + str(exc))
-try:
-    import numba  # noqa: F401
-except Exception as exc:
-    errors.append("numba_import_failed:" + str(exc))
-try:
-    import audio_separator  # noqa: F401
-except Exception as exc:
-    errors.append("audio_separator_import_failed:" + str(exc))
-for mod_name in (
-    "beartype",
-    "diffq",
-    "einops",
-    "julius",
-    "librosa",
-    "llvmlite",
-    "ml_collections",
-    "onnx",
-    "onnx2torch",
-    "pydub",
-    "requests",
-    "resampy",
-    "rotary_embedding_torch",
-    "samplerate",
-    "scipy",
-    "six",
-    "tqdm",
-    "yaml",
-):
-    try:
-        __import__(mod_name)
-    except Exception as exc:
-        errors.append("audio_separator_dep_import_failed:" + mod_name + ":" + str(exc))
-for mod_name in ("onnxruntime", "stemwerk_core"):
-    try:
-        __import__(mod_name)
-    except Exception as exc:
-        errors.append(mod_name + "_import_failed:" + str(exc))
+dep_report = evaluate_main_runtime_dependencies(
+    profile="cuda" if backend == "cuda" else None,
+    scope="main",
+)
+if not dep_report["ok"]:
+    for mod_name in dep_report.get("missing_imports", ()):
+        errors.append("audio_separator_dep_import_failed:" + mod_name)
+    for err in dep_report.get("errors", ()):
+        if not err.startswith("import_failed:"):
+            errors.append("dependency_consistency_failed:" + err)
 try:
     import torch
     ver = str(getattr(torch, "__version__", "0.0.0")).split("+", 1)[0]
@@ -3217,11 +3271,7 @@ try:
     )
     allow_cuda = False
     if backend == "cuda":
-        import sys
-        sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
-        from stemwerk_component_setup import cuda_stack_available
         allow_cuda = cuda_stack_available(require_device=False)
-        from stemwerk_component_setup import cuda_runtime_available
         if allow_cuda and not cuda_runtime_available(require_device=False):
             errors.append("cuda_component_dependencies_incomplete")
         if allow_cuda and not cuda_stack_available():
