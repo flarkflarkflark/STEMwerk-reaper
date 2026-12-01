@@ -100,7 +100,7 @@ def test_cuda_identity_is_independent_of_missing_components(monkeypatch, defect)
 def test_incomplete_valid_cuda_does_not_request_rebuild(tmp_path):
     # Real extracted shell function, fake torch/profile modules, no runtime changes.
     fake = tmp_path / 'stemwerk_component_setup.py'
-    fake.write_text('def cuda_stack_available(): return True\n')
+    fake.write_text('def cuda_stack_available(**kwargs): return True\n')
     (tmp_path / 'torch.py').write_text('__version__="2.10.0+cu128"\nfrom types import SimpleNamespace\nversion=SimpleNamespace(hip=None)\n')
     script = f'''set -eu
 BACKEND=cuda
@@ -167,3 +167,75 @@ def test_prepare_only_stdout_is_exact_path_cold_and_warm(tmp_path):
         assert ('download diagnostic stdout' in p.stderr) == cold
     events = [json.loads(row) for row in log.read_text().splitlines()]
     assert [row['event'] for row in events] == ['download']
+
+
+def test_verified_torch_is_not_uninstalled_or_reinstalled(tmp_path):
+    calls = tmp_path / 'calls'
+    fake = tmp_path / 'python'
+    fake.write_text('#!/bin/sh\necho unexpected >> ' + str(calls) + '\nexit 99\n'); fake.chmod(0o755)
+    script = f'''set -eu
+VENV_PY={str(fake)!r}
+{shell_function('install_linux_torch_stack')}
+verify_current_torch_stack() {{ return 0; }}
+log_step() {{ :; }}
+pip_install_with_scope() {{ exit 98; }}
+install_linux_torch_stack cuda
+'''
+    subprocess.run(['bash', '-c', script], check=True)
+    assert not calls.exists()
+
+
+@pytest.mark.parametrize('probe_rc', [0, 1, 2])
+def test_package_pin_enforcement_is_noop_or_targeted_repair(tmp_path, probe_rc):
+    fake = tmp_path / 'python'; fake.write_text(f'#!/bin/sh\ncat >/dev/null\nexit {probe_rc}\n'); fake.chmod(0o755)
+    calls = tmp_path / 'calls'
+    script = f'''set -eu
+VENV_PY={str(fake)!r}
+LOG_FILE=/dev/null
+PINNED_NUMPY_VERSION=1.26.4
+PINNED_LLVM_VERSION=0.50.0
+PINNED_NUMBA_VERSION=0.68.1
+CONSTRAINTS_FILE=exact-cuda-constraints
+log_step() {{ :; }}
+pip_install_with_scope() {{ printf '%s\\n' "$*" >> {str(calls)!r}; }}
+{shell_function('enforce_runtime_python_pins')}
+enforce_runtime_python_pins
+'''
+    subprocess.run(['bash', '-c', script], check=True)
+    if probe_rc == 0:
+        assert not calls.exists()
+    else:
+        cmd = calls.read_text()
+        assert ('--force-reinstall' in cmd) == (probe_rc == 2)
+        assert '-c exact-cuda-constraints' in cmd
+        assert 'torch==' not in cmd
+
+
+def test_deterministic_resolver_failure_is_not_retried(tmp_path):
+    (tmp_path / 'logs').mkdir()
+    calls = tmp_path / 'calls'
+    boot = (ROOT / 'scripts/reaper/STEMwerk_Bootstrap_Linux.sh').read_text()
+    start = boot.index('    log_stage "Checking/installing audio_separator"')
+    end = boot.index('    if [ "${audio_install_rc}" -eq 0 ] && [ "${STATUS}" = "ok" ]; then', start)
+    script = f'''set -eu
+RUNTIME_BASE={str(tmp_path)!r}
+LOG_FILE={str(tmp_path / 'bootstrap.log')!r}
+VENV_PY=/bin/false
+CONSTRAINTS_FILE=exact-cuda-constraints
+COMPONENT_BACKEND=cuda
+PACKAGE=audio-separator==0.23.0
+BACKEND_REASON=
+STATUS=ok
+log_step() {{ printf '%s\\n' "$*" >> "$LOG_FILE"; }}
+log_stage() {{ :; }}
+is_managed_python_312_linux_x86_64() {{ return 0; }}
+install_managed_diffq_wheel() {{ echo diffq >> {str(calls)!r}; }}
+pip_install_with_scope() {{ echo audio >> {str(calls)!r}; echo 'ERROR: ResolutionImpossible'; return 1; }}
+set_status() {{ STATUS="$1"; }}
+{shell_function('audio_dependency_failure_is_deterministic')}
+{boot[start:end]}
+'''
+    subprocess.run(['bash', '-c', script], check=True)
+    assert calls.read_text().splitlines() == ['diffq', 'audio']
+    assert 'ResolutionImpossible' in (tmp_path / 'logs/audio_separator_install.log').read_text()
+    assert 'retry_skipped=deterministic_resolver_failure' in (tmp_path / 'bootstrap.log').read_text()

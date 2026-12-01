@@ -185,7 +185,7 @@ log_step() {{ :; }}
 bundled_main_has_required_torch_stack() {{ return 1; }}
 pip_install_with_scope() {{ printf '%s\\n' "$*" >> {str(log)!r}; }}
 enforce_runtime_python_pins() {{ :; }}
-verify_current_torch_stack() {{ :; }}
+verify_current_torch_stack() {{ [ "$3" = "after_install" ]; }}
 VENV_PY=/bin/true
 configure_component_cuda_profile
 install_linux_torch_stack cuda

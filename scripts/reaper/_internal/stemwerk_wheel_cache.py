@@ -396,16 +396,15 @@ def reused_wheel_count(report: dict, existing) -> int:
 
 def install_with_usage_report(command: list[str], bucket: Path, existing: set[Path]) -> int:
     usage_log = os.getenv("STEMWERK_COMPONENT_WHEEL_USAGE")
-    if not usage_log or not existing:
-        return subprocess.run(command, stdout=sys.stderr).returncode
-
     with tempfile.TemporaryDirectory(prefix=".tmp-report-", dir=bucket) as directory:
         report = Path(directory) / "install.json"
         result = subprocess.run([*command, "--report", str(report)], stdout=sys.stderr)
         if result.returncode == 0:
             try:
                 reused = reused_wheel_count(json.loads(report.read_text(encoding="utf-8")), existing)
-                if reused:
+                installed = len(json.loads(report.read_text(encoding="utf-8")).get("install", []))
+                print(f"wheelcache_installed_count={installed} wheelcache_reused_count={reused}", file=sys.stderr)
+                if reused and usage_log:
                     with open(usage_log, "a", encoding="ascii") as stream:
                         stream.write(f"{reused}\n")
             except (OSError, ValueError, TypeError, AttributeError):
@@ -477,6 +476,14 @@ def cache_and_install(
     with bucket_lock(bucket):
         _clean_stale_temps(bucket)
         listed = list_verified_wheels(bucket, py_abi, plat, idx_slug)
+        existing = {bucket.resolve() / name for name in listed["wheels"]}
+        known_names = set(listed["wheels"])
+        for link in extra_links:
+            # Count only verified cache buckets in this ABI/platform namespace.
+            if link.parent.resolve() == bucket.parent.resolve() and link != bucket:
+                shared = list_verified_wheels(link, py_abi, plat, link.name)["wheels"]
+                existing.update(link.resolve() / name for name in shared)
+                known_names.update(shared)
         spec_ok, missing_specs, _ = specs_satisfied_by_wheels(specs, listed["wheels"], extra_links)
         cache_hit = spec_ok and _dry_run_offline_ok(python_exe, bucket, extra_links, pip_flags, specs)
         downloaded = []
@@ -514,7 +521,11 @@ def cache_and_install(
                 proc = subprocess.run(dl_cmd, stdout=sys.stderr)
                 if proc.returncode != 0:
                     raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
-                downloaded = [p.name for p in promote_downloaded_wheels(tmp_path, bucket, py_abi, plat, idx_slug)]
+                promoted = promote_downloaded_wheels(tmp_path, bucket, py_abi, plat, idx_slug)
+                downloaded = [p.name for p in promoted if p.name not in known_names]
+                # pip download may copy already cached wheels into this bucket.
+                existing.update(p.resolve() for p in promoted if p.name in known_names)
+                print(f"wheelcache_downloaded_count={len(downloaded)}", file=sys.stderr)
 
         if prepare_only:
             return {
@@ -535,10 +546,6 @@ def cache_and_install(
                 install_cmd.extend(("--find-links", str(fl)))
         install_cmd.extend(pip_flags)
         install_cmd.extend(specs)
-        existing = {bucket.resolve() / name for name in listed["wheels"]}
-        if idx_slug != "pypi" and pypi_bucket.is_dir() and os.getenv("STEMWERK_COMPONENT_WHEEL_USAGE"):
-            shared = list_verified_wheels(pypi_bucket, py_abi, plat, "pypi")["wheels"]
-            existing.update(pypi_bucket.resolve() / name for name in shared)
         install_status = install_with_usage_report(install_cmd, bucket, existing)
         if install_status != 0:
             raise ValueError(f"wheelcache_install_failed:{install_status}")

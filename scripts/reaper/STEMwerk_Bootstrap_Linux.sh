@@ -948,6 +948,11 @@ set_status() {
   fi
 }
 
+audio_dependency_failure_is_deterministic() {
+  [ -f "$1" ] || return 1
+  grep -Eiq 'ResolutionImpossible|No matching distribution found|wheelcache_offline_miss:|unsupported or incomplete pip option:' "$1"
+}
+
 detect_build_tools_missing_log() {
   _log="$1"
   [ -f "${_log}" ] || return 1
@@ -1771,7 +1776,7 @@ try:
         import sys
         sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
         from stemwerk_component_setup import cuda_stack_available
-        allow_cuda = cuda_stack_available()
+        allow_cuda = cuda_stack_available(require_device=False)
     if allow_cuda:
         print("ok|" + ver)
     elif backend == "rocm" and (major, minor) == (2, 10) and hip:
@@ -1839,6 +1844,10 @@ install_linux_torch_stack() {
   _index="${2:-}"
   _pip_rc=1
   TORCH_STACK_INSTALLED_THIS_RUN=0
+  if verify_current_torch_stack "${VENV_PY}" "${_mode}" "before_install"; then
+    log_step "torch_install_skipped=current_stack_already_matches_requested_pin"
+    return 0
+  fi
   # Build the pinned torch stack as literal positional arguments. POSIX sh has
   # no arrays; quoted positional parameters preserve each specifier exactly,
   # without word splitting or a second shell parse. Never assemble these into
@@ -1985,6 +1994,9 @@ cuda = getattr(getattr(torch, "version", None), "cuda", None)
 if component_backend == "cuda" and (torch_ver != expected_torch or torchvision_ver != expected_torchvision or torchaudio_ver != expected_torchaudio or cuda != "12.8" or hip):
     print("bad|cuda_profile|" + torch_ver)
     raise SystemExit(0)
+if expected_backend == "cpu" and (hip or cuda):
+    print("bad|backend|not_cpu_build")
+    raise SystemExit(0)
 if expected_backend == "rocm" and (hip is None or str(hip) == ""):
     print("bad|backend|missing_rocm_hip")
     raise SystemExit(0)
@@ -2008,12 +2020,39 @@ enforce_runtime_python_pins() {
   if [ -z "${VENV_PY}" ] || [ ! -x "${VENV_PY}" ]; then
     return 1
   fi
+  _pin_probe_rc=0
+  "${VENV_PY}" -B - "${PINNED_NUMPY_VERSION}" "${PINNED_LLVM_VERSION}" "${PINNED_NUMBA_VERSION}" <<'PYPINS' >/dev/null 2>&1 || _pin_probe_rc=$?
+import importlib, importlib.metadata as md, sys
+names = ("numpy", "llvmlite", "numba", "librosa")
+try:
+    if any(md.version(name) != expected for name, expected in zip(names, [*sys.argv[1:], "0.11.0"])):
+        raise SystemExit(1)
+except md.PackageNotFoundError:
+    raise SystemExit(1)
+try:
+    for name in names:
+        importlib.import_module(name)
+except Exception:
+    raise SystemExit(2)
+PYPINS
+  if [ "${_pin_probe_rc}" -eq 0 ]; then
+    log_step "runtime_python_pins_skipped=already_satisfied"
+    return 0
+  fi
   log_step "Enforcing runtime Python deps: numpy==${PINNED_NUMPY_VERSION} numba==${PINNED_NUMBA_VERSION} llvmlite==${PINNED_LLVM_VERSION} librosa==0.11.0"
-  pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir \
+  set -- --upgrade --no-cache-dir \
     "numpy==${PINNED_NUMPY_VERSION}" \
     "llvmlite==${PINNED_LLVM_VERSION}" \
     "numba==${PINNED_NUMBA_VERSION}" \
-    "librosa==0.11.0" >> "${LOG_FILE}" 2>&1
+    "librosa==0.11.0"
+  if [ "${_pin_probe_rc}" -eq 2 ]; then
+    # Matching metadata but broken imports is a repair, not normal enforcement.
+    set -- --force-reinstall "$@"
+  fi
+  if [ -n "${CONSTRAINTS_FILE:-}" ]; then
+    set -- -c "${CONSTRAINTS_FILE}" "$@"
+  fi
+  pip_install_with_scope main "${VENV_PY}" "$@" >> "${LOG_FILE}" 2>&1
 }
 
 if [ -z "${RUNTIME_BASE}" ]; then
@@ -2883,6 +2922,7 @@ PY
     audio_repair_rc=0
     audio_import_rc=0
     audio_repair_attempted=0
+    audio_deterministic_failure=0
     managed_diffq_required=0
     managed_diffq_ready=0
     audio_install_log="${RUNTIME_BASE}/logs/audio_separator_install.log"
@@ -2913,7 +2953,11 @@ PY
       fi
       cat "${audio_install_log}" >> "${LOG_FILE}" 2>/dev/null || true
     fi
-    if [ "${audio_install_rc}" -ne 0 ] && [ "${PACKAGE}" != "audio-separator==0.23.0" ]; then
+    if [ "${audio_install_rc}" -ne 0 ] && audio_dependency_failure_is_deterministic "${audio_install_log}"; then
+      audio_deterministic_failure=1
+      log_step "audio_dependency_retry_skipped=deterministic_resolver_failure"
+    fi
+    if [ "${audio_deterministic_failure}" -eq 0 ] && [ "${audio_install_rc}" -ne 0 ] && [ "${PACKAGE}" != "audio-separator==0.23.0" ]; then
       if detect_build_tools_missing_log "${audio_install_log}"; then
         mark_build_tools_missing
       fi
@@ -2936,7 +2980,7 @@ PY
       fi
       cat "${audio_install_log}" >> "${LOG_FILE}" 2>/dev/null || true
     fi
-    if [ "${audio_install_rc}" -ne 0 ] && [ "${managed_diffq_required}" -eq 0 ]; then
+    if [ "${audio_deterministic_failure}" -eq 0 ] && [ "${audio_install_rc}" -ne 0 ] && [ "${managed_diffq_required}" -eq 0 ]; then
       if detect_build_tools_missing_log "${audio_install_log}"; then
         mark_build_tools_missing
       fi
@@ -2949,7 +2993,7 @@ PY
     if [ "${audio_install_rc}" -eq 0 ]; then
       verify_audio_separator_runtime_deps || audio_install_rc=1
     fi
-    if [ "${audio_install_rc}" -ne 0 ]; then
+    if [ "${audio_install_rc}" -ne 0 ] && [ "${audio_deterministic_failure}" -eq 0 ]; then
       log_step "audio-separator runtime dependencies incomplete; attempting full dependency repair install"
       audio_repair_attempted=1
       PACKAGE="audio-separator==0.23.0"
