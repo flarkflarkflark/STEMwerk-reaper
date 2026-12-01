@@ -203,51 +203,16 @@ def _is_demucs_model_alias(model_name: Optional[str]) -> bool:
     return Path(candidate).stem in DEMUCS_MODEL_ALIASES
 
 
-def _supported_model_contains(supported_model_files_grouped: Dict[str, Any], requested_name: str) -> bool:
-    requested = str(requested_name or "").strip()
-    if not requested:
-        return False
-    for model_list in supported_model_files_grouped.values():
-        if not isinstance(model_list, dict):
-            continue
-        for model_download_list in model_list.values():
-            if isinstance(model_download_list, str):
-                if model_download_list == requested:
-                    return True
-                continue
-            if not isinstance(model_download_list, dict):
-                continue
-            for file_name, file_url in model_download_list.items():
-                if file_name == requested or file_url == requested:
-                    return True
-    return False
-
-
 def _resolve_audio_separator_model_name(separator: Any, model_name: str) -> str:
+    # Demucs aliases map to their packaged YAML id locally. Never consult
+    # audio-separator's list_supported_model_files(): it fetches and writes
+    # download_checks.json from mutable GitHub main whenever the file is absent,
+    # and its contents never changed the id returned here. Checkpoint integrity
+    # is enforced by Setup (pinned SHA-256) and by the Demucs LocalRepo checksum.
     requested = str(model_name or "").strip()
     if not _is_demucs_model_alias(requested):
         return requested
-    preferred = resolve_audio_separator_model_id(requested)
-
-    supported_model_files_grouped: Dict[str, Any] = {}
-    try:
-        supported = separator.list_supported_model_files()
-        if isinstance(supported, dict):
-            supported_model_files_grouped = supported
-    except Exception:
-        supported_model_files_grouped = {}
-
-    if _supported_model_contains(supported_model_files_grouped, preferred):
-        return preferred
-
-    model_file_dir = Path(str(getattr(separator, "model_file_dir", "") or _default_model_cache_dir()))
-    if (model_file_dir / preferred).is_file():
-        warnings.warn(
-            f"Demucs identifier '{requested}' is absent from the audio-separator catalog; using local asset '{preferred}'."
-        )
-        return preferred
-
-    return preferred
+    return resolve_audio_separator_model_id(requested)
 
 
 def _should_load_local_demucs_asset(requested_model_name: str, resolved_model_name: str, separator: Any) -> bool:
@@ -764,8 +729,19 @@ def _disable_separator_downloads(separator: Any) -> None:
             "processing_download_blocked: required model asset is not installed; run STEMwerk Setup Repair"
         )
 
+    # audio-separator's single network sink (catalog, model-data JSON and model
+    # files): keep its local "already present" behaviour, never fetch.
+    def local_file_only(url: str, output_path: str):
+        if os.path.isfile(output_path):
+            return
+        raise RuntimeError(
+            f"processing_download_blocked: required setup file {Path(str(output_path)).name} is not installed; "
+            "run STEMwerk Setup Repair"
+        )
+
     try:
         separator.download_model_files = blocked_download
+        separator.download_file_if_not_exists = local_file_only
     except Exception:
         pass
 

@@ -1878,6 +1878,8 @@ def _direct_dks_preflight_check(
     for filename, source_url in asset_map.items():
         print(f"drumsep_catalog_asset={filename}|{source_url}", file=sys.stderr)
     asset_map = _normalize_direct_dks_asset_map(asset_map)
+    if str(os.environ.get("STEMWERK_PROCESSING_MAY_DOWNLOAD", "")).strip().lower() in {"0", "false", "no"}:
+        allow_downloads = False
     print(f"processing_may_download={'yes' if allow_downloads else 'no'}", file=sys.stderr)
     if allow_downloads:
         ok, check_detail = _ensure_runtime_download_checks_has_drumsep(
@@ -6135,6 +6137,8 @@ def main():
         parser.print_help()
         return 1
 
+    # Setup may download; processing never does, whichever launcher started us.
+    os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = "no"
     _require_core()
     if stemwerk_core_file:
         print(f"STEMWERK_DIAG stemwerk_core_file={stemwerk_core_file}", file=sys.stderr)
