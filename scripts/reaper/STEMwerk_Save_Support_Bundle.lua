@@ -2597,6 +2597,8 @@ local function classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runti
         verdict.status = "incomplete_attempt"
     elseif not isValidIsoUtcTimestamp(finished) or finished < started then
         verdict.status = "invalid_terminal_timestamp"
+    elseif receipt.STATUS == "superseded" then
+        verdict.status = "historical_unselected"
     elseif receipt.STATUS == "failed" or receipt.STATUS == "interrupted" then
         verdict.status = "failed"
         verdict.currentFailure = true

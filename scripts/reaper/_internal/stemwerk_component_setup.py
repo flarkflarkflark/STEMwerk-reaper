@@ -843,7 +843,7 @@ def save_state(base, state):
             temp.unlink(missing_ok=True)
 
 
-def write_provisioning_attempt(base, record):
+def write_provisioning_attempt(base, record, *, publish_latest=True):
     """Publish the latest attempt and retain its exact per-attempt provenance."""
     state = base / "state"
     history = state / "provisioning_attempts"
@@ -852,9 +852,11 @@ def write_provisioning_attempt(base, record):
     history.mkdir(parents=True, exist_ok=True)
     content = "".join(f"{key}={str(value).replace(chr(10), ' ').replace(chr(13), ' ')}\n"
                       for key, value in record.items())
-    for target in (history / (record["ATTEMPT_ID"] + ".env"),
-                   state / ("provisioning_latest_" + record["COMPONENT"] + ".env"),
-                   state / "provisioning_attempt.env"):
+    targets = [history / (record["ATTEMPT_ID"] + ".env"),
+               state / ("provisioning_latest_" + record["COMPONENT"] + ".env")]
+    if publish_latest:
+        targets.append(state / "provisioning_attempt.env")
+    for target in targets:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as f:
             temp = Path(f.name)
             try:
@@ -877,6 +879,21 @@ def new_provisioning_attempt(base, mode, backend, component):
               "LOG_NAME": "components.log", "LOG_START_BYTES": log.stat().st_size if log.exists() else 0,
               "LOG_END_BYTES": "", "SOURCE_SHA256": hashlib.sha256(
                   (HERE.parent / "STEMwerk_Bootstrap_Linux.sh").read_bytes()).hexdigest()}
+
+
+def supersede_unselected_attempts(base, selected, backend):
+    """Retain failures as history when a successful Apply removes their intent."""
+    for component in REGISTRY["components"]:
+        cid = component["id"]
+        previous = base / "state" / ("provisioning_latest_" + cid + ".env")
+        if cid in selected or not previous.is_file():
+            continue
+        old = dict(line.split("=", 1) for line in previous.read_text(encoding="utf-8").splitlines() if "=" in line)
+        record = new_provisioning_attempt(base, "component-deselected", backend, cid)
+        record.update(STATUS="superseded", STATUS_REASON="component_unselected", EXIT_CODE=0,
+                      SUPERSEDES_ATTEMPT_ID=old.get("ATTEMPT_ID", "unknown"),
+                      FINISHED_UTC=record["STARTED_UTC"], LOG_END_BYTES=record["LOG_START_BYTES"])
+        write_provisioning_attempt(base, record, publish_latest=False)
 
 
 def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False):
@@ -1160,6 +1177,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 state.pop("drum_verification", None)
             save_state(base, state)
             retire_assets(cache, retired)
+            supersede_unselected_attempts(base, selected, effective_backend)
         return errors
     finally:
         os.close(directory)

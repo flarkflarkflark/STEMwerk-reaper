@@ -276,6 +276,7 @@ def test_provisioning_receipts_keep_history_and_terminal_identity(tmp_path, monk
     ('running', '', '', True, 'incomplete_attempt', False),
     ('ok', '', '', True, 'provisioned_not_inference_verified', False),
     ('unknown', '', '', True, 'unknown_terminal_status', False),
+    ('superseded', '', '', True, 'historical_unselected', False),
     ('missing', '', '', False, 'not_collected', False),
     ('missing_timestamp', '', '', True, 'invalid_timestamp', False),
 ])
@@ -478,3 +479,19 @@ def test_strict_probe_reports_device_failure_without_false_version_error(tmp_pat
     output = capsys.readouterr().out
     assert 'cuda_runtime_device_unverified' in output
     assert 'torch_too_new_for_demucs' not in output and 'cuda_component_dependencies_incomplete' not in output
+
+
+def test_unselected_component_failure_is_retained_as_history(tmp_path):
+    failed = setup.new_provisioning_attempt(tmp_path, 'component-apply', 'cpu', 'drum_separation')
+    failed.update(STATUS='failed', FINISHED_UTC=failed['STARTED_UTC'], EXIT_CODE=1)
+    setup.write_provisioning_attempt(tmp_path, failed)
+    history = tmp_path / 'state/provisioning_attempts' / (failed['ATTEMPT_ID'] + '.env')
+    saved = history.read_bytes()
+    main = setup.new_provisioning_attempt(tmp_path, 'component-apply', 'cuda', 'normal_stems')
+    main.update(STATUS='ok', FINISHED_UTC=main['STARTED_UTC'], EXIT_CODE=0)
+    setup.write_provisioning_attempt(tmp_path, main)
+    setup.supersede_unselected_attempts(tmp_path, {'normal_stems'}, 'cuda')
+    retired = read_env(tmp_path / 'state/provisioning_latest_drum_separation.env')
+    assert retired['STATUS'] == 'superseded' and retired['SUPERSEDES_ATTEMPT_ID'] == failed['ATTEMPT_ID']
+    assert history.read_bytes() == saved
+    assert read_env(tmp_path / 'state/provisioning_attempt.env')['ATTEMPT_ID'] == main['ATTEMPT_ID']
