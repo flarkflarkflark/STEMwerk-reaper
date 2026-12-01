@@ -2162,7 +2162,8 @@ def test_linux_torch_stack_verify_helper_checks_backend_and_all_three_packages()
     assert "verify_current_torch_stack()" in script
     assert "import torchvision" in script
     assert "import torchaudio" in script
-    assert 'if core(torchvision_ver) != expected_torchvision:' in script
+    assert 'if core(torchvision_ver) != core(expected_torchvision):' in script
+    assert 'torchvision_ver != expected_torchvision or torchaudio_ver != expected_torchaudio or cuda != "12.8" or hip' in script
     assert 'if expected_backend == "rocm" and (hip is None or str(hip) == ""):' in script
     assert 'if expected_backend == "cuda" and (cuda is None or str(cuda) == ""):' in script
     assert 'log_step "torch_stack_verify_after_install=ok context=${_label} detail=${_probe}"' in script
@@ -2172,7 +2173,9 @@ def test_linux_torch_stack_verify_helper_checks_backend_and_all_three_packages()
 def test_linux_constraints_use_public_torch_versions_and_runtime_pins():
     script = Path("scripts/reaper/STEMwerk_Bootstrap_Linux.sh").read_text()
 
-    assert 'str(getattr(m, "__version__", "")).split("+", 1)[0]' in script
+    assert 'ver = str(getattr(m, "__version__", ""))' in script
+    assert 'if os.environ.get("STEMWERK_COMPONENT_BACKEND") != "cuda":' in script
+    assert 'ver = ver.split("+", 1)[0]' in script
     assert 'echo "numpy==${PINNED_NUMPY_VERSION}"' in script
     assert 'echo "llvmlite==${PINNED_LLVM_VERSION}"' in script
     assert 'echo "numba==${PINNED_NUMBA_VERSION}"' in script
