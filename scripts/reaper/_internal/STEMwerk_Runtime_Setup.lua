@@ -760,7 +760,7 @@ allow_cuda = False
 try:
     sys.path.insert(0, sys.argv[1])
     from stemwerk_component_setup import cuda_stack_available
-    allow_cuda = cuda_stack_available()
+    allow_cuda = cuda_stack_available(require_device=False)
 except Exception:
     pass
 if (tmj > 2 or (tmj == 2 and tmn >= 6)) and not (allow_rocm7_gfx1201 or allow_cuda):

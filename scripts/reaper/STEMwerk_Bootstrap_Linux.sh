@@ -552,10 +552,12 @@ try:
         import sys
         sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
         from stemwerk_component_setup import cuda_stack_available
-        allow_cuda = cuda_stack_available()
+        allow_cuda = cuda_stack_available(require_device=False)
         from stemwerk_component_setup import cuda_runtime_available
-        if allow_cuda and not cuda_runtime_available():
+        if allow_cuda and not cuda_runtime_available(require_device=False):
             errors.append("cuda_component_dependencies_incomplete")
+        if allow_cuda and not cuda_stack_available():
+            errors.append("cuda_runtime_device_unverified")
     if (major > 2 or (major == 2 and minor >= 6)) and not (allow_rocm7_gfx1201 or allow_cuda):
         errors.append("torch_too_new_for_demucs:" + ver)
     if backend == "rocm" and not (hip is not None and cuda_available and cuda_count > 0):
@@ -3218,10 +3220,12 @@ try:
         import sys
         sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
         from stemwerk_component_setup import cuda_stack_available
-        allow_cuda = cuda_stack_available()
+        allow_cuda = cuda_stack_available(require_device=False)
         from stemwerk_component_setup import cuda_runtime_available
-        if allow_cuda and not cuda_runtime_available():
+        if allow_cuda and not cuda_runtime_available(require_device=False):
             errors.append("cuda_component_dependencies_incomplete")
+        if allow_cuda and not cuda_stack_available():
+            errors.append("cuda_runtime_device_unverified")
     if (major > 2 or (major == 2 and minor >= 6)) and not (allow_rocm7_gfx1201 or allow_cuda):
         errors.append("torch_too_new_for_demucs:" + ver)
     if backend == "rocm":
@@ -3307,7 +3311,7 @@ try:
         import sys
         sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
         from stemwerk_component_setup import cuda_stack_available
-        allow_cuda = cuda_stack_available()
+        allow_cuda = cuda_stack_available(require_device=False)
     ok = ((major, minor) < (2, 6)) or allow_rocm7_gfx1201 or allow_cuda
     try:
         import torchaudio  # noqa: F401
@@ -3318,7 +3322,7 @@ try:
     if backend == "rocm":
         ok = ok and (hip is not None) and cuda_avail and cuda_cnt > 0
     elif backend == "cuda":
-        ok = ok and cuda_avail and cuda_cnt > 0
+        ok = ok and cuda_avail and cuda_cnt > 0 and cuda_stack_available()
     print("ok=%s|ver=%s|torchaudio=%s|hip=%s|cuda=%s|cnt=%s" % (ok, ver, torchaudio_present, hip, cuda_avail, cuda_cnt))
 except Exception as e:
     print("ok=False|err=%s" % e)

@@ -1606,8 +1606,10 @@ local function runPythonProbe(bundleDir, pythonPath)
         "    sys.path.insert(0, sys.argv[1])",
         "    from stemwerk_component_setup import cuda_stack_available",
         "    emit('cuda_stack_qualified', cuda_stack_available())",
+        "    emit('cuda_stack_identity', cuda_stack_available(require_device=False))",
         "except Exception:",
         "    emit('cuda_stack_qualified', 'unknown')",
+        "    emit('cuda_stack_identity', 'unknown')",
         "try:",
         "    import torch",
         "    version = tuple(int(x) for x in str(torch.__version__).split('+', 1)[0].split('.')[:2])",
@@ -6452,7 +6454,7 @@ local function performBundleCollection()
         if coreTorch then major, minor = coreTorch:match("^(%d+)%.(%d+)") end
         if major and minor then
             local torchTooNew = (tonumber(major) or 999) > 2 or ((tonumber(major) or 999) == 2 and (tonumber(minor) or 999) >= 6)
-            if pythonProbe.data.cuda_stack_qualified == "true" or pythonProbe.data.rocm_gfx1201_compatible == "true" then torchTooNew = false end
+            if pythonProbe.data.cuda_stack_identity == "true" or pythonProbe.data.rocm_gfx1201_compatible == "true" then torchTooNew = false end
             probeTorchSupported = torchTooNew and "no" or "yes"
             probeTorchaudioPresent = (probeTorchaudioVersion ~= "" and not probeTorchaudioVersion:find("missing", 1, true) and not probeTorchaudioVersion:find("import_error", 1, true)) and "yes" or "no"
             if torchTooNew then

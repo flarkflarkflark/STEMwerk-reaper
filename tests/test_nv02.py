@@ -308,7 +308,7 @@ def test_support_major_minor_parsing_and_qualified_cuda_exemption():
     for qualified, rocm, expected in [('true', 'false', 'yes'), ('false', 'false', 'no'), ('false', 'true', 'yes')]:
         lua = f'''
 local function trim(s) return tostring(s) end
-local pythonProbe = {{data={{torch="2.10.0+cu128", torchaudio="2.10.0+cu128", cuda_stack_qualified="{qualified}", rocm_gfx1201_compatible="{rocm}"}}}}
+local pythonProbe = {{data={{torch="2.10.0+cu128", torchaudio="2.10.0+cu128", cuda_stack_identity="{qualified}", rocm_gfx1201_compatible="{rocm}"}}}}
 {text[start:end]}
 assert(probeTorchSupported == "{expected}", probeTorchSupported)
 '''
@@ -446,3 +446,31 @@ def test_real_local_resolver_requires_exact_selected_cuda_wheel(tmp_path, select
         assert len(list((tmp_path / 'result').glob('torch-2.10.0+cu128-*.whl'))) == 1
     else:
         assert 'torch' in p.stdout + p.stderr
+
+
+def test_strict_probe_reports_device_failure_without_false_version_error(tmp_path, monkeypatch, capsys):
+    from types import ModuleType
+    boot = (ROOT / 'scripts/reaper/STEMwerk_Bootstrap_Linux.sh').read_text()
+    start = boot.index("  RUNTIME_VERIFY_PROBE=$(")
+    start = boot.index("\n", start) + 1
+    end = boot.index('\nPY\n', start)
+    code = boot[start:end]
+    names = ('numpy', 'numba', 'audio_separator', 'beartype', 'diffq', 'einops', 'julius', 'librosa',
+        'llvmlite', 'ml_collections', 'onnx', 'onnx2torch', 'pydub', 'requests', 'resampy',
+        'rotary_embedding_torch', 'samplerate', 'scipy', 'six', 'tqdm', 'yaml', 'onnxruntime', 'stemwerk_core', 'torchaudio')
+    for name in names:
+        m = ModuleType(name); m.__version__ = '1.26.4'; monkeypatch.setitem(sys.modules, name, m)
+    torch = ModuleType('torch'); torch.__version__ = '2.10.0+cu128'
+    torch.version = SimpleNamespace(hip=None, cuda='12.8')
+    torch.cuda = SimpleNamespace(is_available=lambda: True, device_count=lambda: 1, get_device_name=lambda _: 'Unqualified GPU')
+    monkeypatch.setitem(sys.modules, 'torch', torch)
+    policy = ModuleType('stemwerk_component_setup')
+    policy.cuda_stack_available = lambda *, require_device=True: not require_device
+    policy.cuda_runtime_available = lambda *, require_device=True: not require_device
+    monkeypatch.setitem(sys.modules, 'stemwerk_component_setup', policy)
+    monkeypatch.setenv('STEMWERK_BACKEND', 'cuda'); monkeypatch.setenv('STEMWERK_SETUP_INTERNAL', str(tmp_path))
+    with pytest.raises(SystemExit) as exc: exec(compile(code, '<strict-probe>', 'exec'), {})
+    assert exc.value.code == 1
+    output = capsys.readouterr().out
+    assert 'cuda_runtime_device_unverified' in output
+    assert 'torch_too_new_for_demucs' not in output and 'cuda_component_dependencies_incomplete' not in output
