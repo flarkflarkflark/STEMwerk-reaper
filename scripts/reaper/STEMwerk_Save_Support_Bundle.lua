@@ -2715,6 +2715,8 @@ function PROVISIONING.validate(receipt, context, runtimeState, component, seen, 
     end
     local refs = PROVISIONING.references(receipt)
     if not refs then return "invalid_attempt_reference" end
+    if mode ~= "component-apply" and mode ~= "component-verify"
+        and (receipt.CHILD_ATTEMPT_ID or receipt.CHILD_ATTEMPT_IDS) then return "invalid_parent_child_relationship" end
     local children, childSeen = {}, {}
     for _, ref in ipairs(refs) do
         if ref.id == id then return "cyclic_attempt_chain" end
@@ -2724,7 +2726,7 @@ function PROVISIONING.validate(receipt, context, runtimeState, component, seen, 
         if linked.ATTEMPT_ID ~= ref.id or linked.SCHEMA ~= "1" or linked.COMPONENT ~= receipt.COMPONENT then return "referenced_identity_mismatch" end
         if ref.key == "CHILD_ATTEMPT_ID" or ref.key == "CHILD_ATTEMPT_IDS" then
             if not childSeen[ref.id] then children[#children+1] = linked; childSeen[ref.id] = true end
-            if linked.PARENT_ATTEMPT_ID ~= id or linked.MODE == "component-apply" or linked.MODE == "component-verify"
+            if linked.PARENT_ATTEMPT_ID ~= id or not ({["component-main"]=true, ["drumsep-runtime"]=true, ["drumsep-rocm-runtime"]=true})[linked.MODE]
                 or (linked.BACKEND ~= receipt.BACKEND and not (receipt.COMPONENT == "drum_separation" and receipt.BACKEND == "rocm" and linked.BACKEND == "cpu")) then
                 return "invalid_parent_child_relationship"
             end
@@ -2732,8 +2734,10 @@ function PROVISIONING.validate(receipt, context, runtimeState, component, seen, 
                 or linked.STARTED_UTC < started or linked.FINISHED_UTC > finished then return "invalid_child_timestamps" end
             local cf, cl = PROVISIONING.uint(linked.LOG_START_BYTES), PROVISIONING.uint(linked.LOG_END_BYTES)
             if not cf or not cl or cf < first or cl > last then return "invalid_child_log_bounds" end
-            local reason = PROVISIONING.validate(linked, context, runtimeState, receipt.COMPONENT, seen, depth + 1)
-            if reason then return reason end
+            if not seen[ref.id] then
+                local reason = PROVISIONING.validate(linked, context, runtimeState, receipt.COMPONENT, seen, depth + 1)
+                if reason then return reason end
+            end
             if status == "ok" and linked.STATUS ~= "ok" then return "conflicting_child_status" end
         elseif ref.key == "PARENT_ATTEMPT_ID" then
             -- Reciprocal edges are checked without recursing back into the parent.
@@ -2745,11 +2749,15 @@ function PROVISIONING.validate(receipt, context, runtimeState, component, seen, 
             if not reciprocal then return "invalid_parent_child_relationship" end
             if linked.MODE ~= "component-apply" and linked.MODE ~= "component-verify" then return "invalid_parent_child_relationship" end
             if linked.STATUS == "running" then return "incomplete_parent_attempt" end
-            if linked.STATUS ~= "ok" and status == "ok" then return "conflicting_parent_status" end
+            if not seen[ref.id] and linked.STATUS ~= "ok" and status == "ok" then return "conflicting_parent_status" end
             if not isValidIsoUtcTimestamp(linked.STARTED_UTC) or not isValidIsoUtcTimestamp(linked.FINISHED_UTC)
                 or linked.STARTED_UTC > started or linked.FINISHED_UTC < finished then return "invalid_parent_timestamps" end
             local pf, pl = PROVISIONING.uint(linked.LOG_START_BYTES), PROVISIONING.uint(linked.LOG_END_BYTES)
             if not pf or not pl or pf > first or pl < last then return "invalid_parent_log_bounds" end
+            if not seen[ref.id] then
+                local reason = PROVISIONING.validate(linked, context, runtimeState, receipt.COMPONENT, seen, depth + 1)
+                if reason then return reason end
+            end
         else
             if not isValidIsoUtcTimestamp(linked.FINISHED_UTC) or linked.FINISHED_UTC > started then return "invalid_previous_timestamps" end
         end

@@ -370,3 +370,20 @@ def test_export_refuses_symlinked_reference(tmp_path):
     bundle, manifest = collect_history(tmp_path, parent, linked=[child], prepare=prepare)
     assert 'receipt_chain_complete=no' in manifest
     assert not (bundle / 'provisioning_attempts' / (child['ATTEMPT_ID'] + '.env')).exists()
+
+
+def test_component_verification_failure_after_successful_bootstrap_remains_fatal(tmp_path):
+    parent, child, state = attempt_pair()
+    parent.update(STATUS='failed', EXIT_CODE='1', STATUS_REASON='verification_failed')
+    run_receipt_lua(tmp_path, parent, linked=[child], runtime_state=state, expected='failed', fatal=True)
+
+
+@pytest.mark.parametrize('changes,expected', [
+    ({'SOURCE_SHA256': 'wrong'}, 'historical_source_mismatch'),
+    ({'EXIT_CODE': '1'}, 'conflicting_terminal_status'),
+    ({'STATUS': 'running'}, 'incomplete_parent_attempt'),
+])
+def test_direct_child_verdict_requires_consistent_parent(tmp_path, changes, expected):
+    parent, child, state = attempt_pair()
+    parent.update(changes)
+    run_receipt_lua(tmp_path, child, linked=[parent], runtime_state=state, expected=expected)
