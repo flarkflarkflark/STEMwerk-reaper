@@ -1,10 +1,53 @@
 {
   "schema": 1,
   "components": [
-    {"id": "normal_stems", "required": true, "runtime": ["main"], "models": ["normal.fast", "normal.quality", "normal.sixstem"]},
-    {"id": "drum_separation", "required": false, "runtime": ["main", "drum"], "models": ["drumsep"]},
-    {"id": "vocals_hq", "required": false, "runtime": ["main", "viperx"], "models": ["vocals_hq"]},
-    {"id": "vocal_dereverb", "required": false, "runtime": ["main", "viperx", "foxjoy"], "models": ["vocals_hq", "dereverb"]}
+    {
+      "id": "normal_stems",
+      "required": true,
+      "runtime": [
+        "main"
+      ],
+      "models": [
+        "normal.fast",
+        "normal.quality",
+        "normal.sixstem"
+      ]
+    },
+    {
+      "id": "drum_separation",
+      "required": false,
+      "runtime": [
+        "main",
+        "drum"
+      ],
+      "models": [
+        "drumsep"
+      ]
+    },
+    {
+      "id": "vocals_hq",
+      "required": false,
+      "runtime": [
+        "main",
+        "viperx"
+      ],
+      "models": [
+        "vocals_hq"
+      ]
+    },
+    {
+      "id": "vocal_dereverb",
+      "required": false,
+      "runtime": [
+        "main",
+        "viperx",
+        "foxjoy"
+      ],
+      "models": [
+        "vocals_hq",
+        "dereverb"
+      ]
+    }
   ],
   "drumsep_stage_g_identity": {
     "stemwerk_drumsep_process.py": {
@@ -157,7 +200,7 @@
   },
   "nvidia_provisioning_identity": {
     "STEMwerk_Bootstrap_Linux.sh": {
-      "current_sha256": "75776c155e017d9fe68f0ffbf3b40de4ebd445aca33646ae144fcf9207b3abdd",
+      "current_sha256": "764f35ca40e586cef341fc6e88df43e7a79613ac37bcc1477a2f3592e2db5b64",
       "baseline_sha256": "15acceaf0421aa574029c0a055800e71806c87955719aa495349a453496a29ee",
       "reverse_line_edits": [
         [
@@ -251,48 +294,53 @@
           "      prepare_main_torch_wheelcache \"cuda\"\n"
         ],
         [
-          2779,
-          2787,
+          2554,
+          2560,
+          "      STEMWERK_ACTIVE_MAIN_TORCH_CACHE=\"\"\n"
+        ],
+        [
+          2784,
+          2792,
           ""
         ],
         [
-          2789,
-          2790,
+          2794,
+          2795,
           "          if [ \"${COMPONENT_BACKEND}\" = \"rocm\" ]; then\n"
         ],
         [
-          2797,
-          2798,
+          2802,
+          2803,
           "        \"${VENV_PY}\" - <<'PY' 2>/dev/null\n"
         ],
         [
-          2799,
-          2800,
+          2804,
+          2805,
           ""
         ],
         [
-          2803,
-          2806,
+          2808,
+          2811,
           "        ver = str(getattr(m, \"__version__\", \"\")).split(\"+\", 1)[0]\n"
         ],
         [
-          3074,
-          3075,
+          3079,
+          3080,
           "  RUNTIME_VERIFY_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
         ],
         [
-          3148,
-          3155,
+          3153,
+          3160,
           "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
         ],
         [
-          3204,
-          3205,
+          3209,
+          3210,
           "  VENV_TORCH_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
         ],
         [
-          3234,
-          3241,
+          3239,
+          3246,
           "    ok = ((major, minor) < (2, 6)) or allow_rocm7_gfx1201\n"
         ]
       ]

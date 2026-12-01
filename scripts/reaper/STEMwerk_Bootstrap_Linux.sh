@@ -2552,7 +2552,12 @@ else
       log_stage "Installing CUDA torch"
       prepare_main_torch_wheelcache "cuda" "${SELECTED_TORCH_INDEX}"
       install_linux_torch_stack "cuda" || set_status "deps_failed" "torch_cuda_install_failed"
-      STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
+      # NV-02A: the pinned local-version wheels must remain visible to the
+      # downstream download resolver, including dependency repair. PyPI stays
+      # the general index; only the selected backend bucket is added as links.
+      if [ "${COMPONENT_BACKEND}" != "cuda" ]; then
+        STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
+      fi
       log_nvidia_packages "CUDA torch install"
     fi
 
