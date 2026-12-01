@@ -71,13 +71,16 @@ def test_runtime_recognition_is_strict_and_cpu_survives_mask(monkeypatch, defect
     torch = ModuleType("torch")
     torch.__version__ = versions["torch"]
     torch.version = SimpleNamespace(cuda="13.0" if defect == "cuda" else "12.8", hip="7.0" if defect == "hip" else None)
+    torch.cuda = SimpleNamespace(is_available=lambda: defect != "missing_gpu", device_count=lambda: 0 if defect == "missing_gpu" else 1,
+        get_device_name=lambda _: "Other GPU" if defect == "hardware" else GPU["name"],
+        get_device_capability=lambda _: (8, 6))
     monkeypatch.setitem(sys.modules, "torch", torch)
     records = [] if defect == "missing_gpu" else [{**GPU, "name": "Other GPU"} if defect == "hardware" else GPU]
     core = ModuleType("stemwerk_core")
     core.devices = SimpleNamespace(discover_cuda_devices=lambda: records)
     monkeypatch.setitem(sys.modules, "stemwerk_core", core)
     monkeypatch.setattr(importlib.metadata, "version", lambda name: versions[name])
-    monkeypatch.setattr(importlib, "import_module", lambda name: ModuleType(name))
+    monkeypatch.setattr(importlib, "import_module", lambda name: SimpleNamespace(__version__=versions.get(name)))
     monkeypatch.setattr(setup.platform, "system", lambda: "Linux")
     monkeypatch.setattr(setup.platform, "release", lambda: "microsoft" if defect == "wsl" else "arch")
     assert setup.cuda_runtime_available() == (defect is None)

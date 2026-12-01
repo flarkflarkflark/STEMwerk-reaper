@@ -1593,6 +1593,9 @@ local function runPythonProbe(bundleDir, pythonPath)
         "    emit('torch_cuda_device_count', torch.cuda.device_count() if torch.cuda.is_available() else 0)",
         "    emit('torch_cuda_version', getattr(getattr(torch, 'version', None), 'cuda', ''))",
         "    emit('torch_hip_version', getattr(getattr(torch, 'version', None), 'hip', ''))",
+        "    sys.path.insert(0, sys.argv[1])",
+        "    from stemwerk_component_setup import cuda_stack_available",
+        "    emit('cuda_stack_qualified', cuda_stack_available())",
         "    emit('hsa_override_gfx_version', os.environ.get('HSA_OVERRIDE_GFX_VERSION', ''))",
         "    emit('stemwerk_gfx1031_override_source', os.environ.get('STEMWERK_GFX1031_OVERRIDE_SOURCE', ''))",
         "    backends = getattr(torch, 'backends', None)",
@@ -1623,7 +1626,7 @@ local function runPythonProbe(bundleDir, pythonPath)
     }, "\n")
 
     writeFile(probeScriptPath, probeScript, "wb")
-    local rc, out = execCommand(pythonPath, {probeScriptPath}, 15000)
+    local rc, out = execCommand(pythonPath, {probeScriptPath, joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "_internal")}, 15000)
     result.rawOutput = out or ""
     result.data = parseKeyValueText(result.rawOutput)
     result.status = (rc == 0 and next(result.data) ~= nil) and "ok" or "failed"
@@ -6345,6 +6348,7 @@ local function performBundleCollection()
         local major, minor = coreTorch and coreTorch:match("^(%d+)%.(%d+)")
         if major and minor then
             local torchTooNew = (tonumber(major) or 999) > 2 or ((tonumber(major) or 999) == 2 and (tonumber(minor) or 999) >= 6)
+            if pythonProbe.data.cuda_stack_qualified == "true" then torchTooNew = false end
             probeTorchSupported = torchTooNew and "no" or "yes"
             probeTorchaudioPresent = (probeTorchaudioVersion ~= "" and not probeTorchaudioVersion:find("missing", 1, true) and not probeTorchaudioVersion:find("import_error", 1, true)) and "yes" or "no"
             if torchTooNew then

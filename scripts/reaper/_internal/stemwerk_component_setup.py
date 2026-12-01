@@ -155,28 +155,52 @@ def detected_cuda():
         return []
 
 
-def cuda_runtime_available(*, require_device=True):
-    """Verify the existing qualified identity, imports and live adapter; no weights."""
+def cuda_stack_available(*, require_device=True):
+    """Qualified torch identity/device only; no component imports or model loads."""
     try:
         import importlib
         import importlib.metadata as md
         import torch
-        vendor = str(HERE.parent / "vendor/stemwerk-core/src")
-        sys.path.insert(0, vendor)
-        from stemwerk_core import devices
         if platform.system() != "Linux" or "microsoft" in platform.release().lower():
             return False
-        for name in ("torch", "torchaudio", "torchvision", "audio-separator", "numpy",
-                     "onnx", "onnxruntime", "onnx2torch", "numba", "llvmlite",
-                     "librosa", "scipy", "soundfile", "ml-collections"):
+        for name in ("torch", "torchaudio", "torchvision"):
             if md.version(name) != CUDA_PROFILE[name]:
+                return False
+            if importlib.import_module(name).__version__ != CUDA_PROFILE[name]:
                 return False
         if torch.__version__ != CUDA_PROFILE["torch"] or torch.version.cuda != CUDA_PROFILE["cuda"] or torch.version.hip:
             return False
-        for name in ("torchaudio", "torchvision", "audio_separator.separator.architectures.demucs_separator",
+        if not require_device:
+            return True
+        if not torch.cuda.is_available():
+            return False
+        return any(is_cuda_qualified_adapter({
+            "name": torch.cuda.get_device_name(i),
+            "compute_capability": ".".join(map(str, torch.cuda.get_device_capability(i))),
+        }) for i in range(torch.cuda.device_count()))
+    except (Exception, SystemExit):
+        return False
+
+
+def cuda_runtime_available(*, require_device=True):
+    """Complete component dependency readiness, separate from torch identity.
+
+    This is import/version evidence, never model readiness or inference evidence.
+    """
+    if not cuda_stack_available(require_device=require_device):
+        return False
+    try:
+        import importlib
+        import importlib.metadata as md
+        sys.path.insert(0, str(HERE.parent / "vendor/stemwerk-core/src"))
+        for name in ("audio-separator", "numpy", "onnx", "onnxruntime", "onnx2torch",
+                     "numba", "llvmlite", "librosa", "scipy", "soundfile", "ml-collections"):
+            if md.version(name) != CUDA_PROFILE[name]:
+                return False
+        for name in ("stemwerk_core", "audio_separator.separator.architectures.demucs_separator",
                      "onnx", "onnxruntime", "onnx2torch", "samplerate"):
             importlib.import_module(name)
-        return not require_device or any(is_cuda_qualified_adapter(record) for record in devices.discover_cuda_devices())
+        return True
     except (Exception, SystemExit):
         return False
 

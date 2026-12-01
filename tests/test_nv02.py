@@ -64,3 +64,65 @@ def test_download_and_install_resolve_exact_cuda_local_version(tmp_path, monkeyp
     for cmd in commands:
         assert str(cuda) in cmd and str(tmp_path / 'cp312-linux_x86_64/pypi') in cmd
         assert not any('/rocm' in arg or arg.endswith('/cpu') for arg in cmd)
+
+
+def fake_cuda(monkeypatch, *, defect=None):
+    import importlib
+    import importlib.metadata
+    from types import ModuleType
+    versions = dict(setup.CUDA_PROFILE)
+    if defect in ('torch', 'torchaudio', 'torchvision'):
+        versions[defect] = '2.5.1+cpu'
+    torch = ModuleType('torch')
+    torch.__version__ = versions['torch']
+    torch.version = SimpleNamespace(cuda=None if defect == 'cpu' else '12.8', hip=None)
+    torch.cuda = SimpleNamespace(is_available=lambda: defect != 'missing_gpu', device_count=lambda: 1,
+        get_device_name=lambda _: 'Other GPU' if defect == 'adapter' else 'NVIDIA GeForce RTX 3060 Laptop GPU',
+        get_device_capability=lambda _: (8, 6))
+    monkeypatch.setitem(sys.modules, 'torch', torch)
+    def version(name):
+        if name == 'audio-separator':
+            raise importlib.metadata.PackageNotFoundError(name)
+        return versions[name]
+    monkeypatch.setattr(importlib.metadata, 'version', version)
+    monkeypatch.setattr(importlib, 'import_module', lambda name: SimpleNamespace(__version__=versions.get(name)))
+    monkeypatch.setattr(setup.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(setup.platform, 'release', lambda: 'arch')
+
+
+@pytest.mark.parametrize('defect', [None, 'torch', 'torchaudio', 'torchvision', 'cpu', 'adapter', 'missing_gpu'])
+def test_cuda_identity_is_independent_of_missing_components(monkeypatch, defect):
+    fake_cuda(monkeypatch, defect=defect)
+    assert setup.cuda_stack_available() == (defect is None)
+    assert not setup.cuda_runtime_available()
+
+
+def test_incomplete_valid_cuda_does_not_request_rebuild(tmp_path):
+    # Real extracted shell function, fake torch/profile modules, no runtime changes.
+    fake = tmp_path / 'stemwerk_component_setup.py'
+    fake.write_text('def cuda_stack_available(): return True\n')
+    (tmp_path / 'torch.py').write_text('__version__="2.10.0+cu128"\nfrom types import SimpleNamespace\nversion=SimpleNamespace(hip=None)\n')
+    script = f'''set -eu
+BACKEND=cuda
+SCRIPT_DIR={str(tmp_path)!r}
+log_step() {{ printf '%s\\n' "$*"; }}
+{shell_function('venv_torch_requires_rebuild')}
+venv_torch_requires_rebuild {sys.executable!r}
+'''
+    # Function takes a python path; its helper path is supplied by SCRIPT_DIR/_internal.
+    internal = tmp_path / '_internal'; internal.mkdir()
+    (internal / fake.name).write_text(fake.read_text())
+    p = subprocess.run(['bash', '-c', script], capture_output=True, text=True,
+        env={**os.environ, 'PYTHONPATH': str(tmp_path), 'PYTHONDONTWRITEBYTECODE': '1'})
+    assert p.returncode == 1 and 'compatible: 2.10.0+cu128' in p.stdout, p.stdout + p.stderr
+
+
+def test_strict_readiness_still_requires_full_components():
+    text = (ROOT / 'scripts/reaper/STEMwerk_Bootstrap_Linux.sh').read_text()
+    assert text.count('errors.append("cuda_component_dependencies_incomplete")') == 2
+    for name in ('STEMwerk_Setup_Internal.lua', 'STEMwerk_Runtime_Setup.lua'):
+        assert 'from stemwerk_component_setup import cuda_stack_available' in (INTERNAL / name).read_text()
+    # Compatibility handling remains scoped to existing Demucs worker paths.
+    worker = (ROOT / 'scripts/reaper/audio_separator_process.py').read_text()
+    assert 'if not _is_demucs_model(model_name):' in worker
+    assert 'os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"' in worker

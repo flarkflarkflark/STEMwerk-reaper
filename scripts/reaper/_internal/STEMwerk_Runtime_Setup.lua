@@ -756,7 +756,14 @@ allow_rocm7_gfx1201 = (
     and cuda_count > 0
     and ("rx 9070" in dev_text or "gfx1201" in dev_text)
 )
-if (tmj > 2 or (tmj == 2 and tmn >= 6)) and not allow_rocm7_gfx1201:
+allow_cuda = False
+try:
+    sys.path.insert(0, sys.argv[1])
+    from stemwerk_component_setup import cuda_stack_available
+    allow_cuda = cuda_stack_available()
+except Exception:
+    pass
+if (tmj > 2 or (tmj == 2 and tmn >= 6)) and not (allow_rocm7_gfx1201 or allow_cuda):
     print("torch_too_new:" + t)
     sys.exit(2)
 try:
@@ -784,7 +791,7 @@ print("ok")
     end
     wf:write(script)
     wf:close()
-    local cmd = commandQuote(pythonPath) .. " " .. commandQuote(tmpPy)
+    local cmd = commandQuote(pythonPath) .. " " .. commandQuote(tmpPy) .. " " .. commandQuote((C.script_path or "") .. "_internal")
     local rc, out = execCommandWithOutput(cmd, 15000)
     pcall(os.remove, tmpPy)
     local text = trim(out or "")

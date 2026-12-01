@@ -537,8 +537,11 @@ try:
     if backend == "cuda":
         import sys
         sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+        from stemwerk_component_setup import cuda_stack_available
+        allow_cuda = cuda_stack_available()
         from stemwerk_component_setup import cuda_runtime_available
-        allow_cuda = cuda_runtime_available()
+        if allow_cuda and not cuda_runtime_available():
+            errors.append("cuda_component_dependencies_incomplete")
     if (major > 2 or (major == 2 and minor >= 6)) and not (allow_rocm7_gfx1201 or allow_cuda):
         errors.append("torch_too_new_for_demucs:" + ver)
     if backend == "rocm" and not (hip is not None and cuda_available and cuda_count > 0):
@@ -1759,8 +1762,8 @@ try:
     if backend == "cuda":
         import sys
         sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
-        from stemwerk_component_setup import cuda_runtime_available
-        allow_cuda = cuda_runtime_available()
+        from stemwerk_component_setup import cuda_stack_available
+        allow_cuda = cuda_stack_available()
     if allow_cuda:
         print("ok|" + ver)
     elif backend == "rocm" and (major, minor) == (2, 10) and hip:
@@ -3155,8 +3158,11 @@ try:
     if backend == "cuda":
         import sys
         sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+        from stemwerk_component_setup import cuda_stack_available
+        allow_cuda = cuda_stack_available()
         from stemwerk_component_setup import cuda_runtime_available
-        allow_cuda = cuda_runtime_available()
+        if allow_cuda and not cuda_runtime_available():
+            errors.append("cuda_component_dependencies_incomplete")
     if (major > 2 or (major == 2 and minor >= 6)) and not (allow_rocm7_gfx1201 or allow_cuda):
         errors.append("torch_too_new_for_demucs:" + ver)
     if backend == "rocm":
@@ -3241,8 +3247,8 @@ try:
     if backend == "cuda":
         import sys
         sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
-        from stemwerk_component_setup import cuda_runtime_available
-        allow_cuda = cuda_runtime_available()
+        from stemwerk_component_setup import cuda_stack_available
+        allow_cuda = cuda_stack_available()
     ok = ((major, minor) < (2, 6)) or allow_rocm7_gfx1201 or allow_cuda
     try:
         import torchaudio  # noqa: F401
