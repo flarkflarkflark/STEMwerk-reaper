@@ -877,14 +877,39 @@ def write_provisioning_attempt(base, record, *, publish_latest=True):
 
 def new_provisioning_attempt(base, mode, backend, component):
     log = base / "logs/components.log"
+    if log.parent.is_symlink() or log.is_symlink():
+        raise ValueError("unsafe_setup_path")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.touch(exist_ok=True)
     now = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"SCHEMA": 1, "ATTEMPT_ID": uuid.uuid4().hex, "MODE": mode,
+    record = {"SCHEMA": 1, "ATTEMPT_ID": uuid.uuid4().hex, "MODE": mode,
               "COMPONENT": component,
               "BACKEND": backend, "STARTED_UTC": now(), "FINISHED_UTC": "",
               "STATUS": "running", "STATUS_REASON": "", "EXIT_CODE": "",
               "LOG_NAME": "components.log", "LOG_START_BYTES": log.stat().st_size if log.exists() else 0,
-              "LOG_END_BYTES": "", "SOURCE_SHA256": hashlib.sha256(
-                  (HERE.parent / "STEMwerk_Bootstrap_Linux.sh").read_bytes()).hexdigest()}
+              "LOG_END_BYTES": ""}
+    for key, path in {
+        "SOURCE_SHA256": HERE.parent / "STEMwerk_Bootstrap_Linux.sh",
+        "SETUP_SOURCE_SHA256": Path(__file__),
+        "POLICY_SOURCE_SHA256": HERE / "stemwerk_components.json",
+        "WHEEL_CACHE_SOURCE_SHA256": HERE / "stemwerk_wheel_cache.py",
+        "DEVICES_SOURCE_SHA256": HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py",
+    }.items():
+        record[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if mode in {"component-apply", "component-verify", "component-deselected"}:
+        previous = read_attempt(base / "state" / ("provisioning_latest_" + component + ".env"))
+        if re.fullmatch("[0-9a-f]{32}", previous.get("ATTEMPT_ID", "")):
+            record["PREVIOUS_ATTEMPT_ID"] = previous["ATTEMPT_ID"]
+    return record
+
+
+def read_attempt(path):
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("unsafe_setup_path")
+    try:
+        return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line)
+    except FileNotFoundError:
+        return {}
 
 
 def supersede_unselected_attempts(base, selected, backend):
@@ -910,6 +935,21 @@ def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False)
     now = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     record = new_provisioning_attempt(base, mode, backend,
         "normal_stems" if mode == "component-main" else "drum_separation")
+    parent = read_attempt(base / "state/provisioning_attempt.env")
+    # Multiple bootstrap calls (e.g. ROCm drums plus its CPU auxiliary) may
+    # leave the preceding child as the latest receipt while Apply still runs.
+    parent_id = parent.get("PARENT_ATTEMPT_ID", "")
+    if re.fullmatch("[0-9a-f]{32}", parent_id):
+        candidate = read_attempt(base / "state/provisioning_attempts" / (parent_id + ".env"))
+        if parent.get("ATTEMPT_ID") in candidate.get("CHILD_ATTEMPT_IDS", "").split(","):
+            parent = candidate
+    if (parent.get("MODE") in {"component-apply", "component-verify"}
+            and parent.get("STATUS") == "running" and parent.get("COMPONENT") == record["COMPONENT"]):
+        record["PARENT_ATTEMPT_ID"] = parent["ATTEMPT_ID"]
+        children = parent.get("CHILD_ATTEMPT_IDS", "").split(",") if parent.get("CHILD_ATTEMPT_IDS") else []
+        children.append(record["ATTEMPT_ID"])
+        parent["CHILD_ATTEMPT_IDS"] = ",".join(children)
+        write_provisioning_attempt(base, parent)
     write_provisioning_attempt(base, record)
     try:
         result = _bootstrap_process(base, cache, mode, backend, drum_source=drum_source,
@@ -1142,10 +1182,11 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             save_state(base, state)
             # Include model-only failures and the component's final verification,
             # not just failures that reached the runtime bootstrap subprocess.
-            active = base / "state/provisioning_attempt.env"
-            child = dict(line.split("=", 1) for line in active.read_text(encoding="utf-8").splitlines() if "=" in line)
-            if child.get("ATTEMPT_ID") != attempt["ATTEMPT_ID"] and child.get("COMPONENT") == cid:
-                attempt["CHILD_ATTEMPT_ID"] = child["ATTEMPT_ID"]
+            retained = read_attempt(base / "state/provisioning_attempts" / (attempt["ATTEMPT_ID"] + ".env"))
+            if retained.get("CHILD_ATTEMPT_IDS"):
+                attempt["CHILD_ATTEMPT_IDS"] = retained["CHILD_ATTEMPT_IDS"]
+                attempt["CHILD_ATTEMPT_ID"] = retained["CHILD_ATTEMPT_IDS"].split(",")[-1]
+                child = read_attempt(base / "state/provisioning_attempts" / (attempt["CHILD_ATTEMPT_ID"] + ".env"))
                 for key in ("BOOTSTRAP_STATUS", "BOOTSTRAP_STATUS_REASON"):
                     if key in child:
                         attempt[key] = child[key]

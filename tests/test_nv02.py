@@ -285,30 +285,26 @@ def test_provisioning_receipts_keep_history_and_terminal_identity(tmp_path, monk
     ('missing', '', '', False, 'not_collected', False),
     ('missing_timestamp', '', '', True, 'invalid_timestamp', False),
 ])
-def test_support_current_and_historical_provisioning(status, session, bootstrap_id, retained, expected, fatal):
-    source = (ROOT / 'scripts/reaper/STEMwerk_Save_Support_Bundle.lua').read_text()
-    start = source.index('local function isValidIsoUtcTimestamp(')
-    end = source.index('local function collectCurrentSessionEvidence(', start)
-    functions = source[start:end]
-    data = {'SCHEMA': '1', 'ATTEMPT_ID': 'a' * 32, 'MODE': 'component-main', 'STATUS': status,
-        'STARTED_UTC': '2026-12-01T04:00:00Z', 'FINISHED_UTC': '2026-12-01T04:01:00Z', 'EXIT_CODE': '0' if status == 'ok' else '1'}
-    if status == 'missing': data = {}
-    if status == 'missing_timestamp': data.update(STATUS='failed', STARTED_UTC='')
-    table = '{' + ','.join('[' + json.dumps(k) + ']=' + json.dumps(v) for k, v in data.items()) + '}'
-    lua = f'''
-local receipt = {table}
-local function trim(s) return (tostring(s):gsub("^%s+", ""):gsub("%s+$", "")) end
-local function joinPath(...) return table.concat({{...}}, "/") end
-local function readEnvFile(_) return receipt end
-local function readFile(_) return "same receipt" end
-local function fileExists(_) return {str(retained).lower()} end
-{functions}
-local result = classifyProvisioningAttempt("base", {json.dumps(session)}, {{PROVISIONING_ATTEMPT_ID={json.dumps(bootstrap_id)}}})
-assert(result.status == {json.dumps(expected)}, result.status)
-assert(result.currentFailure == {str(fatal).lower()})
-'''
-    p = subprocess.run(['lua', '-'], input=lua, text=True, capture_output=True)
-    assert p.returncode == 0, p.stderr
+def test_support_current_and_historical_provisioning(tmp_path, status, session, bootstrap_id, retained, expected, fatal):
+    # Use real bounded receipt files; the old mocks omitted provenance entirely.
+    from tests.test_nv03 import receipt_fixture, run_receipt_lua
+    receipt = receipt_fixture(MODE='component-main', STATUS=status,
+        EXIT_CODE='0' if status == 'ok' else '1',
+        BOOTSTRAP_STATUS='ok' if status == 'ok' else 'deps_failed', BOOTSTRAP_STATUS_REASON='fixture')
+    state = {'PROVISIONING_ATTEMPT_ID': bootstrap_id or receipt['ATTEMPT_ID'],
+        'STATUS': receipt['BOOTSTRAP_STATUS'], 'STATUS_REASON': 'fixture'}
+    linked = []
+    if status == 'missing': receipt = None; state = {}
+    if status == 'missing_timestamp': receipt.update(STATUS='failed', STARTED_UTC='')
+    if status == 'superseded':
+        receipt.update(MODE='component-deselected', EXIT_CODE='0', SUPERSEDES_ATTEMPT_ID='c' * 32)
+        receipt.pop('BOOTSTRAP_STATUS'); receipt.pop('BOOTSTRAP_STATUS_REASON')
+        linked = [receipt_fixture(ATTEMPT_ID='c' * 32, FINISHED_UTC=receipt['STARTED_UTC'])]
+    def prepare(base):
+        if receipt and not retained:
+            (base / 'state/provisioning_attempts' / (receipt['ATTEMPT_ID'] + '.env')).unlink()
+    run_receipt_lua(tmp_path, receipt, linked=linked, runtime_state=state, session=session,
+        expected=expected, fatal=fatal, prepare=prepare)
 
 
 def test_support_major_minor_parsing_and_qualified_cuda_exemption():
@@ -331,35 +327,17 @@ assert(probeTorchSupported == "{expected}", probeTorchSupported)
     (True, 'ok', 1, 'not_proven'),
     (False, 'not_proven', 0, 'not_proven'),
 ])
-def test_manifest_counts_provisioning_failure_without_inventing_inference(failed, worker_status, expected_count, expected_health):
-    text = (ROOT / 'scripts/reaper/STEMwerk_Save_Support_Bundle.lua').read_text()
-    start = text.index('local function isValidIsoUtcTimestamp(')
-    end = text.index('local function collectPersistedRunDiagnostics(', start)
-    functions = text[start:end]
-    lua = f'''
-local receipt = {{SCHEMA="1",ATTEMPT_ID=string.rep("a",32),MODE="component-main",STATUS="{'failed' if failed else 'ok'}",EXIT_CODE="{'1' if failed else '0'}",STARTED_UTC="2026-12-01T04:00:00Z",FINISHED_UTC="2026-12-01T04:01:00Z"}}
-local CURRENT_EVIDENCE_PHASES = {{}}
-local function trim(s) return (tostring(s):gsub("^%s+", ""):gsub("%s+$", "")) end
-local function joinPath(...) return table.concat({{...}}, "/") end
-local function readEnvFile(path) if path:find("drum_separation",1,true) then return {{}} end return receipt end
-local function readFile(_) return "same receipt" end
-local function fileExists(path) return not path:find("drum_separation",1,true) end
-local function findCurrentEvidenceRoot(...) return "" end
-local function ensureDir(...) end
-local function copySupportTextFile(...) return true end
-local function writeFile(...) return true end
-local function appendLine(lines, value) table.insert(lines, value) end
-local function appendKey(lines, key, value) table.insert(lines, key .. "=" .. tostring(value)) end
-local function classifyOnnxFallback(_, _, healthy) return {{runtimeHealthy=healthy}} end
-{functions}
-local lines = collectCurrentSessionEvidence("base","logs","cache","bundle",{{}},{{}},{{status="{worker_status}",run="",reason="fixture"}})
+def test_manifest_counts_provisioning_failure_without_inventing_inference(tmp_path, failed, worker_status, expected_count, expected_health):
+    from tests.test_nv03 import receipt_fixture, run_receipt_lua
+    receipt = receipt_fixture(STATUS='failed' if failed else 'ok', EXIT_CODE='1' if failed else '0')
+    tail = f'''
+local lines = collectCurrentSessionEvidence(base,base .. "/logs","cache","bundle",{{}},runtimeState,{{status="{worker_status}",run="",reason="fixture"}})
 local out = table.concat(lines,"\\n")
 assert(out:find("current_provisioning_fatal_error_count={expected_count}",1,true),out)
 assert(out:find("current_fatal_error_count={expected_count}",1,true),out)
 assert(out:find("final_runtime_health={expected_health}",1,true),out)
 '''
-    p = subprocess.run(['lua', '-'], input=lua, text=True, capture_output=True)
-    assert p.returncode == 0, p.stderr
+    run_receipt_lua(tmp_path, receipt, collect=True, tail=tail)
 
 
 def test_normal_only_selection_never_provisions_drum(tmp_path, monkeypatch):

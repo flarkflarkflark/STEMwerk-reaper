@@ -55,3 +55,214 @@ def test_canonical_discovery_qualifies_visible_adapter_not_only_ordinal_zero(mon
     torch.cuda.get_device_properties = lambda i: [bad, good][i]
     torch.cuda.get_arch_list = lambda: ['sm_80']  # Same major, older minor is compatible.
     assert setup.cuda_stack_available()
+
+
+SOURCE_KEYS = ('SOURCE_SHA256', 'SETUP_SOURCE_SHA256', 'POLICY_SOURCE_SHA256',
+               'WHEEL_CACHE_SOURCE_SHA256', 'DEVICES_SOURCE_SHA256')
+
+
+def receipt_fixture(**changes):
+    return {**dict.fromkeys(SOURCE_KEYS, 'b' * 64), 'SCHEMA': '1', 'ATTEMPT_ID': 'a' * 32,
+        'COMPONENT': 'normal_stems', 'MODE': 'component-apply', 'BACKEND': 'cuda',
+        'STARTED_UTC': '2026-12-01T04:00:00Z', 'FINISHED_UTC': '2026-12-01T04:01:00Z',
+        'STATUS': 'ok', 'STATUS_REASON': 'component_verified', 'EXIT_CODE': '0',
+        'LOG_NAME': 'components.log', 'LOG_START_BYTES': '0', 'LOG_END_BYTES': '100', **changes}
+
+
+def lua_table(value):
+    if isinstance(value, dict):
+        return '{' + ','.join('[' + json.dumps(k) + ']=' + lua_table(v) for k, v in value.items()) + '}'
+    if isinstance(value, bool): return str(value).lower()
+    return json.dumps(value)
+
+
+def run_receipt_lua(tmp_path, receipt, *, linked=(), runtime_state=None, component=None,
+                    session='', expected=None, fatal=False, tail='', collect=False, prepare=None):
+    base = tmp_path / 'runtime'
+    history = base / 'state/provisioning_attempts'
+    history.mkdir(parents=True, exist_ok=True)
+    log = base / 'logs/components.log'
+    log.parent.mkdir(exist_ok=True)
+    log.write_bytes(b'x' * 200)
+    def write(path, data):
+        path.write_text(''.join(f'{k}={v}\n' for k, v in data.items()))
+    pointer = base / 'state' / (f'provisioning_latest_{component}.env' if component else 'provisioning_attempt.env')
+    if receipt is not None:
+        write(pointer, receipt)
+        write(history / (receipt['ATTEMPT_ID'] + '.env'), receipt)
+    for data in linked: write(history / (data['ATTEMPT_ID'] + '.env'), data)
+    if prepare: prepare(base)
+    source = (ROOT / 'scripts/reaper/STEMwerk_Save_Support_Bundle.lua').read_text()
+    start = source.index('local function isValidIsoUtcTimestamp(')
+    end = source.index('local function collectPersistedRunDiagnostics(' if collect else 'local function collectCurrentSessionEvidence(', start)
+    functions = source[start:end]
+    script = r'''
+local OS = 'Linux'
+local function trim(s) return (tostring(s or ''):gsub('^%s+', ''):gsub('%s+$', '')) end
+local function normalizePath(s) return s end
+local function joinPath(...) return table.concat({...}, '/') end
+local function fileExists(p) local f=io.open(p,'rb'); if f then f:close(); return true end return false end
+local function fileSizeBytes(p) local f=io.open(p,'rb'); if not f then return nil end local n=f:seek('end'); f:close(); return n end
+local function execCommand(cmd,args)
+    local function quote(s) return "'" .. s:gsub("'", "'\\''") .. "'" end
+    local a={quote(cmd)}; for _,v in ipairs(args) do a[#a+1]=quote(v) end
+    local f=io.popen(table.concat(a,' ') .. ' 2>/dev/null'); local out=f:read('*a'); local ok=f:close()
+    return ok and 0 or 1,out
+end
+local function readEnvFile(p)
+    local out={}; local f=io.open(p,'rb'); if not f then return out end
+    for line in f:lines() do local k,v=line:match('^([^=]+)=(.*)$'); if k then out[k]=v end end f:close(); return out
+end
+local function readFile(p) local f=io.open(p,'rb'); if not f then return nil end local out=f:read('*a'); f:close(); return out end
+local CURRENT_EVIDENCE_PHASES = {}
+local function findCurrentEvidenceRoot(...) return '' end
+local function ensureDir(...) end
+local function copySupportTextFile(...) return true,'full' end
+local function writeFile(...) return true end
+local function enumerateFiles(...) return {} end
+local function appendLine(lines, value) table.insert(lines, value) end
+local function appendKey(lines, key, value) table.insert(lines, key .. '=' .. tostring(value)) end
+local function classifyOnnxFallback(_, _, healthy) return {runtimeHealthy=healthy} end
+'''
+    script += '\nlocal INSTALL = {scriptsDir=' + json.dumps(str(ROOT / 'scripts/reaper')) + '}\n'
+    script += functions
+    script += '\nlocal base=' + json.dumps(str(base))
+    script += '\nlocal context={runtimeBase=base,sources=' + lua_table(dict.fromkeys(SOURCE_KEYS, 'b' * 64)) + ',now="2026-12-01T23:59:59Z",safeFile=PROVISIONING.safeFile}\n'
+    # Collection uses a single source-hashing context; replace only for synthetic receipts.
+    script += 'PROVISIONING.context=function(_) return context end\n' if collect else ''
+    script += 'local runtimeState=' + lua_table(runtime_state or {}) + '\n'
+    script += 'local result=classifyProvisioningAttempt(base,' + json.dumps(session) + ',runtimeState,' + (json.dumps(component) if component else 'nil') + ',context)\n'
+    if expected:
+        script += f'assert(result.status == {json.dumps(expected)}, result.status)\nassert(result.currentFailure == {str(fatal).lower()})\n'
+    script += tail
+    p = subprocess.run(['lua', '-'], input=script, text=True, capture_output=True)
+    assert p.returncode == 0, p.stderr + p.stdout
+    return p.stdout
+
+
+@pytest.mark.parametrize('changes,expected', [
+    ({}, 'provisioned_not_inference_verified'),
+    ({'COMPONENT': 'drum_separation'}, 'component_identity_mismatch'),
+    ({'SOURCE_SHA256': 'bogus'}, 'historical_source_mismatch'),
+    ({'SETUP_SOURCE_SHA256': ''}, 'historical_source_mismatch'),
+    ({'CHILD_ATTEMPT_ID': 'c' * 32}, 'missing_or_invalid_referenced_attempt'),
+    ({'CHILD_ATTEMPT_ID': '../../escape'}, 'invalid_attempt_reference'),
+    ({'CHILD_ATTEMPT_ID': 'a' * 32}, 'cyclic_attempt_chain'),
+    ({'LOG_START_BYTES': '-1'}, 'invalid_log_bounds'),
+    ({'LOG_START_BYTES': '101'}, 'invalid_log_bounds'),
+    ({'LOG_END_BYTES': '201'}, 'unavailable_log_bounds'),
+    ({'LOG_END_BYTES': 'NaN'}, 'invalid_log_bounds'),
+    ({'LOG_NAME': '../secret'}, 'invalid_log_bounds'),
+    ({'STARTED_UTC': '2026-02-30T00:00:00Z'}, 'invalid_timestamp'),
+    ({'FINISHED_UTC': '2027-01-01T00:00:00Z'}, 'invalid_terminal_timestamp'),
+    ({'FINISHED_UTC': '2026-12-01T03:00:00Z'}, 'invalid_terminal_timestamp'),
+    ({'EXIT_CODE': '1'}, 'conflicting_terminal_status'),
+    ({'STATUS': 'failed', 'EXIT_CODE': '0'}, 'conflicting_terminal_status'),
+    ({'BOOTSTRAP_STATUS': 'deps_failed'}, 'conflicting_bootstrap_status'),
+    ({'STATUS_REASON': ''}, 'missing_terminal_reason'),
+    ({'CHILD_ATTEMPT_IDS': 'c' * 32 + ','}, 'invalid_attempt_reference'),
+])
+def test_apply_receipt_provenance(tmp_path, changes, expected):
+    run_receipt_lua(tmp_path, receipt_fixture(**changes), component='normal_stems', expected=expected)
+
+
+def attempt_pair():
+    parent = receipt_fixture(CHILD_ATTEMPT_ID='c' * 32, CHILD_ATTEMPT_IDS='c' * 32)
+    child = receipt_fixture(ATTEMPT_ID='c' * 32, MODE='component-main', PARENT_ATTEMPT_ID='a' * 32,
+        BOOTSTRAP_STATUS='ok', BOOTSTRAP_STATUS_REASON='')
+    state = {'PROVISIONING_ATTEMPT_ID': child['ATTEMPT_ID'], 'STATUS': 'ok', 'STATUS_REASON': ''}
+    return parent, child, state
+
+
+@pytest.mark.parametrize('defect,expected', [
+    (None, 'provisioned_not_inference_verified'),
+    ('bootstrap_identity', 'historical_identity_mismatch'),
+    ('missing_bootstrap', 'missing_bootstrap_identity'),
+    ('bootstrap_status', 'conflicting_bootstrap_status'),
+    ('parent_identity', 'invalid_parent_child_relationship'),
+    ('child_component', 'referenced_identity_mismatch'),
+    ('child_backend', 'invalid_parent_child_relationship'),
+    ('child_start', 'invalid_child_timestamps'),
+    ('child_end', 'invalid_child_log_bounds'),
+    ('child_failed', 'conflicting_child_status'),
+    ('missing_parent', 'missing_or_invalid_referenced_attempt'),
+])
+def test_apply_bootstrap_chain(tmp_path, defect, expected):
+    parent, child, state = attempt_pair()
+    if defect == 'bootstrap_identity': state['PROVISIONING_ATTEMPT_ID'] = 'd' * 32
+    if defect == 'missing_bootstrap': state = {}
+    if defect == 'bootstrap_status': state['STATUS'] = 'deps_failed'
+    if defect == 'parent_identity': child['PARENT_ATTEMPT_ID'] = 'd' * 32
+    if defect == 'child_component': child['COMPONENT'] = 'drum_separation'
+    if defect == 'child_backend': child['BACKEND'] = 'cpu'
+    if defect == 'child_start': child['STARTED_UTC'] = '2026-12-01T03:59:59Z'
+    if defect == 'child_end': child['LOG_END_BYTES'] = '101'
+    if defect == 'child_failed':
+        child.update(STATUS='failed', EXIT_CODE='1', BOOTSTRAP_STATUS='deps_failed')
+        state['STATUS'] = 'deps_failed'
+    if defect == 'missing_parent':
+        child['PARENT_ATTEMPT_ID'] = 'd' * 32
+        run_receipt_lua(tmp_path, child, runtime_state=state, expected=expected)
+        return
+    run_receipt_lua(tmp_path, parent, linked=[child], runtime_state=state, expected=expected)
+
+
+@pytest.mark.parametrize('target', ['state', 'history', 'receipt', 'log'])
+def test_receipt_paths_reject_symlink_escape(tmp_path, target):
+    def prepare(base):
+        if target == 'state': path = base / 'state'
+        elif target == 'history': path = base / 'state/provisioning_attempts'
+        elif target == 'receipt': path = base / 'state/provisioning_attempts' / ('a' * 32 + '.env')
+        else: path = base / 'logs/components.log'
+        moved = tmp_path / 'protected'
+        path.rename(moved)
+        path.symlink_to(moved, target_is_directory=moved.is_dir())
+    run_receipt_lua(tmp_path, receipt_fixture(), prepare=prepare,
+        expected={'state': 'missing_or_unsafe_receipt', 'history': 'unlinked_receipt',
+                  'receipt': 'unlinked_receipt', 'log': 'unavailable_log_bounds'}[target])
+
+
+def test_producer_records_reciprocal_children_and_previous_attempts(tmp_path, monkeypatch):
+    # Simulate the bootstrap subprocess only. Exercise the actual receipt writer.
+    previous = setup.new_provisioning_attempt(tmp_path, 'component-apply', 'cuda', 'normal_stems')
+    previous.update(STATUS='failed', EXIT_CODE=1, STATUS_REASON='old_failure',
+        FINISHED_UTC=previous['STARTED_UTC'], LOG_END_BYTES=0)
+    setup.write_provisioning_attempt(tmp_path, previous)
+    parent = setup.new_provisioning_attempt(tmp_path, 'component-apply', 'cuda', 'normal_stems')
+    assert parent['PREVIOUS_ATTEMPT_ID'] == previous['ATTEMPT_ID']
+    setup.write_provisioning_attempt(tmp_path, parent)
+    def process(base, cache, mode, backend, **kw):
+        (base / 'state/bootstrap.env').write_text(
+            f"PROVISIONING_ATTEMPT_ID={kw['attempt_id']}\nSTATUS=ok\n")
+    monkeypatch.setattr(setup, '_bootstrap_process', process)
+    setup.bootstrap(tmp_path, tmp_path / 'models', 'component-main', 'cuda')
+    child = setup.read_attempt(tmp_path / 'state/provisioning_attempt.env')
+    retained = setup.read_attempt(tmp_path / 'state/provisioning_attempts' / (parent['ATTEMPT_ID'] + '.env'))
+    assert child['PARENT_ATTEMPT_ID'] == parent['ATTEMPT_ID']
+    assert retained['CHILD_ATTEMPT_IDS'] == child['ATTEMPT_ID']
+    assert child['BOOTSTRAP_STATUS'] == 'ok'
+    import hashlib
+    assert child['SETUP_SOURCE_SHA256'] == hashlib.sha256(Path(setup.__file__).read_bytes()).hexdigest()
+    assert all(len(child[key]) == 64 for key in SOURCE_KEYS)
+
+
+def test_producer_does_not_attach_stale_terminal_receipt_as_parent(tmp_path, monkeypatch):
+    previous = setup.new_provisioning_attempt(tmp_path, 'component-apply', 'cpu', 'normal_stems')
+    previous.update(STATUS='failed')
+    setup.write_provisioning_attempt(tmp_path, previous)
+    monkeypatch.setattr(setup, '_bootstrap_process', lambda *a, **k: None)
+    setup.bootstrap(tmp_path, tmp_path / 'models', 'component-main', 'cpu')
+    assert 'PARENT_ATTEMPT_ID' not in setup.read_attempt(tmp_path / 'state/provisioning_attempt.env')
+
+
+def test_producer_keeps_all_drum_bootstrap_children(tmp_path, monkeypatch):
+    parent = setup.new_provisioning_attempt(tmp_path, 'component-apply', 'rocm', 'drum_separation')
+    setup.write_provisioning_attempt(tmp_path, parent)
+    monkeypatch.setattr(setup, '_bootstrap_process', lambda *a, **k: None)
+    setup.bootstrap(tmp_path, tmp_path / 'models', 'drumsep-rocm-runtime', 'rocm')
+    first = setup.read_attempt(tmp_path / 'state/provisioning_attempt.env')
+    # A second bootstrap belongs to the same parent while its first child is latest.
+    setup.bootstrap(tmp_path, tmp_path / 'models', 'drumsep-runtime', 'cpu')
+    second = setup.read_attempt(tmp_path / 'state/provisioning_attempt.env')
+    retained = setup.read_attempt(tmp_path / 'state/provisioning_attempts' / (parent['ATTEMPT_ID'] + '.env'))
+    assert retained['CHILD_ATTEMPT_IDS'].split(',') == [first['ATTEMPT_ID'], second['ATTEMPT_ID']]

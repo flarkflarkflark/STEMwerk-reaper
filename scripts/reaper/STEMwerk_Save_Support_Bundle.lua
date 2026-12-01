@@ -2558,55 +2558,232 @@ end
 -- real timestamp can accidentally evaluate either way depending on the
 -- malformed text's leading characters, which is not proof of anything.
 local function isValidIsoUtcTimestamp(value)
-    return type(value) == "string" and value:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$") ~= nil
+    if type(value) ~= "string" then return false end
+    local y, m, d, h, n, s = value:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)Z$")
+    y, m, d, h, n, s = tonumber(y), tonumber(m), tonumber(d), tonumber(h), tonumber(n), tonumber(s)
+    if not y or y < 1970 or m < 1 or m > 12 or h > 23 or n > 59 or s > 59 then return false end
+    local leap = y % 4 == 0 and (y % 100 ~= 0 or y % 400 == 0)
+    local days = {31, leap and 29 or 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+    return d >= 1 and d <= days[m]
 end
 
--- Provisioning has its own identity: a latest pointer plus the byte-identical
--- retained attempt receipt. An older session or conflicting bootstrap identity
--- is historical/unlinked evidence. Success here never proves inference health.
-local function classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, component)
+-- Provisioning receipts are bounded provenance, independent of inference evidence.
+local PROVISIONING = { maxReceiptBytes = 65536, maxAttempts = 128, maxDepth = 32 }
+
+function PROVISIONING.validId(id)
+    return type(id) == "string" and #id == 32 and not id:find("[^0-9a-f]")
+end
+
+function PROVISIONING.safeFile(path)
+    -- Compare the fully resolved path with the expected absolute path. Symlinked
+    -- state directories, receipts and logs are never followed into the bundle.
+    if OS == "Windows" then
+        local literal = path:gsub("'", "''")
+        local rc, out = execPowerShell("$p = Get-Item -LiteralPath '" .. literal .. "' -ErrorAction Stop; " ..
+            "$f = $p.FullName; while ($p) { if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }; $p = $p.Parent }; Write-Output $f", 5000)
+        return rc == 0 and normalizePath(trim(out)) == normalizePath(path)
+    end
+    local rc, out = execCommand("realpath", {"-e", "--", path}, 5000)
+    return rc == 0 and normalizePath(trim(out)) == normalizePath(path)
+end
+
+function PROVISIONING.read(path, context)
+    if not context.safeFile(path) then return nil, "missing_or_unsafe_receipt" end
+    local f = io.open(path, "rb")
+    if not f then return nil, "missing_receipt" end
+    local raw = f:read(PROVISIONING.maxReceiptBytes + 1) or ""
+    f:close()
+    if #raw > PROVISIONING.maxReceiptBytes then return nil, "oversized_receipt" end
+    local receipt = {}
+    for line in raw:gmatch("[^\n]+") do
+        local key, value = line:match("^([A-Z_0-9]+)=([^\r\n]*)\r?$")
+        if not key or receipt[key] ~= nil then return nil, "invalid_receipt_encoding" end
+        receipt[key] = value
+    end
+    return receipt, nil, raw
+end
+
+function PROVISIONING.context(runtimeBase)
+    local context = { sources = {}, safeFile = PROVISIONING.safeFile,
+        now = os.date("!%Y-%m-%dT%H:%M:%SZ"), runtimeBase = runtimeBase }
+    local root = INSTALL.scriptsDir or SCRIPT_DIR
+    local paths = {
+        SOURCE_SHA256 = "STEMwerk_Bootstrap_Linux.sh",
+        SETUP_SOURCE_SHA256 = "_internal/stemwerk_component_setup.py",
+        POLICY_SOURCE_SHA256 = "_internal/stemwerk_components.json",
+        WHEEL_CACHE_SOURCE_SHA256 = "_internal/stemwerk_wheel_cache.py",
+        DEVICES_SOURCE_SHA256 = "vendor/stemwerk-core/src/stemwerk_core/devices.py",
+    }
+    for key, name in pairs(paths) do
+        local path = joinPath(root, name)
+        local rc, out
+        if OS == "Windows" then
+            rc, out = execPowerShell("(Get-FileHash -Algorithm SHA256 -LiteralPath '" .. path:gsub("'", "''") .. "').Hash", 5000)
+        elseif OS == "macOS" then
+            rc, out = execCommand("shasum", {"-a", "256", path}, 5000)
+        else
+            rc, out = execCommand("sha256sum", {"--", path}, 5000)
+        end
+        local hash = rc == 0 and trim(out):lower():match("^([0-9a-f]+)") or ""
+        context.sources[key] = #hash == 64 and hash or ""
+    end
+    return context
+end
+
+function PROVISIONING.references(receipt)
+    local refs = {}
+    for _, key in ipairs({"CHILD_ATTEMPT_ID", "PARENT_ATTEMPT_ID", "PREVIOUS_ATTEMPT_ID", "SUPERSEDES_ATTEMPT_ID"}) do
+        if receipt[key] and receipt[key] ~= "" then refs[#refs + 1] = { key = key, id = receipt[key] } end
+    end
+    if receipt.CHILD_ATTEMPT_IDS and receipt.CHILD_ATTEMPT_IDS ~= "" then
+        -- No empty entries or trailing separators; IDs never become paths until validated.
+        if receipt.CHILD_ATTEMPT_IDS:find(",,") or receipt.CHILD_ATTEMPT_IDS:match("^,") or receipt.CHILD_ATTEMPT_IDS:match(",$") then
+            return nil
+        end
+        local seen = {}
+        for id in receipt.CHILD_ATTEMPT_IDS:gmatch("[^,]+") do
+            if seen[id] then return nil end
+            seen[id] = true
+            refs[#refs + 1] = { key = "CHILD_ATTEMPT_IDS", id = id }
+        end
+        if receipt.CHILD_ATTEMPT_ID and not seen[receipt.CHILD_ATTEMPT_ID] then return nil end
+    end
+    for _, ref in ipairs(refs) do if not PROVISIONING.validId(ref.id) then return nil end end
+    return refs
+end
+
+function PROVISIONING.uint(value)
+    if type(value) ~= "string" or not value:match("^%d+$") then return nil end
+    local n = tonumber(value)
+    return n and n <= 9007199254740991 and n or nil
+end
+
+function PROVISIONING.validate(receipt, context, runtimeState, component, seen, depth)
+    depth = depth or 0
+    seen = seen or {}
+    local id = receipt.ATTEMPT_ID
+    if not PROVISIONING.validId(id) or receipt.SCHEMA ~= "1" then return "invalid_receipt" end
+    if depth > PROVISIONING.maxDepth then return "attempt_chain_limit" end
+    if seen[id] then return "cyclic_attempt_chain" end
+    context.validatedCount = (context.validatedCount or 0) + 1
+    if context.validatedCount > PROVISIONING.maxAttempts then return "attempt_chain_limit" end
+    seen[id] = true
+    local allowed = {normal_stems=true, drum_separation=true, vocals_hq=true, vocal_dereverb=true}
+    if not allowed[receipt.COMPONENT] or (component and receipt.COMPONENT ~= component) then return "component_identity_mismatch" end
+    if not ({cpu=true, cuda=true, rocm=true})[receipt.BACKEND] then return "invalid_backend" end
+    local mode, status = receipt.MODE, receipt.STATUS
+    if not ({["component-apply"]=true, ["component-verify"]=true, ["component-main"]=true,
+        ["drumsep-runtime"]=true, ["drumsep-rocm-runtime"]=true, ["component-deselected"]=true})[mode] then return "invalid_mode" end
+    if (mode == "component-main" and receipt.COMPONENT ~= "normal_stems")
+        or ((mode == "drumsep-runtime" or mode == "drumsep-rocm-runtime") and receipt.COMPONENT ~= "drum_separation") then
+        return "component_identity_mismatch"
+    end
+    local historicalSource = false
+    for _, key in ipairs({"SOURCE_SHA256", "SETUP_SOURCE_SHA256", "POLICY_SOURCE_SHA256", "WHEEL_CACHE_SOURCE_SHA256", "DEVICES_SOURCE_SHA256"}) do
+        if context.sources[key] == nil or context.sources[key] == "" or receipt[key] ~= context.sources[key] then
+            historicalSource = true
+        end
+    end
+    local started, finished = receipt.STARTED_UTC, receipt.FINISHED_UTC
+    if not isValidIsoUtcTimestamp(started) or started > context.now then return "invalid_timestamp" end
+    if status == "running" then return "incomplete_attempt" end
+    if not isValidIsoUtcTimestamp(finished) or finished < started or finished > context.now then return "invalid_terminal_timestamp" end
+    local first, last = PROVISIONING.uint(receipt.LOG_START_BYTES), PROVISIONING.uint(receipt.LOG_END_BYTES)
+    if receipt.LOG_NAME ~= "components.log" or not first or not last or last < first then return "invalid_log_bounds" end
+    local log = joinPath(context.runtimeBase, "logs", receipt.LOG_NAME)
+    local size = context.safeFile(log) and fileSizeBytes(log) or nil
+    if not size or last > size then return "unavailable_log_bounds" end
+    if not receipt.STATUS_REASON or receipt.STATUS_REASON == "" then return "missing_terminal_reason" end
+    if status == "ok" or status == "superseded" then
+        if receipt.EXIT_CODE ~= "0" then return "conflicting_terminal_status" end
+    elseif status == "failed" or status == "interrupted" then
+        if receipt.EXIT_CODE == "0" or (receipt.EXIT_CODE ~= "unknown" and not tostring(receipt.EXIT_CODE):match("^%-?%d+$")) then
+            return "conflicting_terminal_status"
+        end
+    else return "unknown_terminal_status" end
+    if (mode == "component-deselected") ~= (status == "superseded") then return "conflicting_terminal_status" end
+    if status == "superseded" and not receipt.SUPERSEDES_ATTEMPT_ID then return "missing_superseded_attempt" end
+    if receipt.BOOTSTRAP_STATUS and ((status == "ok" and receipt.BOOTSTRAP_STATUS ~= "ok")
+        or ((status == "failed" or status == "interrupted") and mode == "component-main" and receipt.BOOTSTRAP_STATUS == "ok")) then
+        return "conflicting_bootstrap_status"
+    end
+    local refs = PROVISIONING.references(receipt)
+    if not refs then return "invalid_attempt_reference" end
+    local children, childSeen = {}, {}
+    for _, ref in ipairs(refs) do
+        if ref.id == id then return "cyclic_attempt_chain" end
+        local path = joinPath(context.runtimeBase, "state", "provisioning_attempts", ref.id .. ".env")
+        local linked = PROVISIONING.read(path, context)
+        if not linked then return "missing_or_invalid_referenced_attempt" end
+        if linked.ATTEMPT_ID ~= ref.id or linked.SCHEMA ~= "1" or linked.COMPONENT ~= receipt.COMPONENT then return "referenced_identity_mismatch" end
+        if ref.key == "CHILD_ATTEMPT_ID" or ref.key == "CHILD_ATTEMPT_IDS" then
+            if not childSeen[ref.id] then children[#children+1] = linked; childSeen[ref.id] = true end
+            if linked.PARENT_ATTEMPT_ID ~= id or linked.MODE == "component-apply" or linked.MODE == "component-verify"
+                or (linked.BACKEND ~= receipt.BACKEND and not (receipt.COMPONENT == "drum_separation" and receipt.BACKEND == "rocm" and linked.BACKEND == "cpu")) then
+                return "invalid_parent_child_relationship"
+            end
+            if not isValidIsoUtcTimestamp(linked.STARTED_UTC) or not isValidIsoUtcTimestamp(linked.FINISHED_UTC)
+                or linked.STARTED_UTC < started or linked.FINISHED_UTC > finished then return "invalid_child_timestamps" end
+            local cf, cl = PROVISIONING.uint(linked.LOG_START_BYTES), PROVISIONING.uint(linked.LOG_END_BYTES)
+            if not cf or not cl or cf < first or cl > last then return "invalid_child_log_bounds" end
+            local reason = PROVISIONING.validate(linked, context, runtimeState, receipt.COMPONENT, seen, depth + 1)
+            if reason then return reason end
+            if status == "ok" and linked.STATUS ~= "ok" then return "conflicting_child_status" end
+        elseif ref.key == "PARENT_ATTEMPT_ID" then
+            -- Reciprocal edges are checked without recursing back into the parent.
+            local parentRefs = PROVISIONING.references(linked)
+            local reciprocal = false
+            for _, edge in ipairs(parentRefs or {}) do
+                if (edge.key == "CHILD_ATTEMPT_ID" or edge.key == "CHILD_ATTEMPT_IDS") and edge.id == id then reciprocal = true end
+            end
+            if not reciprocal then return "invalid_parent_child_relationship" end
+            if linked.MODE ~= "component-apply" and linked.MODE ~= "component-verify" then return "invalid_parent_child_relationship" end
+            if linked.STATUS == "running" then return "incomplete_parent_attempt" end
+            if linked.STATUS ~= "ok" and status == "ok" then return "conflicting_parent_status" end
+            if not isValidIsoUtcTimestamp(linked.STARTED_UTC) or not isValidIsoUtcTimestamp(linked.FINISHED_UTC)
+                or linked.STARTED_UTC > started or linked.FINISHED_UTC < finished then return "invalid_parent_timestamps" end
+            local pf, pl = PROVISIONING.uint(linked.LOG_START_BYTES), PROVISIONING.uint(linked.LOG_END_BYTES)
+            if not pf or not pl or pf > first or pl < last then return "invalid_parent_log_bounds" end
+        else
+            if not isValidIsoUtcTimestamp(linked.FINISHED_UTC) or linked.FINISHED_UTC > started then return "invalid_previous_timestamps" end
+        end
+    end
+    if mode == "component-main" then
+        local bootstrapId = trim((runtimeState or {}).PROVISIONING_ATTEMPT_ID or "")
+        if bootstrapId == "" then return "missing_bootstrap_identity" end
+        if bootstrapId ~= id then return "historical_identity_mismatch" end
+        if not receipt.BOOTSTRAP_STATUS or receipt.BOOTSTRAP_STATUS ~= runtimeState.STATUS
+            or (receipt.BOOTSTRAP_STATUS_REASON or "") ~= (runtimeState.STATUS_REASON or "") then return "conflicting_bootstrap_status" end
+    end
+    if historicalSource then return "historical_source_mismatch" end
+    seen[id] = nil
+    return nil
+end
+
+local function classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, component, context)
+    context = context or PROVISIONING.context(runtimeBase)
     local stateDir = joinPath(runtimeBase, "state")
     local path = joinPath(stateDir, component and ("provisioning_latest_" .. component .. ".env") or "provisioning_attempt.env")
-    local receipt = readEnvFile(path)
-    local id = trim(receipt.ATTEMPT_ID or "")
-    local verdict = { status = "not_collected", currentFailure = false, source = path, receipt = receipt }
-    if id == "" then
-        if trim((runtimeState or {}).STATUS or "") == "deps_failed" then verdict.status = "cached_failed_unlinked" end
+    local receipt, problem, raw = PROVISIONING.read(path, context)
+    local verdict = { status = "not_collected", currentFailure = false, source = path, receipt = receipt or {} }
+    if not receipt then
+        if fileExists(path) then verdict.status = problem
+        elseif trim((runtimeState or {}).STATUS or "") == "deps_failed" then verdict.status = "cached_failed_unlinked" end
         return verdict
     end
-    if #id ~= 32 or id:find("[^0-9a-f]") or receipt.SCHEMA ~= "1" then
-        verdict.status = "invalid_receipt"
-        return verdict
-    end
+    local id = receipt.ATTEMPT_ID
+    if not PROVISIONING.validId(id) then verdict.status = "invalid_receipt"; return verdict end
     local history = joinPath(stateDir, "provisioning_attempts", id .. ".env")
     verdict.history = history
-    if not fileExists(history) or readFile(path, "rb") ~= readFile(history, "rb") then
-        verdict.status = "unlinked_receipt"
-        return verdict
-    end
-    local started = trim(receipt.STARTED_UTC or "")
-    local finished = trim(receipt.FINISHED_UTC or "")
-    local bootstrapId = trim((runtimeState or {}).PROVISIONING_ATTEMPT_ID or "")
-    if not isValidIsoUtcTimestamp(started) then
-        verdict.status = "invalid_timestamp"
-    elseif isValidIsoUtcTimestamp(sessionStartedUtc) and started < sessionStartedUtc then
-        verdict.status = "historical"
-    elseif receipt.MODE == "component-main" and bootstrapId ~= "" and bootstrapId ~= id then
-        verdict.status = "historical_identity_mismatch"
-    elseif receipt.STATUS == "running" then
-        verdict.status = "incomplete_attempt"
-    elseif not isValidIsoUtcTimestamp(finished) or finished < started then
-        verdict.status = "invalid_terminal_timestamp"
-    elseif receipt.STATUS == "superseded" then
-        verdict.status = "historical_unselected"
-    elseif receipt.STATUS == "failed" or receipt.STATUS == "interrupted" then
-        verdict.status = "failed"
-        verdict.currentFailure = true
-    elseif receipt.STATUS == "ok" and receipt.EXIT_CODE == "0" then
-        verdict.status = "provisioned_not_inference_verified"
-    else
-        verdict.status = "unknown_terminal_status"
-    end
+    local retained, _, retainedRaw = PROVISIONING.read(history, context)
+    if not retained or raw ~= retainedRaw then verdict.status = "unlinked_receipt"; return verdict end
+    context.validatedCount = 0
+    local reason = PROVISIONING.validate(receipt, context, runtimeState, component)
+    if reason then verdict.status = reason
+    elseif isValidIsoUtcTimestamp(sessionStartedUtc) and receipt.STARTED_UTC < sessionStartedUtc then verdict.status = "historical"
+    elseif receipt.STATUS == "superseded" then verdict.status = "historical_unselected"
+    elseif receipt.STATUS == "failed" or receipt.STATUS == "interrupted" then verdict.status = "failed"; verdict.currentFailure = true
+    else verdict.status = "provisioned_not_inference_verified" end
     return verdict
 end
 
@@ -2760,12 +2937,13 @@ local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLo
     -- current acceptance phase and can never be overridden by older or
     -- cached healthy state.
     if worker.status == "failed" then currentFatalErrors = currentFatalErrors + 1 end
-    local provisioning = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState)
+    local provisioningContext = PROVISIONING.context(runtimeBase)
+    local provisioning = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, nil, provisioningContext)
     local provisioningFatalErrors = provisioning.currentFailure and 1 or 0
     local seenAttempts = { [provisioning.receipt.ATTEMPT_ID or ""] = true }
     -- An optional success must not hide a still-failing main provisioning attempt.
     for _, component in ipairs({"normal_stems", "drum_separation", "vocals_hq", "vocal_dereverb"}) do
-        local item = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, component)
+        local item = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, component, provisioningContext)
         appendKey(lines, "provisioning_" .. component .. "_health", item.status)
         appendKey(lines, "provisioning_" .. component .. "_attempt_id", item.receipt.ATTEMPT_ID or "none")
         appendKey(lines, "provisioning_" .. component .. "_reason", item.receipt.BOOTSTRAP_STATUS_REASON or item.receipt.STATUS_REASON or "none")
