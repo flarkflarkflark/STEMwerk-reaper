@@ -64,7 +64,7 @@ def test_clean_hardware_detection_and_wsl_do_not_need_a_runtime(monkeypatch):
 
 
 @pytest.mark.parametrize("defect", [None, "torch", "torchaudio", "torchvision", "audio-separator",
-    "numpy", "onnx", "onnxruntime", "onnx2torch", "cuda", "hip", "hardware", "missing_gpu", "wsl"])
+    "numpy", "onnx", "onnxruntime", "onnx2torch", "beartype", "cuda", "hip", "hardware", "missing_gpu", "wsl"])
 def test_runtime_recognition_is_strict_and_cpu_survives_mask(monkeypatch, defect):
     versions = dict(setup.CUDA_PROFILE)
     if defect in versions and defect != "cuda": versions[defect] = "0.0"
@@ -84,6 +84,46 @@ def test_runtime_recognition_is_strict_and_cpu_survives_mask(monkeypatch, defect
     core = ModuleType("stemwerk_core")
     core.devices = SimpleNamespace(discover_cuda_devices=lambda: records)
     monkeypatch.setitem(sys.modules, "stemwerk_core", core)
+    dist_versions = {
+        "torch": versions["torch"].split("+", 1)[0] if "+" not in versions["torch"] else versions["torch"],
+        "torchaudio": versions["torchaudio"],
+        "torchvision": versions["torchvision"],
+        "audio-separator": versions["audio-separator"],
+        "stemwerk-core": "0.1.1",
+        "numpy": versions["numpy"],
+        "onnx": versions["onnx"],
+        "onnxruntime": versions["onnxruntime"],
+        "onnx2torch": versions["onnx2torch"],
+        "numba": versions["numba"],
+        "llvmlite": versions["llvmlite"],
+        "librosa": versions["librosa"],
+        "scipy": versions["scipy"],
+        "soundfile": versions["soundfile"],
+        "ml-collections": versions["ml-collections"],
+        "beartype": "0.18.5",
+        "diffq": "0.2.4",
+        "einops": "0.8.2",
+        "julius": "0.2.7",
+        "pydub": "0.25.1",
+        "PyYAML": "6.0.3",
+        "requests": "2.32.3",
+        "resampy": "0.4.3",
+        "rotary-embedding-torch": "0.6.5",
+        "samplerate": "0.1.0",
+        "six": "1.17.0",
+        "tqdm": "4.67.3",
+    }
+    if defect == "beartype":
+        dist_versions.pop("beartype")
+    dist_requires = {
+        "audio-separator": ["beartype (<0.19.0,>=0.18.5)", "numpy (<2.0.0,>=1.23.5)", "onnxruntime (>=1.17.0)"],
+        "stemwerk-core": ["soundfile"],
+    }
+    fake_dists = [
+        SimpleNamespace(metadata={"Name": pkg}, version=ver, requires=dist_requires.get(pkg, []))
+        for pkg, ver in dist_versions.items()
+    ]
+    monkeypatch.setattr(importlib.metadata, "distributions", lambda: fake_dists)
     monkeypatch.setattr(importlib.metadata, "version", lambda name: versions[name])
     monkeypatch.setattr(importlib, "import_module", lambda name: SimpleNamespace(__version__=versions.get(name)))
     monkeypatch.setattr(setup.platform, "system", lambda: "Linux")

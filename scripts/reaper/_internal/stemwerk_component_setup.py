@@ -28,6 +28,65 @@ MODELS = {
 }
 LOCAL_ONLY = {model_id for model_id, model in MODELS.items() if model.get("provisioning_source") == "local"}
 CUDA_PROFILE = REGISTRY["cuda_profile"]
+CUDA_PROFILE_NON_TORCH_PINS = (
+    "audio-separator", "numpy", "onnx", "onnxruntime", "onnx2torch",
+    "numba", "llvmlite", "librosa", "scipy", "soundfile", "ml-collections",
+)
+AUDIO_SEPARATOR_RUNTIME_IMPORTS = (
+    "beartype",
+    "diffq",
+    "einops",
+    "julius",
+    "librosa",
+    "ml_collections",
+    "onnx",
+    "onnx2torch",
+    "pydub",
+    "requests",
+    "resampy",
+    "rotary_embedding_torch",
+    "samplerate",
+    "scipy",
+    "six",
+    "tqdm",
+    "yaml",
+)
+MAIN_RUNTIME_IMPORTS = (
+    "stemwerk_core",
+    "stemwerk_core.devices",
+    "audio_separator",
+    "audio_separator.separator.architectures.demucs_separator",
+    "torch",
+    "torchaudio",
+    "torchvision",
+    "onnxruntime",
+    "soundfile",
+    "numpy",
+    "numba",
+    "llvmlite",
+    *AUDIO_SEPARATOR_RUNTIME_IMPORTS,
+)
+MAIN_REQUIRED_DISTRIBUTIONS = (
+    "audio-separator",
+    "stemwerk-core",
+    "torch",
+    "torchaudio",
+    "torchvision",
+    "onnxruntime",
+    "numpy",
+    "numba",
+    "llvmlite",
+    "librosa",
+    "soundfile",
+)
+TORCH_STACK_DISTRIBUTIONS = frozenset({"torch", "torchaudio", "torchvision"})
+IMPORT_TO_DISTRIBUTION = {
+    "audio_separator": "audio-separator",
+    "stemwerk_core": "stemwerk-core",
+    "ml_collections": "ml-collections",
+    "rotary_embedding_torch": "rotary-embedding-torch",
+    "yaml": "PyYAML",
+}
 
 DRUM_VENVS = {"cpu": ".venv-drumsep", "rocm": ".venv-drumsep-rocm"}
 DRUM_FAILURES = {
@@ -190,25 +249,258 @@ def cuda_stack_available(*, require_device=True):
         return False
 
 
-def cuda_runtime_available(*, require_device=True):
-    """Complete component dependency readiness, separate from torch identity.
+def _load_packaging_helpers():
+    for prefix in ("packaging", "pip._vendor.packaging"):
+        try:
+            req = __import__(f"{prefix}.requirements", fromlist=["Requirement", "InvalidRequirement"])
+            ver = __import__(f"{prefix}.version", fromlist=["Version", "InvalidVersion"])
+            utils = __import__(f"{prefix}.utils", fromlist=["canonicalize_name"])
+            markers = __import__(f"{prefix}.markers", fromlist=["default_environment"])
+            return req.Requirement, req.InvalidRequirement, ver.Version, ver.InvalidVersion, utils.canonicalize_name, markers.default_environment
+        except Exception:
+            continue
+    return None
 
-    This is import/version evidence, never model readiness or inference evidence.
+
+def evaluate_distribution_consistency(
+    *,
+    required_roots=(),
+    allowed_missing=None,
+    distributions=None,
+    environ=None,
+):
+    """Verify installed distribution metadata, markers, and transitive constraints."""
+    helpers = _load_packaging_helpers()
+    if helpers is None:
+        return {
+            "ok": False,
+            "errors": ["dependency_metadata_parser_unavailable"],
+            "checked_distributions": 0,
+            "installed_versions": {},
+            "missing_packages": [],
+            "conflicting_packages": [],
+        }
+    Requirement, InvalidRequirement, Version, InvalidVersion, canonicalize_name, default_environment = helpers
+    import importlib.metadata as md
+
+    allowed_map = {
+        canonicalize_name(parent): {canonicalize_name(dep) for dep in deps}
+        for parent, deps in (allowed_missing or {}).items()
+    }
+    raw_dists = md.distributions() if distributions is None else distributions
+    seen_paths = set()
+    installed = {}
+    errors = []
+    missing_packages = set()
+    conflicting_packages = set()
+
+    for dist in raw_dists:
+        raw_path = getattr(dist, "_path", None)
+        if raw_path is not None:
+            try:
+                resolved = str(Path(raw_path).resolve())
+            except OSError:
+                resolved = str(raw_path)
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+        try:
+            metadata = dist.metadata
+            raw_name = metadata["Name"] if metadata else None
+            raw_version = dist.version
+            requires = list(dist.requires or ())
+        except Exception as exc:
+            errors.append(f"invalid_metadata:{raw_path or 'unknown'}:{exc}")
+            continue
+        if not raw_name or not raw_version:
+            errors.append(f"invalid_metadata:{raw_name or raw_path or 'unknown'}:missing_name_or_version")
+            continue
+        canonical = canonicalize_name(str(raw_name))
+        try:
+            parsed_version = Version(str(raw_version))
+        except InvalidVersion:
+            errors.append(f"invalid_metadata:{canonical}:{raw_version}")
+            continue
+        if canonical in installed:
+            errors.append(f"duplicate_distribution:{canonical}")
+            continue
+        installed[canonical] = (parsed_version, requires)
+
+    for root in required_roots:
+        canonical_root = canonicalize_name(root)
+        if canonical_root not in installed:
+            errors.append(f"missing_required_distribution:{canonical_root}")
+            missing_packages.add(canonical_root)
+
+    base_env = default_environment()
+    if environ:
+        base_env.update(environ)
+    queue = [(pkg, "") for pkg in sorted(installed)]
+    visited = set()
+    while queue:
+        pkg, extra = queue.pop(0)
+        if (pkg, extra) in visited:
+            continue
+        visited.add((pkg, extra))
+        marker_env = {**base_env, "extra": canonicalize_name(extra) if extra else ""}
+        _, requires = installed[pkg]
+        for raw_req in requires:
+            try:
+                req = Requirement(raw_req)
+            except InvalidRequirement:
+                errors.append(f"invalid_requirement:{pkg}:{raw_req}")
+                continue
+            if req.marker is not None:
+                try:
+                    if not req.marker.evaluate(marker_env):
+                        continue
+                except Exception:
+                    errors.append(f"invalid_marker:{pkg}:{raw_req}")
+                    continue
+            dep = canonicalize_name(req.name)
+            if dep not in installed:
+                if dep in allowed_map.get(pkg, ()):
+                    continue
+                errors.append(f"missing_dependency:{pkg}:{req}")
+                missing_packages.add(dep)
+                continue
+            dep_version, _ = installed[dep]
+            if not req.specifier.contains(dep_version, prereleases=True):
+                errors.append(f"conflicting_dependency:{pkg}:{dep}=={dep_version}:{req}")
+                conflicting_packages.add(dep)
+                continue
+            for req_extra in sorted(req.extras):
+                canonical_extra = canonicalize_name(req_extra)
+                if (dep, canonical_extra) not in visited:
+                    queue.append((dep, canonical_extra))
+
+    return {
+        "ok": not errors,
+        "errors": sorted(set(errors)),
+        "checked_distributions": len(installed),
+        "installed_versions": {k: str(v[0]) for k, v in installed.items()},
+        "missing_packages": sorted(missing_packages),
+        "conflicting_packages": sorted(conflicting_packages),
+    }
+
+
+def _expected_main_pins(profile=None, scope="main"):
+    if scope == "audio_separator":
+        return {"audio-separator": "0.23.0"}
+    if profile == "cuda":
+        return {name: CUDA_PROFILE[name] for name in CUDA_PROFILE_NON_TORCH_PINS}
+    return {"audio-separator": "0.23.0", "numpy": "1.26.4"}
+
+
+def evaluate_main_runtime_dependencies(
+    *,
+    profile=None,
+    scope="main",
+    check_imports=True,
+    check_metadata=True,
+    distributions=None,
+    environ=None,
+):
+    """Authoritative dependency-consistency check shared by readiness and bootstrap."""
+    import importlib
+    import importlib.metadata as md
+
+    required_imports = ("audio_separator", *AUDIO_SEPARATOR_RUNTIME_IMPORTS) if scope == "audio_separator" else MAIN_RUNTIME_IMPORTS
+    required_roots = ("audio-separator",) if scope == "audio_separator" else MAIN_REQUIRED_DISTRIBUTIONS
+    expected_pins = _expected_main_pins(profile=profile, scope=scope)
+    errors = []
+    missing_imports = []
+    version_mismatches = []
+
+    for dist_name, expected in expected_pins.items():
+        try:
+            actual = md.version(dist_name)
+        except Exception:
+            errors.append(f"missing_pinned_distribution:{dist_name}")
+            version_mismatches.append(dist_name)
+        else:
+            if actual != expected:
+                errors.append(f"pin_mismatch:{dist_name}:{actual}!={expected}")
+                version_mismatches.append(dist_name)
+
+    if check_imports:
+        for mod_name in required_imports:
+            try:
+                importlib.import_module(mod_name)
+            except Exception as exc:
+                errors.append(f"import_failed:{mod_name}:{exc}")
+                missing_imports.append(mod_name)
+
+    metadata_report = (
+        evaluate_distribution_consistency(
+            required_roots=required_roots,
+            distributions=distributions,
+            environ=environ,
+        )
+        if check_metadata
+        else {
+            "ok": True,
+            "errors": [],
+            "checked_distributions": 0,
+            "installed_versions": {},
+            "missing_packages": [],
+            "conflicting_packages": [],
+        }
+    )
+    errors.extend(metadata_report["errors"])
+    return {
+        "ok": not errors,
+        "errors": sorted(set(errors)),
+        "missing_imports": sorted(set(missing_imports)),
+        "version_mismatches": sorted(set(version_mismatches)),
+        "metadata_errors": metadata_report["errors"],
+        "installed_versions": metadata_report["installed_versions"],
+        "missing_packages": metadata_report["missing_packages"],
+        "conflicting_packages": metadata_report["conflicting_packages"],
+    }
+
+
+def repair_targets_for_main_dependencies(report):
+    """Identify non-torch packages requiring targeted repair or reinstall."""
+    helpers = _load_packaging_helpers()
+    canon = helpers[4] if helpers else (lambda s: str(s).lower().replace("_", "-"))
+    installed = report.get("installed_versions", {})
+    force_reinstall_no_deps = set()
+    install_packages = set()
+
+    for mod_name in report.get("missing_imports", ()):
+        top = mod_name.split(".", 1)[0]
+        dist_name = canon(IMPORT_TO_DISTRIBUTION.get(top, top))
+        if dist_name in TORCH_STACK_DISTRIBUTIONS:
+            continue
+        if dist_name in installed:
+            force_reinstall_no_deps.add(dist_name)
+        else:
+            install_packages.add(dist_name)
+
+    for pkg in (*report.get("missing_packages", ()),
+                *report.get("conflicting_packages", ()),
+                *report.get("version_mismatches", ())):
+        dist_name = canon(pkg)
+        if dist_name not in TORCH_STACK_DISTRIBUTIONS:
+            install_packages.add(dist_name)
+
+    return {
+        "force_reinstall_no_deps": sorted(force_reinstall_no_deps),
+        "install_packages": sorted(install_packages),
+    }
+
+
+def cuda_runtime_available(*, require_device=True):
+    """Complete CUDA component dependency readiness, separate from torch identity.
+
+    Combines torch stack/device qualification with the shared dependency-consistency
+    contract. This is never model readiness or inference evidence.
     """
     if not cuda_stack_available(require_device=require_device):
         return False
     try:
-        import importlib
-        import importlib.metadata as md
-        sys.path.insert(0, str(HERE.parent / "vendor/stemwerk-core/src"))
-        for name in ("audio-separator", "numpy", "onnx", "onnxruntime", "onnx2torch",
-                     "numba", "llvmlite", "librosa", "scipy", "soundfile", "ml-collections"):
-            if md.version(name) != CUDA_PROFILE[name]:
-                return False
-        for name in ("stemwerk_core", "audio_separator.separator.architectures.demucs_separator",
-                     "onnx", "onnxruntime", "onnx2torch", "samplerate"):
-            importlib.import_module(name)
-        return True
+        return evaluate_main_runtime_dependencies(profile="cuda", scope="main")["ok"]
     except (Exception, SystemExit):
         return False
 
@@ -416,6 +708,9 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
                 row[backend] = "not_installed"
             else:
                 row[backend] = "runtime_unverified" if backend == "cpu" else "backend_unverified"
+                dep_check = probes.get("dependency_consistency")
+                if isinstance(dep_check, dict) and dep_check.get("ok") is False and "main" in runtime:
+                    row.setdefault("runtime_details", {}).setdefault(backend, "dependency_consistency_failed")
         if (state or {}).get("component_verification", {}).get(cid, {}).get("status") == "failed":
             failed_backend = state["component_verification"][cid].get("backend")
             # Distinguishes a recorded verification FAILURE from "not verified yet".
@@ -522,21 +817,38 @@ def verify_models(plan, cache, component, local_source, emit, owned):
 
 # Readiness probes import and check versions only. They never load model weights.
 MAIN_PROBE = """
-import importlib, importlib.metadata as md, json, sys
+import importlib, importlib.metadata as md, importlib.util, json, pathlib, sys
 import torch
-sys.path.insert(0, sys.argv[1])
-for package in ("audio_separator.separator.architectures.demucs_separator",
-                "stemwerk_core", "torchaudio", "onnxruntime", "samplerate"):
-    importlib.import_module(package)
-from stemwerk_core import devices
 sys.path.insert(0, sys.argv[2])
-from stemwerk_component_setup import cuda_runtime_available
-cuda_stack = cuda_runtime_available(require_device=False)
-cuda = cuda_stack and cuda_runtime_available()
+from stemwerk_component_setup import (
+    cuda_stack_available,
+    evaluate_main_runtime_dependencies,
+)
+spec = importlib.util.spec_from_file_location(
+    "_stemwerk_setup_devices",
+    str(pathlib.Path(sys.argv[1]) / "stemwerk_core/devices.py"),
+)
+devices = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(devices)
 hip = torch.version.hip
-main = md.version("audio-separator") == "0.23.0" and md.version("numpy") == "1.26.4"
-amd = main and torch.__version__ == "2.10.0+rocm7.0" and hip == "7.0.51831"
-cpu = main and (cuda_stack or amd or (torch.__version__ in ("2.5.1", "2.5.1+cpu") and not hip and not torch.version.cuda))
+cuda_stack = cuda_stack_available(require_device=False)
+cuda_device = cuda_stack and cuda_stack_available(require_device=True)
+rocm_stack = torch.__version__ == "2.10.0+rocm7.0" and hip == "7.0.51831"
+cpu_stack = cuda_stack or rocm_stack or (
+    torch.__version__ in ("2.5.1", "2.5.1+cpu") and not hip and not torch.version.cuda
+)
+base_deps = evaluate_main_runtime_dependencies(scope="main")
+cuda_deps = evaluate_main_runtime_dependencies(profile="cuda", scope="main") if cuda_stack else base_deps
+rocm_device = False
+if rocm_stack and not devices.has_rocm_gfx_override():
+    try:
+        _, adapters, arches = devices.discover_hip_devices()
+        rocm_device = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
+    except ValueError:
+        pass
+cpu = cpu_stack and base_deps["ok"]
+gpu = rocm_stack and rocm_device and base_deps["ok"]
+cuda = cuda_stack and cuda_device and cuda_deps["ok"]
 def imports(names):
     try:
         for name in names:
@@ -548,17 +860,18 @@ viperx = imports(("numpy", "scipy", "soundfile", "ml_collections", "yaml", "bear
                   "einops", "rotary_embedding_torch"))
 foxjoy = (imports(("onnx", "onnxruntime", "onnx2torch"))
           and md.version("onnx2torch") == "1.5.15")
-gpu = False
-if amd and not devices.has_rocm_gfx_override():
-    try:
-        _, adapters, arches = devices.discover_hip_devices()
-        gpu = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
-    except ValueError:
-        pass
-print(json.dumps({"python_abi": f"cp{sys.version_info.major}{sys.version_info.minor}",
-                  "main": {"cpu": cpu, "rocm": gpu, "cuda": cuda},
-                  "viperx": {"cpu": cpu and viperx, "rocm": gpu and viperx, "cuda": cuda and viperx},
-                  "foxjoy": {"cpu": cpu and foxjoy, "rocm": gpu and foxjoy, "cuda": cuda and foxjoy}}))
+print(json.dumps({
+    "python_abi": f"cp{sys.version_info.major}{sys.version_info.minor}",
+    "torch_stack": {"cpu": cpu_stack, "rocm": rocm_stack, "cuda": cuda_stack},
+    "device_qualified": {"rocm": rocm_device, "cuda": cuda_device},
+    "dependency_consistency": {
+        "ok": cuda_deps["ok"] if cuda_stack else base_deps["ok"],
+        "errors": (cuda_deps if cuda_stack else base_deps)["errors"],
+    },
+    "main": {"cpu": cpu, "rocm": gpu, "cuda": cuda},
+    "viperx": {"cpu": cpu and viperx, "rocm": gpu and viperx, "cuda": cuda and viperx},
+    "foxjoy": {"cpu": cpu and foxjoy, "rocm": gpu and foxjoy, "cuda": cuda and foxjoy},
+}))
 """
 DRUM_PROBE = """
 import importlib, importlib.metadata as md, json
