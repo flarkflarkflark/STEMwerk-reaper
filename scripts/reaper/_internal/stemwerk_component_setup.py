@@ -1,5 +1,6 @@
 """Shared STEMwerk setup selection and verified resource planning."""
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -841,11 +843,74 @@ def save_state(base, state):
             temp.unlink(missing_ok=True)
 
 
+def write_provisioning_attempt(base, record):
+    """Publish the latest attempt and retain its exact per-attempt provenance."""
+    state = base / "state"
+    history = state / "provisioning_attempts"
+    if state.is_symlink() or history.is_symlink():
+        raise ValueError("unsafe_setup_path")
+    history.mkdir(parents=True, exist_ok=True)
+    content = "".join(f"{key}={str(value).replace(chr(10), ' ').replace(chr(13), ' ')}\n"
+                      for key, value in record.items())
+    for target in (history / (record["ATTEMPT_ID"] + ".env"),
+                   state / ("provisioning_latest_" + record["COMPONENT"] + ".env"),
+                   state / "provisioning_attempt.env"):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as f:
+            temp = Path(f.name)
+            try:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(temp, target)
+                provision._fsync_dir(str(target.parent))
+            finally:
+                temp.unlink(missing_ok=True)
+
+
 def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False):
+    # This receipt records provisioning, never model readiness or inference.
+    log = base / "logs/components.log"
+    now = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    record = {"SCHEMA": 1, "ATTEMPT_ID": uuid.uuid4().hex, "MODE": mode,
+              "COMPONENT": "normal_stems" if mode == "component-main" else "drum_separation",
+              "BACKEND": backend, "STARTED_UTC": now(), "FINISHED_UTC": "",
+              "STATUS": "running", "STATUS_REASON": "", "EXIT_CODE": "",
+              "LOG_NAME": "components.log", "LOG_START_BYTES": log.stat().st_size if log.exists() else 0,
+              "LOG_END_BYTES": "", "SOURCE_SHA256": hashlib.sha256(
+                  (HERE.parent / "STEMwerk_Bootstrap_Linux.sh").read_bytes()).hexdigest()}
+    write_provisioning_attempt(base, record)
+    try:
+        result = _bootstrap_process(base, cache, mode, backend, drum_source=drum_source,
+                                    verify_cpu=verify_cpu, attempt_id=record["ATTEMPT_ID"])
+    except BaseException as exc:
+        record.update(STATUS="failed" if isinstance(exc, Exception) else "interrupted",
+                      STATUS_REASON=str(exc) or type(exc).__name__,
+                      EXIT_CODE=getattr(exc, "returncode", "unknown"))
+        raise
+    else:
+        record.update(STATUS="ok", STATUS_REASON="bootstrap_verified", EXIT_CODE=0)
+        return result
+    finally:
+        if mode == "component-main":
+            try:
+                state = dict(line.split("=", 1) for line in (base / "state/bootstrap.env").read_text(
+                    encoding="utf-8").splitlines() if "=" in line)
+            except (OSError, UnicodeError):
+                state = {}
+            if state.get("PROVISIONING_ATTEMPT_ID") == record["ATTEMPT_ID"]:
+                record.update(BOOTSTRAP_STATUS=state.get("STATUS", "unknown"),
+                              BOOTSTRAP_STATUS_REASON=state.get("STATUS_REASON", "unknown"))
+        record.update(FINISHED_UTC=now(), LOG_END_BYTES=log.stat().st_size if log.exists() else 0)
+        write_provisioning_attempt(base, record)
+
+
+def _bootstrap_process(base, cache, mode, backend, *, drum_source=None, verify_cpu=False, attempt_id=""):
+
     wc_root = wheel_cache.cache_root(base)
     env = {**os.environ, "AUDIO_SEPARATOR_MODEL_DIR": str(cache),
            "PYTHONDONTWRITEBYTECODE": "1",
-           "STEMWERK_WHEEL_CACHE_DIR": str(wc_root)}
+           "STEMWERK_WHEEL_CACHE_DIR": str(wc_root),
+           "STEMWERK_PROVISIONING_ATTEMPT_ID": attempt_id}
     env.pop("PIP_NO_CACHE_DIR", None)
     log = base / "logs" / "components.log"
     log.parent.mkdir(exist_ok=True)
@@ -869,7 +934,9 @@ def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False)
             reason = None
         if reason in DRUM_FAILURES:
             raise ValueError(reason)
-        raise ValueError("runtime_provision_failed")
+        failure = ValueError("runtime_provision_failed")
+        failure.returncode = result.returncode
+        raise failure
     if drum_source and (not verdicts or verdicts[0] != "ok"):
         raise ValueError("verify_failed")
     if verify_cpu:

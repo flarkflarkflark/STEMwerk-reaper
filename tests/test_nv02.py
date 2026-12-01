@@ -239,3 +239,135 @@ set_status() {{ STATUS="$1"; }}
     assert calls.read_text().splitlines() == ['diffq', 'audio']
     assert 'ResolutionImpossible' in (tmp_path / 'logs/audio_separator_install.log').read_text()
     assert 'retry_skipped=deterministic_resolver_failure' in (tmp_path / 'bootstrap.log').read_text()
+
+
+def read_env(path):
+    return dict(line.split('=', 1) for line in path.read_text().splitlines() if '=' in line)
+
+
+def test_provisioning_receipts_keep_history_and_terminal_identity(tmp_path, monkeypatch):
+    ids = []
+    def failure(base, cache, mode, backend, **kwargs):
+        ids.append(kwargs['attempt_id'])
+        active = read_env(base / 'state/provisioning_attempt.env')
+        assert active['STATUS'] == 'running' and active['ATTEMPT_ID'] == ids[-1]
+        (base / 'state/bootstrap.env').write_text(f'STATUS=deps_failed\nSTATUS_REASON=audio_separator_install_failed\nPROVISIONING_ATTEMPT_ID={ids[-1]}\n')
+        raise ValueError('runtime_provision_failed')
+    monkeypatch.setattr(setup, '_bootstrap_process', failure)
+    with pytest.raises(ValueError, match='runtime_provision_failed'):
+        setup.bootstrap(tmp_path, tmp_path / 'models', 'component-main', 'cuda')
+    failed = read_env(tmp_path / 'state/provisioning_attempt.env')
+    assert failed['STATUS'] == 'failed' and failed['FINISHED_UTC'] >= failed['STARTED_UTC']
+    assert failed['BOOTSTRAP_STATUS_REASON'] == 'audio_separator_install_failed'
+    old = tmp_path / 'state/provisioning_attempts' / (ids[0] + '.env')
+    old_bytes = old.read_bytes()
+    monkeypatch.setattr(setup, '_bootstrap_process', lambda *a, **k: None)
+    setup.bootstrap(tmp_path, tmp_path / 'models', 'component-main', 'cuda')
+    assert read_env(tmp_path / 'state/provisioning_attempt.env')['STATUS'] == 'ok'
+    assert old.read_bytes() == old_bytes
+    assert len(list(old.parent.glob('*.env'))) == 2
+
+
+@pytest.mark.parametrize('status,session,bootstrap_id,retained,expected,fatal', [
+    ('failed', '', '', True, 'failed', True),
+    ('failed', '2026-12-02T00:00:00Z', '', True, 'historical', False),
+    ('failed', '', 'other', True, 'historical_identity_mismatch', False),
+    ('failed', '', '', False, 'unlinked_receipt', False),
+    ('running', '', '', True, 'incomplete_attempt', False),
+    ('ok', '', '', True, 'provisioned_not_inference_verified', False),
+    ('unknown', '', '', True, 'unknown_terminal_status', False),
+])
+def test_support_current_and_historical_provisioning(status, session, bootstrap_id, retained, expected, fatal):
+    source = (ROOT / 'scripts/reaper/STEMwerk_Save_Support_Bundle.lua').read_text()
+    start = source.index('local function isValidIsoUtcTimestamp(')
+    end = source.index('local function collectCurrentSessionEvidence(', start)
+    functions = source[start:end]
+    data = {'SCHEMA': '1', 'ATTEMPT_ID': 'a' * 32, 'MODE': 'component-main', 'STATUS': status,
+        'STARTED_UTC': '2026-12-01T04:00:00Z', 'FINISHED_UTC': '2026-12-01T04:01:00Z', 'EXIT_CODE': '0' if status == 'ok' else '1'}
+    table = '{' + ','.join('[' + json.dumps(k) + ']=' + json.dumps(v) for k, v in data.items()) + '}'
+    lua = f'''
+local receipt = {table}
+local function trim(s) return (tostring(s):gsub("^%s+", ""):gsub("%s+$", "")) end
+local function joinPath(...) return table.concat({{...}}, "/") end
+local function readEnvFile(_) return receipt end
+local function readFile(_) return "same receipt" end
+local function fileExists(_) return {str(retained).lower()} end
+{functions}
+local result = classifyProvisioningAttempt("base", {json.dumps(session)}, {{PROVISIONING_ATTEMPT_ID={json.dumps(bootstrap_id)}}})
+assert(result.status == {json.dumps(expected)}, result.status)
+assert(result.currentFailure == {str(fatal).lower()})
+'''
+    p = subprocess.run(['lua', '-'], input=lua, text=True, capture_output=True)
+    assert p.returncode == 0, p.stderr
+
+
+def test_support_major_minor_parsing_and_qualified_cuda_exemption():
+    text = (ROOT / 'scripts/reaper/STEMwerk_Save_Support_Bundle.lua').read_text()
+    start = text.index('    local probeTorchVersion =')
+    end = text.index('    local diagnostics =', start)
+    for qualified, expected in [('true', 'yes'), ('false', 'no')]:
+        lua = f'''
+local function trim(s) return tostring(s) end
+local pythonProbe = {{data={{torch="2.10.0+cu128", torchaudio="2.10.0+cu128", cuda_stack_qualified="{qualified}"}}}}
+{text[start:end]}
+assert(probeTorchSupported == "{expected}", probeTorchSupported)
+'''
+        p = subprocess.run(['lua', '-'], input=lua, text=True, capture_output=True)
+        assert p.returncode == 0, p.stderr
+
+
+@pytest.mark.parametrize('failed,worker_status,expected_count,expected_health', [
+    (True, 'not_proven', 1, 'not_proven'),
+    (True, 'ok', 1, 'not_proven'),
+    (False, 'not_proven', 0, 'not_proven'),
+])
+def test_manifest_counts_provisioning_failure_without_inventing_inference(failed, worker_status, expected_count, expected_health):
+    text = (ROOT / 'scripts/reaper/STEMwerk_Save_Support_Bundle.lua').read_text()
+    start = text.index('local function isValidIsoUtcTimestamp(')
+    end = text.index('local function collectPersistedRunDiagnostics(', start)
+    functions = text[start:end]
+    lua = f'''
+local receipt = {{SCHEMA="1",ATTEMPT_ID=string.rep("a",32),MODE="component-main",STATUS="{'failed' if failed else 'ok'}",EXIT_CODE="{'1' if failed else '0'}",STARTED_UTC="2026-12-01T04:00:00Z",FINISHED_UTC="2026-12-01T04:01:00Z"}}
+local CURRENT_EVIDENCE_PHASES = {{}}
+local function trim(s) return (tostring(s):gsub("^%s+", ""):gsub("%s+$", "")) end
+local function joinPath(...) return table.concat({{...}}, "/") end
+local function readEnvFile(path) if path:find("drum_separation",1,true) then return {{}} end return receipt end
+local function readFile(_) return "same receipt" end
+local function fileExists(path) return not path:find("drum_separation",1,true) end
+local function findCurrentEvidenceRoot(...) return "" end
+local function ensureDir(...) end
+local function copySupportTextFile(...) return true end
+local function writeFile(...) return true end
+local function appendLine(lines, value) table.insert(lines, value) end
+local function appendKey(lines, key, value) table.insert(lines, key .. "=" .. tostring(value)) end
+local function classifyOnnxFallback(_, _, healthy) return {{runtimeHealthy=healthy}} end
+{functions}
+local lines = collectCurrentSessionEvidence("base","logs","cache","bundle",{{}},{{}},{{status="{worker_status}",run="",reason="fixture"}})
+local out = table.concat(lines,"\\n")
+assert(out:find("current_provisioning_fatal_error_count={expected_count}",1,true),out)
+assert(out:find("current_fatal_error_count={expected_count}",1,true),out)
+assert(out:find("final_runtime_health={expected_health}",1,true),out)
+'''
+    p = subprocess.run(['lua', '-'], input=lua, text=True, capture_output=True)
+    assert p.returncode == 0, p.stderr
+
+
+def test_normal_only_selection_never_provisions_drum(tmp_path, monkeypatch):
+    base, cache = tmp_path / 'base', tmp_path / 'models'
+    cache.mkdir()
+    monkeypatch.setattr(setup, 'asset_status', lambda *_: 'ok')
+    monkeypatch.setattr(setup, 'detected_amd', lambda: [])
+    monkeypatch.setattr(setup, 'detected_cuda', lambda: [{'name': 'NVIDIA GeForce RTX 3060 Laptop GPU', 'compute_capability': '8.6'}])
+    calls = []
+    probes = {}
+    monkeypatch.setattr(setup, 'runtime_probes', lambda *_: probes)
+    monkeypatch.setattr(setup, 'verify_models', lambda *_: None)
+    def bootstrap(*args, **kwargs):
+        calls.append(args[2:])
+        probes['main'] = {'cuda': True, 'cpu': True}
+    monkeypatch.setattr(setup, 'bootstrap', bootstrap)
+    monkeypatch.setattr(setup, 'ensure_drum_runtime', lambda *a, **k: pytest.fail('unselected DrumSep'))
+    plan = setup.make_plan(['normal_stems'], cache, 'Linux', 'x86_64')
+    assert setup.apply_selection(base, cache, plan, 'Linux', 'x86_64', 'cuda', None, lambda _: None) == {}
+    assert calls == [('component-main', 'cuda')]
+    assert not list(base.glob('.venv-drumsep*')) and 'drumsep' not in plan['models']

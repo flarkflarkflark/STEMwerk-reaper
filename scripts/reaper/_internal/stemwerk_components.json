@@ -200,7 +200,7 @@
   },
   "nvidia_provisioning_identity": {
     "STEMwerk_Bootstrap_Linux.sh": {
-      "current_sha256": "13dfd7db9f851e614e4028b942f6a8de71081eb552bfb6ad38bed555090c3816",
+      "current_sha256": "adf101694c5f07f6187a92aeff8f1dd070865a878b84e2b9657dfc35c46d1006",
       "baseline_sha256": "15acceaf0421aa574029c0a055800e71806c87955719aa495349a453496a29ee",
       "reverse_line_edits": [
         [
@@ -224,173 +224,178 @@
           "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
         ],
         [
-          948,
-          953,
+          889,
+          890,
           ""
         ],
         [
-          1762,
+          949,
+          954,
+          ""
+        ],
+        [
           1763,
+          1764,
           "  _probe=\"$(STEMWERK_BACKEND=\"${BACKEND:-}\" \"${_venv_py}\" - <<'PY' 2>/dev/null || true\n"
         ],
         [
-          1773,
-          1782,
+          1774,
+          1783,
           "    if backend == \"rocm\" and (major, minor) == (2, 10) and hip:\n"
         ],
         [
-          1821,
-          1841,
+          1822,
+          1842,
           ""
         ],
         [
-          1846,
-          1850,
+          1847,
+          1851,
           ""
         ],
         [
-          1883,
-          1890,
+          1884,
+          1891,
           "      log_step \"Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})\"\n      if bundled_main_has_required_torch_stack; then\n        pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n"
         ],
         [
-          1892,
-          1897,
+          1893,
+          1898,
           ""
         ],
         [
-          1898,
-          1901,
+          1899,
+          1902,
           "        \"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n        _pip_rc=$?\n"
         ],
         [
-          1940,
-          1944,
+          1941,
+          1945,
           "if core(torch_ver) == expected_torch and core(torchaudio_ver) == expected_torchaudio:\n"
         ],
         [
-          1969,
           1970,
+          1971,
           ""
         ],
         [
-          1982,
           1983,
+          1984,
           "if core(torch_ver) != expected_torch:\n"
         ],
         [
-          1985,
           1986,
+          1987,
           "if core(torchvision_ver) != expected_torchvision:\n"
         ],
         [
-          1988,
           1989,
+          1990,
           "if core(torchaudio_ver) != expected_torchaudio:\n"
         ],
         [
-          1993,
-          1999,
+          1994,
+          2000,
           ""
         ],
         [
-          2022,
-          2041,
-          ""
-        ],
-        [
+          2023,
           2042,
+          ""
+        ],
+        [
           2043,
+          2044,
           "  pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \\\n"
         ],
         [
-          2046,
-          2055,
+          2047,
+          2056,
           "    \"librosa==0.11.0\" >> \"${LOG_FILE}\" 2>&1\n"
         ],
         [
-          2210,
-          2216,
+          2211,
+          2217,
           ""
         ],
         [
-          2525,
-          2530,
+          2526,
+          2531,
           ""
         ],
         [
-          2602,
           2603,
+          2604,
           "      prepare_main_torch_wheelcache \"cuda\"\n"
         ],
         [
-          2604,
-          2610,
+          2605,
+          2611,
           "      STEMWERK_ACTIVE_MAIN_TORCH_CACHE=\"\"\n"
         ],
         [
-          2834,
-          2842,
+          2835,
+          2843,
           ""
         ],
         [
-          2844,
           2845,
+          2846,
           "          if [ \"${COMPONENT_BACKEND}\" = \"rocm\" ]; then\n"
         ],
         [
-          2852,
           2853,
+          2854,
           "        \"${VENV_PY}\" - <<'PY' 2>/dev/null\n"
         ],
         [
-          2854,
           2855,
+          2856,
           ""
         ],
         [
-          2858,
-          2861,
+          2859,
+          2862,
           "        ver = str(getattr(m, \"__version__\", \"\")).split(\"+\", 1)[0]\n"
         ],
         [
-          2924,
           2925,
+          2926,
           ""
         ],
         [
-          2955,
-          2960,
+          2956,
+          2961,
           "    if [ \"${audio_install_rc}\" -ne 0 ] && [ \"${PACKAGE}\" != \"audio-separator==0.23.0\" ]; then\n"
         ],
         [
-          2982,
           2983,
+          2984,
           "    if [ \"${audio_install_rc}\" -ne 0 ] && [ \"${managed_diffq_required}\" -eq 0 ]; then\n"
         ],
         [
-          2995,
           2996,
+          2997,
           "    if [ \"${audio_install_rc}\" -ne 0 ]; then\n"
         ],
         [
-          3134,
           3135,
+          3136,
           "  RUNTIME_VERIFY_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
         ],
         [
-          3208,
-          3218,
+          3209,
+          3219,
           "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
         ],
         [
-          3267,
           3268,
+          3269,
           "  VENV_TORCH_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
         ],
         [
-          3297,
-          3304,
+          3298,
+          3305,
           "    ok = ((major, minor) < (2, 6)) or allow_rocm7_gfx1201\n"
         ]
       ]

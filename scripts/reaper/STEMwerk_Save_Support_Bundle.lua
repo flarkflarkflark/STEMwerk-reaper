@@ -2546,6 +2546,53 @@ local function isValidIsoUtcTimestamp(value)
     return type(value) == "string" and value:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$") ~= nil
 end
 
+-- Provisioning has its own identity: a latest pointer plus the byte-identical
+-- retained attempt receipt. An older session or conflicting bootstrap identity
+-- is historical/unlinked evidence. Success here never proves inference health.
+local function classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, component)
+    local stateDir = joinPath(runtimeBase, "state")
+    local path = joinPath(stateDir, component and ("provisioning_latest_" .. component .. ".env") or "provisioning_attempt.env")
+    local receipt = readEnvFile(path)
+    local id = trim(receipt.ATTEMPT_ID or "")
+    local verdict = { status = "not_collected", currentFailure = false, source = path, receipt = receipt }
+    if id == "" then
+        if trim((runtimeState or {}).STATUS or "") == "deps_failed" then verdict.status = "cached_failed_unlinked" end
+        return verdict
+    end
+    if #id ~= 32 or id:find("[^0-9a-f]") or receipt.SCHEMA ~= "1" then
+        verdict.status = "invalid_receipt"
+        return verdict
+    end
+    local history = joinPath(stateDir, "provisioning_attempts", id .. ".env")
+    verdict.history = history
+    if not fileExists(history) or readFile(path, "rb") ~= readFile(history, "rb") then
+        verdict.status = "unlinked_receipt"
+        return verdict
+    end
+    local started = trim(receipt.STARTED_UTC or "")
+    local finished = trim(receipt.FINISHED_UTC or "")
+    local bootstrapId = trim((runtimeState or {}).PROVISIONING_ATTEMPT_ID or "")
+    if not isValidIsoUtcTimestamp(started) then
+        verdict.status = "invalid_timestamp"
+    elseif isValidIsoUtcTimestamp(sessionStartedUtc) and started < sessionStartedUtc then
+        verdict.status = "historical"
+    elseif receipt.MODE == "component-main" and bootstrapId ~= "" and bootstrapId ~= id then
+        verdict.status = "historical_identity_mismatch"
+    elseif receipt.STATUS == "running" then
+        verdict.status = "incomplete_attempt"
+    elseif not isValidIsoUtcTimestamp(finished) or finished < started then
+        verdict.status = "invalid_terminal_timestamp"
+    elseif receipt.STATUS == "failed" or receipt.STATUS == "interrupted" then
+        verdict.status = "failed"
+        verdict.currentFailure = true
+    elseif receipt.STATUS == "ok" and receipt.EXIT_CODE == "0" then
+        verdict.status = "provisioned_not_inference_verified"
+    else
+        verdict.status = "unknown_terminal_status"
+    end
+    return verdict
+end
+
 local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLogDir, bundleDir, copiedFiles, runtimeState, workerHealth)
     local lines = {
         "STEMwerk Support Evidence Manifest",
@@ -2696,6 +2743,49 @@ local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLo
     -- current acceptance phase and can never be overridden by older or
     -- cached healthy state.
     if worker.status == "failed" then currentFatalErrors = currentFatalErrors + 1 end
+    local provisioning = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState)
+    local provisioningFatalErrors = provisioning.currentFailure and 1 or 0
+    local seenAttempts = { [provisioning.receipt.ATTEMPT_ID or ""] = true }
+    -- An optional success must not hide a still-failing main provisioning attempt.
+    for _, component in ipairs({"normal_stems", "drum_separation"}) do
+        local item = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, component)
+        appendKey(lines, "provisioning_" .. component .. "_health", item.status)
+        appendKey(lines, "provisioning_" .. component .. "_attempt_id", item.receipt.ATTEMPT_ID or "none")
+        appendKey(lines, "provisioning_" .. component .. "_reason", item.receipt.BOOTSTRAP_STATUS_REASON or item.receipt.STATUS_REASON or "none")
+        local id = item.receipt.ATTEMPT_ID or ""
+        if item.currentFailure and not seenAttempts[id] then provisioningFatalErrors = provisioningFatalErrors + 1 end
+        seenAttempts[id] = true
+        if fileExists(item.source) then
+            local name = "provisioning_latest_" .. component .. ".env"
+            if copySupportTextFile(item.source, joinPath(destinationRoot, name), 1024 * 1024) then
+                copiedFiles[#copiedFiles + 1] = "current_session_evidence/" .. name
+            end
+        end
+        if item.history and fileExists(item.history) then
+            local name = "provisioning_retained_" .. component .. ".env"
+            if copySupportTextFile(item.history, joinPath(destinationRoot, name), 1024 * 1024) then
+                copiedFiles[#copiedFiles + 1] = "current_session_evidence/" .. name
+            end
+        end
+    end
+    currentFatalErrors = currentFatalErrors + provisioningFatalErrors
+    appendKey(lines, "provisioning_health", provisioning.status)
+    appendKey(lines, "provisioning_attempt_id", provisioning.receipt.ATTEMPT_ID or "none")
+    appendKey(lines, "provisioning_status", provisioning.receipt.STATUS or "unknown")
+    appendKey(lines, "provisioning_reason", provisioning.receipt.STATUS_REASON or "none")
+    appendKey(lines, "provisioning_source", provisioning.source)
+    appendKey(lines, "provisioning_log", provisioning.receipt.LOG_NAME or "none")
+    appendKey(lines, "provisioning_log_start_bytes", provisioning.receipt.LOG_START_BYTES or "unknown")
+    appendKey(lines, "provisioning_log_end_bytes", provisioning.receipt.LOG_END_BYTES or "unknown")
+    appendKey(lines, "current_provisioning_fatal_error_count", tostring(provisioningFatalErrors))
+    if fileExists(provisioning.source) then
+        local ok = copySupportTextFile(provisioning.source, joinPath(destinationRoot, "provisioning_attempt.env"), 1024 * 1024)
+        if ok then copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_attempt.env" end
+    end
+    if provisioning.history and fileExists(provisioning.history) then
+        local ok = copySupportTextFile(provisioning.history, joinPath(destinationRoot, "provisioning_attempt_retained.env"), 1024 * 1024)
+        if ok then copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_attempt_retained.env" end
+    end
     appendLine(lines, "")
     appendLine(lines, "[error classification]")
     appendKey(lines, "onnxruntime_silicon_lookup_failed", onnx.lookupFailed and "yes" or "no")
@@ -6345,7 +6435,8 @@ local function performBundleCollection()
     local probeRuntimeDriftReason = "unknown"
     do
         local coreTorch = probeTorchVersion:match("([0-9]+%.[0-9]+%.[0-9]+)") or probeTorchVersion:match("([0-9]+%.[0-9]+)")
-        local major, minor = coreTorch and coreTorch:match("^(%d+)%.(%d+)")
+        local major, minor
+        if coreTorch then major, minor = coreTorch:match("^(%d+)%.(%d+)") end
         if major and minor then
             local torchTooNew = (tonumber(major) or 999) > 2 or ((tonumber(major) or 999) == 2 and (tonumber(minor) or 999) >= 6)
             if pythonProbe.data.cuda_stack_qualified == "true" then torchTooNew = false end

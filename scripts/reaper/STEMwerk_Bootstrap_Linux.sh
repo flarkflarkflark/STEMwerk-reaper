@@ -887,6 +887,7 @@ write_state() {
     esac
     {
       echo "STATUS=${STATUS}"
+      [ -n "${STEMWERK_PROVISIONING_ATTEMPT_ID:-}" ] && echo "PROVISIONING_ATTEMPT_ID=${STEMWERK_PROVISIONING_ATTEMPT_ID}"
       [ -n "${STATUS_REASON}" ] && echo "STATUS_REASON=${STATUS_REASON}"
       [ -n "${STEP_INDEX}" ] && echo "STEP_INDEX=${STEP_INDEX}"
       [ -n "${STEP_TOTAL}" ] && echo "STEP_TOTAL=${STEP_TOTAL}"
