@@ -6,6 +6,7 @@
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
 
 local EXT_SECTION = "STEMwerk"
+local PROVISIONING
 
 local function msgBox(title, text, boxType)
     if reaper and reaper.ShowMessageBox then
@@ -2430,7 +2431,8 @@ local function collectStateFiles(runtimeDir, bundleDir, copiedFiles)
     for _, name in ipairs(enumerateFiles(runtimeDir)) do
         local src = joinPath(runtimeDir, name)
         local class = classifyFileForBundle(name)
-        if class == "text" or class == "other" then
+        -- Provisioning receipts have their own bounded, path-checked collector.
+        if (class == "text" or class == "other") and not name:match("^provisioning_") then
             local dst = joinPath(destDir, basename(src))
             local ok, mode = copySupportTextFile(src, dst, 1024 * 1024)
             if ok then
@@ -2455,7 +2457,10 @@ local function collectRuntimeLogs(runtimeDir, bundleDir, copiedFiles)
         found = true
         local src = joinPath(runtimeDir, name)
         local dst = joinPath(destDir, basename(src))
-        local ok, mode = copySupportTextFile(src, dst, 1024 * 1024)
+        local ok, mode = false, "unsafe_provisioning_log"
+        if name ~= "components.log" or PROVISIONING.safeFile(src) then
+            ok, mode = copySupportTextFile(src, dst, 1024 * 1024)
+        end
         appendLine(lines, string.format("- %s: %s", basename(src), ok and mode or "missing"))
         if ok then
             copiedFiles[#copiedFiles + 1] = "runtime_logs/" .. basename(src) .. " (" .. mode .. ")"
@@ -2568,7 +2573,8 @@ local function isValidIsoUtcTimestamp(value)
 end
 
 -- Provisioning receipts are bounded provenance, independent of inference evidence.
-local PROVISIONING = { maxReceiptBytes = 65536, maxAttempts = 128, maxDepth = 32 }
+PROVISIONING = { maxReceiptBytes = 65536, maxAttempts = 128, maxDepth = 32,
+    maxTotalBytes = 2 * 1024 * 1024, maxEdges = 512 }
 
 function PROVISIONING.validId(id)
     return type(id) == "string" and #id == 32 and not id:find("[^0-9a-f]")
@@ -2787,6 +2793,117 @@ local function classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runti
     return verdict
 end
 
+function PROVISIONING.collect(context, roots, destinationRoot, copiedFiles, summary)
+    local historyDir = joinPath(destinationRoot, "provisioning_attempts")
+    ensureDir(historyDir)
+    local manifest = {"schema=1", "scope=provisioning_receipt_history", "inference_verified=no"}
+    local complete, count, bytes, edges = true, 0, 0, 0
+    local queue, queued, cursor = {}, {}, 1
+    local byteLimit, edgeLimit = PROVISIONING.maxTotalBytes, PROVISIONING.maxEdges
+    local function note(key, value) manifest[#manifest + 1] = key .. "=" .. tostring(value) end
+    local function omit(reason, value)
+        complete = false
+        note("omission." .. reason, value)
+    end
+    local function enqueue(id, depth)
+        if queued[id] then return end
+        if #queue >= PROVISIONING.maxAttempts then omit("attempt_limit", id); return end
+        if depth > PROVISIONING.maxDepth then omit("depth_limit", id); return end
+        queued[id] = true
+        queue[#queue + 1] = {id=id, depth=depth}
+    end
+    for key, hash in pairs(context.sources) do note("candidate." .. key, hash) end
+    note("collected_utc", context.now)
+    note("limits.attempts", PROVISIONING.maxAttempts)
+    note("limits.receipt_bytes", PROVISIONING.maxReceiptBytes)
+    note("limits.total_receipt_bytes", byteLimit)
+    note("limits.edges", edgeLimit)
+    note("limits.depth", PROVISIONING.maxDepth)
+    for _, root in ipairs(roots) do
+        note("root." .. root.name .. ".classification", root.verdict.status)
+        local receipt, problem, raw = PROVISIONING.read(root.verdict.source, context)
+        if receipt then
+            local name = root.name .. ".env"
+            if writeFile(joinPath(destinationRoot, name), raw) then
+                copiedFiles[#copiedFiles + 1] = "current_session_evidence/" .. name .. " (full)"
+            else omit("write_failed", name) end
+            if PROVISIONING.validId(receipt.ATTEMPT_ID) then
+                note("root." .. root.name .. ".attempt_id", receipt.ATTEMPT_ID)
+                enqueue(receipt.ATTEMPT_ID, 0)
+                local retained, _, retainedRaw = PROVISIONING.read(joinPath(context.runtimeBase, "state", "provisioning_attempts", receipt.ATTEMPT_ID .. ".env"), context)
+                if not retained or retainedRaw ~= raw then omit("pointer_conflict_or_missing_history", root.name) end
+                -- Also retain references from a conflicting pointer. Preserve both
+                -- artifacts and disclose the conflict instead of choosing one.
+                local refs = PROVISIONING.references(receipt)
+                if not refs then omit("invalid_reference", receipt.ATTEMPT_ID)
+                else
+                    for _, ref in ipairs(refs) do enqueue(ref.id, 1) end
+                end
+            else omit("invalid_root_identity", root.name) end
+        elseif fileExists(root.verdict.source) then omit(problem or "unreadable_root", root.name) end
+    end
+    while cursor <= #queue do
+        local item = queue[cursor]; cursor = cursor + 1
+        local path = joinPath(context.runtimeBase, "state", "provisioning_attempts", item.id .. ".env")
+        local receipt, problem, raw = PROVISIONING.read(path, context)
+        if not receipt then omit(problem or "missing_reference", item.id)
+        elseif receipt.ATTEMPT_ID ~= item.id then omit("referenced_identity_mismatch", item.id)
+        elseif bytes + #raw > byteLimit then omit("byte_limit", item.id)
+        else
+            local name = item.id .. ".env"
+            if writeFile(joinPath(historyDir, name), raw) then
+                count, bytes = count + 1, bytes + #raw
+                copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_attempts/" .. name .. " (full)"
+                note("attempt." .. item.id .. ".selection", item.depth == 0 and "latest_pointer" or "historical_reference")
+                note("attempt." .. item.id .. ".component", receipt.COMPONENT or "unknown")
+                note("attempt." .. item.id .. ".status", receipt.STATUS or "unknown")
+            else omit("write_failed", item.id) end
+            local refs = PROVISIONING.references(receipt)
+            if not refs then omit("invalid_reference", item.id)
+            else
+                for _, ref in ipairs(refs) do
+                    edges = edges + 1
+                    if edges > edgeLimit then omit("edge_limit", item.id); break end
+                    note("edge", item.id .. ":" .. ref.key .. ":" .. ref.id)
+                    enqueue(ref.id, item.depth + 1)
+                end
+            end
+        end
+    end
+    -- Keep bootstrap identity and byte-offset interpretation independently
+    -- available even when general runtime log collection truncates its copy.
+    local bootstrap = joinPath(context.runtimeBase, "state", "bootstrap.env")
+    if context.safeFile(bootstrap) then
+        local _, problem, raw = PROVISIONING.read(bootstrap, context)
+        if raw and writeFile(joinPath(destinationRoot, "provisioning_bootstrap.env"), raw) then
+            copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_bootstrap.env (full)"
+            note("bootstrap_snapshot", "copied")
+        else omit(problem or "bootstrap_copy_failed", "bootstrap.env"); note("bootstrap_snapshot", "unavailable") end
+    else note("bootstrap_snapshot", "missing_or_unsafe") end
+    local log = joinPath(context.runtimeBase, "logs", "components.log")
+    local logComplete = false
+    if context.safeFile(log) then
+        local size = fileSizeBytes(log)
+        note("log.components.log.original_bytes", size or "unknown")
+        local ok, mode = copySupportTextFile(log, joinPath(destinationRoot, "provisioning_components.log"), 1024 * 1024)
+        if ok then
+            copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_components.log (" .. tostring(mode) .. ")"
+            note("log.components.log.copy_mode", mode or "unknown")
+            logComplete = size ~= nil and size <= 1024 * 1024
+        else note("log.components.log.copy_mode", "missing_or_copy_failed") end
+    else note("log.components.log.copy_mode", "missing_or_unsafe") end
+    if count == 0 then omit("no_receipts_exported", "none") end
+    note("receipt_chain_complete", complete and "yes" or "no")
+    note("receipt_attempts_exported", count)
+    note("receipt_bytes_exported", bytes)
+    note("log_content_complete", logComplete and "yes" or "no")
+    local ok = writeFile(joinPath(destinationRoot, "provisioning_history.env"), table.concat(manifest, "\n") .. "\n")
+    if ok then copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_history.env (full)" end
+    appendKey(summary, "provisioning_history_complete", complete and ok and "yes" or "no")
+    appendKey(summary, "provisioning_history_attempts_exported", tostring(count))
+    appendKey(summary, "provisioning_log_content_complete", logComplete and "yes" or "no")
+end
+
 local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLogDir, bundleDir, copiedFiles, runtimeState, workerHealth)
     local lines = {
         "STEMwerk Support Evidence Manifest",
@@ -2941,6 +3058,7 @@ local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLo
     local provisioning = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, nil, provisioningContext)
     local provisioningFatalErrors = provisioning.currentFailure and 1 or 0
     local seenAttempts = { [provisioning.receipt.ATTEMPT_ID or ""] = true }
+    local provisioningRoots = {{name="provisioning_attempt", verdict=provisioning}}
     -- An optional success must not hide a still-failing main provisioning attempt.
     for _, component in ipairs({"normal_stems", "drum_separation", "vocals_hq", "vocal_dereverb"}) do
         local item = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, component, provisioningContext)
@@ -2950,18 +3068,7 @@ local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLo
         local id = item.receipt.ATTEMPT_ID or ""
         if item.currentFailure and not seenAttempts[id] then provisioningFatalErrors = provisioningFatalErrors + 1 end
         seenAttempts[id] = true
-        if fileExists(item.source) then
-            local name = "provisioning_latest_" .. component .. ".env"
-            if copySupportTextFile(item.source, joinPath(destinationRoot, name), 1024 * 1024) then
-                copiedFiles[#copiedFiles + 1] = "current_session_evidence/" .. name
-            end
-        end
-        if item.history and fileExists(item.history) then
-            local name = "provisioning_retained_" .. component .. ".env"
-            if copySupportTextFile(item.history, joinPath(destinationRoot, name), 1024 * 1024) then
-                copiedFiles[#copiedFiles + 1] = "current_session_evidence/" .. name
-            end
-        end
+        provisioningRoots[#provisioningRoots + 1] = {name="provisioning_latest_" .. component, verdict=item}
     end
     currentFatalErrors = currentFatalErrors + provisioningFatalErrors
     appendKey(lines, "provisioning_health", provisioning.status)
@@ -2973,14 +3080,7 @@ local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLo
     appendKey(lines, "provisioning_log_start_bytes", provisioning.receipt.LOG_START_BYTES or "unknown")
     appendKey(lines, "provisioning_log_end_bytes", provisioning.receipt.LOG_END_BYTES or "unknown")
     appendKey(lines, "current_provisioning_fatal_error_count", tostring(provisioningFatalErrors))
-    if fileExists(provisioning.source) then
-        local ok = copySupportTextFile(provisioning.source, joinPath(destinationRoot, "provisioning_attempt.env"), 1024 * 1024)
-        if ok then copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_attempt.env" end
-    end
-    if provisioning.history and fileExists(provisioning.history) then
-        local ok = copySupportTextFile(provisioning.history, joinPath(destinationRoot, "provisioning_attempt_retained.env"), 1024 * 1024)
-        if ok then copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_attempt_retained.env" end
-    end
+    PROVISIONING.collect(provisioningContext, provisioningRoots, destinationRoot, copiedFiles, lines)
     appendLine(lines, "")
     appendLine(lines, "[error classification]")
     appendKey(lines, "onnxruntime_silicon_lookup_failed", onnx.lookupFailed and "yes" or "no")

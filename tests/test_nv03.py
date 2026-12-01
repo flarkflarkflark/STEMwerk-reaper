@@ -124,9 +124,17 @@ local function appendLine(lines, value) table.insert(lines, value) end
 local function appendKey(lines, key, value) table.insert(lines, key .. '=' .. tostring(value)) end
 local function classifyOnnxFallback(_, _, healthy) return {runtimeHealthy=healthy} end
 '''
-    script += '\nlocal INSTALL = {scriptsDir=' + json.dumps(str(ROOT / 'scripts/reaper')) + '}\n'
+    # Actual file writers and truncation implementation, in a disposable bundle.
+    bundle = tmp_path / 'bundle'
+    bundle.mkdir(exist_ok=True)
+    (bundle / 'provisioning_attempts').mkdir(exist_ok=True)
+    script += '\nlocal PROVISIONING\nlocal INSTALL = {scriptsDir=' + json.dumps(str(ROOT / 'scripts/reaper')) + '}\n'
+    script += "local function sanitizeTextContent(s) return s end\nlocal function stripTrailingSep(s) return s end\n"
+    script += source[source.index('local function writeFile('):source.index('local function fileSizeBytes(')]
+    script += source[source.index('local function copySupportTextFile('):source.index('local function appendLine(', source.index('local function copySupportTextFile('))]
     script += functions
     script += '\nlocal base=' + json.dumps(str(base))
+    script += '\nlocal bundle=' + json.dumps(str(bundle)) + '\n'
     script += '\nlocal context={runtimeBase=base,sources=' + lua_table(dict.fromkeys(SOURCE_KEYS, 'b' * 64)) + ',now="2026-12-01T23:59:59Z",safeFile=PROVISIONING.safeFile}\n'
     # Collection uses a single source-hashing context; replace only for synthetic receipts.
     script += 'PROVISIONING.context=function(_) return context end\n' if collect else ''
@@ -266,3 +274,99 @@ def test_producer_keeps_all_drum_bootstrap_children(tmp_path, monkeypatch):
     second = setup.read_attempt(tmp_path / 'state/provisioning_attempt.env')
     retained = setup.read_attempt(tmp_path / 'state/provisioning_attempts' / (parent['ATTEMPT_ID'] + '.env'))
     assert retained['CHILD_ATTEMPT_IDS'].split(',') == [first['ATTEMPT_ID'], second['ATTEMPT_ID']]
+
+
+def collect_history(tmp_path, receipt, *, linked=(), prepare=None, extra=''):
+    tail = '''
+local roots={{name='provisioning_attempt',verdict=result}}
+local copied, summary={},{}
+''' + extra + '''
+PROVISIONING.collect(context,roots,bundle,copied,summary)
+'''
+    run_receipt_lua(tmp_path, receipt, linked=linked, prepare=prepare, tail=tail)
+    bundle = tmp_path / 'bundle'
+    return bundle, (bundle / 'provisioning_history.env').read_text()
+
+
+def test_export_reconstructs_child_previous_and_superseded_attempts(tmp_path):
+    parent, child, _ = attempt_pair()
+    previous = receipt_fixture(ATTEMPT_ID='d' * 32, STATUS='failed', EXIT_CODE='1',
+        FINISHED_UTC=parent['STARTED_UTC'])
+    parent['PREVIOUS_ATTEMPT_ID'] = previous['ATTEMPT_ID']
+    retired = receipt_fixture(ATTEMPT_ID='e' * 32, MODE='component-deselected', STATUS='superseded',
+        SUPERSEDES_ATTEMPT_ID=parent['ATTEMPT_ID'], PREVIOUS_ATTEMPT_ID=parent['ATTEMPT_ID'],
+        STARTED_UTC=parent['FINISHED_UTC'], FINISHED_UTC=parent['FINISHED_UTC'])
+    bundle, manifest = collect_history(tmp_path, retired, linked=[parent, child, previous])
+    assert 'receipt_chain_complete=yes' in manifest
+    assert 'receipt_attempts_exported=4' in manifest
+    assert 'inference_verified=no' in manifest
+    for data in [retired, parent, child, previous]:
+        exported = bundle / 'provisioning_attempts' / (data['ATTEMPT_ID'] + '.env')
+        original = tmp_path / 'runtime/state/provisioning_attempts' / exported.name
+        assert exported.read_bytes() == original.read_bytes()
+    assert ':CHILD_ATTEMPT_ID:' + child['ATTEMPT_ID'] in manifest
+    assert ':SUPERSEDES_ATTEMPT_ID:' + parent['ATTEMPT_ID'] in manifest
+    assert 'historical_reference' in manifest
+
+
+@pytest.mark.parametrize('reference', ['c' * 32, '../secret', 'a' * 32 + '/escape'])
+def test_export_discloses_missing_and_invalid_references(tmp_path, reference):
+    bundle, manifest = collect_history(tmp_path, receipt_fixture(CHILD_ATTEMPT_ID=reference))
+    assert 'receipt_chain_complete=no' in manifest
+    assert 'omission.' in manifest
+    assert len(list((bundle / 'provisioning_attempts').glob('*.env'))) == 1
+
+
+def test_export_deduplicates_roots_and_follows_multiple_children(tmp_path):
+    parent, child, _ = attempt_pair()
+    child.update(MODE='drumsep-rocm-runtime', COMPONENT='drum_separation', BACKEND='rocm')
+    parent.update(COMPONENT='drum_separation', BACKEND='rocm')
+    second = {**child, 'ATTEMPT_ID': 'd' * 32, 'MODE': 'drumsep-runtime', 'BACKEND': 'cpu'}
+    parent.update(CHILD_ATTEMPT_IDS=child['ATTEMPT_ID'] + ',' + second['ATTEMPT_ID'], CHILD_ATTEMPT_ID=second['ATTEMPT_ID'])
+    _, manifest = collect_history(tmp_path, parent, linked=[child, second],
+        extra="roots[#roots+1]={name='provisioning_latest_drum_separation',verdict=result}")
+    assert 'receipt_chain_complete=yes' in manifest
+    assert 'receipt_attempts_exported=3' in manifest
+
+
+@pytest.mark.parametrize('kind', ['attempts', 'depth', 'bytes', 'edges'])
+def test_export_discloses_collection_limits(tmp_path, kind):
+    records = [receipt_fixture(ATTEMPT_ID=f'{i:032x}') for i in range(1, 5)]
+    for before, after in zip(records, records[1:]): before['PREVIOUS_ATTEMPT_ID'] = after['ATTEMPT_ID']
+    extra = {'attempts': 'PROVISIONING.maxAttempts=2', 'depth': 'PROVISIONING.maxDepth=1',
+        'edges': 'PROVISIONING.maxEdges=1', 'bytes': 'PROVISIONING.maxTotalBytes=100'}[kind]
+    _, manifest = collect_history(tmp_path, records[0], linked=records[1:], extra=extra)
+    assert 'receipt_chain_complete=no' in manifest
+    assert 'omission.' in manifest
+
+
+def test_export_preserves_conflicting_pointer_and_retained_receipt(tmp_path):
+    def prepare(base):
+        retained = base / 'state/provisioning_attempts' / ('a' * 32 + '.env')
+        retained.write_text(retained.read_text().replace('STATUS=ok', 'STATUS=failed'))
+    bundle, manifest = collect_history(tmp_path, receipt_fixture(), prepare=prepare)
+    assert 'receipt_chain_complete=no' in manifest
+    assert 'omission.pointer_conflict_or_missing_history' in manifest
+    assert b'STATUS=ok' in (bundle / 'provisioning_attempt.env').read_bytes()
+    assert b'STATUS=failed' in (bundle / 'provisioning_attempts' / ('a' * 32 + '.env')).read_bytes()
+
+
+def test_export_reports_log_truncation_with_original_byte_bounds(tmp_path):
+    def prepare(base): (base / 'logs/components.log').write_bytes(b'x' * (2 * 1024 * 1024))
+    bundle, manifest = collect_history(tmp_path, receipt_fixture(), prepare=prepare)
+    assert 'log.components.log.original_bytes=2097152' in manifest
+    assert 'log.components.log.copy_mode=truncated' in manifest
+    assert 'log_content_complete=no' in manifest
+    assert 'receipt_chain_complete=yes' in manifest
+    data = (bundle / 'provisioning_components.log').read_text()
+    assert 'File truncated' in data and 'Original size: 2097152 bytes' in data
+
+
+def test_export_refuses_symlinked_reference(tmp_path):
+    parent, child, _ = attempt_pair()
+    def prepare(base):
+        path = base / 'state/provisioning_attempts' / (child['ATTEMPT_ID'] + '.env')
+        moved = tmp_path / 'protected.env'; path.rename(moved); path.symlink_to(moved)
+    bundle, manifest = collect_history(tmp_path, parent, linked=[child], prepare=prepare)
+    assert 'receipt_chain_complete=no' in manifest
+    assert not (bundle / 'provisioning_attempts' / (child['ATTEMPT_ID'] + '.env')).exists()
