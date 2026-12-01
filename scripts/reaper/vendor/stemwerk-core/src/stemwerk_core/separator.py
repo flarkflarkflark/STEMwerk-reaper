@@ -47,7 +47,25 @@ def _has_torch_directml() -> bool:
         return False
 
 
+def disable_onnxruntime_telemetry() -> None:
+    """Disable ONNX Runtime native telemetry before or during module load."""
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    modules = getattr(sys, "modules", None)
+    ort = modules.get("onnxruntime") if isinstance(modules, dict) else None
+    if ort is not None:
+        disable_fn = getattr(ort, "disable_telemetry_events", None)
+        if callable(disable_fn):
+            try:
+                disable_fn()
+            except Exception:
+                pass
+
+
+disable_onnxruntime_telemetry()
+
+
 def _has_onnxruntime_directml_provider() -> bool:
+    disable_onnxruntime_telemetry()
     try:
         import onnxruntime as ort
 
@@ -226,6 +244,7 @@ def _should_load_local_demucs_asset(requested_model_name: str, resolved_model_na
 
 
 def _load_local_demucs_asset(separator: Any, requested_model_name: str, resolved_model_name: str) -> None:
+    disable_onnxruntime_telemetry()
     from audio_separator.separator.architectures.demucs_separator import DemucsSeparator
 
     model_file_dir = Path(str(getattr(separator, "model_file_dir", "") or _default_model_cache_dir()))
@@ -377,6 +396,7 @@ def _load_local_mdx_asset(separator: Any, requested_model_name: str, spec: Any, 
     actual_md5 = _model_file_md5(model_path)
     if actual_md5 != expected_md5:
         raise RuntimeError("local_mdx_model_hash_mismatch:expected_%s:got_%s" % (expected_md5, actual_md5))
+    disable_onnxruntime_telemetry()
     from audio_separator.separator.architectures.mdx_separator import MDXSeparator
 
     arch_params = _local_mdx_arch_params(separator)
@@ -663,6 +683,7 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
         _copy_verified_roformer_asset(model_dir, yaml_pin, yaml_bytes)
         config, chunk_frames = _read_local_roformer_config(yaml_bytes)
 
+        disable_onnxruntime_telemetry()
         import torch
         from audio_separator.separator.architectures.mdxc_separator import MDXCSeparator
         from audio_separator.separator.uvr_lib_v5.roformer.bs_roformer import BSRoformer
@@ -857,6 +878,7 @@ def _patch_audio_separator_soundfile_writer():
             stacklevel=2,
         )
         return
+    disable_onnxruntime_telemetry()
     try:
         from audio_separator.separator.common_separator import CommonSeparator
         source_text = inspect.getsource(CommonSeparator.write_audio_soundfile)
@@ -1001,6 +1023,7 @@ class StemSeparator:
         preserve_local_mdx_gain: bool = False,
         cuda_adapter: str = "",
     ) -> None:
+        disable_onnxruntime_telemetry()
         self.model = model
         self.device = device
         normalized_quality = (quality or DEFAULT_QUALITY).strip().lower()
@@ -1100,6 +1123,7 @@ class StemSeparator:
         *,
         gpu_device=None,
     ) -> Tuple[Any, bool, str, bool]:
+        disable_onnxruntime_telemetry()
         from audio_separator.separator import Separator
 
         separator_class = Separator

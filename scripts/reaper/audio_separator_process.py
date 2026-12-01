@@ -123,6 +123,20 @@ DRUMSEP_RUNTIME_VERIFY_TIMEOUT_SECONDS = 120
 DRUMSEP_RUNTIME_VERIFY_TIMEOUT_DETAIL_PREFIX = "verify_timeout:"
 
 
+def _disable_onnxruntime_telemetry() -> None:
+    """Disable ONNX Runtime native telemetry before or during module load."""
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    modules = getattr(sys, "modules", None)
+    ort = modules.get("onnxruntime") if isinstance(modules, dict) else None
+    if ort is not None:
+        disable_fn = getattr(ort, "disable_telemetry_events", None)
+        if callable(disable_fn):
+            try:
+                disable_fn()
+            except Exception:
+                pass
+
+
 def _prefer_vendored_stemwerk_core() -> None:
     vendor_src = Path(__file__).resolve().parent / "vendor" / "stemwerk-core" / "src"
     if not vendor_src.is_dir():
@@ -1942,6 +1956,7 @@ def _apply_mps_experimental_policy(
 
 def _require_core() -> None:
     global StemSeparator, get_available_devices, select_device, core_devices, stemwerk_core_file, _core_loaded
+    _disable_onnxruntime_telemetry()
     if _core_loaded:
         return
     try:
@@ -2318,8 +2333,10 @@ def _verify_drumsep_runtime(
 import importlib
 import importlib.metadata as metadata
 import json
+import os
 import sys
 
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 required = ["audio_separator", "numpy", "torch", "onnx", "onnxruntime"]
 optional = ["onnx2torch"]
 versions = {}
@@ -3799,6 +3816,7 @@ def _clean_env() -> Dict[str, str]:
         "PYTHONHOME",
     ):
         env.pop(key, None)
+    env["ORT_DISABLE_TELEMETRY"] = "1"
     return env
 
 
@@ -3912,6 +3930,7 @@ def build_drumsep_subprocess_env(
 
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
+    env["ORT_DISABLE_TELEMETRY"] = "1"
     env["VIRTUAL_ENV"] = str(runtime_venv)
 
     if backend == "cpu":
@@ -3972,6 +3991,7 @@ import json
 import os
 from pathlib import Path
 
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 from audio_separator.separator import Separator
 import torch
 
@@ -4649,6 +4669,7 @@ def list_devices(skip_devices: Optional[Set[str]] = None):
 def check_installation():
     """Check if stemwerk-core and audio-separator are properly installed."""
     try:
+        _disable_onnxruntime_telemetry()
         _require_core()
         from audio_separator.separator import Separator  # noqa: F401
         import torch
@@ -5286,6 +5307,7 @@ def _plus_device_records():
 
 def _run_plus_preflight(args):
     """Verify the launcher selection and catalog pins before rendering audio."""
+    _disable_onnxruntime_telemetry()
     workflow = args.plus_preflight
     if not args.expected_workflow_adapter:
         print("DEVICE:missing_adapter_identity")
@@ -5571,6 +5593,7 @@ def _demix_viperx_with_progress(engine, mix, device, stage, ceiling):
 
 def _run_vocals_hq_route(args):
     """CLI backend contract for Vocals HQ. Publish one JSON result on success."""
+    _disable_onnxruntime_telemetry()
     write_done = None
     sampler = None
     stage = "vocals_hq_setup_failed"
@@ -5832,6 +5855,7 @@ def _run_vocal_dereverb_route(args):
     """Separate the mix, then de-reverb the validated vocal stem in isolation."""
     import traceback
 
+    _disable_onnxruntime_telemetry()
     sampler = None
     stage, fallback_error = "setup", "vocal_dereverb_setup_failed"
     device = "cpu"
@@ -6033,6 +6057,7 @@ def main():
     parser.add_argument("--expected-workflow-adapter", default="",
                         help="Physical adapter identity reported by the workflow device probe")
     args = parser.parse_args()
+    _disable_onnxruntime_telemetry()
 
     if args.plus_cuda_probe:
         try:
