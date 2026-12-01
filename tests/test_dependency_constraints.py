@@ -2355,7 +2355,7 @@ def test_linux_managed_diffq_wheelhouse_flow_is_enforced_for_managed_py312():
 def test_linux_managed_wheel_missing_skips_no_deps_fallback_and_fails_clear():
     script = Path("scripts/reaper/STEMwerk_Bootstrap_Linux.sh").read_text()
 
-    assert 'if [ "${audio_install_rc}" -ne 0 ] && [ "${managed_diffq_required}" -eq 0 ]; then' in script
+    assert 'if [ "${audio_deterministic_failure}" -eq 0 ] && [ "${audio_install_rc}" -ne 0 ] && [ "${managed_diffq_required}" -eq 0 ]; then' in script
     assert 'log_step "Managed wheel path required for Linux managed Python 3.12; skipping no-deps fallback"' in script
     assert 'log_step "Managed wheel path required for Linux managed Python 3.12; full dependency repair cannot continue without diffq wheel"' in script
 
@@ -4546,10 +4546,10 @@ def test_linux_main_audio_install_fallback_and_repair_routes_preserve_librosa_pi
         'if [ "${audio_install_rc}" -eq 0 ] && [ "${STATUS}" = "ok" ]; then', 1
     )[0]
     initial_route, after_initial = audio_routes.split(
-        'if [ "${audio_install_rc}" -ne 0 ] && [ "${PACKAGE}" != "audio-separator==0.23.0" ]; then', 1
+        'if [ "${audio_deterministic_failure}" -eq 0 ] && [ "${audio_install_rc}" -ne 0 ] && [ "${PACKAGE}" != "audio-separator==0.23.0" ]; then', 1
     )
     fallback_route, repair_route = after_initial.split(
-        'if [ "${audio_install_rc}" -ne 0 ] && [ "${managed_diffq_required}" -eq 0 ]; then', 1
+        'if [ "${audio_deterministic_failure}" -eq 0 ] && [ "${audio_install_rc}" -ne 0 ] && [ "${managed_diffq_required}" -eq 0 ]; then', 1
     )
 
     assert _quoted_librosa_requirements(pin_enforcement) == ["librosa==0.11.0"]
