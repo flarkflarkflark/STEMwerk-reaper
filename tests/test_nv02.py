@@ -276,6 +276,8 @@ def test_provisioning_receipts_keep_history_and_terminal_identity(tmp_path, monk
     ('running', '', '', True, 'incomplete_attempt', False),
     ('ok', '', '', True, 'provisioned_not_inference_verified', False),
     ('unknown', '', '', True, 'unknown_terminal_status', False),
+    ('missing', '', '', False, 'not_collected', False),
+    ('missing_timestamp', '', '', True, 'invalid_timestamp', False),
 ])
 def test_support_current_and_historical_provisioning(status, session, bootstrap_id, retained, expected, fatal):
     source = (ROOT / 'scripts/reaper/STEMwerk_Save_Support_Bundle.lua').read_text()
@@ -284,6 +286,8 @@ def test_support_current_and_historical_provisioning(status, session, bootstrap_
     functions = source[start:end]
     data = {'SCHEMA': '1', 'ATTEMPT_ID': 'a' * 32, 'MODE': 'component-main', 'STATUS': status,
         'STARTED_UTC': '2026-12-01T04:00:00Z', 'FINISHED_UTC': '2026-12-01T04:01:00Z', 'EXIT_CODE': '0' if status == 'ok' else '1'}
+    if status == 'missing': data = {}
+    if status == 'missing_timestamp': data.update(STATUS='failed', STARTED_UTC='')
     table = '{' + ','.join('[' + json.dumps(k) + ']=' + json.dumps(v) for k, v in data.items()) + '}'
     lua = f'''
 local receipt = {table}
