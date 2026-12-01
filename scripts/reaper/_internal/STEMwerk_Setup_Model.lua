@@ -64,6 +64,12 @@ M.CLASS = {
     unknown            = { key = "components_st_unknown",          marker = "question", tone = "muted" },
 }
 
+-- A CUDA main profile retains the existing CPU-only managed drum auxiliary.
+function M.componentBackend(view, id, backend)
+    local row = view and view.readiness and view.readiness[id]
+    return row and row.backend_map and row.backend_map[backend] or backend
+end
+
 -- State of one component on one backend, from the helper's readiness row.
 function M.backendClass(row, backend)
     if type(row) ~= "table" then return "unknown" end
@@ -98,6 +104,7 @@ function M.componentVerdict(view, id, isSelected, backend)
     if contains(view.state and view.state.ambiguous, id) then
         return { class = "legacy", action = nil, installed = true }
     end
+    backend = M.componentBackend(view, id, backend)
     local cls = M.backendClass(row, backend)
     local wasInstalled = contains(view.state and view.state.selected, id)
     if id ~= "normal_stems" and not wasInstalled and (cls == "ready" or cls == "unverified") then

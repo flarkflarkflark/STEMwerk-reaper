@@ -292,6 +292,9 @@ local function deviceDisplayName(device)
 end
 
 local function deviceTooltip(device, tr)
+    if device.backend == "cuda" then
+        return tostring(device.name or device.label) .. "\nNVIDIA CUDA · " .. tostring(device.compute_capability or "?")
+    end
     local lines = {}
     local title = device.marketing_name and tostring(device.marketing_name) or deviceDisplayName(device)
     if device.family and device.family ~= "" and not title:find(tostring(device.family), 1, true) then
@@ -477,6 +480,7 @@ function M.open(ctx)
     local function backendDisplayName(code)
         if code == "auto" then return tr("components_runtime_auto") end
         if code == "rocm" then return tr("components_runtime_rocm") end
+        if code == "cuda" then return "NVIDIA CUDA" end
         return tr("components_runtime_cpu")
     end
 
@@ -578,7 +582,7 @@ function M.open(ctx)
         if operation.verifyOnly then
             local receipt = state and (state.component_verification or {}).drum_separation
             return result.effective_backend == operation.backend
-                and receipt and receipt.status == "ok" and receipt.backend == operation.backend
+                and receipt and receipt.status == "ok" and receipt.backend == model.componentBackend(result, "drum_separation", operation.backend)
                 and model.componentVerdict(result, "drum_separation", true, operation.backend).class == "ready"
         end
         if not plan or not state or result.effective_backend ~= operation.backend
@@ -594,7 +598,7 @@ function M.open(ctx)
         for _, id in ipairs(operation.components) do
             local receipt = (state.component_verification or {})[id]
             if not contains(state.selected, id) or not contains(plan.components, id)
-                or not receipt or receipt.status ~= "ok" or receipt.backend ~= operation.backend
+                or not receipt or receipt.status ~= "ok" or receipt.backend ~= model.componentBackend(result, id, operation.backend)
                 or model.componentVerdict(result, id, true, operation.backend).class ~= "ready" then
                 return false
             end
@@ -605,7 +609,13 @@ function M.open(ctx)
     local function retainFailedReadiness(result)
         for id, failures in pairs(failedReadiness) do
             local row = result.readiness and result.readiness[id]
-            if row then row.apply_failures = failures end
+            if row then
+                row.apply_failures = {}
+                for backend, reason in pairs(failures) do
+                    local target = row.backend_map and row.backend_map[backend] or backend
+                    row.apply_failures[target] = reason
+                end
+            end
         end
     end
 
@@ -1396,6 +1406,10 @@ function M.open(ctx)
             local cpuLine = backendStateText(row, "cpu")
             if runtimeDetails.cpu then cpuLine = cpuLine .. " (" .. tostring(runtimeDetails.cpu) .. ")" end
             doc[#doc + 1] = { kv = true, label = "CPU", value = cpuLine, labelColor = faint, valueColor = fg, font = FONT.small }
+            if contains(supportedBackends(), "cuda") then
+                local cudaLine = backendStateText(row, "cuda")
+                doc[#doc + 1] = { kv = true, label = "NVIDIA CUDA", value = cudaLine, labelColor = faint, valueColor = fg, font = FONT.small }
+            end
             if contains(supportedBackends(), "rocm") then
                 local gpuLine = backendStateText(row, "rocm")
                 if runtimeDetails.rocm then gpuLine = gpuLine .. " (" .. tostring(runtimeDetails.rocm) .. ")" end
@@ -1715,7 +1729,7 @@ function M.open(ctx)
 
         drawHwChip("CPU", false, tr("components_hardware_cpu"))
         for _, dev in ipairs(view and view.hardware or {}) do
-            local isQual = dev.rocm_qualified == true and not dev.gfx_override
+            local isQual = (dev.rocm_qualified == true and not dev.gfx_override) or dev.cuda_qualified == true
             drawHwChip(deviceDisplayName(dev), isQual, deviceTooltip(dev, tr))
         end
 
@@ -1734,6 +1748,15 @@ function M.open(ctx)
                 if mode == "auto" then
                     optLabel = tr("components_runtime_auto")
                     optTip = tr("components_tooltip_runtime_auto") .. "\n" .. tr("components_recommended") .. ": " .. recText
+                elseif mode == "cuda" then
+                    optLabel = "NVIDIA CUDA"
+                    optTip = "NVIDIA CUDA"
+                    for _, dev in ipairs(view and view.hardware or {}) do
+                        if dev.cuda_qualified then
+                            optTip = deviceTooltip(dev, tr)
+                            break
+                        end
+                    end
                 elseif mode == "rocm" then
                     optLabel = tr("components_runtime_rocm")
                     optTip = tr("components_tooltip_runtime_rocm")

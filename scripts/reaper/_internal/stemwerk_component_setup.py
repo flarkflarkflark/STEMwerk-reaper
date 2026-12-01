@@ -25,6 +25,8 @@ MODELS = {
     **CATALOG.MODEL_CATALOG,
 }
 LOCAL_ONLY = {model_id for model_id, model in MODELS.items() if model.get("provisioning_source") == "local"}
+CUDA_PROFILE = REGISTRY["cuda_profile"]
+
 DRUM_VENVS = {"cpu": ".venv-drumsep", "rocm": ".venv-drumsep-rocm"}
 DRUM_FAILURES = {
     "python_missing", "verify_failed", "pip_check_failed", "model_missing",
@@ -128,24 +130,85 @@ def is_rocm_qualified_adapter(record, environ=None):
     return simd_count == 112
 
 
+def is_cuda_qualified_adapter(record):
+    # Mirror the existing native-Linux Plus allowlist; never infer qualification
+    # from a driver version, CUDA namespace or an AMD integrated adapter.
+    return [record.get("name"), record.get("compute_capability")] in CUDA_PROFILE["qualified_adapters"]
+
+
+def detected_cuda():
+    if platform.system() != "Linux" or "microsoft" in platform.release().lower():
+        return []
+    try:
+        result = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap", "--format=csv,noheader"],
+                                capture_output=True, text=True, timeout=5, check=True)
+        records = []
+        for line in result.stdout.splitlines():
+            name, sep, capability = line.partition(",")
+            if sep:
+                record = {"name": name.strip(), "marketing_name": name.strip(), "label": name.strip(),
+                          "compute_capability": capability.strip(), "backend": "cuda"}
+                record["cuda_qualified"] = is_cuda_qualified_adapter(record)
+                records.append(record)
+        return records
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def cuda_runtime_available(*, require_device=True):
+    """Verify the existing qualified identity, imports and live adapter; no weights."""
+    try:
+        import importlib
+        import importlib.metadata as md
+        import torch
+        vendor = str(HERE.parent / "vendor/stemwerk-core/src")
+        sys.path.insert(0, vendor)
+        from stemwerk_core import devices
+        if platform.system() != "Linux" or "microsoft" in platform.release().lower():
+            return False
+        for name in ("torch", "torchaudio", "torchvision", "audio-separator", "numpy",
+                     "onnx", "onnxruntime", "onnx2torch", "numba", "llvmlite",
+                     "librosa", "scipy", "soundfile", "ml-collections"):
+            if md.version(name) != CUDA_PROFILE[name]:
+                return False
+        if torch.__version__ != CUDA_PROFILE["torch"] or torch.version.cuda != CUDA_PROFILE["cuda"] or torch.version.hip:
+            return False
+        for name in ("torchaudio", "torchvision", "audio_separator.separator.architectures.demucs_separator",
+                     "onnx", "onnxruntime", "onnx2torch", "samplerate"):
+            importlib.import_module(name)
+        return not require_device or any(is_cuda_qualified_adapter(record) for record in devices.discover_cuda_devices())
+    except (Exception, SystemExit):
+        return False
+
+
+def component_backend(cid, backend):
+    # The managed DrumSep contract remains CPU/ROCm. CUDA main provisioning
+    # must neither enable GPU drums nor mislabel its verified CPU auxiliary.
+    return "cpu" if cid == "drum_separation" and backend == "cuda" else backend
+
+
 def supported_backends_for_host(system, hardware, environ=None):
     if system != "Linux":
         return ["cpu"]
     if any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
         return ["auto", "cpu", "rocm"]
+    if any(is_cuda_qualified_adapter(row) for row in (hardware or [])):
+        return ["auto", "cpu", "cuda"]
     return ["auto", "cpu"]
 
 
 def recommended_backend_for_host(system, hardware, environ=None):
     if system == "Linux" and any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
         return "rocm"
+    if system == "Linux" and any(is_cuda_qualified_adapter(row) for row in (hardware or [])):
+        return "cuda"
     return "cpu"
 
 
 def resolve_backend(requested, system, hardware, environ=None):
     if requested == "auto":
         return recommended_backend_for_host(system, hardware, environ)
-    if requested in {"cpu", "rocm"}:
+    if requested in {"cpu", "rocm", "cuda"}:
         return requested
     raise ValueError("unsupported_backend")
 
@@ -195,6 +258,18 @@ def drum_identity(base, cache, source, *, stage_g=False):
     for source_file in (HERE / "stemwerk_drumsep_process.py", HERE.parent / "STEMwerk_Bootstrap_Linux.sh",
                         HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py"):
         contents = source_file.read_bytes()
+        # NV provisioning edits do not change either DrumSep verifier. Only
+        # the exact reviewed source may be normalized for existing receipts.
+        previous = REGISTRY.get("nvidia_provisioning_identity", {}).get(source_file.name)
+        if previous:
+            if hashlib.sha256(contents).hexdigest() != previous["current_sha256"]:
+                return None
+            lines = contents.decode("utf-8").splitlines(keepends=True)
+            for start, end, replacement in reversed(previous["reverse_line_edits"]):
+                lines[start:end] = [replacement]
+            contents = "".join(lines).encode("utf-8")
+            if hashlib.sha256(contents).hexdigest() != previous["baseline_sha256"]:
+                return None
         if stage_g and source_file.name in REGISTRY["drumsep_stage_g_identity"]:
             revision = REGISTRY["drumsep_stage_g_identity"][source_file.name]
             if hashlib.sha256(contents).hexdigest() != revision["current_sha256"]:
@@ -262,6 +337,7 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
         "rocm": base is not None and (base / ".venv-drumsep-rocm/bin/python").is_file(),
     }
     rocm_hw = any(is_rocm_qualified_adapter(row) for row in (hardware or []))
+    cuda_hw = any(is_cuda_qualified_adapter(row) for row in (hardware or []))
     result = {}
     for cid in plan["components"]:
         owned_assets = [asset for asset in plan["assets"].values() if cid in asset["owners"]]
@@ -283,7 +359,11 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
             row["runtime_installed"] = main_present and (
                 "drum" not in runtime or drum_present["cpu"] or drum_present["rocm"]
             )
-        for backend in ("cpu", "rocm"):
+        row["backend_map"] = {"cuda": component_backend(cid, "cuda")}
+        for backend in ("cpu", "rocm", "cuda"):
+            if backend == "cuda" and ("drum" in runtime or not cuda_hw):
+                row[backend] = "unsupported"
+                continue
             drum_ok = True
             if "drum" in runtime:
                 drum_ok, reason = (drum_readiness(base, cache, probes, state or {}, backend)
@@ -307,8 +387,8 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
         if (state or {}).get("component_verification", {}).get(cid, {}).get("status") == "failed":
             failed_backend = state["component_verification"][cid].get("backend")
             # Distinguishes a recorded verification FAILURE from "not verified yet".
-            row["verification_failed"] = failed_backend if failed_backend in ("cpu", "rocm") else True
-            for target_b in (failed_backend,) if failed_backend in ("cpu", "rocm") else ("cpu", "rocm"):
+            row["verification_failed"] = failed_backend if failed_backend in ("cpu", "rocm", "cuda") else True
+            for target_b in (failed_backend,) if failed_backend in ("cpu", "rocm", "cuda") else ("cpu", "rocm", "cuda"):
                 if row.get(target_b) == "ready":
                     row[target_b] = "runtime_unverified" if target_b == "cpu" else "backend_unverified"
         result[cid] = row
@@ -417,10 +497,14 @@ for package in ("audio_separator.separator.architectures.demucs_separator",
                 "stemwerk_core", "torchaudio", "onnxruntime", "samplerate"):
     importlib.import_module(package)
 from stemwerk_core import devices
+sys.path.insert(0, sys.argv[2])
+from stemwerk_component_setup import cuda_runtime_available
+cuda_stack = cuda_runtime_available(require_device=False)
+cuda = cuda_stack and cuda_runtime_available()
 hip = torch.version.hip
 main = md.version("audio-separator") == "0.23.0" and md.version("numpy") == "1.26.4"
 amd = main and torch.__version__ == "2.10.0+rocm7.0" and hip == "7.0.51831"
-cpu = main and (amd or (torch.__version__ in ("2.5.1", "2.5.1+cpu") and not hip and not torch.version.cuda))
+cpu = main and (cuda_stack or amd or (torch.__version__ in ("2.5.1", "2.5.1+cpu") and not hip and not torch.version.cuda))
 def imports(names):
     try:
         for name in names:
@@ -439,9 +523,10 @@ if amd and not devices.has_rocm_gfx_override():
         gpu = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
     except ValueError:
         pass
-print(json.dumps({"main": {"cpu": cpu, "rocm": gpu},
-                  "viperx": {"cpu": cpu and viperx, "rocm": gpu and viperx},
-                  "foxjoy": {"cpu": cpu and foxjoy, "rocm": gpu and foxjoy}}))
+print(json.dumps({"python_abi": f"cp{sys.version_info.major}{sys.version_info.minor}",
+                  "main": {"cpu": cpu, "rocm": gpu, "cuda": cuda},
+                  "viperx": {"cpu": cpu and viperx, "rocm": gpu and viperx, "cuda": cuda and viperx},
+                  "foxjoy": {"cpu": cpu and foxjoy, "rocm": gpu and foxjoy, "cuda": cuda and foxjoy}}))
 """
 DRUM_PROBE = """
 import importlib, importlib.metadata as md, json
@@ -491,7 +576,7 @@ def runtime_probes(base, system):
     if system != "Linux":
         return {}
     vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
-    probes = run_probe(base / ".venv/bin/python", MAIN_PROBE, vendor_core)
+    probes = run_probe(base / ".venv/bin/python", MAIN_PROBE, vendor_core, str(HERE))
     # The drum bootstraps use a separate dependency set. Read their own envs
     # independently, even when the main env can execute both CPU and ROCm.
     for source in DRUM_VENVS:
@@ -828,9 +913,11 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
     if provision.processing_downloads_disabled(os.environ):
         raise ValueError("blocked_processing_context")
     emit({"event": "stage", "stage": "hardware_detect"})
-    hardware = detected_amd()
+    hardware = detected_amd() + detected_cuda()
     requested_backend = backend
     effective_backend = resolve_backend(backend, system, hardware)
+    if effective_backend == "cuda" and not any(is_cuda_qualified_adapter(row) for row in hardware):
+        raise ValueError("backend_unverified")
     if effective_backend == "rocm" and not any(is_rocm_qualified_adapter(row) for row in hardware):
         raise ValueError("backend_unverified")
     managed = (base, base / "state", base / "logs", base / "wheelcache", cache, base / STATE_NAME,
@@ -868,10 +955,11 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         owned = set(state["owned"])
         targets = ["drum_separation"] if plan_only else plan["components"]
         for cid in targets:
+            target_backend = component_backend(cid, effective_backend)
             try:
                 if cid == "drum_separation":
                     receipts = dict(state.get("drum_verification", {}))
-                    attempted = ("cpu", "rocm") if effective_backend == "rocm" else ("cpu",)
+                    attempted = ("cpu", "rocm") if target_backend == "rocm" else ("cpu",)
                     for target in attempted:
                         receipts.pop(target, None)
                     state = {**state, "drum_verification": receipts}
@@ -884,8 +972,8 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 else:
                     verify_models(plan, cache, cid, source, emit, owned)
                 if cid == "drum_separation":
-                    ensure_drum_runtime(base, cache, effective_backend, receipts, emit, verify_only=verify_only)
-                    if effective_backend == "rocm" and "cpu" not in receipts:
+                    ensure_drum_runtime(base, cache, target_backend, receipts, emit, verify_only=verify_only)
+                    if target_backend == "rocm" and "cpu" not in receipts:
                         try:
                             ensure_drum_runtime(base, cache, "cpu", receipts, emit, verify_only=True)
                         except ValueError as exc:
@@ -893,14 +981,14 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 else:
                     if not verify_only:
                         ensure_runtime(cid, base, cache, effective_backend, probes, emit)
-                    emit({"event": "stage", "stage": "verify", "component": cid, "backend": effective_backend})
+                    emit({"event": "stage", "stage": "verify", "component": cid, "backend": target_backend})
                 if cid in {"normal_stems", "drum_separation"}:
                     probes = runtime_probes(base, system)
                 current = make_plan([cid], cache, system, machine)
                 # Ignore prior stale failure for cid itself when evaluating its fresh verification attempt.
                 fresh_ver = {k: v for k, v in state.get("component_verification", {}).items() if k != cid}
                 check_state = {**state, "component_verification": fresh_ver}
-                if readiness(current, probes, base, hardware, cache=cache, state=check_state)[cid][effective_backend] != "ready":
+                if readiness(current, probes, base, hardware, cache=cache, state=check_state)[cid][target_backend] != "ready":
                     raise ValueError("verification_failed")
                 asset_stamps = {}
                 for asset in current["assets"].values():
@@ -911,7 +999,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                         except OSError:
                             pass
                 comp_ver = dict(state.get("component_verification", {}))
-                comp_ver[cid] = {"status": "ok", "backend": effective_backend, "asset_stamps": asset_stamps}
+                comp_ver[cid] = {"status": "ok", "backend": target_backend, "asset_stamps": asset_stamps}
                 state = {**state, "component_verification": comp_ver}
                 selected.add(cid)
                 if verify_only and cid == "drum_separation":
@@ -919,7 +1007,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             except (ValueError, OSError) as exc:
                 errors[cid] = str(exc) if isinstance(exc, ValueError) else "io_error"
                 comp_ver = dict(state.get("component_verification", {}))
-                comp_ver[cid] = {"status": "failed", "backend": effective_backend, "reason": errors[cid]}
+                comp_ver[cid] = {"status": "failed", "backend": target_backend, "reason": errors[cid]}
                 state = {**state, "component_verification": comp_ver}
                 if cid == "drum_separation":
                     for target in attempted:
@@ -928,7 +1016,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             state = {**state, "selected": sorted(selected), "owned": sorted(owned)}
             save_state(base, state)
             if cid not in errors:
-                emit({"event": "component_ready", "component": cid, "backend": effective_backend})
+                emit({"event": "component_ready", "component": cid, "backend": target_backend})
             elif cid == "normal_stems":
                 break
         if not errors and not verify_only:
@@ -965,7 +1053,7 @@ def can_verify_drum_only(plan, state, readiness_map, backend):
         set(plan["components"]) == set(state["selected"])
         and "drum_separation" in plan["components"]
         and plan["model_bytes"] == 0
-        and readiness_map.get("drum_separation", {}).get(backend) in {
+        and readiness_map.get("drum_separation", {}).get(component_backend("drum_separation", backend)) in {
             "runtime_unverified", "backend_unverified"
         }
         and all(readiness_map.get(cid, {}).get(backend) == "ready"
@@ -975,7 +1063,7 @@ def can_verify_drum_only(plan, state, readiness_map, backend):
 
 def compute_storage_estimate(base, plan, readiness_map, wc_summary, effective_backend, *, verify_only=False):
     main_state = readiness_map.get("normal_stems", {}).get(effective_backend)
-    drum_state = readiness_map.get("drum_separation", {}).get(effective_backend)
+    drum_state = readiness_map.get("drum_separation", {}).get(component_backend("drum_separation", effective_backend))
     main_needed = ("normal_stems" in plan["components"]) and main_state in {"not_installed", "runtime_unverified", "backend_unverified"}
     drum_needed = ("drum_separation" in plan["components"]) and drum_state in {"not_installed", "runtime_unverified", "backend_unverified"}
     runtime_needed = bool(main_needed or drum_needed) and not verify_only
@@ -1001,6 +1089,8 @@ def _initial_preferred_backend(state, probes, base, supported_backends):
     saved_mode = state.get("backend_mode")
     if saved_mode in supported_backends:
         return saved_mode
+    if probes.get("main", {}).get("cuda") and "cuda" in supported_backends:
+        return "cuda"
     if probes.get("main", {}).get("rocm") and "rocm" in supported_backends:
         return "rocm"
     if (base / ".venv/bin/python").is_file() and probes.get("main", {}).get("cpu") and not probes.get("main", {}).get("rocm"):
@@ -1014,7 +1104,7 @@ def main():
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--selected", default="")
-    parser.add_argument("--backend", choices=("auto", "cpu", "rocm"), default="auto")
+    parser.add_argument("--backend", choices=("auto", "cpu", "rocm", "cuda"), default="auto")
     parser.add_argument("--local-source", type=Path)
     parser.add_argument("--consent", action="store_true")
     parser.add_argument("--verify-only", action="store_true")
@@ -1054,7 +1144,7 @@ def main():
             emit({"event": "result", "errors": errors, "ok": not errors})
             return 2 if errors else 0
         stage_emit({"event": "stage", "stage": "hardware_detect"})
-        hardware = detected_amd()
+        hardware = detected_amd() + detected_cuda()
         stage_emit({"event": "stage", "stage": "runtime_check"})
         probes = runtime_probes(args.base, system)
         stage_emit({"event": "stage", "stage": "model_check"})
@@ -1081,7 +1171,8 @@ def main():
         retired = removable(before_plan, plan, set(state.get("owned", [])))
         readiness_map = readiness(inventory, probes, args.base, hardware, cache=args.models, state=state)
         wc_summary = wheel_cache.inspect_wheelcache_summary(
-            wheel_cache.cache_root(args.base), system, machine, effective_backend, probes
+            wheel_cache.cache_root(args.base), system, machine, effective_backend, probes,
+            py_abi=probes.get("python_abi", "cp312")
         )
         verify_only = (system == "Linux"
                        and can_verify_drum_only(plan, state, readiness_map, effective_backend))

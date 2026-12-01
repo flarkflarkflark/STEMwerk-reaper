@@ -71,7 +71,7 @@ while [ $# -gt 0 ]; do
 done
 
 case "${COMPONENT_BACKEND}" in
-  ""|cpu|rocm) ;;
+  ""|cpu|rocm|cuda) ;;
   *) exit 64 ;;
 esac
 if [ "${MODE}" = "component-main" ] && [ -z "${COMPONENT_BACKEND}" ]; then exit 64; fi
@@ -496,7 +496,7 @@ probe_main_runtime_ready() {
     printf "missing|python_missing"
     return 1
   }
-  _probe="$(STEMWERK_BACKEND="${_backend}" "${_py}" - <<'PY' 2>/dev/null || true
+  _probe="$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" STEMWERK_BACKEND="${_backend}" "${_py}" - <<'PY' 2>/dev/null || true
 import os
 
 backend = os.environ.get("STEMWERK_BACKEND", "cpu")
@@ -533,7 +533,13 @@ try:
         and cuda_count > 0
         and ("rx 9070" in dev_text or "gfx1201" in dev_text)
     )
-    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:
+    allow_cuda = False
+    if backend == "cuda":
+        import sys
+        sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+        from stemwerk_component_setup import cuda_runtime_available
+        allow_cuda = cuda_runtime_available()
+    if (major > 2 or (major == 2 and minor >= 6)) and not (allow_rocm7_gfx1201 or allow_cuda):
         errors.append("torch_too_new_for_demucs:" + ver)
     if backend == "rocm" and not (hip is not None and cuda_available and cuda_count > 0):
         errors.append("rocm_runtime_probe_failed")
@@ -1738,7 +1744,7 @@ resolve_core_target() {
 venv_torch_requires_rebuild() {
   _venv_py="$1"
   [ -x "${_venv_py}" ] || return 1
-  _probe="$(STEMWERK_BACKEND="${BACKEND:-}" "${_venv_py}" - <<'PY' 2>/dev/null || true
+  _probe="$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" STEMWERK_BACKEND="${BACKEND:-}" "${_venv_py}" - <<'PY' 2>/dev/null || true
 import os
 backend = os.environ.get("STEMWERK_BACKEND", "")
 try:
@@ -1749,7 +1755,15 @@ try:
     major = int(parts[0])
     minor = int(parts[1])
     hip = getattr(getattr(torch, "version", None), "hip", None)
-    if backend == "rocm" and (major, minor) == (2, 10) and hip:
+    allow_cuda = False
+    if backend == "cuda":
+        import sys
+        sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+        from stemwerk_component_setup import cuda_runtime_available
+        allow_cuda = cuda_runtime_available()
+    if allow_cuda:
+        print("ok|" + ver)
+    elif backend == "rocm" and (major, minor) == (2, 10) and hip:
         print("ok|" + ver)
     elif major > 2 or (major == 2 and minor >= 6):
         print("rebuild|" + ver)
@@ -1787,6 +1801,26 @@ log_nvidia_packages() {
   else
     log_step "No NVIDIA packages detected after ${1}"
   fi
+}
+
+# Modular CUDA uses the same pinned identity as Component Setup verification.
+# Parse data as fields, never evaluate manifest text as shell commands.
+configure_component_cuda_profile() {
+  [ "${COMPONENT_BACKEND}" = "cuda" ] || return 0
+  _cuda_settings="$("${PYTHON}" -I -B - "${SCRIPT_DIR}/_internal/stemwerk_components.json" <<'PYCUDACONFIG'
+import json, sys
+p = json.load(open(sys.argv[1]))["cuda_profile"]
+keys = ("id", "torch", "torchvision", "torchaudio", "index_url", "numpy", "numba", "llvmlite")
+values = [p[key] for key in keys]
+if any(not isinstance(value, str) or not value or "|" in value or "\n" in value for value in values):
+    raise SystemExit(1)
+print("|".join(values))
+PYCUDACONFIG
+)" || return 1
+  [ -n "${_cuda_settings}" ] || return 1
+  IFS='|' read -r TORCH_RUNTIME_POLICY ACTIVE_TORCH_VERSION ACTIVE_TORCHVISION_VERSION ACTIVE_TORCHAUDIO_VERSION SELECTED_TORCH_INDEX PINNED_NUMPY_VERSION PINNED_NUMBA_VERSION PINNED_LLVM_VERSION <<CUDACONFIG
+${_cuda_settings}
+CUDACONFIG
 }
 
 install_linux_torch_stack() {
@@ -1827,14 +1861,24 @@ install_linux_torch_stack() {
       fi
       ;;
     cuda)
-      log_step "Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
-      if bundled_main_has_required_torch_stack; then
-        pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir "$@" >> "${LOG_FILE}" 2>&1
+      if [ "${COMPONENT_BACKEND}" = "cuda" ]; then
+        _index="${SELECTED_TORCH_INDEX}"
+        if bundled_main_has_required_torch_stack; then
+          pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir "$@" >> "${LOG_FILE}" 2>&1
+        else
+          pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir --index-url "${_index}" "$@" >> "${LOG_FILE}" 2>&1
+        fi
         _pip_rc=$?
       else
+          log_step "Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
+        if bundled_main_has_required_torch_stack; then
+          pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir "$@" >> "${LOG_FILE}" 2>&1
+          _pip_rc=$?
+        else
         log_step "Bundled main wheelhouse does not contain the requested torch stack; using default pip index fallback"
-        "${VENV_PY}" -m pip install --upgrade --force-reinstall --no-cache-dir "$@" >> "${LOG_FILE}" 2>&1
-        _pip_rc=$?
+          "${VENV_PY}" -m pip install --upgrade --force-reinstall --no-cache-dir "$@" >> "${LOG_FILE}" 2>&1
+          _pip_rc=$?
+        fi
       fi
       ;;
     *)
@@ -1874,7 +1918,10 @@ try:
 except Exception as exc:
     print("error|torchaudio_import|" + str(exc))
     raise SystemExit(0)
-if core(torch_ver) == expected_torch and core(torchaudio_ver) == expected_torchaudio:
+versions_match = core(torch_ver) == core(expected_torch) and core(torchaudio_ver) == core(expected_torchaudio)
+if "${COMPONENT_BACKEND}" == "cuda":
+    versions_match = torch_ver == expected_torch and torchaudio_ver == expected_torchaudio
+if versions_match:
     print("ok|" + torch_ver + "|" + torchaudio_ver)
 else:
     print("bad|" + torch_ver + "|" + torchaudio_ver)
@@ -1900,6 +1947,7 @@ expected_torch = "${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}}"
 expected_torchvision = "${ACTIVE_TORCHVISION_VERSION:-${PINNED_TORCHVISION_VERSION}}"
 expected_torchaudio = "${ACTIVE_TORCHAUDIO_VERSION:-${PINNED_TORCHAUDIO_VERSION}}"
 expected_backend = "${_backend}"
+component_backend = "${COMPONENT_BACKEND}"
 def core(ver):
     return str(ver).split("+", 1)[0]
 try:
@@ -1912,17 +1960,20 @@ except Exception as exc:
 torch_ver = getattr(torch, "__version__", "")
 torchvision_ver = getattr(torchvision, "__version__", "")
 torchaudio_ver = getattr(torchaudio, "__version__", "")
-if core(torch_ver) != expected_torch:
+if core(torch_ver) != core(expected_torch):
     print("bad|torch_version|" + torch_ver)
     raise SystemExit(0)
-if core(torchvision_ver) != expected_torchvision:
+if core(torchvision_ver) != core(expected_torchvision):
     print("bad|torchvision_version|" + torchvision_ver)
     raise SystemExit(0)
-if core(torchaudio_ver) != expected_torchaudio:
+if core(torchaudio_ver) != core(expected_torchaudio):
     print("bad|torchaudio_version|" + torchaudio_ver)
     raise SystemExit(0)
 hip = getattr(getattr(torch, "version", None), "hip", None)
 cuda = getattr(getattr(torch, "version", None), "cuda", None)
+if component_backend == "cuda" and (torch_ver != expected_torch or torchvision_ver != expected_torchvision or torchaudio_ver != expected_torchaudio or cuda != "12.8" or hip):
+    print("bad|cuda_profile|" + torch_ver)
+    raise SystemExit(0)
 if expected_backend == "rocm" and (hip is None or str(hip) == ""):
     print("bad|backend|missing_rocm_hip")
     raise SystemExit(0)
@@ -2107,6 +2158,12 @@ if [ "${COMPONENT_BACKEND}" = "cpu" ]; then
   PROFILE="linux-cpu"
   PACKAGE="audio-separator==0.23.0"
   CORE_EXTRA=""
+elif [ "${COMPONENT_BACKEND}" = "cuda" ]; then
+  BACKEND="cuda"
+  PROFILE="linux-cuda"
+  PACKAGE="audio-separator==0.23.0"
+  CORE_EXTRA=""
+  ONNX_PACKAGE="onnxruntime==1.29.0"
 elif [ "${COMPONENT_BACKEND}" = "rocm" ]; then
   if [ "${ROCM_GFX1201}" -ne 1 ]; then
     log_step "Selected ROCm profile requires a detected gfx1201 adapter"
@@ -2416,6 +2473,11 @@ if [ -z "${PYTHON}" ]; then
     fi
   fi
 else
+  if ! configure_component_cuda_profile; then
+    set_status "deps_failed" "cuda_profile_invalid"
+    write_state
+    exit 1
+  fi
   if [ "${MODE}" = "drumsep-runtime" ]; then
     if install_drumsep_runtime; then
       STATUS="ok"
@@ -2488,7 +2550,7 @@ else
       CORE_EXTRA=""
     elif [ "${BACKEND}" = "cuda" ]; then
       log_stage "Installing CUDA torch"
-      prepare_main_torch_wheelcache "cuda"
+      prepare_main_torch_wheelcache "cuda" "${SELECTED_TORCH_INDEX}"
       install_linux_torch_stack "cuda" || set_status "deps_failed" "torch_cuda_install_failed"
       STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
       log_nvidia_packages "CUDA torch install"
@@ -2715,9 +2777,17 @@ PY
       log_step "Pinned torch version for downstream installs: ${TORCH_VER}"
       {
         echo "numpy==${PINNED_NUMPY_VERSION}"
+        if [ "${COMPONENT_BACKEND}" = "cuda" ]; then
+          "${PYTHON}" -I -B - "${SCRIPT_DIR}/_internal/stemwerk_components.json" <<'PYCUDAPINS'
+import json, sys
+profile = json.load(open(sys.argv[1]))["cuda_profile"]
+for name in ("scipy", "soundfile", "ml-collections", "onnx", "onnxruntime", "onnx2torch"):
+    print(name + "==" + profile[name])
+PYCUDAPINS
+        fi
         if [ -n "${COMPONENT_BACKEND}" ]; then
           echo "onnx2torch==1.5.15"
-          if [ "${COMPONENT_BACKEND}" = "rocm" ]; then
+          if [ "${COMPONENT_BACKEND}" = "rocm" ] || [ "${COMPONENT_BACKEND}" = "cuda" ]; then
             echo "onnx==1.22.0"
             echo "onnxruntime==1.29.0"
           fi
@@ -2725,12 +2795,15 @@ PY
         echo "llvmlite==${PINNED_LLVM_VERSION}"
         echo "numba==${PINNED_NUMBA_VERSION}"
         echo "librosa==0.11.0"
-        "${VENV_PY}" - <<'PY' 2>/dev/null
+        STEMWERK_COMPONENT_BACKEND="${COMPONENT_BACKEND}" "${VENV_PY}" - <<'PY' 2>/dev/null
 import importlib
+import os
 for name in ("torch","torchvision","torchaudio"):
     try:
         m = importlib.import_module(name)
-        ver = str(getattr(m, "__version__", "")).split("+", 1)[0]
+        ver = str(getattr(m, "__version__", ""))
+        if os.environ.get("STEMWERK_COMPONENT_BACKEND") != "cuda":
+            ver = ver.split("+", 1)[0]
         if ver:
             print(f"{name}=={ver}")
     except Exception:
@@ -2999,7 +3072,7 @@ if [ -n "${PYTHON}" ] && [ -n "${VENV_PY}" ]; then
   if ! verify_audio_separator_runtime_deps; then
     set_status "deps_failed" "audio_separator_install_failed"
   fi
-  RUNTIME_VERIFY_PROBE=$(STEMWERK_BACKEND="${BACKEND}" "${VENV_PY}" - <<'PY'
+  RUNTIME_VERIFY_PROBE=$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" STEMWERK_BACKEND="${BACKEND}" "${VENV_PY}" - <<'PY'
 import os
 import sys
 backend = os.environ.get("STEMWERK_BACKEND", "cpu")
@@ -3073,7 +3146,13 @@ try:
         and cuda_count > 0
         and ("rx 9070" in dev_text or "gfx1201" in dev_text)
     )
-    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:
+    allow_cuda = False
+    if backend == "cuda":
+        import sys
+        sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+        from stemwerk_component_setup import cuda_runtime_available
+        allow_cuda = cuda_runtime_available()
+    if (major > 2 or (major == 2 and minor >= 6)) and not (allow_rocm7_gfx1201 or allow_cuda):
         errors.append("torch_too_new_for_demucs:" + ver)
     if backend == "rocm":
         if not (hip is not None and cuda_available and cuda_count > 0):
@@ -3123,7 +3202,7 @@ VENV_TORCH_OK=0
 VENV_TORCH_PROBE=""
 FINAL_OK=0
 if [ -n "${VENV_PY}" ] && [ -x "${VENV_PY}" ]; then
-  VENV_TORCH_PROBE=$(STEMWERK_BACKEND="${BACKEND}" "${VENV_PY}" - <<'PY'
+  VENV_TORCH_PROBE=$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" STEMWERK_BACKEND="${BACKEND}" "${VENV_PY}" - <<'PY'
 import os
 backend = os.environ.get("STEMWERK_BACKEND", "cpu")
 try:
@@ -3153,7 +3232,13 @@ try:
         and cuda_cnt > 0
         and ("rx 9070" in dev_text or "gfx1201" in dev_text)
     )
-    ok = ((major, minor) < (2, 6)) or allow_rocm7_gfx1201
+    allow_cuda = False
+    if backend == "cuda":
+        import sys
+        sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+        from stemwerk_component_setup import cuda_runtime_available
+        allow_cuda = cuda_runtime_available()
+    ok = ((major, minor) < (2, 6)) or allow_rocm7_gfx1201 or allow_cuda
     try:
         import torchaudio  # noqa: F401
         torchaudio_present = True

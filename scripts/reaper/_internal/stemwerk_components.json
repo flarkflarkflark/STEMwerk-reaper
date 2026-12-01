@@ -129,5 +129,173 @@
         ]
       ]
     }
+  },
+  "cuda_profile": {
+    "id": "linux-nvidia-cu128",
+    "torch": "2.10.0+cu128",
+    "torchaudio": "2.10.0+cu128",
+    "torchvision": "0.25.0+cu128",
+    "cuda": "12.8",
+    "audio-separator": "0.23.0",
+    "numpy": "1.26.4",
+    "onnx": "1.22.0",
+    "onnxruntime": "1.29.0",
+    "onnx2torch": "1.5.15",
+    "index_url": "https://download.pytorch.org/whl/cu128",
+    "qualified_adapters": [
+      [
+        "NVIDIA GeForce RTX 3060 Laptop GPU",
+        "8.6"
+      ]
+    ],
+    "numba": "0.68.1",
+    "llvmlite": "0.50.0",
+    "librosa": "0.11.0",
+    "scipy": "1.17.1",
+    "soundfile": "0.14.0",
+    "ml-collections": "1.1.0"
+  },
+  "nvidia_provisioning_identity": {
+    "STEMwerk_Bootstrap_Linux.sh": {
+      "current_sha256": "75776c155e017d9fe68f0ffbf3b40de4ebd445aca33646ae144fcf9207b3abdd",
+      "baseline_sha256": "15acceaf0421aa574029c0a055800e71806c87955719aa495349a453496a29ee",
+      "reverse_line_edits": [
+        [
+          73,
+          74,
+          "  \"\"|cpu|rocm) ;;\n"
+        ],
+        [
+          498,
+          499,
+          "  _probe=\"$(STEMWERK_BACKEND=\"${_backend}\" \"${_py}\" - <<'PY' 2>/dev/null || true\n"
+        ],
+        [
+          535,
+          542,
+          "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
+        ],
+        [
+          1746,
+          1747,
+          "  _probe=\"$(STEMWERK_BACKEND=\"${BACKEND:-}\" \"${_venv_py}\" - <<'PY' 2>/dev/null || true\n"
+        ],
+        [
+          1757,
+          1766,
+          "    if backend == \"rocm\" and (major, minor) == (2, 10) and hip:\n"
+        ],
+        [
+          1803,
+          1823,
+          ""
+        ],
+        [
+          1863,
+          1870,
+          "      log_step \"Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})\"\n      if bundled_main_has_required_torch_stack; then\n        pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n"
+        ],
+        [
+          1872,
+          1877,
+          ""
+        ],
+        [
+          1878,
+          1881,
+          "        \"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n        _pip_rc=$?\n"
+        ],
+        [
+          1920,
+          1924,
+          "if core(torch_ver) == expected_torch and core(torchaudio_ver) == expected_torchaudio:\n"
+        ],
+        [
+          1949,
+          1950,
+          ""
+        ],
+        [
+          1962,
+          1963,
+          "if core(torch_ver) != expected_torch:\n"
+        ],
+        [
+          1965,
+          1966,
+          "if core(torchvision_ver) != expected_torchvision:\n"
+        ],
+        [
+          1968,
+          1969,
+          "if core(torchaudio_ver) != expected_torchaudio:\n"
+        ],
+        [
+          1973,
+          1976,
+          ""
+        ],
+        [
+          2160,
+          2166,
+          ""
+        ],
+        [
+          2475,
+          2480,
+          ""
+        ],
+        [
+          2552,
+          2553,
+          "      prepare_main_torch_wheelcache \"cuda\"\n"
+        ],
+        [
+          2779,
+          2787,
+          ""
+        ],
+        [
+          2789,
+          2790,
+          "          if [ \"${COMPONENT_BACKEND}\" = \"rocm\" ]; then\n"
+        ],
+        [
+          2797,
+          2798,
+          "        \"${VENV_PY}\" - <<'PY' 2>/dev/null\n"
+        ],
+        [
+          2799,
+          2800,
+          ""
+        ],
+        [
+          2803,
+          2806,
+          "        ver = str(getattr(m, \"__version__\", \"\")).split(\"+\", 1)[0]\n"
+        ],
+        [
+          3074,
+          3075,
+          "  RUNTIME_VERIFY_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
+        ],
+        [
+          3148,
+          3155,
+          "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
+        ],
+        [
+          3204,
+          3205,
+          "  VENV_TORCH_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
+        ],
+        [
+          3234,
+          3241,
+          "    ok = ((major, minor) < (2, 6)) or allow_rocm7_gfx1201\n"
+        ]
+      ]
+    }
   }
 }

@@ -1,6 +1,8 @@
 -- Exercise the real Setup view, shared STEMwerk UI modules, async probe lifecycle,
 -- Auto/CPU/ROCm runtime selection, RX 9070 labelling, and localized theme names.
 local root, lang, theme, dark, output, scenario = table.unpack(arg)
+local cudaScenario = scenario == "apply_cuda" or scenario == "apply_cuda_partial"
+local partialScenario = scenario == "apply_partial" or scenario == "apply_cuda_partial"
 local internal = root .. "/scripts/reaper/_internal/"
 local strings = dofile(root .. "/i18n/languages.lua")
 
@@ -158,7 +160,9 @@ local hardware = {
         gfx_override = false,
     },
 }
-if scenario == "cpu_only" then
+if cudaScenario then
+    hardware = {{name="NVIDIA GeForce RTX 3060 Laptop GPU",label="RTX 3060 Laptop",backend="cuda"}}
+elseif scenario == "cpu_only" then
     hardware = { hardware[2] }
 elseif scenario == "other_navi48" then
     hardware = {
@@ -203,6 +207,7 @@ local function makeView(selectedCsv, backendArg)
     local rocmSupported = (scenario ~= "cpu_only" and scenario ~= "other_navi48")
     local supported = rocmSupported and {"auto", "cpu", "rocm"} or {"auto", "cpu"}
     local rec = rocmSupported and "rocm" or "cpu"
+    if cudaScenario then supported, rec = {"auto", "cpu", "cuda"}, "cuda" end
     local mode = backendArg or "auto"
     local eff = (mode == "auto") and rec or mode
     local ready = {}
@@ -215,6 +220,12 @@ local function makeView(selectedCsv, backendArg)
                 rocm = rocmSupported and "not_installed" or "unsupported",
                 models_ready = false,
             }
+        end
+    end
+    if cudaScenario then
+        for id, row in pairs(ready) do
+            row.cuda = id == "drum_separation" and "unsupported" or "not_installed"
+            row.backend_map = {cuda = id == "drum_separation" and "cpu" or "cuda"}
         end
     end
     return {
@@ -258,11 +269,16 @@ local function refreshedView(selection, backend)
     snapshot.storage_estimate = {runtime_needed = false}
     snapshot.removable_count = 0
     for id in selection:gmatch("[^,]+") do
-        local failed = scenario == "apply_partial" and id == "drum_separation"
+        local failed = partialScenario and id == "drum_separation"
         snapshot.state.selected[#snapshot.state.selected + 1] = id
         snapshot.plan.components[#snapshot.plan.components + 1] = id
         snapshot.state.component_verification[id] = {status = "ok", backend = eff}
         snapshot.readiness[id] = { [eff] = "ready", models_ready = true }
+        if cudaScenario then
+            local target = id == "drum_separation" and "cpu" or "cuda"
+            snapshot.state.component_verification[id].backend = target
+            snapshot.readiness[id] = {cpu="ready",cuda=id == "drum_separation" and "unsupported" or "ready",backend_map={cuda=target},models_ready=true}
+        end
         if failed then
             -- Deliberately stale DrumSep badge even after a worker-reported failure.
             snapshot.plan.download_bytes = estimates[id].download_bytes
@@ -366,7 +382,7 @@ componentModule.open({
         elseif applyScenario and action == "apply" then
             applyFinished = true
             pollQueue = {
-                { {ok = scenario ~= "apply_partial", errors = scenario == "apply_partial"
+                { {ok = not partialScenario, errors = partialScenario
                     and {drum_separation = "verification_failed"} or {}}, nil, true },
             }
         elseif applyScenario and action == "plan" then
@@ -432,25 +448,32 @@ for _, id in ipairs(ids) do
 end
 
 if applyScenario then
-    if scenario == "apply_partial" then
+    if partialScenario or cudaScenario then
         clickLabel(text("components_drum_separation"))
         stepFrame()
     end
     clickLabel(text("components_install_action"))
     clickLabel(text("components_confirm_go"))
     assert(observed.job == "plan", "worker result must launch reconciliation")
-    assert(allText():find(text(scenario == "apply_partial" and "components_apply_failed"
+    assert(allText():find(text(partialScenario and "components_apply_failed"
         or "components_reconcile_pending"), 1, true), "worker completion needs a distinct status during refresh")
     stepFrame()
     assert(observed.job == "plan")
     stepFrame()
-    if scenario == "apply_success" then
+    if scenario == "apply_success" or (cudaScenario and not partialScenario) then
         assert(observed.statusKind == "ready" and observed.statusText == text("components_applied"))
-        assert(allText():find(text("components_st_ready"), 1, true))
+        if cudaScenario then
+            local actions = {}
+            for _, item in ipairs(observed.actions) do actions[item.id] = item end
+            assert(actions.normal_stems.class == "ready" and actions.drum_separation.class == "ready")
+            assert(allText():find("NVIDIA CUDA",1,true), "CUDA radio must not be labelled CPU")
+        else
+            assert(allText():find(text("components_st_ready"), 1, true))
+        end
         assert(allText():find("0.0 MiB", 1, true))
     else
         assert(observed.statusKind ~= "ready" and observed.statusText ~= text("components_applied"))
-        if scenario == "apply_partial" then
+        if partialScenario then
             assert(observed.statusText:find(text("components_reconcile_partial"), 1, true))
             local actions = {}
             for _, item in ipairs(observed.actions) do actions[item.id] = item end

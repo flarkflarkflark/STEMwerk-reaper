@@ -559,7 +559,7 @@ def inspect_wheelcache_summary(
     py_abi: str = "cp312",
 ) -> dict:
     plat = normalize_platform(system, machine)
-    index_slugs = ["pypi", "rocm7.0"] if backend == "rocm" else ["pypi", "cpu"]
+    index_slugs = ["pypi", "rocm7.0"] if backend == "rocm" else (["pypi", "cu128", "cpu"] if backend == "cuda" else ["pypi", "cpu"])
     cached_bytes = 0
     torch_cached_bytes = 0
     buckets = {}
