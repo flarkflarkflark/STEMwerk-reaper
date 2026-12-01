@@ -1593,9 +1593,6 @@ local function runPythonProbe(bundleDir, pythonPath)
         "    emit('torch_cuda_device_count', torch.cuda.device_count() if torch.cuda.is_available() else 0)",
         "    emit('torch_cuda_version', getattr(getattr(torch, 'version', None), 'cuda', ''))",
         "    emit('torch_hip_version', getattr(getattr(torch, 'version', None), 'hip', ''))",
-        "    sys.path.insert(0, sys.argv[1])",
-        "    from stemwerk_component_setup import cuda_stack_available",
-        "    emit('cuda_stack_qualified', cuda_stack_available())",
         "    emit('hsa_override_gfx_version', os.environ.get('HSA_OVERRIDE_GFX_VERSION', ''))",
         "    emit('stemwerk_gfx1031_override_source', os.environ.get('STEMWERK_GFX1031_OVERRIDE_SOURCE', ''))",
         "    backends = getattr(torch, 'backends', None)",
@@ -1604,6 +1601,22 @@ local function runPythonProbe(bundleDir, pythonPath)
         "    emit('torch_mps_available', mps.is_available() if mps and hasattr(mps, 'is_available') else '')",
         "except Exception as exc:",
         "    emit('torch_import_error', f'{type(exc).__name__}: {exc}')",
+        "",
+        "try:",
+        "    sys.path.insert(0, sys.argv[1])",
+        "    from stemwerk_component_setup import cuda_stack_available",
+        "    emit('cuda_stack_qualified', cuda_stack_available())",
+        "except Exception:",
+        "    emit('cuda_stack_qualified', 'unknown')",
+        "try:",
+        "    import torch",
+        "    version = tuple(int(x) for x in str(torch.__version__).split('+', 1)[0].split('.')[:2])",
+        "    hip = getattr(getattr(torch, 'version', None), 'hip', None)",
+        "    live = bool(torch.cuda.is_available())",
+        "    names = '|'.join(str(torch.cuda.get_device_name(i)) for i in range(torch.cuda.device_count()) if live).lower()",
+        "    emit('rocm_gfx1201_compatible', version == (2, 10) and bool(hip) and live and ('rx 9070' in names or 'gfx1201' in names))",
+        "except Exception:",
+        "    emit('rocm_gfx1201_compatible', 'unknown')",
         "",
         "try:",
         "    import onnxruntime as ort",
@@ -6439,7 +6452,7 @@ local function performBundleCollection()
         if coreTorch then major, minor = coreTorch:match("^(%d+)%.(%d+)") end
         if major and minor then
             local torchTooNew = (tonumber(major) or 999) > 2 or ((tonumber(major) or 999) == 2 and (tonumber(minor) or 999) >= 6)
-            if pythonProbe.data.cuda_stack_qualified == "true" then torchTooNew = false end
+            if pythonProbe.data.cuda_stack_qualified == "true" or pythonProbe.data.rocm_gfx1201_compatible == "true" then torchTooNew = false end
             probeTorchSupported = torchTooNew and "no" or "yes"
             probeTorchaudioPresent = (probeTorchaudioVersion ~= "" and not probeTorchaudioVersion:find("missing", 1, true) and not probeTorchaudioVersion:find("import_error", 1, true)) and "yes" or "no"
             if torchTooNew then

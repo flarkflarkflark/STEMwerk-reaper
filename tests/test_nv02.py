@@ -305,10 +305,10 @@ def test_support_major_minor_parsing_and_qualified_cuda_exemption():
     text = (ROOT / 'scripts/reaper/STEMwerk_Save_Support_Bundle.lua').read_text()
     start = text.index('    local probeTorchVersion =')
     end = text.index('    local diagnostics =', start)
-    for qualified, expected in [('true', 'yes'), ('false', 'no')]:
+    for qualified, rocm, expected in [('true', 'false', 'yes'), ('false', 'false', 'no'), ('false', 'true', 'yes')]:
         lua = f'''
 local function trim(s) return tostring(s) end
-local pythonProbe = {{data={{torch="2.10.0+cu128", torchaudio="2.10.0+cu128", cuda_stack_qualified="{qualified}"}}}}
+local pythonProbe = {{data={{torch="2.10.0+cu128", torchaudio="2.10.0+cu128", cuda_stack_qualified="{qualified}", rocm_gfx1201_compatible="{rocm}"}}}}
 {text[start:end]}
 assert(probeTorchSupported == "{expected}", probeTorchSupported)
 '''
