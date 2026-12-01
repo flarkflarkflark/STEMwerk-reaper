@@ -251,19 +251,22 @@ prepare_main_torch_wheelcache() {
   _pm_mode="$1"
   _pm_idx="${2:-}"
   STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
-  [ -d "${BUNDLED_PAYLOAD_DIR}/wheels/main" ] && return 0
   wheelcache_pip_available || return 0
   _wc_dir="$(stemwerk_wheelcache_dir)"
   _wc_helper="${SCRIPT_DIR}/_internal/stemwerk_wheel_cache.py"
   _pm_t="torch==${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}}"
   _pm_v="torchvision==${ACTIVE_TORCHVISION_VERSION:-${PINNED_TORCHVISION_VERSION}}"
   _pm_a="torchaudio==${ACTIVE_TORCHAUDIO_VERSION:-${PINNED_TORCHAUDIO_VERSION}}"
+  set --
+  if [ -d "${BUNDLED_PAYLOAD_DIR}/wheels/main" ]; then
+    set -- --find-links "${BUNDLED_PAYLOAD_DIR}/wheels/main"
+  fi
   if [ -n "${_pm_idx}" ]; then
-    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- --index-url "${_pm_idx}" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
+    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- "$@" --index-url "${_pm_idx}" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
   elif [ "${_pm_mode}" = "cpu" ]; then
-    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend cpu -- --index-url "https://download.pytorch.org/whl/cpu" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
+    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend cpu -- "$@" --index-url "https://download.pytorch.org/whl/cpu" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
   else
-    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
+    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- "$@" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
   fi
 }
 
@@ -284,6 +287,9 @@ pip_install_with_scope() {
     main) _dir="$(bundled_main_wheelhouse_dir || true)" ;;
     drumsep) _dir="$(bundled_drumsep_wheelhouse_dir || true)" ;;
   esac
+  if [ "${_scope}" = "main" ] && [ -n "${STEMWERK_ACTIVE_MAIN_TORCH_CACHE:-}" ] && [ "${STEMWERK_ACTIVE_MAIN_TORCH_CACHE}" != "${_dir}" ] && [ -d "${STEMWERK_ACTIVE_MAIN_TORCH_CACHE}" ]; then
+    set -- --find-links "${STEMWERK_ACTIVE_MAIN_TORCH_CACHE}" "$@"
+  fi
   if wheelcache_pip_available; then
     _wc_dir="$(stemwerk_wheelcache_dir)"
     _wc_helper="${SCRIPT_DIR}/_internal/stemwerk_wheel_cache.py"

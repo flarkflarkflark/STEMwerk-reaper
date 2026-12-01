@@ -371,3 +371,27 @@ def test_normal_only_selection_never_provisions_drum(tmp_path, monkeypatch):
     assert setup.apply_selection(base, cache, plan, 'Linux', 'x86_64', 'cuda', None, lambda _: None) == {}
     assert calls == [('component-main', 'cuda')]
     assert not list(base.glob('.venv-drumsep*')) and 'drumsep' not in plan['models']
+
+
+def test_bundled_wheelhouse_does_not_hide_selected_cuda_bucket(tmp_path):
+    selected = tmp_path / 'cu128'; selected.mkdir()
+    bundled = tmp_path / '_bundled/wheels/main'; bundled.mkdir(parents=True)
+    calls = tmp_path / 'calls'; fake = tmp_path / 'python'
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> ' + str(calls) + '\n'); fake.chmod(0o755)
+    helper = tmp_path / '_internal/stemwerk_wheel_cache.py'; helper.parent.mkdir(); helper.touch()
+    code = '\n'.join(shell_function(n) for n in ('bundled_main_wheelhouse_dir',
+        'stemwerk_wheelcache_dir', 'wheelcache_pip_available', 'pip_install_with_scope'))
+    script = f'''set -eu
+SCRIPT_DIR={str(tmp_path)!r}
+BUNDLED_PAYLOAD_DIR={str(tmp_path / '_bundled')!r}
+STEMWERK_ACTIVE_MAIN_TORCH_CACHE={str(selected)!r}
+STEMWERK_WHEEL_CACHE_DIR={str(tmp_path / 'cache')!r}
+BACKEND=cuda
+COMPONENT_BACKEND=cuda
+{code}
+pip_install_with_scope main {str(fake)!r} -c exact-cuda-constraints audio-separator==0.23.0
+'''
+    subprocess.run(['bash', '-c', script], check=True)
+    args = calls.read_text()
+    assert f'--find-links {selected}' in args and f'--find-links {bundled}' in args
+    assert '--index-url' not in args
