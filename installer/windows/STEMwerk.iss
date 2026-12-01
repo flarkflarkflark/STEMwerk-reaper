@@ -1232,6 +1232,35 @@ begin
       ShellExec('', FinishedPathEdits[i].Text, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
 end;
 
+#include "STEMwerk_Components_Generated.iss"
+
+procedure CreateComponentOverview;
+var
+  Page: TWizardPage;
+  Overview: TNewMemo;
+begin
+  Page := CreateCustomPage(wpSelectTasks, ComponentCopy('title'), '');
+  Overview := TNewMemo.Create(Page);
+  Overview.Parent := Page.Surface;
+  Overview.SetBounds(0, 0, Page.SurfaceWidth, Page.SurfaceHeight);
+  Overview.ReadOnly := True;
+  Overview.WordWrap := True;
+  Overview.ScrollBars := ssVertical;
+  Overview.Lines.Add(ComponentCopy('normal_stems'));
+  Overview.Lines.Add(ComponentCopy('normal_stems_description'));
+  Overview.Lines.Add('');
+  Overview.Lines.Add(ComponentCopy('drum_separation'));
+  Overview.Lines.Add(ComponentCopy('drum_separation_description'));
+  Overview.Lines.Add('');
+  Overview.Lines.Add(ComponentCopy('vocals_hq'));
+  Overview.Lines.Add(ComponentCopy('vocals_hq_description'));
+  Overview.Lines.Add('');
+  Overview.Lines.Add(ComponentCopy('vocal_dereverb'));
+  Overview.Lines.Add(ComponentCopy('vocal_dereverb_description'));
+  Overview.Lines.Add('');
+  Overview.Lines.Add(ComponentCopy('platform_note'));
+end;
+
 procedure InitializeWizard;
 var
   PageW: Integer;
@@ -1259,6 +1288,7 @@ begin
   WelcomeTitleY := ScaleY(16);
   WizardForm.Caption := '{#MyAppName} Setup ' + VersionTag;
   ApplyUnifiedWizardBranding;
+  CreateComponentOverview;
   FixLicenseVersionDisplay;
 
   if WizardForm.WelcomeLabel1 <> nil then

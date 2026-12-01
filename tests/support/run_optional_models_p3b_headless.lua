@@ -38,6 +38,8 @@ local function readAll(path)
 end
 
 local LIST_OUT = readAll(assert(os.getenv("P3B_LIST_OUT")))
+-- Keep the single-model FoxJoy scenarios focused on their original row.
+local FOXJOY_LIST = LIST_OUT:gsub('[^\r\n]*"model": "vocals_hq"[^\r\n]*\r?\n', '')
 local STATUS_MISSING = readAll(assert(os.getenv("P3B_STATUS_MISSING")))
 local STATUS_INVALID = readAll(assert(os.getenv("P3B_STATUS_INVALID")))
 local STATUS_INSTALLED = STATUS_MISSING:gsub('"state": "not_installed"', '"state": "installed"')
@@ -88,7 +90,7 @@ local function newWorld()
         deferred = {},       -- reaper.defer callbacks
         menuReopened = 0,
         statusOut = STATUS_MISSING,
-        listOut = LIST_OUT,
+        listOut = FOXJOY_LIST,
         gfxInit = 0,
         gfxQuit = 0,
         pidAlive = false,
@@ -237,37 +239,32 @@ local function runCard(runtime, answers, statusOut)
 end
 
 -- ===========================================================================
--- 1) The card: present on Linux and both macOS architectures, absent on Windows
+-- 1) Modular platform entry points own component selection
 -- ===========================================================================
-local function testCardPresentOnLinux()
+local function testCardHiddenByModularLinuxSetup()
     installStubs("Other", nil)
     local choices = buildChoices(mkRuntime("linux-card"))
-    local card = findChoice(choices, "optional-models")
-    assertf(card ~= nil, "Linux must offer the Optional models card: " .. table.concat(idsOf(choices), ","))
-    assertf(card.label == setupText("setup_choice_optional_models_label", "?") and card.label ~= "?"
-        and card.label ~= "setup_choice_optional_models_label", "card label must come from the real choices model")
-    assertf(card.sub == setupText("setup_choice_optional_models_sub", "?") and card.sub ~= "?", "card subtitle must be set")
-    assertf(setupSummaryLabel("optional-models", "?") ~= "?", "the card needs a Modes-legend label")
-    print("PASS card-present-on-linux")
+    assertf(findChoice(choices, "optional-models") == nil, "Linux must use the component UI")
+    print("PASS card-hidden-by-modular-linux-setup")
 end
 
-local function testCardPresentOnMacArm()
+local function testCardAbsentOnMacArm()
     installStubs("OSX64", "arm64")
     local choices = buildChoices(mkRuntime("mac-arm-card"))
-    assertf(findChoice(choices, "optional-models") ~= nil, "Apple Silicon must offer the Optional models card")
+    assertf(findChoice(choices, "optional-models") == nil, "Apple Silicon must use the component UI")
     assertf(findChoice(choices, "drumsep-runtime") ~= nil, "Apple Silicon keeps the Drum Kit runtime card")
-    print("PASS card-present-on-macos-apple-silicon")
+    print("PASS card-absent-on-macos-apple-silicon")
 end
 
-local function testCardPresentOnMacIntelAndNotGatedByDksPolicy()
+local function testCardAbsentOnMacIntel()
     installStubs("OSX64", "x86_64")
     local choices = buildChoices(mkRuntime("mac-intel-card"))
     assertf(isIntelMacDksUnsupported() == true, "fixture: Intel macOS is the DKS-unsupported case")
     assertf(findChoice(choices, "drumsep-runtime") == nil, "Intel macOS still hides the Drum Kit runtime")
-    assertf(findChoice(choices, "optional-models") ~= nil,
-        "the Intel-Mac Drum Kit policy must NOT gate the Optional models card: " .. table.concat(idsOf(choices), ","))
+    assertf(findChoice(choices, "optional-models") == nil,
+        "Intel macOS must hide optional models: " .. table.concat(idsOf(choices), ","))
     assertf(OptionalModels.isIntelMacCpuOnly() == true, "Intel macOS is CPU-only for models")
-    print("PASS card-present-on-macos-intel-not-gated-by-dks-policy")
+    print("PASS card-absent-on-macos-intel")
 end
 
 local function testCardAbsentAndFlowInertOnWindows()
@@ -733,7 +730,7 @@ local NEW_KEYS = {
     "optmodel_result_installed", "optmodel_result_already_installed", "optmodel_result_declined", "optmodel_result_blocked",
     "optmodel_result_network", "optmodel_result_integrity", "optmodel_result_quarantined", "optmodel_result_space",
     "optmodel_result_io", "optmodel_result_cancelled", "optmodel_result_error", "optmodel_result_footer",
-    "optmodel_repair_damaged_title", "optmodel_repair_damaged_body", "optmodel_first_run_note",
+    "optmodel_repair_damaged_title", "optmodel_repair_damaged_body",
 }
 
 local function testEveryNewStringResolvesInEnNlDe()
@@ -780,8 +777,10 @@ end
 local function testJsonReaderAgainstRealProvisionerOutput()
     installStubs("Other", nil)
     local events = OptionalModels.parseLines(LIST_OUT)
-    assertf(#events == 2 and events[1].event == "model_info" and events[1].model == "dereverb", "list parses")
+    assertf(#events == 3 and events[1].event == "model_info" and events[1].model == "dereverb", "list parses")
     assertf(events[1].disk_bytes == 66780123 and events[1].sources[1] == "github.com" and events[1].default_selected == false, "typed fields")
+    assertf(events[2].model == "vocals_hq" and events[2].disk_bytes == 639333486
+        and events[2].default_selected == false and #events[2].files == 2, "Vocals HQ is a two-asset opt-in")
     local result = OptionalModels.lastResult(events)
     assertf(result and result.status == "ok" and result.exit_code == 0, "result line")
     local decoded = OptionalModels.decodeJson('{"s": "a\\u00f1b\\ud83d\\ude00\\n\\"q\\"", "n": -1.5e2, "t": true, "f": false, "z": null, "a": [1, [2], {"k": "v"}]}')
@@ -844,22 +843,8 @@ end
 -- ===========================================================================
 -- 10) First run: one consent box per optional model, default No
 -- ===========================================================================
--- A second, made-up catalog entry: the flow is catalog-driven, so it must ask per model.
-local function withSecondModel()
-    local function dup(text, ...)
-        local out = {}
-        for line in text:gmatch("[^\n]+") do
-            out[#out + 1] = line
-            if line:find('"event": "model_info"', 1, true) or line:find('"event": "model"', 1, true) then
-                local copy = line:gsub('"model": "dereverb"', '"model": "second_model"')
-                copy = copy:gsub('"display_name": "[^"]*"', '"display_name": "Second Model (test)"')
-                out[#out + 1] = copy
-            end
-        end
-        return table.concat(out, "\n") .. "\n"
-    end
-    world.listOut = dup(world.listOut)
-    world.statusOut = dup(world.statusOut)
+local function useFullCatalog()
+    world.listOut = LIST_OUT
 end
 
 -- sorted listing of everything under a directory (a decline must add only its log line)
@@ -984,26 +969,26 @@ end
 local function testFirstRunAsksOneBoxPerModelInCatalogOrder()
     -- No, then Yes: the second model is installed, the first is not
     installStubs("Other", nil)
-    withSecondModel()
+    useFullCatalog()
     local runtime = mkRuntime("fr-two-no-yes")
     local calls = runFirstRun(runtime, { 7, 6 })
     local qs = questionBoxes()
     assertf(#qs == 2, "one box per model, got " .. #qs)
-    assertf(contains(qs[1].text, "De-Reverb (Reverb HQ By FoxJoy)") and contains(qs[2].text, "Second Model (test)"), "catalog order")
+    assertf(contains(qs[1].text, "De-Reverb (Reverb HQ By FoxJoy)") and contains(qs[2].text, "Vocals HQ"), "catalog order")
     local cmds = launchedInstallCommands()
-    assertf(#cmds == 1 and contains(cmds[1], "--model second_model --consent second_model") and not contains(cmds[1], "dereverb"),
+    assertf(#cmds == 1 and contains(cmds[1], "--model vocals_hq --consent vocals_hq") and not contains(cmds[1], "dereverb"),
         "only the model that got a Yes is installed, with its own consent: " .. tostring(cmds[1]))
     assertf(calls.n == 0, "waits for that install")
     -- Yes, then (after the install) the next model's box, then done
     installStubs("Other", nil)
-    withSecondModel()
+    useFullCatalog()
     runtime = mkRuntime("fr-two-yes-no")
     calls = runFirstRun(runtime, { 6, 7 })
     assertf(#questionBoxes() == 1 and #launchedInstallCommands() == 1 and calls.n == 0, "the second box waits for the first install")
     writeFile(runtime.runtimeState .. "/optional_model_install.env", "STATUS=ok\nOPTIONAL_MODEL_ID=dereverb\nOPTIONAL_MODEL_EXIT=0\n")
     OptionalModels.tick()
     qs = questionBoxes()
-    assertf(#qs == 2 and contains(qs[2].text, "Second Model (test)"), "after the first install, the next model is asked")
+    assertf(#qs == 2 and contains(qs[2].text, "Vocals HQ"), "after the first install, the next model is asked")
     assertf(#launchedInstallCommands() == 1 and calls.n == 1 and world.menuReopened == 0, "No leaves it alone; first run continues once")
     print("PASS first-run-asks-one-box-per-model-in-catalog-order")
 end
@@ -1044,9 +1029,9 @@ local function testFirstRunOfferHookAlwaysContinuesExactlyOnce()
     print("PASS first-run-offer-hook-always-continues-exactly-once")
 end
 
-testCardPresentOnLinux()
-testCardPresentOnMacArm()
-testCardPresentOnMacIntelAndNotGatedByDksPolicy()
+testCardHiddenByModularLinuxSetup()
+testCardAbsentOnMacArm()
+testCardAbsentOnMacIntel()
 testCardAbsentAndFlowInertOnWindows()
 testConsentDialogNamesModelSourceSizeCreditAndFolder()
 testIntelConsentCarriesTheCpuOnlySlowIndication()

@@ -48,8 +48,8 @@ class TestAuthoritativeRunIdGeneration:
         # is defined LATER in the file than the multi-track queue entry
         # point's own defensive fallback, so scope the search to this
         # function's own body rather than the first textual occurrence.
-        start = text.index("function runSeparationWorkflow(originProjectContext)")
-        body = text[start:start + 20000]
+        start = text.index("function runSeparationWorkflow(originProjectContext")
+        body = text[start:text.index("\nend\n", start)]
         assert "progressState.runContext = {" in body, (
             "RunContext creation must live inside runSeparationWorkflow(), "
             "the accepted Process-click/quick-preset entry point, stored "
@@ -65,7 +65,7 @@ class TestAuthoritativeRunIdGeneration:
 
     def test_run_id_is_not_derived_from_run_dir_name(self):
         text = _read(STEMWERK_LUA)
-        start = text.index("function runSeparationWorkflow(originProjectContext)")
+        start = text.index("function runSeparationWorkflow(originProjectContext")
         workflow = text[start:text.index("\nend\n", start)]
         ctx_start = workflow.index("progressState.runContext = {")
         block = workflow[ctx_start:workflow.index("\n    }", ctx_start)]
@@ -145,7 +145,7 @@ class TestJobIdAssignment:
 
     def test_single_track_path_uses_single_job_id(self):
         text = _read(WORKFLOW_LUA)
-        assert 'local jobIdArg = "single"' in text, (
+        assert 'local jobTag = queueJob and queueJob.jobId or "single"' in text and "local jobIdArg = jobTag" in text, (
             "the single-track WORKFLOW.startSeparationProcess path must "
             "use job_id='single', matching its existing 'single' job tag "
             "convention"
@@ -311,7 +311,7 @@ class TestCurrentProcessingStateConcurrencyDesign:
         assert 'SW_LOG.writeCurrentProcessingState(progressState.runContext, "running")' in stemwerk_text
         assert 'SW_LOG.writeCurrentProcessingState(progressState.runContext, "completed")' in stemwerk_text
         assert 'SW_LOG.writeCurrentProcessingState(multiTrackQueue.runContext' in stemwerk_text
-        assert 'SW_LOG.writeCurrentProcessingState(multiTrackQueue.runContext, "cancelled")' in stemwerk_text
+        assert 'SW_LOG.writeCurrentProcessingState(multiTrackQueue.runContext, "cancelled",' in stemwerk_text
         assert 'SW_LOG.writeCurrentProcessingState(C.progressState.runContext, "cancelled")' in workflow_text
 
 
@@ -325,7 +325,7 @@ class TestSupportBundleReadsCurrentProcessingRegistry:
 
     def test_read_current_processing_records_helper_exists(self):
         text = _read(SUPPORT_BUNDLE_LUA)
-        assert "local function readCurrentProcessingRecords(cacheLogDir)" in text
+        assert "local function readCurrentProcessingRecords(cacheLogDir, runsRoot)" in text
 
     def test_derive_current_worker_run_health_accepts_current_processing_records(self):
         text = _read(SUPPORT_BUNDLE_LUA)

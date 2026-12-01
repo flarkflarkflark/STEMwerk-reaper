@@ -6873,7 +6873,7 @@ def test_single_track_footer_uses_shared_runtime_resolution_without_rocm_cuda_re
 
     assert 'footerDeviceDetail = deriveResolvedRuntimeFooter(footerDeviceDetail)' in script
     assert 'function formatUserFacingProcessingDeviceLabel(...)' in script
-    assert 'local speedFmt = T("mt_footer_speed_line") or "Speed %.2fx realtime"' in script
+    assert 'local speedFmt = trSafeValue("mt_footer_est_speed_line", "Est. speed %.2fx realtime")' in script
     assert 'local mtCancel = T("mt_cancel") or "ESC=cancel"' in script
     assert 'local footerMethod = sanitizeUserFacingMethodLabel(footerDeviceDetail)' in script
     assert 'elseif footerMethod ~= "" or tostring(footerDeviceDetail or "") ~= "" then' in script
@@ -7056,7 +7056,8 @@ def test_result_and_progress_labels_prefer_explicit_runtime_over_cuda_device_tok
     assert 'if explicitLabel == rocmLabel or explicitLabel == cudaLabel or explicitLabel == "DirectML" or explicitLabel == mpsLabel or explicitLabel == cpuLabel then' in script
     explicit_label_block = script.split('local explicitLabel = formatUserFacingProcessingDeviceLabel(', 1)[1].split('local rocmLabel =', 1)[0]
     assert 'data and data.methodLabel' not in explicit_label_block
-    assert 'if runtimeSelected == "rocm" or deviceRequest == "rocm" then' in script
+    assert 'if runtimeSelected == "rocm" then' in script
+    assert 'if runtimeSelected == "rocm" or deviceRequest == "rocm" then' not in script
     assert 'return sanitizeUserFacingMethodLabel("rocm")' in script
     assert 'function sanitizeUserFacingMethodLabel(candidate)' in script
     assert 'return formatUserFacingProcessingDeviceLabel(candidate)' in script
@@ -7096,7 +7097,7 @@ def test_multitrack_footer_hides_internal_stage2_scheduling_copy():
     assert 'local etaText = ""' in script
     assert 'local capLabel = T("mt_parallel_cap") or "Parallel cap %d"' in script
     assert "deriveMultiTrackRuntimeFooter(activeJob)" in script
-    assert 'local speedFmt = trSafeProgress("mt_footer_speed_line", "Speed %.2fx realtime")' in script
+    assert 'local speedFmt = trSafeProgress("mt_footer_est_speed_line", "Est. speed %.2fx realtime")' in script
     assert 'rightParts[#rightParts + 1] = string.format("%s (%s, %d:%02d)", currentLabel, audioDurStr, jobMins, jobSecs)' in script
 
 
@@ -7169,10 +7170,10 @@ def test_multitrack_done_and_overall_progress_are_visually_complete_and_monotoni
 def test_multitrack_row_right_column_always_shows_bounded_percentage():
     script = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
-    assert 'local doneText = T("mt_done_label") or "Done"' in script
-    assert "drawProgressText(doneText, tBarX + PS(5), yPos + PS(3), 0.95)" in script
-    assert "local rowPercent = job.done and 100 or math.max(0, math.min(99, tonumber(job.percent) or 0))" in script
-    assert 'gfx.drawstr(string.format("%d%%", rowPercent))' in script
+    assert 'local doneText = T("progress_waiting_for_import") or "Waiting for import"' in script
+    assert "drawProgressText(fitTextToBox(doneText, tBarW - PS(10), PS(9), PS(9)), tBarX + PS(5), yPos + PS(3), 0.95)" in script
+    assert "rowDetPct = UI_PROGRESS.counterPercent(job.counter)" in script
+    assert 'gfx.drawstr(rowDetPct ~= nil and string.format("%d%%", rowDetPct) or "…")' in script
     assert 'pctText = trSafeValue("progress_stage_label_2_of_2", "Stage 2/2")' not in script
     assert 'gfx.drawstr(isWaiting and (T("progress_waiting") or "Waiting") or (T("mt_done_label") or "Done"))' not in script
 
@@ -7181,16 +7182,17 @@ def test_multitrack_drumkit_prestart_rows_show_loading_while_waiting_rows_stay_q
     script = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
     assert "job.rawPercent = 0\n    job.percent = 0" in script
-    assert "local hasProgressActivity = (tonumber(job.rawPercent) or 0) > 0" in script
-    assert "or (tonumber(job.percent) or 0) > 0" in script
+    assert "local hasProgressActivity = job.counter ~= nil" in script
+    assert "or (tonumber(job.rawPercent) or 0) > 0" in script
+    assert 'or lowerJobStage:find("processing", 1, true) ~= nil' in script
     assert "local isActiveDrumKitPrestart = job.startTime ~= nil" in script
     assert "and not job.done" in script
     assert "and not hasProgressActivity" in script
     assert "and DKS_WORKFLOW.isDrumKitSource(workflowSource)" in script
-    assert "if hasProgressActivity then\n                    stageText = normalizeProgressStage(job.stage)" in script
+    assert "if hasProgressActivity then\n                    stageText = UI_PROGRESS.workCounterText(job.counter) or normalizeProgressStage(job.stage)" in script
     assert 'elseif isActiveDrumKitPrestart then\n                    stageText = T("progress_stage_loading_drum_model") or "Loading drum model..."' in script
     assert 'stageText = T("progress_queued") or "Queued"' in script
-    assert "local rowPercent = job.done and 100 or math.max(0, math.min(99, tonumber(job.percent) or 0))" in script
+    assert "rowDetPct = 100" in script
 
 
 def test_drumkit_prestart_loading_copy_is_localized_without_stage_or_debug_text():
@@ -7211,8 +7213,8 @@ def test_drumkit_visible_progress_and_support_summary_hide_raw_cuda_devices():
     py_script = Path("scripts/reaper/audio_separator_process.py").read_text()
     support_script = Path("scripts/reaper/STEMwerk_Save_Support_Bundle.lua").read_text()
 
-    assert 'print("PROGRESS:1:Extracting drums...", flush=True)' in py_script
-    assert 'emit_progress(bounded, "Extracting drums...")' in py_script
+    assert 'emit_progress(0, "Stage 1/2 - Extracting drums: Loading model...")' in py_script
+    assert 'emit_progress(0, detail)' in py_script
     assert 'Extracting drums [{stage1_runtime_device}]' not in py_script
     assert 'lines[#lines + 1] = "device: " .. tostring(entry.device or "unknown")' in support_script
     assert 'lines[#lines + 1] = "friendly_device: " .. tostring(entry.friendly_device or "unknown")' in support_script
@@ -7261,9 +7263,9 @@ def test_drumkit_progress_copy_uses_explicit_stage2_and_kit_split_wording():
     assert 'Splitting kit with DrumSep' not in langs
     assert 'Kit splitten met DrumSep' not in langs
     assert 'Kit mit DrumSep aufteilen' not in langs
-    assert 'stage = stage:gsub("^[Ss]tage%s+%d+/%d+:%s*", "")' in progress_render
-    assert 'stage = stage:gsub("^[Ss]tap%s+%d+/%d+:%s*", "")' in progress_render
-    assert 'stage = stage:gsub("^[Ss]chritt%s+%d+/%d+:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tap%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]chritt%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'local flat = lower:gsub("[%s%.:]+$", "")' in progress_render
     assert 'if flat == "starting backend"' in progress_render
     assert 'or flat == "splitting drum kit"' in progress_render
@@ -7289,9 +7291,9 @@ def test_direct_kit_running_rows_strip_prefixed_stage2_copy_but_extract_keeps_it
     progress_render = Path("scripts/reaper/_internal/STEMwerk_Progress_Render.lua").read_text(encoding="utf-8")
     main_script = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
-    assert 'stage = stage:gsub("^[Ss]tage%s+%d+/%d+:%s*", "")' in progress_render
-    assert 'stage = stage:gsub("^[Ss]tap%s+%d+/%d+:%s*", "")' in progress_render
-    assert 'stage = stage:gsub("^[Ss]chritt%s+%d+/%d+:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tap%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]chritt%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'if isDirectDrumKitProgress() and stage ~= "" then' in progress_render
     assert 'or flat == "splitting drum kit"' in progress_render
     assert 'return progressUiLabel("progress_stage_preparing_direct_drum_kit", "Creating drum parts…")' in progress_render
@@ -7910,7 +7912,10 @@ def test_result_window_keeps_method_line_and_uses_runtime_metadata_sanitizer():
     assert 'data.methodLabel = sanitizeUserFacingMethodLabel("gpu")' in script
     assert 'return trSafeValue("footer_device_auto_cpu_intent", "Auto [CPU]")' in script
     assert 'return trSafeValue("footer_device_auto_gpu_intent", "Auto [GPU]")' in script
-    assert 'local preferredId, preferredName = line:match("auto_selected_preferred=([%w%-%_:%.]+)%s*%((.+)%)")' in script
+    assert 'auto_selected_preferred=' not in script
+    assert 'local actualRuntime = line:match("^runtime_selected=([%w_:%-]+)")' in script
+    assert 'local actualDevice = line:match("^selected_device=([%w_:%-]+)")' in script
+    assert 'local actualName = line:match("^selected_device_name=([^\\r\\n]+)")' in script
     assert 'local effectiveDevice = line:match("effective_device=([%w_:%-]+)")' in script
     assert 'if torchVersion and tostring(torchVersion):lower():find("rocm", 1, true) then' in script
     assert 'progressState._effectiveDevice = info.effectiveDevice' in script
@@ -7924,8 +7929,8 @@ def test_linux_rocm_labels_do_not_collapse_to_nvidia_when_device_id_is_cuda_toke
     assert 'function parseRuntimeMetadataFromLogFile(logFile, maxLines)' in script
     assert 'progressState._backendRuntime,' in script
     assert 'progressState._runtimeDeviceNames,' in script
-    assert 'local previewDeviceName = line:match("normal_workflow_backend_preview_name=([^\\r\\n]+)")' in script
-    assert 'info.devName = previewDeviceName' in script
+    assert 'local actualName = line:match("^selected_device_name=([^\\r\\n]+)")' in script
+    assert 'if actualName and actualName ~= "" then info.devName = actualName end' in script
     assert 'local backend = line:match("^backend=([%w_:%-]+)")' in script
     assert 'info.backendRuntime = backend' in script
     assert 'local drumsepTorchHip = line:match("drumsep_torch_hip=([^\\r\\n]+)")' in script
@@ -7950,8 +7955,9 @@ def test_normal_workflow_parser_reads_backend_preview_name_for_live_rocm_labels(
     assert 'print(f"normal_workflow_backend_preview_name={preview_device_name}", file=sys.stderr)' in py_script
     assert 'print(f"backend={backend}", file=sys.stderr)' in py_script
     assert 'local previewDeviceId = line:match("normal_workflow_backend_preview_device=([%w%-%_:%.]+)")' in script
-    assert 'local previewDeviceName = line:match("normal_workflow_backend_preview_name=([^\\r\\n]+)")' in script
-    assert 'if previewDeviceName and previewDeviceName ~= "" and (not info.devName or info.devName == "") then' in script
+    assert 'local actualRuntime = line:match("^runtime_selected=([%w_:%-]+)")' in script
+    assert 'local actualName = line:match("^selected_device_name=([^\\r\\n]+)")' in script
+    assert 'if actualName and actualName ~= "" then info.devName = actualName end' in script
     assert 'local backend = line:match("^backend=([%w_:%-]+)")' in script
     assert 'local drumsepTorchHip = line:match("drumsep_torch_hip=([^\\r\\n]+)")' in script
 

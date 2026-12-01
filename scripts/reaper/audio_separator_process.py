@@ -9,10 +9,12 @@ Progress output (stdout):
 
 import argparse
 from contextlib import contextmanager
+import gc
 import importlib
 import importlib.util
 import json
 import hashlib
+import math
 import os
 import platform
 import re
@@ -21,6 +23,7 @@ import shutil
 import subprocess
 import threading
 import sys
+import tempfile
 import time
 import urllib.request
 import yaml
@@ -309,6 +312,42 @@ _NORMAL_RUNTIME_EVIDENCE_KEYS = (
 )
 
 
+def _resolve_verified_cpu_device_name() -> str:
+    """Return a verified host CPU model string when available, else empty string."""
+    try:
+        if sys.platform.startswith("linux"):
+            cpuinfo = Path("/proc/cpuinfo")
+            if cpuinfo.exists():
+                for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.lower().startswith("model name") and ":" in line:
+                        name = line.split(":", 1)[1].strip()
+                        if name:
+                            return name
+        elif sys.platform == "darwin":
+            res = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            name = str(res.stdout or "").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    proc = str(platform.processor() or "").strip()
+    if proc and proc.lower() not in {"x86_64", "amd64", "i386", "i686", "arm64", "aarch64", "unknown"}:
+        return proc
+    return ""
+
+
+def _emit_cpu_device_identity() -> None:
+    cpu_name = _resolve_verified_cpu_device_name()
+    if cpu_name:
+        print(f"cpu_device_name={cpu_name}", file=sys.stderr)
+
+
 def _emit_normal_runtime_evidence(separator: object) -> None:
     """Emit authoritative final runtime evidence for a normal-workflow run.
 
@@ -325,6 +364,9 @@ def _emit_normal_runtime_evidence(separator: object) -> None:
         value = str(evidence.get(key, "") or "").strip()
         if value:
             print(f"{key}={value}", file=sys.stderr)
+    rt = str(evidence.get("runtime_selected") or evidence.get("backend_runtime") or "").strip().lower()
+    if rt == "cpu":
+        _emit_cpu_device_identity()
     # device_name is the key the support bundle already consumes for the
     # friendly adapter label.
     adapter = str(evidence.get("selected_device_name", "") or "").strip()
@@ -1367,7 +1409,7 @@ def _dks_extract_stage2_lock(output_root: Path, stage2_backend: str = ""):
 
             if effective_cap <= 1:
                 print("lua_dks_extract_stage2_queue_wait_start", file=sys.stderr)
-                print("PROGRESS:50:Stage 2 queued for DrumSep...", flush=True)
+                emit_progress(50, "Stage 2 queued for DrumSep...")
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
                 acquired_slot = 0
                 waited = True
@@ -1393,7 +1435,7 @@ def _dks_extract_stage2_lock(output_root: Path, stage2_backend: str = ""):
                         break
                     if not waited:
                         print("lua_dks_extract_stage2_queue_wait_start", file=sys.stderr)
-                        print("PROGRESS:50:Stage 2 queued for DrumSep...", flush=True)
+                        emit_progress(50, "Stage 2 queued for DrumSep...")
                         waited = True
                     time.sleep(0.5)
                 if waited:
@@ -1967,6 +2009,24 @@ def _resolve_stem_path(output_dir: Path, stem_path: Path | str) -> Path:
     return output_dir / path
 
 
+def _stream_targets_path(stream, path: Path) -> bool:
+    """True when the stream's own descriptor already writes to this file.
+
+    The POSIX launcher redirects the process's stdout/stderr straight into
+    stdout.txt/separation_log.txt. Opening a second independent handle to the
+    same file then gives two writers with separate offsets, and any direct
+    print() that bypasses emit_progress desynchronizes them into a weave of
+    concatenated and truncated PROGRESS records. In that setup the original
+    stream is the single writer and no duplicate handle is opened.
+    """
+    try:
+        target = os.stat(path)
+        current = os.fstat(stream.fileno())
+    except (OSError, AttributeError, ValueError):
+        return False
+    return (target.st_dev, target.st_ino) == (current.st_dev, current.st_ino)
+
+
 def _setup_reaper_io(output_dir: Optional[str]):
     """If output_dir is set, write progress/log markers into that folder."""
     global _phase_file, _progress_file
@@ -1979,13 +2039,17 @@ def _setup_reaper_io(output_dir: Optional[str]):
     stderr_path = out / "separation_log.txt"
     phase_path = out / "phase_events.jsonl"
 
-    stdout_f = open(stdout_path, "w", encoding="utf-8", buffering=1)
-    stderr_f = open(stderr_path, "w", encoding="utf-8", buffering=1)
-    phase_f = open(phase_path, "w", encoding="utf-8", buffering=1)
+    if _stream_targets_path(sys.stdout, stdout_path):
+        # stdout already is stdout.txt: emit_progress writes it once.
+        stdout_f = None
+    else:
+        stdout_f = open(stdout_path, "w", encoding="utf-8", buffering=1)
     _progress_file = stdout_f
-    _phase_file = phase_f
+    _phase_file = open(phase_path, "w", encoding="utf-8", buffering=1)
 
-    sys.stderr = _TeeTextIO(sys.stderr, stderr_f)
+    if not _stream_targets_path(sys.stderr, stderr_path):
+        stderr_f = open(stderr_path, "w", encoding="utf-8", buffering=1)
+        sys.stderr = _TeeTextIO(sys.stderr, stderr_f)
 
     # done.txt / exit_code.txt are owned by the async launcher wrapper.
     # Writing done.txt here can race with exit_code emission and cause
@@ -2399,8 +2463,38 @@ print(json.dumps({
     return True, output[:1200] or "ok", payload
 
 
+def _select_modular_drumsep_runtime(base, cache, request, explicit_cuda, explicit_rocm):
+    try:
+        setup = _load_internal_module("stemwerk_component_setup_runtime", "stemwerk_component_setup.py")
+        state = setup.load_state(base, cache, "Linux", platform.machine())
+        if "drum_separation" not in state["selected"]:
+            return None, "broken", {"detail": "component_not_selected"}
+        backends = {"auto": ("rocm", "cpu"), "cpu": ("cpu",), "gpu": ("rocm",)}.get(request, ())
+        if request == "gpu" and not (explicit_cuda or explicit_rocm):
+            backends = ()  # This managed Linux route only accepts ROCm identifiers.
+        failures = {}
+        for backend in backends:
+            source, reason = setup.verified_drum_source(base, cache, state, backend)
+            if source is None:
+                failures[backend + "_detail"] = reason
+                continue
+            python = setup.drum_python(base, source)
+            vendor = Path(__file__).resolve().parent / "vendor/stemwerk-core/src"
+            probe = setup.run_probe(python, setup.DRUM_PROBE, str(vendor), source)
+            if not probe.get("drum", {}).get(backend):
+                failures[backend + "_detail"] = "backend_unverified"
+                continue
+            return python, backend, {**probe.get("evidence", {}), "kind": backend, "detail": "ok",
+                                     "selection_policy": request + "_verified_component",
+                                     "fallback_reason": failures.get("rocm_detail", "")}
+        return None, "broken", failures
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, "broken", {"detail": "invalid_component_state"}
+
+
 def _select_drumsep_runtime(
-    requested_device: str = "auto", runtime_base: Optional[Path] = None
+    requested_device: str = "auto", runtime_base: Optional[Path] = None,
+    model_cache: Optional[Path] = None,
 ) -> Tuple[Optional[Path], str, Dict[str, Any]]:
     cuda_state = _drumsep_runtime_state(runtime_base, "cuda")
     directml_state = _drumsep_runtime_state(runtime_base, "directml")
@@ -2440,6 +2534,12 @@ def _select_drumsep_runtime(
 
     normalized_request = _normalized_device_request(device_norm)
     explicit_cpu = normalized_request == "cpu"
+    if sys.platform.startswith("linux") and model_cache is not None:
+        base = runtime_base or _runtime_base_candidates()[0]
+        component_state = base / "state/components.json"
+        if component_state.exists() or component_state.is_symlink():
+            return _select_modular_drumsep_runtime(base, model_cache, normalized_request,
+                                                  explicit_cuda, explicit_rocm)
     bench_helper_device = str(os.environ.get(BENCHMARK_DRUMSEP_HELPER_DEVICE_ENV, "") or "").strip().lower()
     print(f"normalized_device_request={normalized_request}", file=sys.stderr)
 
@@ -3161,18 +3261,22 @@ def _run_direct_dks_drumsep_helper(
         "--backend-runtime",
         backend_runtime or device,
     ]
-    print("PROGRESS:1:Starting Drum Kit runtime...", flush=True)
+    emit_progress(1, "Starting Drum Kit runtime...")
     print(f"timing_utc={_ts()} drumsep_helper_python_start", file=sys.stderr)
 
-    def helper_log_percent() -> Optional[int]:
+    def helper_log_progress() -> Tuple[Optional[int], Optional[int], Optional[int]]:
         try:
             text = helper_log.read_text(encoding="utf-8", errors="ignore")
         except Exception:
-            return None
-        matches = list(re.finditer(r"(\d{1,3})%\|", text))
+            return None, None, None
+        matches = list(re.finditer(r"(\d{1,3})%\|[^\r\n]*?\|\s*(\d+)/(\d+)", text))
         if not matches:
-            return None
-        return max(0, min(99, int(matches[-1].group(1))))
+            return None, None, None
+        match = matches[-1]
+        count, total = int(match.group(2)), int(match.group(3))
+        if total <= 0 or count > total:
+            return None, None, None
+        return max(0, min(99, int(match.group(1)))), count, total
 
     def helper_inference_band_percent(raw_percent: int) -> int:
         """Map the helper's inference progress into the reserved 1..90 band.
@@ -3231,15 +3335,21 @@ def _run_direct_dks_drumsep_helper(
         while True:
             now = time.monotonic()
             rc = process.poll()
-            observed_progress = helper_log_percent()
+            observed_progress, batch_count, batch_total = helper_log_progress()
             if observed_progress is None:
-                elapsed = int(now - start_time)
-                percent = min(12, 1 + elapsed // 10)
+                percent = 0
             else:
                 percent = helper_inference_band_percent(observed_progress)
-            if percent != last_percent:
-                print(f"PROGRESS:{percent}:Splitting drum kit...", flush=True)
-                last_percent = percent
+            progress_key = (percent, batch_count, batch_total)
+            if progress_key != last_percent:
+                if batch_total:
+                    detail = f"DrumSep batches {batch_count}/{batch_total}"
+                elif last_real_progress_percent is None:
+                    detail = "Loading drum model..."
+                else:
+                    detail = "Splitting drum kit..."
+                emit_progress(percent, detail)
+                last_percent = progress_key
             file_activity_detected = False
             for name, path in watched_paths.items():
                 signature = helper_file_signature(path)
@@ -3362,6 +3472,7 @@ def _run_direct_dks_drumsep_helper(
         "requested_device",
         "effective_device",
         "model_device",
+        "gpu_device_name",
         "direct_demix_keys",
     ):
         value = result_data.get(key)
@@ -3537,8 +3648,15 @@ def emit_phase(phase_name: str):
         return
     event = {
         "time": time.time(),
-        "phase": str(phase_name),
+        "phase": phase_name,
     }
+    run_id = os.environ.get("STEMWERK_RUN_ID")
+    job_id = os.environ.get("STEMWERK_JOB_ID")
+    if run_id and job_id:
+        event.update(run_id=run_id, job_id=job_id)
+    stage = re.match(r"(?:vocal_dereverb_)?stage([12])_", phase_name)
+    if stage:
+        event["stage_index"] = int(stage[1])
     try:
         _phase_file.write(json.dumps(event, separators=(",", ":")) + "\n")
         _phase_file.flush()
@@ -3644,7 +3762,11 @@ def _get_skip_ids() -> Set[str]:
 def _prefer_linux_amd_device(devices: List[Dict[str, str]], skip_ids: Set[str]) -> Optional[Dict[str, str]]:
     if not devices:
         return None
-    candidates = [d for d in devices if d.get("id") not in skip_ids]
+    candidates = [
+        d
+        for d in devices
+        if d.get("id") not in ("auto", "cpu") and d.get("id") not in skip_ids
+    ]
     if not candidates:
         return None
 
@@ -4503,6 +4625,10 @@ def list_devices_machine(skip_devices: Optional[Set[str]] = None):
     print("STEMWERK_TORCH_VISIBLE_END")
     _log_device_diagnostics(devices, env)
     print("STEMWERK_ENV_JSON " + json.dumps(env, ensure_ascii=False))
+    for mode, selector, name, backend, identity in _plus_device_records():
+        if not skip_devices or selector not in skip_devices:
+            name = " ".join(name.split())
+            print(f"STEMWERK_PLUS_DEVICE\t{mode}\t{selector}\t{backend}\t{identity}\t{name}")
     print("STEMWERK_DEVICES_END")
 
 
@@ -4545,6 +4671,11 @@ def check_installation():
         print("\nInstall with: pip install stemwerk-core", file=sys.stderr)
         return False
 
+
+VOCALS_HQ_WORKFLOW_MODE = "vocals_hq"
+VOCALS_HQ_SAMPLE_RATE = 44100
+VOCALS_HQ_STEMS = {"vocals": "Vocals", "instrumental": "Instrumental"}
+VOCALS_HQ_METADATA = "vocals_hq_source_metadata.json"
 
 DEREVERB_WORKFLOW_MODE = "dereverb"
 VOCAL_DEREVERB_WORKFLOW_MODE = "vocal_dereverb"
@@ -4879,6 +5010,8 @@ def _run_dereverb_route(args, model_cache_dir, device_preference, write_done, be
     print(f"model_name={primary}", file=sys.stderr)
     print(f"device={resolved_device}", file=sys.stderr)
     print(f"backend={backend}", file=sys.stderr)
+    if backend == "cpu" or str(resolved_device or "").strip().lower() == "cpu":
+        _emit_cpu_device_identity()
     if _is_unexpected_cpu_downgrade(device_preference, preview_device_id):
         print("normal_workflow_backend_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
         print(
@@ -4972,6 +5105,897 @@ def _run_dereverb_route(args, model_cache_dir, device_preference, write_done, be
         return _finish_benchmark_run(benchmark_sampler, 1)
 
 
+def _requests_vocals_hq_asset(*names):
+    requested = {name.strip().casefold().replace("\\", "/").rsplit("/", 1)[-1] for name in names}
+    if VOCALS_HQ_WORKFLOW_MODE in requested:
+        return True
+    if not any("roformer" in name for name in requested):
+        return False
+    model = _load_plus_model_catalog().get_model(VOCALS_HQ_WORKFLOW_MODE)
+    identities = {model["catalog_entry_name"].casefold(), model["display_name"].casefold()}
+    for asset in model["assets"]:
+        filename = Path(asset["file"].casefold())
+        identities.update((filename.name, filename.stem))
+    return bool(requested & identities)
+
+
+def _read_vocals_hq_source(path):
+    import numpy as np
+    import soundfile as sf
+
+    samples, rate = sf.read(str(path), dtype="float32", always_2d=True)
+    frames, channels = samples.shape
+    if frames <= 0 or rate <= 0 or channels not in (1, 2):
+        raise ValueError("vocals_hq_source_invalid:expected nonempty mono or stereo audio")
+    if not np.isfinite(samples).all():
+        raise ValueError("vocals_hq_source_invalid:non-finite samples")
+    metadata = {"path": str(path), "samplerate": rate, "channels": channels, "frames": frames}
+    if rate != VOCALS_HQ_SAMPLE_RATE:
+        from scipy.signal import resample_poly
+
+        divisor = math.gcd(rate, VOCALS_HQ_SAMPLE_RATE)
+        samples = resample_poly(samples, VOCALS_HQ_SAMPLE_RATE // divisor, rate // divisor, axis=0)
+        target_frames = max(1, (frames * VOCALS_HQ_SAMPLE_RATE + rate // 2) // rate)
+        samples = samples[:target_frames]
+    if channels == 1:
+        samples = np.repeat(samples, 2, axis=1)
+    return samples, metadata
+
+
+def _pad_vocals_hq_mix(mix, chunk_frames):
+    import numpy as np
+
+    if len(mix) < chunk_frames:
+        return np.pad(mix, ((0, chunk_frames - len(mix)), (0, 0)))
+    return mix
+
+
+def _write_vocals_hq_outputs(run_dir, separated, frames, padded_frames):
+    import numpy as np
+    import soundfile as sf
+
+    if not isinstance(separated, dict) or set(separated) != set(VOCALS_HQ_STEMS.values()):
+        raise RuntimeError("vocals_hq_output_stems:expected Vocals and Instrumental")
+    output = {key: str(run_dir / f"{key}.wav") for key in VOCALS_HQ_STEMS}
+    for key, label in VOCALS_HQ_STEMS.items():
+        stem = separated[label]
+        if not isinstance(stem, np.ndarray) or stem.shape != (2, padded_frames):
+            raise RuntimeError(f"vocals_hq_output_frames:{key}")
+        with open(output[key], "xb") as handle:
+            sf.write(handle, stem[:, :frames].T, VOCALS_HQ_SAMPLE_RATE, format="WAV", subtype="FLOAT")
+
+    validator = _load_plus_wav_validation()
+    reason = validator.check_output_layout(output, run_dir, tuple(VOCALS_HQ_STEMS))
+    if reason:
+        raise RuntimeError(f"vocals_hq_output_invalid:{reason}")
+    extra = validator.find_unexpected_entries(run_dir, {Path(path).name for path in output.values()})
+    if extra:
+        raise RuntimeError(f"vocals_hq_output_invalid:unexpected_outputs:{','.join(extra)}")
+    for key, path in output.items():
+        result = validator.validate_wav(
+            path, expected_format="WAV", expected_samplerate=VOCALS_HQ_SAMPLE_RATE, expected_channels=2,
+        )
+        if not result.ok:
+            raise RuntimeError(f"vocals_hq_output_invalid:{key}:{result.reason}")
+        if result.frames != frames:
+            raise RuntimeError(f"vocals_hq_output_frames:{key}:{result.frames}_vs_{frames}")
+    return output
+
+
+_PLUS_MODEL_IDS = {"vocals_hq": ("vocals_hq",), "vocal_dereverb": ("vocals_hq", "dereverb")}
+
+
+def _plus_package_version(distribution):
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version(distribution)
+    except PackageNotFoundError:
+        return ""
+
+
+def _plus_cpu_qualified():
+    # B-1f and B-H3 are Linux CPU evidence. Add platform qualification
+    # independently of the generic STEMwerk device list.
+    return sys.platform.startswith("linux") and _plus_package_version("audio-separator") == "0.23.0"
+
+
+def _plus_rocm_qualified(workflow, torch):
+    # B-G3 and B-G4 qualified both Plus routes on this HIP build.
+    return (
+        workflow in {"vocals_hq", "vocal_dereverb"}
+        and sys.platform.startswith("linux")
+        and getattr(torch, "__version__", "") == "2.10.0+rocm7.0"
+        and getattr(torch.version, "hip", "") == "7.0.51831"
+        and _plus_package_version("audio-separator") == "0.23.0"
+    )
+
+
+def _plus_adapter_identity(props):
+    uuid = getattr(props, "uuid", None)
+    pci = tuple(getattr(props, key, None) for key in ("pci_domain_id", "pci_bus_id", "pci_device_id"))
+    if not uuid and None in pci:
+        return ""
+    return hashlib.sha256(repr((str(uuid), pci, props.name, props.gcnArchName)).encode()).hexdigest()
+
+
+# Each platform and workflow requires independent acceptance. Entries are
+# (adapter name, compute capability) on the pinned CUDA runtime. B-P1b Linux
+# qualified the RTX 3060 Laptop GPU (6 GiB) on native Linux: SHORT and full-track
+# runs of both workflows on PyTorch 2.10.0+cu128 with audio-separator 0.23.0.
+# Windows has no CUDA acceptance yet.
+_PLUS_RTX_3060_LAPTOP = ("NVIDIA GeForce RTX 3060 Laptop GPU", "8.6")
+_PLUS_CUDA_QUALIFIED = {
+    "linux": {"vocals_hq": {_PLUS_RTX_3060_LAPTOP}, "vocal_dereverb": {_PLUS_RTX_3060_LAPTOP}},
+    "win32": {},
+}
+
+
+def _plus_cuda_platform():
+    # WSL reports "linux" but runs the Windows NVIDIA driver; it has no CUDA acceptance.
+    if sys.platform == "linux" and "microsoft" in platform.release().lower():
+        return "wsl"
+    return sys.platform
+
+
+def _plus_cuda_candidates():
+    if _plus_package_version("audio-separator") != "0.23.0":
+        raise ValueError("the Plus CUDA route requires audio-separator 0.23.0")
+    _require_core()
+    return core_devices.discover_cuda_devices()
+
+
+def _plus_cuda_device_records():
+    qualified = _PLUS_CUDA_QUALIFIED.get(_plus_cuda_platform())
+    if not qualified:
+        return
+    try:
+        adapters = _plus_cuda_candidates()
+    except ValueError:
+        return
+    for workflow in _PLUS_MODEL_IDS:
+        for adapter in adapters:
+            capability = (adapter["name"], adapter["compute_capability"])
+            if capability in qualified.get(workflow, ()):
+                yield workflow, adapter["device"], adapter["name"], "cuda", adapter["identity"]
+
+
+def _plus_device_records():
+    """Advertise only workflow-qualified choices in the live runtime."""
+    if _plus_cpu_qualified():
+        for workflow in _PLUS_MODEL_IDS:
+            yield workflow, "cpu", "CPU", "cpu", "cpu"
+    yield from _plus_cuda_device_records()
+    if not sys.platform.startswith("linux"):
+        return
+    _require_core()
+    if core_devices.has_rocm_gfx_override():
+        return
+    try:
+        torch, adapters, arches = core_devices.discover_hip_devices()
+    except ValueError:
+        return
+    for workflow in _PLUS_MODEL_IDS:
+        if _plus_rocm_qualified(workflow, torch):
+            for index, props in enumerate(adapters):
+                if not core_devices.rx9070_capability_error(props, arches) and (identity := _plus_adapter_identity(props)):
+                    yield workflow, f"cuda:{index}", props.name, "rocm", identity
+
+
+def _run_plus_preflight(args):
+    """Verify the launcher selection and catalog pins before rendering audio."""
+    workflow = args.plus_preflight
+    if not args.expected_workflow_adapter:
+        print("DEVICE:missing_adapter_identity")
+        return 2
+    try:
+        _resolve_plus_device(args.device, args.skip_devices, workflow, args.expected_workflow_adapter, report=False)
+    except ValueError as exc:
+        print(f"DEVICE:{exc}")
+        return 2
+
+    required = ["torch", "audio_separator", "numpy", "scipy", "soundfile", "ml_collections"]
+    if workflow == "vocal_dereverb":
+        required.extend(("onnx2torch", "onnx", "onnxruntime"))
+    missing = [name for name in required if importlib.util.find_spec(name) is None]
+    if missing:
+        print("RUNTIME:missing Python modules: " + ", ".join(missing))
+        return 2
+
+    try:
+        catalog = _load_plus_model_catalog()
+        provision = _load_internal_module("stemwerk_model_provision_runtime", "stemwerk_model_provision.py")
+        cache = _default_model_cache_dir()
+        problems = []
+        for model_id in _PLUS_MODEL_IDS[workflow]:
+            model = catalog.get_model(model_id)
+            if not model:
+                raise ValueError(f"model missing from the local catalog: {model_id}")
+            for asset in model["assets"]:
+                path = cache / asset["file"]
+                state = "symlink" if path.is_symlink() else provision.verify_file(
+                    catalog, model, asset, str(path),
+                )["state"]
+                if state != "ok":
+                    problems.append(f"{asset['file']}: {state}")
+        if problems:
+            print("MODEL:" + "\n".join(problems))
+            return 2
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        print(f"MODEL:{exc}")
+        return 2
+
+    print("STEMWERK_PLUS_READY")
+    return 0
+
+
+def _select_plus_auto_record(workflow, skip_devices=""):
+    """Select the best qualified device for a Plus workflow when Auto is requested."""
+    skipped = set(_split_list(str(skip_devices or "").lower()))
+    records = [row for row in _plus_device_records() if row[0] == workflow]
+    available = [row for row in records if row[1].lower() not in skipped]
+    gpu_records = [row for row in available if row[3] in ("rocm", "cuda")]
+    if gpu_records:
+        if sys.platform.startswith("linux") and len(gpu_records) > 1:
+            preferred = _prefer_linux_amd_device(
+                [{"id": row[1], "name": row[2], "type": row[3]} for row in gpu_records],
+                skipped,
+            )
+            if preferred:
+                chosen = next((row for row in gpu_records if row[1] == preferred.get("id")), gpu_records[0])
+                return chosen[1], chosen[3], chosen[2], chosen[4], f"qualified_{chosen[3]}_preferred"
+        chosen = gpu_records[0]
+        return chosen[1], chosen[3], chosen[2], chosen[4], f"qualified_{chosen[3]}_available"
+    cpu_records = [row for row in available if row[3] == "cpu"]
+    if cpu_records:
+        had_gpu = any(row[3] in ("rocm", "cuda") for row in records)
+        reason = "all_qualified_gpus_skipped" if had_gpu else "no_qualified_gpu_available"
+        chosen = cpu_records[0]
+        return chosen[1], chosen[3], chosen[2], chosen[4], reason
+    raise ValueError(f"{workflow}_device_unsupported:no qualified device available for Auto")
+
+
+def _resolve_plus_device(device, skip_devices, workflow, expected_adapter="", *, report=True):
+    requested = device.strip().lower()
+    error = f"{workflow}_device_unsupported"
+    if requested == "auto":
+        selected, auto_backend, _auto_name, _auto_identity, auto_reason = _select_plus_auto_record(
+            workflow, skip_devices
+        )
+        if expected_adapter and expected_adapter != "cpu" and selected == "cpu":
+            raise ValueError(f"{workflow}_device_unavailable:the visible adapter changed since selection")
+        if report:
+            print(f"plus_auto_selected={selected}", file=sys.stderr)
+            print(f"plus_auto_backend={auto_backend}", file=sys.stderr)
+            print(f"plus_auto_reason={auto_reason}", file=sys.stderr)
+    else:
+        selected = requested
+    if selected in _split_list(skip_devices.lower()):
+        raise ValueError(f"{error}:{selected} is excluded by --skip-devices")
+    if selected == "cpu":
+        if requested != "auto" and expected_adapter and (expected_adapter != "cpu" or not _plus_cpu_qualified()):
+            raise ValueError(f"{error}:CPU is not qualified for this runtime")
+        if not _plus_cpu_qualified():
+            raise ValueError(f"{error}:CPU is not qualified for this runtime")
+        if report:
+            print("runtime_selected=cpu", file=sys.stderr)
+            print("backend_runtime=cpu", file=sys.stderr)
+            print("selected_device=cpu", file=sys.stderr)
+            print("selected_device_name=CPU", file=sys.stderr)
+            _emit_cpu_device_identity()
+        return selected, "cpu"
+
+    _prefer_vendored_stemwerk_core()
+    from stemwerk_core.devices import (
+        CudaDeviceUnavailable, RocmDeviceUnavailable, bind_cuda_device, bind_rocm_device,
+        is_nvidia_cuda_build,
+    )
+
+    if sys.platform == "win32" or is_nvidia_cuda_build():
+        try:
+            if _plus_package_version("audio-separator") != "0.23.0":
+                raise ValueError("the Plus CUDA route requires audio-separator 0.23.0")
+            if not _default_model_cache_dir().is_absolute():
+                raise ValueError("AUDIO_SEPARATOR_MODEL_DIR must be absolute for the Plus CUDA route")
+            bound, adapter = bind_cuda_device(selected, expected_adapter)
+        except CudaDeviceUnavailable as exc:
+            raise ValueError(f"{workflow}_device_unavailable:{exc}") from exc
+        except ValueError as exc:
+            raise ValueError(f"{error}:{exc}") from exc
+        if report:
+            print("plus_cuda_adapter=" + json.dumps(adapter), file=sys.stderr)
+            print("runtime_selected=cuda", file=sys.stderr)
+            print("backend_runtime=cuda", file=sys.stderr)
+            print(f"selected_device={bound}", file=sys.stderr)
+            print(f"selected_device_name={adapter['name']}", file=sys.stderr)
+        return str(bound), "cuda"
+
+    try:
+        bound, adapters = bind_rocm_device(selected)
+    except RocmDeviceUnavailable as exc:
+        raise ValueError(f"{workflow}_device_unavailable:{exc}") from exc
+    except ValueError as exc:
+        raise ValueError(f"{error}:{exc}; select CPU or a visible RX 9070 via cuda:N") from exc
+    if expected_adapter:
+        import torch
+
+        props = adapters[int(selected.split(":")[1])]
+        if not _plus_rocm_qualified(workflow, torch):
+            raise ValueError(f"{error}:the runtime is not qualified for {workflow}")
+        if expected_adapter != _plus_adapter_identity(props):
+            raise ValueError(f"{workflow}_device_unavailable:the visible adapter changed since selection")
+    if report:
+        print("plus_rocm_visible_adapters=" + json.dumps([
+            {
+                "device": f"cuda:{index}",
+                "name": props.name,
+                "arch": getattr(props, "gcnArchName", ""),
+                "vram_bytes": props.total_memory,
+                "pci_domain": getattr(props, "pci_domain_id", None),
+                "pci_bus": getattr(props, "pci_bus_id", None),
+                "pci_device": getattr(props, "pci_device_id", None),
+            }
+            for index, props in enumerate(adapters)
+        ]), file=sys.stderr)
+        print("runtime_selected=rocm", file=sys.stderr)
+        print("backend_runtime=rocm", file=sys.stderr)
+        print(f"selected_device={bound}", file=sys.stderr)
+        print(f"selected_device_name={adapters[int(selected.split(':')[1])].name}", file=sys.stderr)
+    return str(bound), "rocm"
+
+
+def _is_plus_gpu_oom(device, exc):
+    if device == "cpu":
+        return False
+    oom_type = getattr(getattr(sys.modules.get("torch"), "cuda", None), "OutOfMemoryError", ())
+    while exc is not None:
+        detail = str(exc).lower()
+        if isinstance(exc, oom_type) or any(text in detail for text in (
+            "hiperroroutofmemory", "hip out of memory", "hip error: out of memory", "cuda out of memory",
+        )):
+            return True
+        exc = exc.__cause__
+    return False
+
+
+def _start_plus_gpu_stage(device):
+    import torch
+
+    torch.cuda.reset_peak_memory_stats(device)
+
+
+def _release_plus_gpu_stage(device, stage, backend):
+    """Release unused allocations from this worker after the model is dropped."""
+    import torch
+
+    torch.cuda.synchronize(device)
+    gc.collect()
+    with torch.cuda.device(device):
+        torch.cuda.empty_cache()
+    print(
+        f"{stage}_{backend}_memory device={device} "
+        f"peak_allocated_bytes={torch.cuda.max_memory_allocated(device)} "
+        f"peak_reserved_bytes={torch.cuda.max_memory_reserved(device)} "
+        f"allocated_after_release_bytes={torch.cuda.memory_allocated(device)} "
+        f"reserved_after_release_bytes={torch.cuda.memory_reserved(device)}",
+        file=sys.stderr,
+    )
+
+
+@contextmanager
+def _foxjoy_cuda_fp32_convolutions(backend):
+    """Run NVIDIA FoxJoy with full-FP32 cuDNN convolutions, then restore the caller's policy.
+
+    PyTorch allows TF32 for cuDNN convolutions by default. On Ampere and newer
+    GPUs that moved FoxJoy ~3.4e-5 away from CPU and ROCm on identical input.
+    Only CUDA FoxJoy changes; ViperX, ROCm and CPU keep their precision.
+    """
+    if backend != "cuda":
+        print(f"foxjoy_cudnn_precision=unchanged backend={backend}", file=sys.stderr)
+        yield
+        return
+    import torch
+
+    try:
+        cudnn = torch.backends.cudnn
+        # The legacy getter raises when conv and RNN were set inconsistently; refuse to guess.
+        previous = (cudnn.allow_tf32, cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision)
+    except (AttributeError, RuntimeError) as exc:
+        raise RuntimeError(f"vocal_dereverb_cuda_precision_unavailable:{exc}") from exc
+    try:
+        # The legacy switch keeps allow_tf32 readable; explicit "ieee" does not inherit a TF32 parent.
+        cudnn.allow_tf32 = False
+        cudnn.conv.fp32_precision = "ieee"
+        cudnn.rnn.fp32_precision = "ieee"
+        if (cudnn.allow_tf32, cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision) != (False, "ieee", "ieee"):
+            raise RuntimeError("vocal_dereverb_cuda_precision_not_applied")
+        print("foxjoy_cudnn_precision=ieee backend=cuda cudnn_allow_tf32=false", file=sys.stderr)
+        yield
+    finally:
+        cudnn.allow_tf32 = previous[0]
+        cudnn.conv.fp32_precision = previous[1]
+        cudnn.rnn.fp32_precision = previous[2]
+        print(
+            f"foxjoy_cudnn_precision_restored cudnn_allow_tf32={str(previous[0]).lower()} "
+            f"conv={previous[1]} rnn={previous[2]}",
+            file=sys.stderr,
+        )
+
+
+class _ViperXChunkLog:
+    """Mirror MDXC's existing CPU tqdm writes and observe completed windows."""
+
+    _counter = re.compile(r"^\s*\d{1,3}%\|[^|]*\|\s*(\d+)/(\d+)\s*\[")
+
+    def __init__(self, stream, completed):
+        self._stream = stream
+        self._completed = completed
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def write(self, text):
+        written = self._stream.write(text)
+        if match := self._counter.match(text):
+            self._completed(int(match[1]), int(match[2]))
+        return written
+
+
+def _demix_viperx_with_progress(engine, mix, device, stage, ceiling):
+    from contextlib import redirect_stderr
+
+    last_percent = 15
+    last_count = 0
+
+    def completed(count, total):
+        nonlocal last_percent, last_count
+        if not 0 < count <= total:
+            return
+        percent = 15 + (ceiling - 15) * count // total
+        if count > last_count or percent > last_percent:
+            emit_progress(percent, f"{stage}: ViperX chunks {count}/{total}")
+            last_count = count
+            last_percent = max(last_percent, percent)
+
+    if device == "cpu":
+        with redirect_stderr(_ViperXChunkLog(sys.stderr, completed)):
+            return engine.demix(mix)
+    engine.chunk_progress = completed
+    try:
+        return engine.demix(mix)
+    finally:
+        engine.chunk_progress = None
+
+
+def _run_vocals_hq_route(args):
+    """CLI backend contract for Vocals HQ. Publish one JSON result on success."""
+    write_done = None
+    sampler = None
+    stage = "vocals_hq_setup_failed"
+    device = "cpu"
+    try:
+        output_root = Path(args.output_dir).resolve()
+        output_root.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="vocals_hq_", dir=output_root))
+        write_done = _setup_reaper_io(str(output_root))
+        _write_worker_context(str(output_root))
+        emit_phase("python_start")
+        print("workflow_mode=vocals_hq", file=sys.stderr)
+        print("route=vocals_hq", file=sys.stderr)
+        print(f"vocals_hq_run_dir={run_dir}", file=sys.stderr)
+
+        device, backend = _resolve_plus_device(
+            args.device, args.skip_devices, VOCALS_HQ_WORKFLOW_MODE, args.expected_workflow_adapter,
+        )
+        gpu_options = {"cuda_adapter": args.expected_workflow_adapter} if backend == "cuda" else {}
+        print(f"device={device}", file=sys.stderr)
+        if _benchmark_resource_sampling_requested():
+            sampler = BenchmarkResourceSampler(run_dir)
+            sampler.start()
+
+        stage = "vocals_hq_source_invalid"
+        mix, source = _read_vocals_hq_source(Path(args.input).resolve())
+        stage = "vocals_hq_model_load_failed"
+        os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = "no"
+        catalog = _load_plus_model_catalog()
+        _prefer_vendored_stemwerk_core()
+        from stemwerk_core.separator import load_local_roformer
+
+        if device != "cpu":
+            _start_plus_gpu_stage(device)
+        emit_progress(5, "Vocals HQ: verifying and loading the local model")
+        emit_phase("model_setup_start")
+        cache_dir = _default_model_cache_dir()
+        model = catalog.get_model(VOCALS_HQ_WORKFLOW_MODE)
+        engine, chunk_frames = load_local_roformer(cache_dir, model["assets"], device=device, **gpu_options)
+        print("vocals_hq_model_loading=local_only_pinned", file=sys.stderr)
+        if device != "cpu":
+            print("vocals_hq_sdpa_backend=math", file=sys.stderr)
+        emit_phase("model_setup_end")
+
+        stage = "vocals_hq_separation_failed"
+        frames = len(mix)
+        mix = _pad_vocals_hq_mix(mix, chunk_frames)
+        emit_progress(15, f"Vocals HQ: separating vocals and instrumental on {device.upper()}")
+        emit_phase("separate_start")
+        separated = _demix_viperx_with_progress(engine, mix.T, device, "Vocals HQ", 94)
+        emit_phase("separate_end")
+
+        stage = "vocals_hq_output_invalid"
+        emit_phase("stem_write_start")
+        output_stage = run_dir
+        if device != "cpu":
+            output_stage = run_dir / ".outputs_pending"
+            output_stage.mkdir()
+        final = _write_vocals_hq_outputs(output_stage, separated, frames, len(mix))
+        del engine, separated
+        if device != "cpu":
+            _release_plus_gpu_stage(device, "vocals_hq", backend)
+        with (run_dir / VOCALS_HQ_METADATA).open("x", encoding="utf-8") as handle:
+            json.dump({
+                "schema": 1,
+                "run_id": os.environ.get("STEMWERK_RUN_ID", ""),
+                "job_id": os.environ.get("STEMWERK_JOB_ID", ""),
+                "source": source,
+                "engine_output": {
+                    "format": "WAV", "subtype": "FLOAT", "samplerate": VOCALS_HQ_SAMPLE_RATE,
+                    "channels": 2, "frames": frames,
+                },
+                "padded_frames": len(mix) - frames,
+            }, handle, indent=2)
+        if device != "cpu":
+            published = run_dir / "outputs"
+            final = {key: str(published / Path(path).name) for key, path in final.items()}
+            output_stage.rename(published)
+        emit_phase("stem_write_end")
+    except KeyboardInterrupt:
+        print(f"STEMWERK_ERROR_STAGE={stage}", file=sys.stderr)
+        print("STEMWERK_ERROR_CLASS=vocals_hq_cancelled", file=sys.stderr)
+        emit_phase("python_cancelled")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(sampler, 130)
+    except Exception as exc:
+        detail = " ".join(str(exc).split())[:500]
+        reason = detail.partition(":")[0]
+        if _is_plus_gpu_oom(device, exc):
+            reason = "vocals_hq_gpu_out_of_memory"
+        elif isinstance(exc, MemoryError) or any(
+            phrase in detail.lower() for phrase in ("out of memory", "can't allocate memory")
+        ):
+            reason = "vocals_hq_out_of_memory"
+        elif not re.fullmatch(r"(vocals_hq|local_roformer)_[a-z_]+", reason):
+            reason = stage
+        print(f"STEMWERK_ERROR_STAGE={stage}", file=sys.stderr)
+        print(f"STEMWERK_ERROR_CLASS={reason}", file=sys.stderr)
+        print(f"ERROR: {detail or type(exc).__name__}", file=sys.stderr)
+        emit_phase("python_error")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(sampler, 2 if reason in {
+            "vocals_hq_device_unsupported", "vocals_hq_device_unavailable",
+        } else 1)
+
+    emit_progress(100, "Vocals HQ: outputs validated")
+    print(json.dumps(final))
+    emit_phase("python_done")
+    if write_done:
+        write_done("DONE")
+    return _finish_benchmark_run(sampler, 0)
+
+
+VOCAL_DEREVERB_STEMS = ("dry_vocal", "vocal_reverb", "instrumental")
+VOCAL_DEREVERB_METADATA = "vocal_dereverb_source_metadata.json"
+
+
+def _verify_vocal_dereverb_foxjoy(cache_dir):
+    model = _resolve_dereverb_model(cache_dir)
+    # The core loader rejects symlinks. Catch the same condition in preflight.
+    if (cache_dir / model["primary"]).is_symlink():
+        raise RuntimeError(f"dereverb_model_invalid:symlink:{model['primary']}")
+    return model
+
+
+def _run_vocal_dereverb_foxjoy(vocals, stage_dir, model, device, **gpu_options):
+    primary = model["primary"]
+    sep = StemSeparator(
+        model=primary, device=device, local_mdx_models={primary: model["spec"]}, preserve_local_mdx_gain=True,
+        **gpu_options,
+    )
+    stage = "Stage 2/2 - De-Reverb"
+    last_percent = 56
+    last_count = 0
+
+    def on_phase(phase):
+        if phase == "model_setup_start":
+            emit_progress(52, f"{stage}: loading FoxJoy model")
+        elif phase == "separate_start":
+            emit_progress(56, f"{stage}: processing FoxJoy audio")
+
+    def on_chunk(count, total):
+        nonlocal last_percent, last_count
+        if not 0 < count <= total:
+            return
+        percent = 56 + 38 * count // total
+        if count > last_count or percent > last_percent:
+            emit_progress(percent, f"{stage}: FoxJoy chunks {count}/{total}")
+            last_count = count
+            last_percent = max(last_percent, percent)
+
+    # The generic on_progress callback reports time-based estimates. The Plus
+    # route uses actual phase boundaries and completed local MDX windows.
+    sep.on_phase = on_phase
+    sep.on_local_mdx_chunk = on_chunk
+    try:
+        with _working_directory(stage_dir):
+            result = sep.separate(vocals, str(stage_dir), stems=DEREVERB_EXPECTED_STEMS)
+    finally:
+        _emit_normal_runtime_evidence(sep)
+        evidence = getattr(sep, "runtime_evidence", None)
+        if isinstance(evidence, dict) and evidence:
+            s2_rt = str(evidence.get("runtime_selected") or evidence.get("backend_runtime") or "").strip()
+            s2_dev = str(evidence.get("selected_device") or "").strip()
+            s2_name = str(evidence.get("selected_device_name") or "").strip()
+            if s2_rt:
+                print(f"vocal_dereverb_stage2_runtime={s2_rt}", file=sys.stderr)
+            if s2_dev:
+                print(f"vocal_dereverb_stage2_device={s2_dev}", file=sys.stderr)
+            if s2_name and s2_name.lower() != "unknown":
+                print(f"vocal_dereverb_stage2_device_name={s2_name}", file=sys.stderr)
+            if s2_rt.lower() == "cpu":
+                _emit_cpu_device_identity()
+
+    if result.device_used != device:
+        raise RuntimeError(f"vocal_dereverb_unexpected_device:{device}:{result.device_used}")
+    stems = _extract_dereverb_stems(result, stage_dir, primary.split(".")[0])
+    emit_progress(98, f"{stage}: validating FoxJoy outputs")
+    return stems
+
+
+def _has_vocal_signal(path):
+    import numpy as np
+    import soundfile as sf
+
+    with sf.SoundFile(path) as source:
+        return any(np.any(block) for block in source.blocks(blocksize=65536, dtype="float32"))
+
+
+def _write_silent_vocal_dereverb_outputs(stage_dir, frames):
+    import numpy as np
+    import soundfile as sf
+
+    silence = np.zeros((min(frames, 65536), 2), dtype=np.float32)
+    stems = {key: str(stage_dir / f"{key}.wav") for key in DEREVERB_EXPECTED_STEMS}
+    for path in stems.values():
+        with open(path, "xb") as handle, sf.SoundFile(
+            handle, mode="w", samplerate=VOCALS_HQ_SAMPLE_RATE, channels=2, format="WAV", subtype="FLOAT",
+        ) as output:
+            for start in range(0, frames, len(silence)):
+                output.write(silence[:frames - start])
+    return stems
+
+
+def _validate_vocal_dereverb_reconstruction(vocals, stems):
+    import numpy as np
+    import soundfile as sf
+
+    peak, error = 0.0, 0.0
+    with (
+        sf.SoundFile(vocals) as source,
+        sf.SoundFile(stems["dry"]) as dry,
+        sf.SoundFile(stems["reverb"]) as reverb,
+    ):
+        for block in source.blocks(blocksize=65536, dtype="float64", always_2d=True):
+            summed = dry.read(len(block), dtype="float64", always_2d=True)
+            summed += reverb.read(len(block), dtype="float64", always_2d=True)
+            peak = max(peak, float(np.max(np.abs(block))))
+            error = max(error, float(np.max(np.abs(summed - block))))
+    precision = np.finfo(np.float32)
+    tolerance = max(8 * float(precision.eps) * peak, float(precision.smallest_subnormal)) if peak else 0.0
+    if error > tolerance:
+        raise RuntimeError(f"vocal_dereverb_reconstruction_failed:{error:.9g}_vs_{tolerance:.9g}")
+    print(f"vocal_dereverb_reconstruction_max_abs={error:.9g} tolerance={tolerance:.9g}", file=sys.stderr)
+
+
+def _prepare_vocal_dereverb_outputs(stage_dir, stems, frames):
+    import soundfile as sf
+
+    pending = stage_dir / ".outputs_pending"
+    pending.mkdir()
+    paths = {key: str(pending / f"{key}.wav") for key in VOCAL_DEREVERB_STEMS}
+    for key, path in paths.items():
+        Path(stems[key]).rename(path)
+
+    validator = _load_plus_wav_validation()
+    reason = validator.check_output_layout(paths, pending, VOCAL_DEREVERB_STEMS)
+    if reason:
+        raise RuntimeError(f"vocal_dereverb_output_invalid:{reason}")
+    expected_names = {Path(path).name for path in paths.values()}
+    if {path.name for path in pending.iterdir()} != expected_names:
+        raise RuntimeError("vocal_dereverb_output_invalid:unexpected_outputs")
+    for key, path in paths.items():
+        result = validator.validate_wav(
+            path, expected_format="WAV", expected_samplerate=VOCALS_HQ_SAMPLE_RATE, expected_channels=2,
+        )
+        if not result.ok:
+            raise RuntimeError(f"vocal_dereverb_output_invalid:{key}:{result.reason}")
+        if result.frames != frames:
+            raise RuntimeError(f"vocal_dereverb_output_frames:{key}:{result.frames}_vs_{frames}")
+        if sf.info(path).subtype != "FLOAT":
+            raise RuntimeError(f"vocal_dereverb_output_invalid:{key}:expected_float32_wav")
+    return pending
+
+
+def _run_vocal_dereverb_route(args):
+    """Separate the mix, then de-reverb the validated vocal stem in isolation."""
+    import traceback
+
+    sampler = None
+    stage, fallback_error = "setup", "vocal_dereverb_setup_failed"
+    device = "cpu"
+    try:
+        output_root = Path(args.output_dir).resolve()
+        output_root.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="vocal_dereverb_", dir=output_root))
+        _setup_reaper_io(str(output_root))
+        _write_worker_context(str(output_root))
+        emit_phase("python_start")
+        print("workflow_mode=vocal_dereverb", file=sys.stderr)
+        print("route=vocal_dereverb", file=sys.stderr)
+        print(f"vocal_dereverb_run_dir={run_dir}", file=sys.stderr)
+        if _benchmark_resource_sampling_requested():
+            sampler = BenchmarkResourceSampler(run_dir)
+            sampler.start()
+
+        device, backend = _resolve_plus_device(
+            args.device, args.skip_devices, "vocal_dereverb", args.expected_workflow_adapter,
+        )
+        print(f"vocal_dereverb_stage1_runtime={backend}", file=sys.stderr)
+        print(f"vocal_dereverb_stage1_device={device}", file=sys.stderr)
+        gpu_options = {"cuda_adapter": args.expected_workflow_adapter} if backend == "cuda" else {}
+        if device == "cpu":
+            # Roformer construction can query a visible accelerator even with CPU tensors.
+            for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+                os.environ[key] = ""
+        print(f"device={device}", file=sys.stderr)
+        stage1_dir = run_dir / "stage1_vocals_hq"
+        stage2_dir = run_dir / "stage2_dereverb"
+        stage1_dir.mkdir()
+        stage2_dir.mkdir()
+
+        stage, fallback_error = "preflight", "vocal_dereverb_preflight_failed"
+        emit_progress(0, "Stage 1/2 - Vocals HQ: verifying both local models")
+        emit_phase("vocal_dereverb_preflight_start")
+        cache_dir = _default_model_cache_dir().resolve()
+        os.environ["AUDIO_SEPARATOR_MODEL_DIR"] = str(cache_dir)
+        os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = "no"
+        print(f"STEMWERK_DIAG model_cache_dir={cache_dir}", file=sys.stderr)
+        _require_core()
+        _emit_source_contamination_diagnostics()
+        _verify_vocal_dereverb_foxjoy(cache_dir)
+
+        fallback_error = "vocals_hq_source_invalid"
+        mix, source = _read_vocals_hq_source(Path(args.input).resolve())
+        frames = len(mix)
+        fallback_error = "vocals_hq_model_load_failed"
+        from stemwerk_core.separator import load_local_roformer
+
+        assets = _load_plus_model_catalog().get_model(VOCALS_HQ_WORKFLOW_MODE)["assets"]
+        if device != "cpu":
+            _start_plus_gpu_stage(device)
+        emit_progress(5, "Stage 1/2 - Vocals HQ: loading the verified ViperX model")
+        engine, chunk_frames = load_local_roformer(cache_dir, assets, device=device, **gpu_options)
+        print("vocals_hq_model_loading=local_only_pinned", file=sys.stderr)
+        print("dereverb_model_loading=local_only_pinned", file=sys.stderr)
+        if device != "cpu":
+            print("vocals_hq_sdpa_backend=math", file=sys.stderr)
+        emit_phase("vocal_dereverb_preflight_end")
+
+        stage, fallback_error = "stage1", "vocals_hq_separation_failed"
+        emit_phase("vocal_dereverb_stage1_start")
+        mix = _pad_vocals_hq_mix(mix, chunk_frames)
+        padded_frames = len(mix)
+        with (run_dir / VOCAL_DEREVERB_METADATA).open("x", encoding="utf-8") as handle:
+            json.dump({
+                "schema": 1,
+                "run_id": os.environ.get("STEMWERK_RUN_ID", ""),
+                "job_id": os.environ.get("STEMWERK_JOB_ID", ""),
+                "source": {**source, "duration_seconds": source["frames"] / source["samplerate"]},
+                "engine_output": {
+                    "format": "WAV", "subtype": "FLOAT", "samplerate": VOCALS_HQ_SAMPLE_RATE, "channels": 2,
+                    "frames": frames, "duration_seconds": frames / VOCALS_HQ_SAMPLE_RATE,
+                },
+                "padded_frames": padded_frames - frames,
+            }, handle, indent=2)
+
+        emit_progress(15, f"Stage 1/2 - Vocals HQ: separating vocals and instrumental on {device.upper()}")
+        with _working_directory(stage1_dir):
+            separated = _demix_viperx_with_progress(engine, mix.T, device, "Stage 1/2 - Vocals HQ", 48)
+        del mix
+        fallback_error = "vocals_hq_output_invalid"
+        stage1 = _write_vocals_hq_outputs(stage1_dir, separated, frames, padded_frames)
+        del engine, separated
+        if device != "cpu":
+            _release_plus_gpu_stage(device, "vocals_hq", backend)
+        emit_progress(49, "Stage 1/2 - Vocals HQ: vocals and instrumental validated")
+        emit_phase("vocal_dereverb_stage1_end")
+
+        stage, fallback_error = "stage2", "vocal_dereverb_stage2_failed"
+        emit_progress(50, "Stage 2/2 - De-Reverb: checking the vocal stem")
+        emit_phase("vocal_dereverb_stage2_start")
+        # Recheck FoxJoy's full pins after ViperX in case the cache changed.
+        model = _verify_vocal_dereverb_foxjoy(cache_dir)
+        print(f"dereverb_model={model['primary']}", file=sys.stderr)
+        vocals = stage1["vocals"]
+        vocals_source = _probe_dereverb_source(vocals)
+        if _has_vocal_signal(vocals):
+            print("vocal_dereverb_foxjoy_inference=run", file=sys.stderr)
+            if device != "cpu":
+                _start_plus_gpu_stage(device)
+                engine_backend = "hip" if backend == "rocm" else "cuda"
+                print(f"foxjoy_model_backend=onnx2torch_{engine_backend}", file=sys.stderr)
+            with _foxjoy_cuda_fp32_convolutions(backend):
+                mapped = _run_vocal_dereverb_foxjoy(vocals, stage2_dir, model, device, **gpu_options)
+            if device != "cpu":
+                _release_plus_gpu_stage(device, "foxjoy", backend)
+        else:
+            print("vocal_dereverb_foxjoy_inference=skipped_digital_silence", file=sys.stderr)
+            print("vocal_dereverb_stage2_runtime=skipped_digital_silence", file=sys.stderr)
+            emit_progress(98, "Stage 2/2 - De-Reverb: digital silence, writing silent vocal stems")
+            mapped = _write_silent_vocal_dereverb_outputs(stage2_dir, frames)
+        final_foxjoy, results = _validate_and_finalize_dereverb_outputs(
+            mapped, stage2_dir, vocals_source, model["engine_output"],
+        )
+        if results["dry"].frames != frames:
+            raise RuntimeError(f"vocal_dereverb_output_frames:stage2:{results['dry'].frames}_vs_{frames}")
+        _validate_vocal_dereverb_reconstruction(vocals, final_foxjoy)
+        emit_phase("vocal_dereverb_stage2_end")
+
+        stage, fallback_error = "publish", "vocal_dereverb_publish_failed"
+        emit_phase("vocal_dereverb_publish_start")
+        emit_progress(99, "Stage 2/2 - De-Reverb: validating final outputs")
+        pending = _prepare_vocal_dereverb_outputs(stage2_dir, {
+            "dry_vocal": final_foxjoy["dry"],
+            "vocal_reverb": final_foxjoy["reverb"],
+            "instrumental": stage1["instrumental"],
+        }, frames)
+        published = run_dir / "outputs"
+        final = {key: str(published / f"{key}.wav") for key in VOCAL_DEREVERB_STEMS}
+        if os.path.lexists(published):
+            raise RuntimeError("vocal_dereverb_publish_failed:output_directory_exists")
+        pending.rename(published)
+    except KeyboardInterrupt:
+        print(f"STEMWERK_ERROR_STAGE={stage}", file=sys.stderr)
+        print("STEMWERK_ERROR_CLASS=vocal_dereverb_cancelled", file=sys.stderr)
+        emit_phase("python_cancelled")
+        return _finish_benchmark_run(sampler, 130)
+    except Exception as exc:
+        detail = " ".join(str(exc).split())[:500]
+        reason = detail.partition(":")[0]
+        if _is_plus_gpu_oom(device, exc):
+            reason = "vocal_dereverb_gpu_out_of_memory"
+        elif isinstance(exc, MemoryError) or any(
+            text in detail.lower() for text in ("out of memory", "can't allocate memory")
+        ):
+            reason = "vocal_dereverb_out_of_memory"
+        elif not re.fullmatch(r"(vocal_dereverb|vocals_hq|dereverb|local_roformer|local_mdx)_[a-z_]+", reason):
+            reason = fallback_error
+        print(f"STEMWERK_ERROR_STAGE={stage}", file=sys.stderr)
+        print(f"STEMWERK_ERROR_CLASS={reason}", file=sys.stderr)
+        print(f"ERROR: {detail or type(exc).__name__}", file=sys.stderr)
+        traceback.print_exc()
+        emit_phase("python_error")
+        return _finish_benchmark_run(sampler, 2 if reason in {
+            "vocal_dereverb_device_unsupported", "vocal_dereverb_device_unavailable",
+        } else 1)
+
+    emit_phase("vocal_dereverb_publish_end")
+    emit_progress(100, "Stage 2/2 - De-Reverb: three outputs validated and published")
+    print(json.dumps(final), flush=True)
+    emit_phase("python_done")
+    return _finish_benchmark_run(sampler, 0)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Audio Separator for STEMwerk")
     parser.add_argument("input", nargs="?", help="Input audio file")
@@ -4995,13 +6019,45 @@ def main():
     parser.add_argument("--list-devices-machine", action="store_true",
                         help="List available devices in a machine-readable format (for REAPER UIs)")
     parser.add_argument("--workflow-mode", default="",
-                        help="Optional workflow mode")
+                        help="Optional workflow mode (vocals_hq and vocal_dereverb use pinned local models)")
     parser.add_argument("--workflow-source", default="",
                         help="Optional workflow source route (internal)")
     parser.add_argument("--requested-stage2-model", default="",
                         help="Optional stage2 model override for direct DKS")
 
+    parser.add_argument("--plus-cuda-probe", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--plus-preflight", choices=tuple(_PLUS_MODEL_IDS),
+                        help="Verify local workflow assets and the selected REAPER device")
+    parser.add_argument("--expected-workflow-adapter", default="",
+                        help="Physical adapter identity reported by the workflow device probe")
     args = parser.parse_args()
+
+    if args.plus_cuda_probe:
+        try:
+            candidates = _plus_cuda_candidates()
+        except ValueError as exc:
+            print(f"DEVICE:{exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(candidates))
+        return 0 if candidates else 2
+    if args.plus_preflight:
+        return _run_plus_preflight(args)
+
+    workflow_mode = args.workflow_mode.strip().lower()
+    if workflow_mode == VOCALS_HQ_WORKFLOW_MODE:
+        if not args.input or not args.output_dir:
+            parser.error("vocals_hq requires input and output_dir")
+        return _run_vocals_hq_route(args)
+    if _is_vocal_dereverb_mode(workflow_mode):
+        if not args.input or not args.output_dir:
+            parser.error("vocal_dereverb requires input and output_dir")
+        return _run_vocal_dereverb_route(args)
+    if workflow_mode != DEREVERB_WORKFLOW_MODE and _requests_vocals_hq_asset(
+        args.model, args.requested_stage2_model,
+    ):
+        print("STEMWERK_ERROR_CLASS=vocals_hq_mode_required", file=sys.stderr)
+        print("ERROR: use --workflow-mode vocals_hq for the pinned local ViperX model", file=sys.stderr)
+        return 2
 
     if sys.platform == "darwin":
         print(f"STEMWERK_DIAG runtime_executable={sys.executable}", file=sys.stderr)
@@ -5101,14 +6157,6 @@ def main():
     stems = _split_list(args.stems)
     run_model = _resolve_run_model(args)
     requested_stage2_model = _resolve_requested_stage2_model(args)
-    if _is_vocal_dereverb_mode(args.workflow_mode):
-        # Vocal De-Reverb (Vocals HQ + De-Reverb) is a later slice. Refuse it
-        # explicitly instead of letting it fall through to Normal Stems.
-        print("ERROR: vocal_dereverb_not_supported", file=sys.stderr)
-        emit_phase("python_error")
-        if write_done:
-            write_done("ERROR")
-        return _finish_benchmark_run(benchmark_sampler, 1)
     if _is_dereverb_mode(args.workflow_mode):
         return _run_dereverb_route(
             args, model_cache_dir, device_preference, write_done, benchmark_sampler
@@ -5139,11 +6187,11 @@ def main():
         print(f"dks_extract_intermediate_dir={stage1_root}", file=sys.stderr)
         print(f"dks_extract_stage2_dir={stage2_root}", file=sys.stderr)
         emit_phase("stage2_preflight")
-        print("PROGRESS:0:Checking Drum Kit backend...", flush=True)
+        emit_progress(0, "Checking Drum Kit backend...")
         if str(device_preference or "").strip().lower() == "mps":
             _configure_mps_runtime_fallback("mps", "mps")
         print(f"timing_utc={_ts()} drumsep_runtime_select_start", file=sys.stderr)
-        drumsep_python, runtime_kind, runtime_info = _select_drumsep_runtime(device_preference)
+        drumsep_python, runtime_kind, runtime_info = _select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir))
         print(f"timing_utc={_ts()} drumsep_runtime_select_end", file=sys.stderr)
         print(f"dks_extract_stage2_backend={runtime_kind}", file=sys.stderr)
         if drumsep_python is None:
@@ -5175,6 +6223,8 @@ def main():
         print(f"drumsep_torch_version={versions.get('torch', '')}", file=sys.stderr)
         print(f"drumsep_torch_hip={runtime_info.get('torch_hip', '')}", file=sys.stderr)
         print(f"drumsep_device_names={'|'.join(str(x) for x in device_names if str(x).strip())}", file=sys.stderr)
+        if runtime_kind == "cpu":
+            _emit_cpu_device_identity()
         if fallback_reason:
             print(f"drumsep_runtime_fallback_reason={fallback_reason}", file=sys.stderr)
         use_direct_demix, direct_demix_reason = _should_use_drumsep_mps_direct_demix(
@@ -5221,7 +6271,7 @@ def main():
             stage1_fallback_reason = "live_runtime_cpu_only"
             print(f"dks_extract_stage1_fallback_reason={stage1_fallback_reason}", file=sys.stderr)
         try:
-            print("PROGRESS:1:Extracting drums...", flush=True)
+            emit_progress(0, "Stage 1/2 - Extracting drums: Loading model...")
             emit_phase("stage1_parent_start")
             runtime_env = _emit_runtime_diagnostics(stage1_preview_device or stage1_resolved)
             _configure_mps_runtime_fallback(stage1_requested, stage1_resolved)
@@ -5235,14 +6285,31 @@ def main():
             stage1_sep = StemSeparator(model=stage1_model, device=stage1_runtime_device)
             emit_phase("model_setup_end")
 
-            def stage1_progress(pct: float, _msg: str):
-                bounded = max(1, min(48, int(float(pct or 0) * 0.48)))
-                emit_progress(bounded, "Extracting drums...")
+            def stage1_progress(pct: float, msg: str):
+                detail = str(msg or "").strip() or "Extracting drums..."
+                if not detail.startswith("Stage 1/2 -"):
+                    detail = f"Stage 1/2 - Extracting drums: {detail}"
+                emit_progress(pct / 2 if "Demucs segments " in detail else 0, detail)
 
             stage1_sep.on_progress = stage1_progress
             with _working_directory(stage1_root):
                 emit_phase("separate_start")
-                stage1_result = stage1_sep.separate(args.input, str(stage1_root), stems=["drums"])
+                try:
+                    stage1_result = stage1_sep.separate(args.input, str(stage1_root), stems=["drums"])
+                finally:
+                    evidence = getattr(stage1_sep, "runtime_evidence", None)
+                    if isinstance(evidence, dict) and evidence:
+                        s1_rt = str(evidence.get("runtime_selected") or evidence.get("backend_runtime") or "").strip()
+                        s1_dev = str(evidence.get("selected_device") or "").strip()
+                        s1_name = str(evidence.get("selected_device_name") or "").strip()
+                        if s1_rt:
+                            print(f"dks_extract_stage1_effective_runtime={s1_rt}", file=sys.stderr)
+                        if s1_dev:
+                            print(f"dks_extract_stage1_effective_device={s1_dev}", file=sys.stderr)
+                        if s1_name and s1_name.lower() != "unknown":
+                            print(f"dks_extract_stage1_effective_device_name={s1_name}", file=sys.stderr)
+                        if s1_rt.lower() == "cpu":
+                            _emit_cpu_device_identity()
                 emit_phase("separate_end")
             print("stage1_mapping_source=generated_stem_token", file=sys.stderr)
             for identity, stem_path in sorted(stage1_result.stems.items()):
@@ -5260,7 +6327,7 @@ def main():
             print(f"dks_extract_stage1_output={drums_input}", file=sys.stderr)
             emit_phase("stage1_parent_end")
 
-            print("PROGRESS:50:Starting Drum Kit runtime [Stage 2]...", flush=True)
+            emit_progress(50, "Starting Drum Kit runtime [Stage 2]...")
             emit_phase("stage2_separate")
             stage2_backend = _detect_dks_extract_stage2_backend(runtime_kind, runtime_info, drumsep_python)
             helper_device, _ = _resolve_benchmark_drumsep_helper_device(device_preference, runtime_kind, drumsep_python)
@@ -5295,7 +6362,7 @@ def main():
                     write_done("ERROR")
                 return _finish_benchmark_run(benchmark_sampler, 1)
             emit_phase("stem_write_start")
-            print("PROGRESS:95:Writing drum tracks...", flush=True)
+            emit_progress(95, "Writing drum tracks...")
             final_stems: Dict[str, str] = {}
             for stem_name, stage2_path in helper_stems.items():
                 src = Path(stage2_path).resolve()
@@ -5323,7 +6390,7 @@ def main():
 
     if _is_direct_dks_source(args.workflow_mode, args.workflow_source):
         emit_phase("stage2_preflight")
-        print("PROGRESS:0:Preparing Direct Drum Kit...", flush=True)
+        emit_progress(0, "Preparing Direct Drum Kit...")
         print(f"timing_utc={_ts()} drumsep_runtime_select_start", file=sys.stderr)
         print(
             f"Direct Drum Kit Split route detected: workflow_mode={args.workflow_mode} workflow_source={args.workflow_source}",
@@ -5333,7 +6400,7 @@ def main():
         print(f"backend_device_arg={device_preference}", file=sys.stderr)
         if str(device_preference or "").strip().lower() == "mps":
             _configure_mps_runtime_fallback("mps", "mps")
-        drumsep_python, runtime_kind, runtime_info = _select_drumsep_runtime(device_preference)
+        drumsep_python, runtime_kind, runtime_info = _select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir))
         print(f"timing_utc={_ts()} drumsep_runtime_select_end", file=sys.stderr)
         if drumsep_python is None:
             reason = _drumsep_runtime_unavailable_reason(runtime_kind, runtime_info, device_preference)
@@ -5363,6 +6430,8 @@ def main():
         print(f"drumsep_torch_version={versions.get('torch', '')}", file=sys.stderr)
         print(f"drumsep_torch_hip={runtime_info.get('torch_hip', '')}", file=sys.stderr)
         print(f"drumsep_device_names={'|'.join(str(x) for x in device_names if str(x).strip())}", file=sys.stderr)
+        if runtime_kind == "cpu":
+            _emit_cpu_device_identity()
         if fallback_reason:
             print(f"drumsep_runtime_fallback_reason={fallback_reason}", file=sys.stderr)
         use_direct_demix, direct_demix_reason = _should_use_drumsep_mps_direct_demix(
@@ -5448,7 +6517,7 @@ def main():
             return _finish_benchmark_run(benchmark_sampler, 1)
         emit_phase("separate_end")
         emit_phase("stem_write_start")
-        print("PROGRESS:95:Writing drum tracks...", flush=True)
+        emit_progress(95, "Writing drum tracks...")
         print(json.dumps(helper_stems))
         emit_phase("stem_write_end")
         emit_phase("python_done")
@@ -5475,6 +6544,8 @@ def main():
     print(f"model_name={run_model}", file=sys.stderr)
     print(f"device={resolved_device}", file=sys.stderr)
     print(f"backend={backend}", file=sys.stderr)
+    if backend == "cpu" or str(resolved_device or "").strip().lower() == "cpu":
+        _emit_cpu_device_identity()
     if _is_unexpected_cpu_downgrade(device_preference, preview_device_id):
         print("normal_workflow_backend_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
         print(

@@ -29,7 +29,7 @@ local function requireDep(name)
     return v
 end
 
-function M._wrapTextToWidth(text, maxWidth)
+function M._wrapTextToWidth(text, maxWidth, breakLongWords)
     local out = {}
     for raw in (tostring(text or "") .. "\n"):gmatch("(.-)\n") do
         if raw == "" then
@@ -37,7 +37,17 @@ function M._wrapTextToWidth(text, maxWidth)
         else
             local line = ""
             for word in raw:gmatch("%S+") do
-                if line == "" then
+                if breakLongWords and gfx.measurestr(word) > maxWidth then
+                    if line ~= "" then out[#out + 1] = line; line = "" end
+                    local glyphs = utf8.len(word) and "[%z\1-\127\194-\244][\128-\191]*" or "."
+                    for glyph in word:gmatch(glyphs) do
+                        if line ~= "" and gfx.measurestr(line .. glyph) > maxWidth then
+                            out[#out + 1] = line
+                            line = ""
+                        end
+                        line = line .. glyph
+                    end
+                elseif line == "" then
                     line = word
                 else
                     local candidate = line .. " " .. word
@@ -58,6 +68,37 @@ function M._wrapTextToWidth(text, maxWidth)
         out[#out] = nil
     end
     return out
+end
+
+-- Measure both columns before placing a footer so neither side loses data.
+function M.measureFooterRow(left, right, width, gap)
+    local usable = math.max(2, width - gap)
+    local leftWidth = usable
+    if right and right ~= "" then
+        local leftNeed = gfx.measurestr(left or "")
+        local rightNeed = gfx.measurestr(right)
+        if leftNeed + rightNeed > 0 then
+            leftWidth = math.min(usable * 0.7, math.max(usable * 0.3, usable * leftNeed / (leftNeed + rightNeed)))
+        end
+    end
+    local rightWidth = math.max(1, usable - leftWidth)
+    local leftLines = M._wrapTextToWidth(left, leftWidth, true)
+    local rightLines = M._wrapTextToWidth(right, rightWidth, true)
+    return {
+        left = leftLines, right = rightLines,
+        height = math.max(#leftLines, #rightLines) * gfx.texth,
+    }
+end
+
+function M.drawFooterRow(row, x, y, width)
+    for i, line in ipairs(row.left) do
+        gfx.x, gfx.y = x, y + (i - 1) * gfx.texth
+        gfx.drawstr(line)
+    end
+    for i, line in ipairs(row.right) do
+        gfx.x, gfx.y = x + width - gfx.measurestr(line), y + (i - 1) * gfx.texth
+        gfx.drawstr(line)
+    end
 end
 
 function M.fitTextToBox(text, availableW, baseFontSize, minFontSize)
@@ -582,6 +623,36 @@ function M.drawTooltip()
     end
 end
 
+local function isNativeLightControl()
+    local lightMode = optionalDep("isThemeLightMode")
+    return type(isThemeUtilityMode) == "function" and isThemeUtilityMode()
+        and type(lightMode) == "function" and lightMode()
+end
+
+local function linearChannel(channel)
+    channel = math.max(0, math.min(1, channel))
+    if channel <= 0.04045 then return channel / 12.92 end
+    return ((channel + 0.055) / 1.055) ^ 2.4
+end
+
+-- REAPER Native uses a flat face. Compare the opaque foregrounds against
+-- its sRGB luminance, including the fill and border blend for a pulsing radio.
+function M.setContrastingText(r, g, b, alpha)
+    if alpha and alpha < 1 then
+        local bg, border = THEME.bg, THEME.border
+        local function composite(face, index)
+            local under = border[index] * alpha + bg[index] * (1 - alpha)
+            return face * alpha + under * (1 - alpha)
+        end
+        r, g, b = composite(r, 1), composite(g, 2), composite(b, 3)
+    end
+    local luminance = 0.2126 * linearChannel(r) + 0.7152 * linearChannel(g) + 0.0722 * linearChannel(b)
+    local blackContrast = (luminance + 0.05) / 0.05
+    local whiteContrast = 1.05 / (luminance + 0.05)
+    local tone = blackContrast >= whiteContrast and 0 or 1
+    gfx.set(tone, tone, tone, 1)
+end
+
 -- Draw a checkbox as a toggle box (like stems/presets) and return if it was clicked (scaled)
 -- Optional fixedW parameter to set a fixed width for all boxes
 -- Optional fontSizeOverride: when provided, a group of boxes can share the same text size.
@@ -636,18 +707,16 @@ function M.drawCheckbox(x, y, checked, label, r, g, b, fixedW, fontSizeOverride)
     local textAlpha = checked and 1 or (hover and 0.95 or 0.85)
     local baseFontSize = fontSizeOverride or S(13)
     local utilityMode = type(isThemeUtilityMode) == "function" and isThemeUtilityMode()
-    local hardMin = utilityMode and S(8) or S(10)
+    -- Stage J1: one more step (S(9)) so long NL/DE labels shrink instead of truncating.
+    local hardMin = utilityMode and S(8) or S(9)
     local minFontSize = math.max(hardMin, math.floor(baseFontSize * 0.86 + 0.5))
     local padding = S(4)
     local labelText, tw, usedFontSize = fitControlLabel(label, boxW - padding * 2, baseFontSize, 0.86, minFontSize)
     local textX = x + (boxW - tw) / 2
     local textH = gfx.texth
     local textY = y + (boxH - textH) / 2
-    if _chkUtilLight then
-        local tc = THEME.text or {0.1, 0.1, 0.1}
-        gfx.set(1, 1, 1, 0.18 * textAlpha)
-        gfx.x, gfx.y = textX + 1, textY + 1; gfx.drawstr(labelText)
-        gfx.set(tc[1], tc[2], tc[3], textAlpha)
+    if isNativeLightControl() then
+        M.setContrastingText(baseR, baseG, baseB)
     elseif _chkUtilDark then
         gfx.set(0, 0, 0, 0.15 * textAlpha)
         gfx.x, gfx.y = textX + 1, textY + 1
@@ -754,7 +823,8 @@ function M.drawRadio(x, y, selected, label, color, fixedW, attentionMult, icon, 
 
     local textAlpha = selected and 1 or (hover and 0.95 or 0.85)
     local baseFontSize = fontSizeOverride or S(13)
-    local hardMin = utilityMode and S(8) or S(10)
+    -- Stage J1: one more step (S(9)) so long NL/DE labels shrink instead of truncating.
+    local hardMin = utilityMode and S(8) or S(9)
     local minFontSize = lockFontSize and baseFontSize or math.max(hardMin, math.floor(baseFontSize * 0.86 + 0.5))
     local padding = S(4)
 
@@ -773,19 +843,23 @@ function M.drawRadio(x, y, selected, label, color, fixedW, attentionMult, icon, 
         local labelText, tw, usedFontSize = fitControlLabel(label, boxW - reservedLeft - padding, baseFontSize, 0.88, minFontSize)
         local labelX = x + boxW - padding - tw
         local labelY = y + S(2)
-        gfx.set(0, 0, 0, 0.35 * textAlpha)
-        gfx.x, gfx.y = labelX + 2, labelY + 2
-        gfx.drawstr(labelText)
-        gfx.set(0, 0, 0, 0.55 * textAlpha)
-        gfx.x, gfx.y = labelX + 1, labelY + 1
-        gfx.drawstr(labelText)
-        gfx.x, gfx.y = labelX - 1, labelY + 1
-        gfx.drawstr(labelText)
-        gfx.x, gfx.y = labelX + 1, labelY - 1
-        gfx.drawstr(labelText)
-        gfx.x, gfx.y = labelX - 1, labelY - 1
-        gfx.drawstr(labelText)
-        gfx.set(1, 1, 1, textAlpha)
+        if isNativeLightControl() then
+            M.setContrastingText(baseR, baseG, baseB, baseA)
+        else
+            gfx.set(0, 0, 0, 0.35 * textAlpha)
+            gfx.x, gfx.y = labelX + 2, labelY + 2
+            gfx.drawstr(labelText)
+            gfx.set(0, 0, 0, 0.55 * textAlpha)
+            gfx.x, gfx.y = labelX + 1, labelY + 1
+            gfx.drawstr(labelText)
+            gfx.x, gfx.y = labelX - 1, labelY + 1
+            gfx.drawstr(labelText)
+            gfx.x, gfx.y = labelX + 1, labelY - 1
+            gfx.drawstr(labelText)
+            gfx.x, gfx.y = labelX - 1, labelY - 1
+            gfx.drawstr(labelText)
+            gfx.set(1, 1, 1, textAlpha)
+        end
         gfx.x, gfx.y = labelX, labelY
         gfx.drawstr(labelText)
 
@@ -848,11 +922,8 @@ function M.drawRadio(x, y, selected, label, color, fixedW, attentionMult, icon, 
         local textX = x + (boxW - tw) / 2
         local textH = gfx.texth
         local textY = y + (boxH - textH) / 2
-        if _radioUtilLight then
-            local tc = THEME.text or {0.1, 0.1, 0.1}
-            gfx.set(1, 1, 1, 0.18 * textAlpha)
-            gfx.x, gfx.y = textX + 1, textY + 1; gfx.drawstr(labelText)
-            gfx.set(tc[1], tc[2], tc[3], textAlpha)
+        if isNativeLightControl() then
+            M.setContrastingText(baseR, baseG, baseB, baseA)
         elseif _radioUtilDark then
             gfx.set(0, 0, 0, 0.15 * textAlpha)
             gfx.x, gfx.y = textX + 1, textY + 1
@@ -950,26 +1021,31 @@ function M.drawToggleButton(x, y, w, h, label, selected, color, fontSizeOverride
 
     local textAlpha = selected and 1 or (hover and 0.9 or 0.75)
     local baseFontSize = fontSizeOverride or S(13)
-    local hardMin = utilityMode and S(8) or S(10)
+    -- Stage J1: one more step (S(9)) so long NL/DE labels shrink instead of truncating.
+    local hardMin = utilityMode and S(8) or S(9)
     local minFontSize = math.max(hardMin, math.floor(baseFontSize * 0.86 + 0.5))
     local padding = S(4)
     local labelText, tw, usedFontSize = fitControlLabel(label, w - padding * 2, baseFontSize, 0.86, minFontSize)
     local textX = x + (w - tw) / 2
     local textH = gfx.texth
     local textY = y + (h - textH) / 2
-    gfx.set(0, 0, 0, 0.35 * textAlpha)
-    gfx.x, gfx.y = textX + 2, textY + 2
-    gfx.drawstr(labelText)
-    gfx.set(0, 0, 0, 0.55 * textAlpha)
-    gfx.x, gfx.y = textX + 1, textY + 1
-    gfx.drawstr(labelText)
-    gfx.x, gfx.y = textX - 1, textY + 1
-    gfx.drawstr(labelText)
-    gfx.x, gfx.y = textX + 1, textY - 1
-    gfx.drawstr(labelText)
-    gfx.x, gfx.y = textX - 1, textY - 1
-    gfx.drawstr(labelText)
-    gfx.set(1, 1, 1, textAlpha)
+    if isNativeLightControl() then
+        M.setContrastingText(baseR, baseG, baseB)
+    else
+        gfx.set(0, 0, 0, 0.35 * textAlpha)
+        gfx.x, gfx.y = textX + 2, textY + 2
+        gfx.drawstr(labelText)
+        gfx.set(0, 0, 0, 0.55 * textAlpha)
+        gfx.x, gfx.y = textX + 1, textY + 1
+        gfx.drawstr(labelText)
+        gfx.x, gfx.y = textX - 1, textY + 1
+        gfx.drawstr(labelText)
+        gfx.x, gfx.y = textX + 1, textY - 1
+        gfx.drawstr(labelText)
+        gfx.x, gfx.y = textX - 1, textY - 1
+        gfx.drawstr(labelText)
+        gfx.set(1, 1, 1, textAlpha)
+    end
     gfx.x, gfx.y = textX, textY
     gfx.drawstr(labelText)
 
@@ -1029,7 +1105,8 @@ function M.drawButton(x, y, w, h, label, isDefault, color, fontSizeOverride)
 
     local baseFontSize = fontSizeOverride or S(13)
     local utilityMode = type(isThemeUtilityMode) == "function" and isThemeUtilityMode()
-    local hardMin = utilityMode and S(8) or S(10)
+    -- Stage J1: one more step (S(9)) so long NL/DE labels shrink instead of truncating.
+    local hardMin = utilityMode and S(8) or S(9)
     local minFontSize = math.max(hardMin, math.floor(baseFontSize * 0.84 + 0.5))
     local padding = S(4)
     local labelText, tw, usedFontSize = fitControlLabel(label, w - padding * 2, baseFontSize, 0.84, minFontSize)
@@ -1037,20 +1114,9 @@ function M.drawButton(x, y, w, h, label, isDefault, color, fontSizeOverride)
     local textH = gfx.texth
     local textY = y + (h - textH) / 2
 
-    -- In utility mode + light mode: use dark text when background is light.
-    local _btnAvg = (baseR + baseG + baseB) / 3
-    local _btnUtilLight = _btnAvg > 0.5
-        and type(isThemeUtilityMode) == "function" and isThemeUtilityMode()
-        and type(isThemeLightMode) == "function" and isThemeLightMode()
-    local _btnUtilDark = not _btnUtilLight
-        and type(isThemeUtilityMode) == "function" and isThemeUtilityMode()
-        and not (type(isThemeLightMode) == "function" and isThemeLightMode())
-
-    if _btnUtilLight then
-        local tc = THEME.text or {0.1, 0.1, 0.1}
-        gfx.set(1, 1, 1, 0.18)
-        gfx.x, gfx.y = textX + 1, textY + 1; gfx.drawstr(labelText)
-        gfx.set(tc[1], tc[2], tc[3], 1)
+    local _btnUtilDark = utilityMode and not isNativeLightControl()
+    if isNativeLightControl() then
+        M.setContrastingText(baseR, baseG, baseB)
     elseif _btnUtilDark then
         gfx.set(0, 0, 0, 0.15)
         gfx.x, gfx.y = textX + 1, textY + 1

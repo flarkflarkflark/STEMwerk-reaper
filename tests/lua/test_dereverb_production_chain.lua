@@ -74,7 +74,12 @@ local function makeReaper(failGetTrackAfter)
     end
     methods.GetMediaItemTake_Source = function(take) return take.source end
     methods.GetMediaSourceFileName = function(source) return source.path end
+    methods.GetMediaSourceLength = function() return 0.01, false end
+    methods.GetMediaSourceSampleRate = function() return 44100 end
+    methods.GetMediaSourceNumChannels = function() return 2 end
     methods.GetMediaItemTake = function(item, takeIdx) return item.take end
+    -- REAPER packs native colors as 0x00BBGGRR on Linux/Windows.
+    methods.ColorToNative = function(r, g, b) return r + g * 256 + b * 65536 end
     methods.GetMousePosition = function() return 0, 0 end
     methods.GetScreenWidth = function() return 1920 end
     methods.GetScreenHeight = function() return 1080 end
@@ -89,8 +94,10 @@ local function makeReaper(failGetTrackAfter)
         return 0
     end
     methods.ValidatePtr = function(ptr, t) return not not (ptr and (ptr.__fakeItem or ptr.__fakeTrack)) end
+    methods.ValidatePtr2 = function(_, ptr, kind) return methods.ValidatePtr(ptr, kind) end
     methods.Undo_BeginBlock = function() state.undoBegin = state.undoBegin + 1; state.undoTrackCount = #state.tracks end
     methods.Undo_EndBlock = function(name, flags) state.undoEnd = state.undoEnd + 1 end
+    methods.Undo_OnStateChangeEx2 = function() state.undoEnd = state.undoEnd + 1 end
     methods.Undo_DoUndo2 = function()
         while #state.tracks > (state.undoTrackCount or 0) do table.remove(state.tracks) end
     end
@@ -466,6 +473,129 @@ check(cleanupC and cleanupC.opts.success == true, "successful De-Reverb import c
 DEREVERB_IMPORT.gateDereverbImport = originalGate
 DEREVERB_IMPORT.importDereverbStems = originalImporter
 
+-- ---------------------------------------------------------------------------
+-- Stage H1: sequential Plus queue through the REAL completion handler.
+-- Each job imports in its own transaction; only the last job shows a result;
+-- a failure stops the queue and reports how many jobs already completed.
+-- ---------------------------------------------------------------------------
+do
+    local function plusStems()
+        local v, inst = "/run/vocals.wav", "/run/instrumental.wav"
+        local receipt = "OK:" .. #v .. ":" .. v .. #inst .. ":" .. inst
+        local okGate, _, stems = DEREVERB_IMPORT.gateDereverbImport({
+            outputDir="/run", stdoutFile="/run/stdout", exitCodeFile="/run/exit",
+            doneFile="/run/done", inputFile="/run/input.wav", runId="mock-plus",
+            pythonPath="python", validatorScript="validator.py",
+            quoteArg=function(x) return x end,
+            execProcess=function() return 0, receipt end,
+            plusRun={workflowMode="vocals_hq", entries={{id="vocals"}, {id="instrumental"}}},
+        })
+        assert(okGate)
+        return stems
+    end
+    local function plusRun(item, jobIndex, jobCount, after)
+        local stems = DEREVERB_WORKFLOW.plusStemSet("vocals_hq", function(key) return key end)
+        local run = assert(DEREVERB_WORKFLOW.buildPlusRunOptions("vocals_hq", stems,
+            {id="cpu", identity="cpu", name="CPU"}, item, item.pos, 0.01, function(key) return key end))
+        run.jobIndex, run.jobCount, run.after = jobIndex, jobCount, after
+        return run
+    end
+    local deferred, ext, summaries, msgs = {}, {}, {}, {}
+    local saved = { defer = reaper.defer, SetExtState = reaper.SetExtState,
+        showResultWindow = showResultWindow, showMessage = showMessage }
+    reaper.defer = function(fn) deferred[#deferred + 1] = fn end
+    reaper.SetExtState = function(_, key, value) ext[key] = value end
+    showResultWindow = function(_, message)
+        if type(message) == "table" then
+            resultWindowState = resultWindowState or {}
+            resultWindowState.selectedStems = {}
+            resultWindowState.messageData = message
+            local rendered = table.concat(buildResultMessageLines(), "\n")
+            summaries[#summaries + 1] = { data = message, text = rendered }
+        else
+            summaries[#summaries + 1] = { data = nil, text = tostring(message or "") }
+        end
+    end
+    showMessage = function(_, text) msgs[#msgs + 1] = text end
+
+    resetCase({})
+    local itemA = mockState.sourceItem
+    local itemB = { __fakeItem = true, pos = 20, len = 0.01 }
+    local queue = { mode = "vocals_hq", nextIndex = 1, origin = {}, completedJobs = 0, importedTracks = 0,
+        contract = { muteItems = false, muteTrack = false, suppressed = { "deleteOriginal" } },
+        jobs = { { item = itemA, start = itemA.pos, len = 0.01 }, { item = itemB, start = 20, len = 0.01 } } }
+    PLUS_QUEUE = queue
+    setWorkflowContextForRun(plusRun(itemA, 1, 2))
+    local okA, countA = processStemsResult(plusStems())
+    check(okA == true and countA == 2, "Plus queue job 1 imported", tostring(countA))
+    check(#deferred == 1 and queue.nextIndex == 2 and queue.pendingMode == "vocals_hq",
+        "Plus queue schedules exactly one continuation")
+    check(ext.active_workflow_mode == "vocals_hq" and ext.active_workflow_source == "normal",
+        "Plus continuation re-arms the same workflow")
+    check(#summaries == 0 and #msgs == 0 and PLUS_QUEUE == queue, "no result window between queued jobs")
+    check(isProcessingActive == true, "processor stays reserved until the queued continuation runs")
+    isProcessingActive = false
+
+    queue.pendingMode = nil
+    setWorkflowContextForRun(plusRun(itemB, 2, 2))
+    local okB, countB = processStemsResult(plusStems())
+    check(okB == true and countB == 4, "last queued job reports all imported tracks", tostring(countB))
+    check(#summaries == 1 and PLUS_QUEUE == nil and #deferred == 1, "single final result after the queue")
+    check(summaries[1] and summaries[1].data
+        and summaries[1].data.sourceJobsTotal == 2
+        and summaries[1].data.sourceJobsSucceeded == 2
+        and summaries[1].text:find("Jobs: 2/2", 1, true)
+        and summaries[1].text:find(T("plus_destructive_options_skipped"), 1, true),
+        "final result reports item count and kept originals", summaries[1] and summaries[1].text or "nil")
+    check(mockState.tracks[1].items[1].pos == 10.0 and mockState.tracks[3].items[1].pos == 20,
+        "each queued job imports at its own source position")
+
+    -- Failure in job 2 stops the queue and reports completed jobs.
+    resetCase({})
+    deferred, summaries, msgs = {}, {}, {}
+    queue = { mode = "vocals_hq", nextIndex = 2, origin = {}, completedJobs = 1, importedTracks = 2,
+        contract = { muteItems = false, muteTrack = false, suppressed = {} },
+        jobs = { { item = itemA, start = 10, len = 0.01 }, { item = itemB, start = 20, len = 0.01 } } }
+    PLUS_QUEUE = queue
+    mockState.failSourceAfter = 1
+    local failingRun = plusRun(itemB, 2, 2)
+    setWorkflowContextForRun(failingRun)
+    -- As at runtime, the workflow module finishes the same active Plus run.
+    WORKFLOW.configure({ progressState = { plusRun = failingRun } })
+    local okF, whyF = processStemsResult(plusStems())
+    check(okF == false and tostring(whyF):find("pcm_source_missing", 1, true), "queued job failure is reported",
+        tostring(whyF))
+    check(PLUS_QUEUE == nil and queue.pendingMode == nil and queue.nextIndex == 2 and #summaries == 0,
+        "failed queued job stops the queue without a continuation")
+    check(type(T("plus_queue_partial")) == "string" and string.format(T("plus_queue_partial"), 1, 2):find("1", 1, true),
+        "partial-queue message is localized and formattable")
+    check(#mockState.tracks == 0, "failed queued job rolled back its own tracks")
+    mockState.failSourceAfter = nil
+
+    -- Mute original is applied through the importer for the job's own item.
+    resetCase({})
+    deferred, summaries, msgs = {}, {}, {}
+    local muteWrites = {}
+    local oldSet = reaper.SetMediaItemInfo_Value
+    reaper.SetMediaItemInfo_Value = function(it, key, val)
+        if key == "B_MUTE" then muteWrites[#muteWrites + 1] = { it, val } end
+        return oldSet(it, key, val)
+    end
+    PLUS_QUEUE = { mode = "vocals_hq", nextIndex = 1, origin = {}, completedJobs = 0, importedTracks = 0,
+        contract = { muteItems = true, muteTrack = false, suppressed = {} },
+        jobs = { { item = itemA, start = 10, len = 0.01 } } }
+    setWorkflowContextForRun(plusRun(itemA, 1, 1, { muteItem = itemA }))
+    local okM = processStemsResult(plusStems())
+    check(okM == true and #muteWrites == 1 and muteWrites[1][1] == itemA and muteWrites[1][2] == 1,
+        "Mute original mutes exactly the processed source item")
+    check(mockState.sourceMutations == 0, "Mute original never deletes or moves the source")
+    reaper.SetMediaItemInfo_Value = oldSet
+
+    reaper.defer, reaper.SetExtState = saved.defer, saved.SetExtState
+    showResultWindow, showMessage = saved.showResultWindow, saved.showMessage
+    PLUS_QUEUE = nil
+end
+
 -- Optional real-disk integration, invoked by the Python fixture suite.
 -- Drives this same REAL callback through the REAL Python validator and REAL
 -- dedicated importer, with a REAPER-faithful API mock.
@@ -476,24 +606,76 @@ if arg and arg[1] and arg[2] then
     DEREVERB_IMPORT.importDereverbStems = originalImporter
     PYTHON_PATH = arg[2]
     WORKFLOW_TEMP_INPUT = arg[1] .. "/input.wav"
+    local plusMode = arg[4]
+    local plusRun
+    if plusMode then
+        local stems = DEREVERB_WORKFLOW.plusStemSet(plusMode, function(key) return key end)
+        if arg[3] ~= "rollback" then stems[2].selected = false end
+        plusRun = assert(DEREVERB_WORKFLOW.buildPlusRunOptions(
+            plusMode, stems, {id="cpu", identity="cpu", name="CPU"}, mockState.sourceItem,
+            10, 0.01, function(key) return key end))
+        setWorkflowContextForRun(plusRun)
+        -- Changes to the live selection and labels cannot affect the import.
+        stems[1].selected = false
+        stems[2].selected = true
+        STEMS = {}
+        SETTINGS.workflowMode = "stems"
+        SETTINGS.deleteOriginal = true
+        SW_LOG.writeCurrentProcessingState = function() end
+        SW_TIMING = {mark=function() end, endJob=function() end, endRun=function() end}
+        if arg[3] == "rollback" then mockState.failSourceAfter = 2 end
+    end
     local realState = {
         outputDir=arg[1], stdoutFile=arg[1] .. "/stdout.txt",
         exitCodeFile=arg[1] .. "/exit_code.txt", logFile=arg[1] .. "/worker.log",
-        workflowMode="dereverb", workflowSource="normal",
-        runContext={run_id="run-123", project={ref={}}},
+        workflowMode=plusMode or "dereverb", workflowSource="normal", plusRun=plusRun,
+        runContext={run_id=plusMode and "run-br1" or "run-123", project={ref={}}},
     }
-    local messages = {}
-    WORKFLOW.configure({progressState=realState,
-        execProcess=function(cmd)
-            local pipe = assert(io.popen(cmd .. " 2>&1", "r"))
-            local output = pipe:read("*a") or ""
-            local okClose, _, code = pipe:close()
-            return okClose and 0 or (tonumber(code) or 1), output
-        end,
+    local messages, summary = {}, nil
+    showResultWindow = function(stems, message) summary = {stems=stems, message=message} end
+    local function executeValidator(cmd)
+        local pipe = assert(io.popen(cmd .. " 2>&1", "r"))
+        local output = pipe:read("*a") or ""
+        local okClose, _, code = pipe:close()
+        return okClose and 0 or (tonumber(code) or 1), output
+    end
+    WORKFLOW.configure({progressState=realState, T=function(key) return key end,
+        execProcess=executeValidator,
         cleanupTempWorkDir=function() end,
         showMessage=function(_, text) messages[#messages+1]=text end})
-    WORKFLOW.finishSeparationCallback()
-    if arg[3] == "reject" then
+    local validatorResult
+    if plusRun then
+        validatorResult = {DEREVERB_IMPORT.gateDereverbImport({
+            outputDir=realState.outputDir, stdoutFile=realState.stdoutFile,
+            exitCodeFile=realState.exitCodeFile, doneFile=realState.outputDir .. "/done.txt",
+            inputFile=WORKFLOW_TEMP_INPUT, runId=realState.runContext.run_id,
+            pythonPath=PYTHON_PATH, validatorScript=here .. "../../scripts/reaper/_internal/stemwerk_wav_validation.py",
+            plusRun=plusRun, execProcess=executeValidator,
+            quoteArg=function(arg) return "'" .. tostring(arg):gsub("'", "'\\''") .. "'" end,
+        })}
+    end
+    WORKFLOW.finishSeparationCallback(validatorResult)
+    if plusRun then
+        if arg[3] == "reject" then
+            check(#mockState.tracks == 0 and mockState.insertTrackCount == 0 and #messages == 1,
+                "Plus completion rejected the output before import")
+        elseif arg[3] == "rollback" then
+            check(#mockState.tracks == 0 and mockState.insertTrackCount == 2 and summary == nil,
+                "Plus rolled back after a PCM source failure")
+        else
+            local expected = plusMode == "vocals_hq" and 1 or 2
+            check(#mockState.tracks == expected and #messages == 0 and summary and #summary.stems == expected,
+                "Plus imported the selected snapshot")
+            check(mockState.tracks[1].name == plusRun.entries[1].name
+                and mockState.tracks[1].items[1].pos == plusRun.itemPos
+                and mockState.tracks[1].items[1].len == plusRun.itemLen,
+                "Plus used snapshot labels and timeline")
+            check(plusMode ~= "vocal_dereverb" or mockState.tracks[2].items[1].take.source.path:find("/instrumental.wav",1,true),
+                "Plus used the canonical instrumental path")
+        end
+        check(genericTrackCalls == 0 and genericSelectionCalls == 0 and mockState.sourceMutations == 0,
+            "Plus bypassed the generic importer and preserved the source")
+    elseif arg[3] == "reject" then
         check(#mockState.tracks==0 and #messages>0,
             "real WAV callback rejected invalid run before media creation")
         check(genericTrackCalls==0 and genericSelectionCalls==0 and mockState.sourceMutations==0,

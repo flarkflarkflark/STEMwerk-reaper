@@ -76,9 +76,9 @@ def provisioner_output(tmp_path_factory):
 
 
 HARNESS_MARKERS = [
-    "PASS card-present-on-linux",
-    "PASS card-present-on-macos-apple-silicon",
-    "PASS card-present-on-macos-intel-not-gated-by-dks-policy",
+    "PASS card-hidden-by-modular-linux-setup",
+    "PASS card-absent-on-macos-apple-silicon",
+    "PASS card-absent-on-macos-intel",
     "PASS card-absent-and-flow-inert-on-windows",
     "PASS consent-dialog-names-model-source-size-credit-folder",
     "PASS intel-consent-carries-cpu-only-slow-indication",
@@ -138,78 +138,21 @@ def test_setup_optional_models_headless(lua, provisioner_output):
 # First run: the runtime step marks the run; the consent boxes come once it is ready
 # ---------------------------------------------------------------------------
 
-def _first_run_block() -> str:
-    anchor = SETUP_TEXT.index('    if OS == "Windows" then\n        startExistingRuntimeSetupMenu(runtime, separatorScript)\n        return\n    end\n')
-    start = SETUP_TEXT.index('    if OS == "Linux" or OS == "macOS" then\n', anchor)
-    end = SETUP_TEXT.index('\n    finishBootstrapAndShow(runtime, separatorScript)', start)
-    return SETUP_TEXT[start:end]
-
-
-def _run_first_run(tmp_path: Path, lua: str, answer: int) -> dict:
-    harness = tmp_path / ("first-run-%d.lua" % answer)
-    harness.write_text(
-        """
-OS = "Linux"
-PATH_SEP = "/"
-local boxes, setups, modelCalls = {}, {}, 0
-local function boom() modelCalls = modelCalls + 1 end
-OptionalModels = { text = function(key) return "NOTE<" .. key .. ">" end, runFlow = boom, startInstall = boom, query = boom,
-                   firstRunFlow = boom, continueAfterSetup = boom, askConsent = boom }
-function getModelCacheDir() return "/models" end
-function runtimeLooksPresent() return false end
-function msgBox(title, text, kind) boxes[#boxes + 1] = { title = title, text = text, kind = kind }; return %d end
-function startExistingRuntimeSetupMenu() error("not an existing runtime") end
-LINUX_SETUP = nil
-function startLinuxSetup(_, _, mode) setups[#setups + 1] = mode; LINUX_SETUP = { mode = mode } end
-local runtime = { base = "/rt" }
-local separatorScript = "/x.py"
-(function()
-%s
-end)()
-print("BOXES=" .. #boxes)
-print("TEXT=" .. (boxes[1] and boxes[1].text:gsub("\\n", "|") or ""))
-print("KIND=" .. tostring(boxes[1] and boxes[1].kind))
-print("SETUPS=" .. table.concat(setups, ","))
-print("FLAG=" .. tostring(LINUX_SETUP and LINUX_SETUP.firstRunOptionalModels))
-print("MODEL_CALLS=" .. modelCalls)
-""" % (answer, _first_run_block()), encoding="utf-8")
-    proc = subprocess.run([lua, str(harness)], capture_output=True, text=True, timeout=60, env=_clean_env())
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    return dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
-
-
 @needs_lua
 @pytest.mark.parametrize("lua", LUAS)
-def test_first_run_marks_the_setup_and_asks_nothing_before_the_runtime_is_ready(tmp_path, lua):
-    declined = _run_first_run(tmp_path, lua, 7)
-    assert declined["BOXES"] == "1" and declined["KIND"] == "4", "one Yes/No box, as before"
-    assert "NOTE<optmodel_first_run_note>" in declined["TEXT"], "the first-run text tells the user the models will be asked about"
-    assert "Continue with first-time setup?" in declined["TEXT"] and "Downloaded models will be kept in:" in declined["TEXT"], \
-        "the existing first-run text is intact"
-    assert declined["SETUPS"] == "" and declined["FLAG"] == "nil" and declined["MODEL_CALLS"] == "0", \
-        "No to first-time setup: nothing starts, nothing is marked"
-    accepted = _run_first_run(tmp_path, lua, 6)
-    assert accepted["SETUPS"] == "repair" and accepted["FLAG"] == "true", "Yes: the normal runtime setup, marked as the first one"
-    assert accepted["MODEL_CALLS"] == "0" and accepted["BOXES"] == "1", \
-        "no model question and no model query before the runtime exists (python/venv are not there yet)"
-
-
-def test_first_run_offer_is_wired_only_to_the_first_setup_and_only_after_the_runtime_is_ready():
-    assert SETUP_TEXT.count("firstRunOptionalModels") == 2, "set once by the first-run block, read once by the hook"
-    hook_at = SETUP_TEXT.index("local offerOptionalModels = LINUX_SETUP.firstRunOptionalModels == true")
-    hook = SETUP_TEXT[hook_at:SETUP_TEXT.index("reaper.defer(reopenWithFreshState)\n            return", hook_at)]
-    assert 'and LINUX_SETUP.mode == "repair" and OptionalModels ~= nil' in hook
-    # inside the hook the flow is reached only through the guarded continuation, then Setup goes on
-    assert hook.count("OptionalModels.continueAfterSetup(") == 1
-    assert re.search(r"if offerOptionalModels then\s+OptionalModels\.continueAfterSetup\(runtime, separatorScript, function\(\)\s+verifyExistingSetup\(runtime, separatorScript\)\s+end\)\s+else\s+verifyExistingSetup", hook)
-    # the hook sits behind finalSuccess (the runtime setup really succeeded) and the once-only flag
-    pre = SETUP_TEXT[SETUP_TEXT.index("Repair never downloads optional models; it only re-verifies"):hook_at]
-    assert "LINUX_SETUP.finalSuccess" in pre and "not LINUX_SETUP.postActionRefreshQueued" in pre
-    # the only callers of the first-run entry points
-    outside = SETUP_TEXT.replace(OM_BLOCK, "")
-    assert outside.count("firstRunFlow") == 0 and outside.count("continueAfterSetup") == 1 and outside.count("firstRunStep") == 0
-    assert OM_BLOCK.count("OM.firstRunFlow") == 2, "its definition and the guarded call"
-    assert "pcall(OM.firstRunFlow, runtime, separatorScript, goOn)" in OM_BLOCK
+def test_first_run_opens_the_component_setup_before_install(lua, tmp_path):
+    start = SETUP_TEXT.rindex('    if OS == "Linux" or OS == "macOS" then')
+    end = SETUP_TEXT.index('    if OS == "Windows" then', start)
+    assert "msgBox" not in SETUP_TEXT[start:end]
+    harness = tmp_path / "first-run.lua"
+    harness.write_text(
+        'OS = "Linux"\nlocal runtime = {}\nlocal separatorScript = "worker.py"\n'
+        'function startModularComponentSetup(rt, path) assert(rt == runtime and path == separatorScript) end\n'
+        'function startLinuxSetup() error("first run started a runtime install") end\n'
+        + SETUP_TEXT[start:end] + '\nerror("did not enter component Setup")\n',
+        encoding="utf-8",
+    )
+    subprocess.run([lua, str(harness)], env=_clean_env(), check=True)
 
 
 def test_first_run_yes_goes_through_the_shared_consent_and_install_road():
@@ -302,7 +245,9 @@ def test_bootstrap_is_valid_shell(name):
 
 def test_install_model_block_is_identical_in_both_bootstraps_and_runs_first():
     blocks = {name: _install_block(path.read_text(encoding="utf-8")) for name, path in BOOTSTRAPS.items()}
-    assert blocks["linux"] == blocks["macos"]
+    intel_guard = '  if [ "$(uname -m)" != "arm64" ]; then\n    exit 64\n  fi\n'
+    assert intel_guard in blocks["macos"]
+    assert blocks["linux"] == blocks["macos"].replace(intel_guard, "")
     for name, path in BOOTSTRAPS.items():
         text = path.read_text(encoding="utf-8")
         at = text.index(BLOCK_START)
@@ -339,7 +284,8 @@ def _sandbox(tmp_path: Path, name: str, tool: str | None = "stub") -> dict:
     shim = tmp_path / "shim-bin"
     if name == "macos":
         shim.mkdir()
-        (shim / "uname").write_text("#!/bin/sh\necho Darwin\n", encoding="utf-8")
+        (shim / "uname").write_text('#!/bin/sh\nif [ "$1" = "-m" ]; then echo "${MOCK_MAC_ARCH:-arm64}"; else echo Darwin; fi\n',
+                                   encoding="utf-8")
         (shim / "uname").chmod(0o755)
     return {"script": script, "base": tmp_path / "runtime-base", "state": tmp_path / "state" / "optional_model_install.env",
             "log": tmp_path / "logs" / "optional_models.log", "args": tmp_path / "stub-args.json", "shim": shim}
@@ -443,12 +389,12 @@ def test_real_provisioner_through_the_bootstrap_refuses_without_consent_and_in_a
     assert not models.exists(), "refused before the models directory was even created"
 
 
-def test_real_provisioner_through_the_bootstrap_reports_a_network_failure_without_touching_anything(tmp_path):
+def test_real_provisioner_through_the_bootstrap_reports_local_only_without_network(tmp_path):
     box = _sandbox(tmp_path, "linux", tool="real")
     models = tmp_path / "models"
     proc = _run_bootstrap(box, "--model", "dereverb", "--consent", "dereverb", env_extra={"AUDIO_SEPARATOR_MODEL_DIR": str(models)})
-    # the proxies point at a closed loopback port: the real URL is never contacted
-    assert (_state(box)["OPTIONAL_MODEL_EXIT"], _state(box)["OPTIONAL_MODEL_STATUS"]) == ("30", "network_error")
+    assert (_state(box)["OPTIONAL_MODEL_EXIT"], _state(box)["OPTIONAL_MODEL_STATUS"]) == ("20", "declined_no_consent")
+    assert "local_source_required" in box["log"].read_text()
     assert proc.returncode == 1
     assert not any(models.iterdir()) if models.exists() else True, "no model file and no .part left behind"
     assert not (models / "Reverb_HQ_By_FoxJoy.onnx").exists()
@@ -458,7 +404,7 @@ def test_other_bootstrap_modes_never_reach_the_provisioner(tmp_path):
     """repair / rebuild-venv / drumsep modes parse the new arguments harmlessly and are otherwise the old script."""
     for name, path in BOOTSTRAPS.items():
         text = path.read_text(encoding="utf-8")
-        assert 'if [ "${MODE}" = "install-model" ]; then\n  run_install_model_only\n  exit $?\nfi' in text
+        assert re.search(r'if \[ "\$\{MODE\}" = "install-model" \]; then.*?\n  run_install_model_only\n  exit \$\?\nfi', text, re.S)
         outside = text.replace(_install_block(text), "")
         assert "stemwerk_model_provision" not in outside and "OPTIONAL_MODEL_CONSENT" not in outside.replace(
             'OPTIONAL_MODEL_CONSENT=""', "").replace('--consent) OPTIONAL_MODEL_CONSENT=', "")
@@ -477,7 +423,7 @@ NEW_KEYS = [
     "optmodel_result_installed", "optmodel_result_already_installed", "optmodel_result_declined", "optmodel_result_blocked",
     "optmodel_result_network", "optmodel_result_integrity", "optmodel_result_quarantined", "optmodel_result_space",
     "optmodel_result_io", "optmodel_result_cancelled", "optmodel_result_error", "optmodel_result_vanished", "optmodel_result_footer",
-    "optmodel_repair_damaged_title", "optmodel_repair_damaged_body", "optmodel_first_run_note",
+    "optmodel_repair_damaged_title", "optmodel_repair_damaged_body",
 ]
 
 
@@ -602,3 +548,12 @@ def test_no_launch_in_the_model_flow_or_the_linux_fallback_relies_on_shell_opera
     assert '" </dev/null >"' not in fallback, "no bare shell-operator launch is left in the launcher-less branch"
     # exactly one place builds the shell script
     assert SETUP_TEXT.count('"$@" </dev/null') == 1
+
+
+
+def test_intel_macos_optional_model_bootstrap_exits_before_provisioner(tmp_path):
+    box = _sandbox(tmp_path, "macos")
+    result = _run_bootstrap(box, "--model", "dereverb", "--consent", "dereverb",
+                            env_extra={"MOCK_MAC_ARCH": "x86_64"})
+    assert result.returncode == 64
+    assert not box["args"].exists() and not box["state"].exists()

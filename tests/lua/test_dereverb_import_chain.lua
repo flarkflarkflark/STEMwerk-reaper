@@ -74,6 +74,9 @@ local function mock(opts)
     end
     function r.GetMediaItemTake_Source(take) return take.source end
     function r.GetMediaSourceFileName(src) return src.path end
+    function r.GetMediaSourceLength(src) return 5, false end
+    function r.GetMediaSourceSampleRate(src) return 44100 end
+    function r.GetMediaSourceNumChannels(src) return 2 end
     function r.SetMediaItemInfo_Value(item,key,value)
         if key=='D_POSITION' then item.position=value elseif key=='D_LENGTH' then item.length=value end
     end
@@ -111,5 +114,44 @@ check(M.importDereverbStems(r,{dry='x'},10,5)==false, 'incomplete output set rej
 check(M.importDereverbStems(r,{dry=paths.dry,reverb=paths.reverb},10,5)==false, 'copied unvalidated map rejected')
 local changed=approved(); changed.dry='/substituted/dry.wav'
 check(M.importDereverbStems(r,changed,10,5)==false, 'mutated validated map rejected')
+
+-- Plus import applies snapshot stem colors to track and item through the
+-- configured host callbacks; entries without colors are left untouched.
+local applied = {}
+M.configure({
+    rgbToReaperColor=function(red, green, blue) return red * 65536 + green * 256 + blue end,
+    applyTrackColor=function(track, color) applied[#applied + 1] = {'track', track, color} end,
+    applyItemColor=function(item, color) applied[#applied + 1] = {'item', item, color} end,
+})
+local plusPaths = {vocals='/current/vocals.wav', instrumental='/current/instrumental.wav'}
+local plusState = {outputDir='/current', inputFile='/current/input.wav', runId='run-2',
+    stdoutFile='/current/stdout.txt', doneFile='/current/done.txt',
+    exitCodeFile='/current/exit_code.txt', pythonPath='python',
+    validatorScript='validator.py', quoteArg=function(x) return x end,
+    execProcess=function() return 0, response(plusPaths.vocals, plusPaths.instrumental) end,
+    plusRun={workflowMode='vocals_hq', entries={{id='vocals'}, {id='instrumental'}}}}
+local plusOk, _, plusMap = M.gateDereverbImport(plusState)
+check(plusOk and plusMap.vocals==plusPaths.vocals and plusMap.instrumental==plusPaths.instrumental,
+    'plus validated path map returned')
+local snapshot = {itemPos=10, itemLen=5, selectedCount=2, title='Vocals HQ', entries={
+    {id='vocals', name='Vocals', selected=true, color={255, 100, 100}},
+    {id='instrumental', name='Instrumental', selected=true, color={100, 255, 150}},
+}}
+r,s=mock()
+local plusYes,plusWhy,plusCount=M.importPlusStems(r,plusMap,snapshot)
+check(plusYes and plusWhy=='ok' and plusCount==2, 'plus import succeeds')
+check(#applied==4, 'colors applied to both tracks and both items')
+check(applied[1][1]=='track' and applied[1][2]==s.tracks[1] and applied[1][3]==255*65536+100*256+100,
+    'vocals track color')
+check(applied[2][1]=='item' and applied[2][2]==s.tracks[1].items[1] and applied[2][3]==255*65536+100*256+100,
+    'vocals item color')
+check(applied[3][1]=='track' and applied[3][2]==s.tracks[2] and applied[3][3]==100*65536+255*256+150,
+    'instrumental track color')
+check(applied[4][1]=='item' and applied[4][2]==s.tracks[2].items[1] and applied[4][3]==100*65536+255*256+150,
+    'instrumental item color')
+applied={}
+r,s=mock()
+check(M.importDereverbStems(r,approved(),10,5)==true and #applied==0,
+    'legacy import without entry colors applies nothing')
 print(string.format('DEREREVERB CHAIN: %d passed, %d failed',passed,failed))
 os.exit(failed==0 and 0 or 1)

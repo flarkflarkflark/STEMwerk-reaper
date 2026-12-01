@@ -47,6 +47,9 @@ RUNTIME_BASE=""
 STATE_FILE=""
 LOG_FILE=""
 MODE="repair"
+COMPONENT_BACKEND=""
+DRUMSEP_VERIFY_SOURCE=""
+DRUMSEP_VERIFY_CPU="no"
 OPTIONAL_MODEL_ID=""
 OPTIONAL_MODEL_CONSENT=""
 CORE_MODEL_PREFETCH_STATUS="missing"
@@ -58,11 +61,20 @@ while [ $# -gt 0 ]; do
     --state-file) STATE_FILE="$2"; shift 2 ;;
     --log-file) LOG_FILE="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
+    --component-backend) COMPONENT_BACKEND="$2"; shift 2 ;;
+    --drumsep-source) DRUMSEP_VERIFY_SOURCE="$2"; shift 2 ;;
+    --verify-drumsep-cpu) DRUMSEP_VERIFY_CPU="yes"; shift ;;
     --model) OPTIONAL_MODEL_ID="${2:-}"; if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
     --consent) OPTIONAL_MODEL_CONSENT="${2:-}"; if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
     *) shift ;;
   esac
 done
+
+case "${COMPONENT_BACKEND}" in
+  ""|cpu|rocm) ;;
+  *) exit 64 ;;
+esac
+if [ "${MODE}" = "component-main" ] && [ -z "${COMPONENT_BACKEND}" ]; then exit 64; fi
 
 if [ -z "${LOG_FILE}" ]; then
   LOG_FILE="/dev/null"
@@ -169,6 +181,10 @@ is_core_source_bundle() {
 }
 
 model_cache_dir() {
+  if [ -n "${COMPONENT_BACKEND}" ] && [ -n "${AUDIO_SEPARATOR_MODEL_DIR:-}" ]; then
+    printf '%s\n' "${AUDIO_SEPARATOR_MODEL_DIR}"
+    return
+  fi
   if [ -n "${XDG_DATA_HOME:-}" ]; then
     printf "%s/STEMwerk/models\n" "${XDG_DATA_HOME}"
   else
@@ -179,6 +195,10 @@ model_cache_dir() {
 bundled_main_wheelhouse_dir() {
   if [ -d "${BUNDLED_PAYLOAD_DIR}/wheels/main" ]; then
     printf "%s/wheels/main\n" "${BUNDLED_PAYLOAD_DIR}"
+    return 0
+  fi
+  if [ -n "${STEMWERK_ACTIVE_MAIN_TORCH_CACHE:-}" ] && [ -d "${STEMWERK_ACTIVE_MAIN_TORCH_CACHE}" ]; then
+    printf "%s\n" "${STEMWERK_ACTIVE_MAIN_TORCH_CACHE}"
     return 0
   fi
   return 1
@@ -213,6 +233,40 @@ append_find_links_args() {
   printf "%s\n" "$*"
 }
 
+stemwerk_wheelcache_dir() {
+  if [ -n "${STEMWERK_WHEEL_CACHE_DIR:-}" ]; then
+    printf "%s\n" "${STEMWERK_WHEEL_CACHE_DIR}"
+  elif [ -n "${RUNTIME_BASE:-}" ]; then
+    printf "%s/wheelcache\n" "${RUNTIME_BASE}"
+  fi
+}
+
+wheelcache_pip_available() {
+  _wc_helper="${SCRIPT_DIR}/_internal/stemwerk_wheel_cache.py"
+  _wc_dir="$(stemwerk_wheelcache_dir || true)"
+  [ -n "${_wc_dir}" ] && [ -f "${_wc_helper}" ]
+}
+
+prepare_main_torch_wheelcache() {
+  _pm_mode="$1"
+  _pm_idx="${2:-}"
+  STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
+  [ -d "${BUNDLED_PAYLOAD_DIR}/wheels/main" ] && return 0
+  wheelcache_pip_available || return 0
+  _wc_dir="$(stemwerk_wheelcache_dir)"
+  _wc_helper="${SCRIPT_DIR}/_internal/stemwerk_wheel_cache.py"
+  _pm_t="torch==${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}}"
+  _pm_v="torchvision==${ACTIVE_TORCHVISION_VERSION:-${PINNED_TORCHVISION_VERSION}}"
+  _pm_a="torchaudio==${ACTIVE_TORCHAUDIO_VERSION:-${PINNED_TORCHAUDIO_VERSION}}"
+  if [ -n "${_pm_idx}" ]; then
+    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- --index-url "${_pm_idx}" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
+  elif [ "${_pm_mode}" = "cpu" ]; then
+    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend cpu -- --index-url "https://download.pytorch.org/whl/cpu" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
+  else
+    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
+  fi
+}
+
 pip_install_with_scope() {
   _scope="$1"
   _py="$2"
@@ -222,6 +276,16 @@ pip_install_with_scope() {
     main) _dir="$(bundled_main_wheelhouse_dir || true)" ;;
     drumsep) _dir="$(bundled_drumsep_wheelhouse_dir || true)" ;;
   esac
+  if wheelcache_pip_available; then
+    _wc_dir="$(stemwerk_wheelcache_dir)"
+    _wc_helper="${SCRIPT_DIR}/_internal/stemwerk_wheel_cache.py"
+    if [ -n "${_dir}" ]; then
+      "${_py}" -B "${_wc_helper}" pip-install --python "${_py}" --cache-dir "${_wc_dir}" --backend "${BACKEND:-${COMPONENT_BACKEND:-}}" -- --find-links "${_dir}" "$@"
+      return $?
+    fi
+    "${_py}" -B "${_wc_helper}" pip-install --python "${_py}" --cache-dir "${_wc_dir}" --backend "${BACKEND:-${COMPONENT_BACKEND:-}}" -- "$@"
+    return $?
+  fi
   if [ -n "${_dir}" ]; then
     "${_py}" -m pip install --no-index --find-links "${_dir}" "$@"
     return $?
@@ -309,21 +373,27 @@ ensure_drumsep_assets() {
   _model_dir="${2:-$(model_cache_dir)}"
   [ -n "${_py}" ] && [ -x "${_py}" ] || return 1
   mkdir -p "${_model_dir}" >/dev/null 2>&1 || return 1
-  copy_bundled_models_to_cache "${BUNDLED_PAYLOAD_DIR}/drumsep-models" "${_model_dir}" || return 1
+  if [ -z "${COMPONENT_BACKEND}" ]; then
+    copy_bundled_models_to_cache "${BUNDLED_PAYLOAD_DIR}/drumsep-models" "${_model_dir}" || return 1
+  fi
   _detail_file="$(mktemp "${TMPDIR:-/tmp}/stemwerk-drumsep-prefetch.XXXXXX")" || return 1
-  STEMWERK_DRUMSEP_DETAIL_FILE="${_detail_file}" "${_py}" - <<PY >> "${LOG_FILE}" 2>&1
+  STEMWERK_DRUMSEP_DETAIL_FILE="${_detail_file}"     STEMWERK_COMPONENT_BACKEND="${COMPONENT_BACKEND}"     "${_py}" - "${SCRIPT_DIR}" "${_model_dir}" <<'PY'  >> "${LOG_FILE}" 2>&1
 import importlib.util
 import os
 from pathlib import Path
+import sys
 
-script_path = Path(r"${SCRIPT_DIR}") / "audio_separator_process.py"
+script_path = Path(sys.argv[1]) / "audio_separator_process.py"
 spec = importlib.util.spec_from_file_location("stemwerk_audio_separator_process_ready", script_path)
 module = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(module)
+if os.environ.get("STEMWERK_COMPONENT_BACKEND"):
+    os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = "no"
 ok, _requested, _resolved, detail = module._direct_dks_preflight_check(
     module.DIRECT_DKS_MODEL_ALIAS,
-    Path(r"${_model_dir}"),
+    Path(sys.argv[2]),
+    allow_downloads=not bool(os.environ.get("STEMWERK_COMPONENT_BACKEND")),
 )
 detail_path = os.environ.get("STEMWERK_DRUMSEP_DETAIL_FILE", "").strip()
 if detail_path:
@@ -372,7 +442,7 @@ write_ready_to_go_state() {
       fi
       ;;
   esac
-  if [ "${_drumsep_model_status}" != "ok" ]; then
+  if [ "${MODE}" != "component-main" ] && [ "${_drumsep_model_status}" != "ok" ]; then
     if [ "${_ready}" = "ok" ]; then
       _ready="missing"
     fi
@@ -1152,89 +1222,7 @@ PY
 }
 
 verify_drumsep_runtime() {
-  _py="$(drumsep_runtime_python)"
-  _model_dir="$(model_cache_dir)"
-  _model_file="${_model_dir}/${DRUMSEP_MODEL_FILE}"
-  _model_yaml="${_model_dir}/${DRUMSEP_MODEL_YAML}"
-  if [ ! -x "${_py}" ]; then
-    write_drumsep_state "missing" "missing" "python_missing"
-    return 1
-  fi
-  "${_py}" - <<PY >> "$(drumsep_log_file)" 2>&1
-import importlib
-import importlib.metadata as metadata
-import os
-import sys
-
-expected = {
-    "audio-separator": "${DRUMSEP_AUDIO_SEPARATOR_VERSION}",
-    "numpy": "${DRUMSEP_NUMPY_VERSION}",
-    "torch": "${DRUMSEP_TORCH_VERSION}",
-    "onnx": "${DRUMSEP_ONNX_VERSION}",
-    "onnxruntime": "${DRUMSEP_ONNXRUNTIME_VERSION}",
-    "onnx2torch": "${DRUMSEP_ONNX2TORCH_VERSION}",
-    "onnx2torch-py313": "${DRUMSEP_ONNX2TORCH_PY313_VERSION}",
-    "numba": "${DRUMSEP_NUMBA_VERSION}",
-    "torchvision": "${DRUMSEP_TORCHVISION_VERSION}",
-}
-modules = ["audio_separator", "numpy", "torch", "onnx", "onnxruntime", "onnx2torch"]
-errors = []
-for module_name in modules:
-    try:
-        importlib.import_module(module_name)
-    except Exception as exc:
-        errors.append(f"import_failed:{module_name}:{type(exc).__name__}:{exc}")
-
-for dist_name, wanted in expected.items():
-    try:
-        found = metadata.version(dist_name).split("+", 1)[0]
-    except Exception as exc:
-        errors.append(f"version_missing:{dist_name}:{type(exc).__name__}:{exc}")
-        continue
-    if found != wanted:
-        errors.append(f"version_mismatch:{dist_name}:expected={wanted}:found={found}")
-
-model_file = "${_model_file}"
-model_yaml = "${_model_yaml}"
-if not os.path.isfile(model_file) or not os.path.isfile(model_yaml):
-    print("DRUMSEP_VERIFY model_missing")
-    raise SystemExit(2)
-
-if errors:
-    print("DRUMSEP_VERIFY broken " + ";".join(errors))
-    raise SystemExit(1)
-
-try:
-    import torch
-    torch.cuda.is_available = lambda: False
-    from audio_separator.separator import Separator
-    sep = Separator(model_file_dir="${_model_dir}", output_dir=".", output_format="wav")
-    sep.load_model("${DRUMSEP_MODEL_FILE}")
-except Exception as exc:
-    print(f"DRUMSEP_VERIFY load_failed {type(exc).__name__}: {exc}")
-    raise SystemExit(3)
-
-print("DRUMSEP_VERIFY ok")
-PY
-  _rc=$?
-  case "${_rc}" in
-    0)
-      write_drumsep_state "ok" "ok" "ok"
-      return 0
-      ;;
-    2)
-      write_drumsep_state "model_missing" "missing" "model_missing"
-      return 1
-      ;;
-    3)
-      write_drumsep_state "broken" "load_failed" "model_load_failed"
-      return 1
-      ;;
-    *)
-      write_drumsep_state "broken" "missing" "verify_failed"
-      return 1
-      ;;
-  esac
+  verify_drumsep_local_runtime cpu "${1:-cpu}"
 }
 
 free_kb_for_path() {
@@ -1360,117 +1348,154 @@ drumsep_rocm_disk_preflight() {
 }
 
 verify_drumsep_rocm_runtime() {
-  _py="$(drumsep_rocm_runtime_python)"
-  _model_dir="$(model_cache_dir)"
-  _model_file="${_model_dir}/${DRUMSEP_MODEL_FILE}"
-  _model_yaml="${_model_dir}/${DRUMSEP_MODEL_YAML}"
-  if [ ! -x "${_py}" ]; then
-    write_drumsep_rocm_state "missing" "missing" "python_missing"
-    return 1
+  verify_drumsep_local_runtime rocm rocm || return 1
+  if [ "${MODE}" = "drumsep-verify-only" ] && [ "${DRUMSEP_VERIFY_CPU}" = "yes" ]; then
+    verify_drumsep_local_runtime cpu rocm checked || true
   fi
-  "${_py}" - <<PY >> "$(drumsep_rocm_log_file)" 2>&1
+  return 0
+}
+
+run_drumsep_runtime_check() (
+  _backend="$1"
+  _source="$2"
+  _py="$3"
+  _model_dir="$(model_cache_dir)"
+  if [ "${_backend}" = "cpu" ]; then
+    export CUDA_VISIBLE_DEVICES="" NVIDIA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES=""
+  fi
+  AUDIO_SEPARATOR_MODEL_DIR="${_model_dir}" STEMWERK_PROCESSING_MAY_DOWNLOAD=no "${_py}" -I -B - \
+    "${SCRIPT_DIR}" "${_model_dir}" "${_backend}" "${_source}" "${COMPONENT_BACKEND}" \
+    "${DRUMSEP_AUDIO_SEPARATOR_VERSION}" "${DRUMSEP_NUMPY_VERSION}" "${DRUMSEP_ONNXRUNTIME_VERSION}" \
+    "${DRUMSEP_ONNX_VERSION}" "${DRUMSEP_ONNX2TORCH_VERSION}" "${DRUMSEP_NUMBA_VERSION}" \
+    "${DRUMSEP_TORCH_VERSION}" "${DRUMSEP_ROCM_TORCH_VERSION}" "${DRUMSEP_ROCM7_GFX1201_TORCH_VERSION}" <<'PYVERIFY'
 import importlib
 import importlib.metadata as metadata
-import os
+from pathlib import Path
 import sys
 
-expected = {
-    "audio-separator": "${DRUMSEP_AUDIO_SEPARATOR_VERSION}",
-    "numpy": "${DRUMSEP_NUMPY_VERSION}",
-    "onnxruntime": "${DRUMSEP_ONNXRUNTIME_VERSION}",
-    "onnx": "${DRUMSEP_ONNX_VERSION}",
-    "onnx2torch": "${DRUMSEP_ONNX2TORCH_VERSION}",
-    "numba": "${DRUMSEP_NUMBA_VERSION}",
-}
-modules = ["audio_separator", "numpy", "torch", "onnx", "onnxruntime", "onnx2torch"]
-errors = []
-for module_name in modules:
-    try:
-        importlib.import_module(module_name)
-    except Exception as exc:
-        errors.append(f"import_failed:{module_name}:{type(exc).__name__}:{exc}")
-
-for dist_name, wanted in expected.items():
-    try:
-        found = metadata.version(dist_name).split("+", 1)[0]
-    except Exception as exc:
-        errors.append(f"version_missing:{dist_name}:{type(exc).__name__}:{exc}")
-        continue
-    if found != wanted:
-        errors.append(f"version_mismatch:{dist_name}:expected={wanted}:found={found}")
+scripts, models, backend, source, modular = sys.argv[1:6]
+pins = dict(zip(("audio-separator", "numpy", "onnxruntime", "onnx", "onnx2torch", "numba"), sys.argv[6:12]))
+cpu_torch, legacy_rocm_torch, rx9070_torch = sys.argv[12:15]
+label = "DRUMSEP_ROCM_VERIFY" if backend == "rocm" else "DRUMSEP_VERIFY"
+sys.path.insert(0, str(Path(scripts) / "_internal"))
 
 try:
+    for module in ("numpy", "onnxruntime", "onnx", "onnx2torch"):
+        importlib.import_module(module)
+    for distribution, expected in pins.items():
+        actual = metadata.version(distribution)
+        if actual.split("+", 1)[0] != expected:
+            raise ValueError(f"{distribution} expected {expected}, found {actual}")
     import torch
-    torch_ver = str(getattr(torch, "__version__", ""))
-    hip = getattr(getattr(torch, "version", None), "hip", None)
-    cuda_available = bool(torch.cuda.is_available())
-    device_count = int(torch.cuda.device_count()) if cuda_available else 0
-    names = []
-    if cuda_available:
-        for i in range(device_count):
-            try:
-                names.append(str(torch.cuda.get_device_name(i)))
-            except Exception:
-                pass
+    from audio_separator.separator import Separator
+    from stemwerk_drumsep_process import (
+        DirectDemixValidationError, _apply_separator_requested_device, load_verified_drumsep_model,
+    )
+
+    version = str(torch.__version__)
+    hip = torch.version.hip
+    if source == "cpu":
+        if version.split("+", 1)[0] != cpu_torch or hip or torch.version.cuda:
+            raise ValueError(f"expected CPU Torch {cpu_torch}, found {version}")
+    elif not hip or "+rocm" not in version:
+        raise ValueError(f"expected HIP-enabled Torch, found {version}")
+    if backend == "cpu":
+        if source == "rocm" and version not in (legacy_rocm_torch, rx9070_torch):
+            raise ValueError(f"unsupported ROCm Torch for CPU fallback: {version}")
+        torch.cuda.is_available = lambda: False
+        device = torch.device("cpu")
+    elif modular:
+        sys.path.insert(0, str(Path(scripts) / "vendor/stemwerk-core/src"))
+        from stemwerk_core import devices
+
+        if version != rx9070_torch or hip != "7.0.51831" or devices.has_rocm_gfx_override():
+            raise ValueError(f"RX 9070 runtime requires {rx9070_torch}, HIP 7.0.51831 and no GFX override")
+        _, adapters, arches = devices.discover_hip_devices()
+        index = next((i for i, adapter in enumerate(adapters) if not devices.rx9070_capability_error(adapter, arches)), None)
+        if index is None:
+            raise ValueError("qualified RX 9070 is not visible to HIP")
+        device = torch.device(f"cuda:{index}")
+    else:
+        names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else []
+        if not any("amd" in name.lower() or "radeon" in name.lower() for name in names):
+            raise ValueError("no AMD ROCm device is available")
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
 except Exception as exc:
-    errors.append(f"torch_probe_failed:{type(exc).__name__}:{exc}")
-    torch_ver = ""
-    hip = None
-    cuda_available = False
-    device_count = 0
-    names = []
-
-if "+rocm" not in torch_ver:
-    errors.append(f"rocm_torch_required:found={torch_ver}")
-if hip is None or str(hip).strip() == "":
-    errors.append("rocm_hip_missing")
-if not cuda_available:
-    errors.append("rocm_cuda_unavailable")
-if device_count <= 0:
-    errors.append("rocm_no_device")
-if not any(("amd" in n.lower() or "radeon" in n.lower() or "rx " in n.lower()) for n in names):
-    errors.append("rocm_amd_device_missing")
-
-model_file = "${_model_file}"
-model_yaml = "${_model_yaml}"
-if not os.path.isfile(model_file) or not os.path.isfile(model_yaml):
-    print("DRUMSEP_ROCM_VERIFY model_missing")
-    raise SystemExit(2)
-
-if errors:
-    print("DRUMSEP_ROCM_VERIFY broken " + ";".join(errors))
+    print(f"{label} broken {type(exc).__name__}: {exc}", flush=True)
     raise SystemExit(1)
 
 try:
-    from audio_separator.separator import Separator
-    sep = Separator(model_file_dir="${_model_dir}", output_dir=".", output_format="wav")
-    sep.load_model("${DRUMSEP_MODEL_FILE}")
-except Exception as exc:
-    print(f"DRUMSEP_ROCM_VERIFY load_failed {type(exc).__name__}: {exc}")
-    raise SystemExit(3)
+    if not Path(models).is_dir():
+        raise DirectDemixValidationError("model_missing", models)
+    sep = Separator(model_file_dir=models, output_dir=".", output_format="wav")
+    if backend == "cpu":
+        _apply_separator_requested_device(sep, "cpu")
+    else:
+        sep.torch_device = device
+    load_verified_drumsep_model(sep, Path(models))
+    loaded_device = next(sep.model_instance.model_run.parameters()).device
+    if loaded_device != device:
+        raise RuntimeError(f"model loaded on {loaded_device}, expected {device}")
+except (Exception, SystemExit) as exc:
+    reason = exc.reason if isinstance(exc, DirectDemixValidationError) else "model_load_failed"
+    print(f"{label} {reason} {type(exc).__name__}: {exc}", flush=True)
+    raise SystemExit({"model_missing": 2, "model_integrity_failed": 4}.get(reason, 3))
 
-print("DRUMSEP_ROCM_VERIFY ok")
-PY
-  _rc=$?
-  case "${_rc}" in
-    0)
-      write_drumsep_rocm_state "ok" "ok" "ok"
-      return 0
-      ;;
-    2)
-      write_drumsep_rocm_state "model_missing" "missing" "model_missing"
-      return 1
-      ;;
-    3)
-      write_drumsep_rocm_state "broken" "load_failed" "model_load_failed"
-      return 1
-      ;;
-    *)
-      write_drumsep_rocm_state "broken" "missing" "verify_failed"
-      return 1
-      ;;
+print(f"{label} ok device={loaded_device}", flush=True)
+PYVERIFY
+)
+
+verify_drumsep_local_runtime() (
+  _backend="$1"
+  _source="$2"
+  case "${_source}" in
+    cpu) _py="$(drumsep_runtime_python)" ;;
+    rocm) _py="$(drumsep_rocm_runtime_python)" ;;
+    *) return 1 ;;
   esac
-}
+  if [ "${MODE}" = "drumsep-verify-only" ]; then
+    _verify_log="${LOG_FILE}"
+  elif [ "${_source}" = "rocm" ]; then
+    _verify_log="$(drumsep_rocm_log_file)"
+  else
+    _verify_log="$(drumsep_log_file)"
+  fi
+  if [ ! -x "${_py}" ]; then
+    _rc=1
+    _status="missing"
+    _model_status="missing"
+    _reason="python_missing"
+  else
+    if [ "${MODE}" = "drumsep-verify-only" ] && [ "${3:-}" != "checked" ] &&
+        ! verify_drumsep_package_integrity "${_py}" >> "${_verify_log}" 2>&1; then
+      _rc=5
+    else
+      run_drumsep_runtime_check "${_backend}" "${_source}" "${_py}" >> "${_verify_log}" 2>&1
+      _rc=$?
+    fi
+    case "${_rc}" in
+      0) _status="ok"; _model_status="ok"; _reason="ok" ;;
+      2) _status="model_missing"; _model_status="missing"; _reason="model_missing" ;;
+      3) _status="broken"; _model_status="load_failed"; _reason="model_load_failed" ;;
+      4) _status="broken"; _model_status="invalid"; _reason="model_integrity_failed" ;;
+      5) _status="broken"; _model_status="unverified"; _reason="pip_check_failed" ;;
+      *) _status="broken"; _model_status="unverified"; _reason="verify_failed" ;;
+    esac
+  fi
+  # CPU via ROCm has its own verdict in modular Setup. It must never change
+  # the native ROCm (GPU) marker or claim there is a dedicated CPU venv.
+  if [ "${_backend}" = "${_source}" ]; then
+    if [ "${_source}" = "rocm" ]; then
+      write_drumsep_rocm_state "${_status}" "${_model_status}" "${_reason}" || return 1
+    else
+      write_drumsep_state "${_status}" "${_model_status}" "${_reason}" || return 1
+    fi
+  fi
+  if [ "${MODE}" = "drumsep-verify-only" ]; then
+    printf '%s\n' "${_reason}"
+  fi
+  [ "${_rc}" -eq 0 ]
+)
 
 install_drumsep_mdxc_packages() {
   _py="$1"
@@ -1499,10 +1524,11 @@ verify_drumsep_package_integrity() {
   if _check_output="$("${_py}" -m pip check 2>&1)"; then
     log_step "DrumSep package integrity check passed"
     return 0
+  else
+    _check_rc=$?
   fi
-  _unexpected="$(printf "%s\n" "${_check_output}" | grep -Fvx "${_allowed}" || true)"
-  if [ -n "${_unexpected}" ]; then
-    log_step "DrumSep package integrity check failed: ${_unexpected}"
+  if [ "${_check_rc}" -ne 1 ] || [ "${_check_output}" != "${_allowed}" ]; then
+    log_step "DrumSep package integrity check failed: ${_check_output}"
     return 1
   fi
   log_step "DrumSep package integrity check accepted unused Demucs-only diffq metadata dependency"
@@ -1635,6 +1661,13 @@ install_drumsep_runtime() {
       write_drumsep_state "install_failed" "missing" "cpu_torch_install_failed"
       return 1
     fi
+  elif command -v wheelcache_pip_available >/dev/null 2>&1 && wheelcache_pip_available; then
+    if ! pip_install_with_scope drumsep "${_drumsep_py}" --index-url "${DRUMSEP_CPU_TORCH_INDEX_URL}" \
+      "torch==${DRUMSEP_TORCH_VERSION}+cpu" \
+      "torchvision==${DRUMSEP_TORCHVISION_VERSION}+cpu" >> "${_drumsep_log}" 2>&1; then
+      write_drumsep_state "install_failed" "missing" "cpu_torch_install_failed"
+      return 1
+    fi
   else
     if ! "${_drumsep_py}" -m pip install --no-cache-dir --index-url "${DRUMSEP_CPU_TORCH_INDEX_URL}" \
       "torch==${DRUMSEP_TORCH_VERSION}+cpu" \
@@ -1705,7 +1738,9 @@ resolve_core_target() {
 venv_torch_requires_rebuild() {
   _venv_py="$1"
   [ -x "${_venv_py}" ] || return 1
-  _probe="$("${_venv_py}" - <<'PY' 2>/dev/null || true
+  _probe="$(STEMWERK_BACKEND="${BACKEND:-}" "${_venv_py}" - <<'PY' 2>/dev/null || true
+import os
+backend = os.environ.get("STEMWERK_BACKEND", "")
 try:
     import torch
     ver = getattr(torch, "__version__", "")
@@ -1713,7 +1748,10 @@ try:
     parts = core.split(".")
     major = int(parts[0])
     minor = int(parts[1])
-    if major > 2 or (major == 2 and minor >= 6):
+    hip = getattr(getattr(torch, "version", None), "hip", None)
+    if backend == "rocm" and (major, minor) == (2, 10) and hip:
+        print("ok|" + ver)
+    elif major > 2 or (major == 2 and minor >= 6):
         print("rebuild|" + ver)
     else:
         print("ok|" + ver)
@@ -1921,6 +1959,17 @@ if [ -z "${RUNTIME_BASE}" ]; then
   exit 1
 fi
 
+# Exit before bootstrap discovery, provision, or log truncation.
+if [ "${MODE}" = "drumsep-verify-only" ]; then
+  export PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INDEX=1
+  case "${COMPONENT_BACKEND}:${DRUMSEP_VERIFY_SOURCE}" in
+    cpu:cpu|cpu:rocm) verify_drumsep_runtime "${DRUMSEP_VERIFY_SOURCE}" ;;
+    rocm:rocm) verify_drumsep_rocm_runtime ;;
+    *) exit 64 ;;
+  esac
+  exit $?
+fi
+
 log_stage "Bootstrap started"
 log_step "Requested mode: ${MODE}"
 log_step "Downloaded models are kept at: $(model_cache_dir)"
@@ -2050,6 +2099,22 @@ elif [ "${ROCM_MODE}" -eq 1 ]; then
   CORE_EXTRA="[rocm]"
   PROFILE="linux-rocm"
   BACKEND="rocm"
+fi
+
+# Component setup has an explicit profile. Legacy Setup retains auto detection.
+if [ "${COMPONENT_BACKEND}" = "cpu" ]; then
+  BACKEND="cpu"
+  PROFILE="linux-cpu"
+  PACKAGE="audio-separator==0.23.0"
+  CORE_EXTRA=""
+elif [ "${COMPONENT_BACKEND}" = "rocm" ]; then
+  if [ "${ROCM_GFX1201}" -ne 1 ]; then
+    log_step "Selected ROCm profile requires a detected gfx1201 adapter"
+    exit 1
+  fi
+  BACKEND="rocm"
+  PROFILE="linux-rocm"
+  CORE_EXTRA="[rocm]"
 fi
 
 if [ "${MODE}" = "ready-to-go-verify" ]; then
@@ -2415,13 +2480,17 @@ else
 
     if [ "${BACKEND}" = "cpu" ]; then
       log_stage "Installing CPU torch"
+      prepare_main_torch_wheelcache "cpu"
       install_linux_torch_stack "cpu" || set_status "deps_failed" "torch_cpu_install_failed"
+      STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
       log_nvidia_packages "CPU torch install"
       PACKAGE="audio-separator==0.23.0"
       CORE_EXTRA=""
     elif [ "${BACKEND}" = "cuda" ]; then
       log_stage "Installing CUDA torch"
+      prepare_main_torch_wheelcache "cuda"
       install_linux_torch_stack "cuda" || set_status "deps_failed" "torch_cuda_install_failed"
+      STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
       log_nvidia_packages "CUDA torch install"
     fi
 
@@ -2500,14 +2569,21 @@ if [ "${BACKEND}" = "rocm" ]; then
         IDX_LIST="${IDX_LIST} https://download.pytorch.org/whl/rocm6.1 https://download.pytorch.org/whl/rocm6.0 https://download.pytorch.org/whl/rocm5.7 https://download.pytorch.org/whl/rocm5.6"
       fi
 
+      if [ "${COMPONENT_BACKEND}" = "rocm" ]; then
+        IDX_LIST="https://download.pytorch.org/whl/rocm7.0"
+      fi
+
       for idx in ${IDX_LIST}
       do
         log_step "Trying ROCm torch index: ${idx} (no extra index; CUDA deps blocked)"
+        prepare_main_torch_wheelcache "rocm" "${idx}"
         if ! install_linux_torch_stack "rocm" "${idx}"; then
+          STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
           log_step "ROCm torch pip install failed for ${idx}"
           rocm_fail_reason="rocm_wheel_not_found"
           continue
         fi
+        STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
         log_nvidia_packages "ROCm torch install"
 
         probe_line="$("${VENV_PY}" - <<'PY' 2>&1
@@ -2609,6 +2685,11 @@ EOF
           rocm_fail_reason="rocm7_stack_unavailable_for_gfx1201"
         fi
         ROCM_FALLBACK_REASON="${rocm_fail_reason}"
+        if [ "${COMPONENT_BACKEND}" = "rocm" ]; then
+          set_status "deps_failed" "${rocm_fail_reason}"
+          write_state
+          exit 1
+        fi
         log_step "ROCm torch install/probe failed; falling back to CPU (reason=${rocm_fail_reason})"
         ACTIVE_TORCH_VERSION="${PINNED_TORCH_VERSION}"
         ACTIVE_TORCHVISION_VERSION="${PINNED_TORCHVISION_VERSION}"
@@ -2634,6 +2715,13 @@ PY
       log_step "Pinned torch version for downstream installs: ${TORCH_VER}"
       {
         echo "numpy==${PINNED_NUMPY_VERSION}"
+        if [ -n "${COMPONENT_BACKEND}" ]; then
+          echo "onnx2torch==1.5.15"
+          if [ "${COMPONENT_BACKEND}" = "rocm" ]; then
+            echo "onnx==1.22.0"
+            echo "onnxruntime==1.29.0"
+          fi
+        fi
         echo "llvmlite==${PINNED_LLVM_VERSION}"
         echo "numba==${PINNED_NUMBA_VERSION}"
         echo "librosa==0.11.0"
@@ -2680,6 +2768,11 @@ PY
     fi
 
     if [ "${core_install_rc}" -ne 0 ] && [ -n "${CORE_EXTRA}" ] && [ "${CORE_SUPPORTS_EXTRAS:-0}" -eq 1 ] && [ -n "${CORE_TARGET:-}" ]; then
+      if [ "${COMPONENT_BACKEND}" = "rocm" ]; then
+        set_status "deps_failed" "rocm_core_install_failed"
+        write_state
+        exit 1
+      fi
       log_step "GPU/ROCm core install failed; falling back to CPU packages"
       CORE_EXTRA=""
       PROFILE="linux-cpu"
@@ -2734,6 +2827,11 @@ PY
     if [ "${audio_install_rc}" -ne 0 ] && [ "${PACKAGE}" != "audio-separator==0.23.0" ]; then
       if detect_build_tools_missing_log "${audio_install_log}"; then
         mark_build_tools_missing
+      fi
+      if [ "${COMPONENT_BACKEND}" = "rocm" ]; then
+        set_status "deps_failed" "rocm_audio_install_failed"
+        write_state
+        exit 1
       fi
       log_step "GPU audio-separator install failed; falling back to CPU package"
       PACKAGE="audio-separator==0.23.0"
@@ -3114,6 +3212,22 @@ if [ "${FINAL_OK}" -eq 1 ] && [ "${RUNTIME_STRICT_OK}" -eq 1 ] && { [ "${STATUS}
   STATUS="ok"
   STATUS_REASON=""
   log_step "Runtime verification passed."
+fi
+
+if [ "${MODE}" = "component-main" ]; then
+  if [ "${STATUS}" = "ok" ] && [ "${FINAL_OK}" -eq 1 ] && [ "${RUNTIME_STRICT_OK}" -eq 1 ]; then
+    if ! "${VENV_PY}" -I -B "${SCRIPT_DIR}/_internal/stemwerk_component_setup.py"         verify-models --base "${RUNTIME_BASE}" --models "$(model_cache_dir)" >> "${LOG_FILE}" 2>&1; then
+      set_status "deps_failed" "normal_model_verification_failed"
+      write_state
+      exit 1
+    fi
+    CORE_MODEL_PREFETCH_STATUS="ok"
+    write_ready_to_go_state "cpu" "skipped" "missing" "" "ok"
+    write_state
+    exit 0
+  fi
+  write_state
+  exit 1
 fi
 
 READY_RUNTIME_KIND="cpu"

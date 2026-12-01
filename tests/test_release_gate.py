@@ -586,12 +586,47 @@ def test_contract_windows_drive_path_does_not_silently_become_valid(tmp_path: Pa
 def test_real_production_payload_contract_still_parses() -> None:
     contract = release_gate.parse_production_payload_contract(release_gate.PRODUCTION_PAYLOAD_CONTRACT)
     required = release_gate.required_files_for_platform(contract, "reapack")
-    assert len(required) == 91
+    assert len(required) == 94
     assert {
         "scripts/reaper/STEMwerk_De-Reverb.lua",
         "scripts/reaper/_internal/STEMwerk_Dereverb_Import.lua",
         "scripts/reaper/_internal/STEMwerk_Dereverb_Workflow.lua",
+        "scripts/reaper/_internal/STEMwerk_Source_State.lua",
+        "scripts/reaper/_internal/STEMwerk_Setup_Model.lua",
         "scripts/reaper/_internal/stemwerk_model_catalog.py",
         "scripts/reaper/_internal/stemwerk_model_provision.py",
         "scripts/reaper/_internal/stemwerk_wav_validation.py",
     } <= required
+
+
+def test_dev_snapshot_index_strictly_validates_source_state_and_no_deferral(tmp_path: Path) -> None:
+    import importlib.util
+
+    builder_path = release_gate.ROOT / "tools" / "build_modular_setup_resources.py"
+    spec = importlib.util.spec_from_file_location("_test_mod_builder", builder_path)
+    assert spec is not None and spec.loader is not None
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+
+    dev_index = tmp_path / "dev-index.xml"
+    xml_text = builder.reapack_snapshot(
+        "https://raw.githubusercontent.com/stemwerk/STEMwerk-reaper/0123456789abcdef0123456789abcdef01234567"
+    )
+    dev_index.write_text(xml_text, encoding="utf-8")
+
+    sections, fail_count = release_gate.run_check(release_gate.ROOT, index_path=dev_index)
+    assert fail_count == 0
+    by_name = {s.name: s for s in sections}
+    assert by_name["C. Runtime dependency completeness"].status == "PASS"
+    assert by_name["F. Production payload contract completeness"].status == "PASS"
+    assert "deferred to next release index" not in "\n".join(by_name["C. Runtime dependency completeness"].messages)
+    assert "deferred to next release index" not in "\n".join(by_name["F. Production payload contract completeness"].messages)
+
+    # Removing STEMwerk_Source_State.lua from the snapshot index must fail C and F strictly.
+    stripped = dev_index.read_text(encoding="utf-8").replace("STEMwerk_Source_State.lua", "MISSING_DEV_FILE.lua")
+    dev_index.write_text(stripped, encoding="utf-8")
+    sections_stripped, fail_stripped = release_gate.run_check(release_gate.ROOT, index_path=dev_index)
+    assert fail_stripped >= 2
+    by_name_stripped = {s.name: s for s in sections_stripped}
+    assert by_name_stripped["C. Runtime dependency completeness"].status == "FAIL"
+    assert by_name_stripped["F. Production payload contract completeness"].status == "FAIL"

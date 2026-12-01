@@ -419,10 +419,44 @@ def check_payload_completeness(root: Path, sources: list[SourceEntry], source_wa
     return section, payload_paths
 
 
-def check_runtime_dependencies(root: Path, payload_paths: set[str]) -> Section:
+def load_deferred_development_payload(
+    root: Path, tree: ET.ElementTree | None, is_custom_index: bool = False
+) -> set[str]:
+    """Defer unreleased 2.3.2 development modules only while checked-in index.xml
+    is still pinned to released 2.3.1.3 and VERSION == '2.3.1.3'. Custom --index
+    snapshots and any post-2.3.1.3 release bump enforce strict parity with zero exemptions.
+    """
+    if is_custom_index or tree is None:
+        return set()
+    version_path = root / "VERSION"
+    if not version_path.exists():
+        return set()
+    if version_path.read_text(encoding="utf-8").strip() != "2.3.1.3":
+        return set()
+    ver_el = tree.find("./category/reapack/version")
+    if ver_el is None or (ver_el.get("name") or "").strip() != "2.3.1.3":
+        return set()
+    builder_path = root / "tools" / "build_modular_setup_resources.py"
+    if not builder_path.exists():
+        return set()
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_sw_mod_builder", builder_path)
+    if spec is None or spec.loader is None:
+        return set()
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    dev_names = getattr(mod, "DEVELOPMENT_PAYLOAD", ())
+    return {f"scripts/reaper/_internal/{name}" for name in dev_names}
+
+
+def check_runtime_dependencies(
+    root: Path, payload_paths: set[str], deferred: set[str] | None = None
+) -> Section:
     section = Section("C. Runtime dependency completeness")
     deps: set[str] = set()
     dynamic_warnings: list[str] = []
+    deferred_set = deferred or set()
 
     for lua_file in iter_lua_files(root):
         text = read_text(lua_file)
@@ -440,11 +474,22 @@ def check_runtime_dependencies(root: Path, payload_paths: set[str]) -> Section:
         for d in missing_local:
             section.note(f" - {d}")
 
-    missing_in_payload = sorted([d for d in deps if d not in payload_paths])
+    missing_in_payload = sorted(
+        [d for d in deps if d not in payload_paths and d not in deferred_set]
+    )
     if missing_in_payload:
         section.fail("runtime dependencies missing from index.xml payload:")
         for d in missing_in_payload:
             section.note(f" - {d}")
+
+    deferred_in_payload = sorted(
+        [d for d in deps if d in deferred_set and d not in payload_paths]
+    )
+    if deferred_in_payload:
+        section.note(
+            "deferred to next release index (DEVELOPMENT_PAYLOAD): "
+            + ", ".join(deferred_in_payload)
+        )
 
     if dynamic_warnings:
         for w in dynamic_warnings:
@@ -668,7 +713,9 @@ def check_immutable_payload_refs(root: Path, sources: list[SourceEntry], network
     return section
 
 
-def check_production_payload_contract(root: Path, payload_paths: set[str]) -> Section:
+def check_production_payload_contract(
+    root: Path, payload_paths: set[str], deferred: set[str] | None = None
+) -> Section:
     """Validate index.xml against tools/production_payload_contract.txt --
     the normative production payload definition (see that file's header).
     This is the primary completeness authority for 2.3.1.0; the static
@@ -687,6 +734,7 @@ def check_production_payload_contract(root: Path, payload_paths: set[str]) -> Se
         section.fail(f"could not parse production payload contract: {exc}")
         return section
 
+    deferred_set = deferred or set()
     required = required_files_for_platform(contract, "reapack")
 
     missing_local = sorted(r for r in required if not (root / r).exists())
@@ -695,11 +743,22 @@ def check_production_payload_contract(root: Path, payload_paths: set[str]) -> Se
         for r in missing_local:
             section.note(f" - {r}")
 
-    missing_in_payload = sorted(r for r in required if r not in payload_paths)
+    missing_in_payload = sorted(
+        r for r in required if r not in payload_paths and r not in deferred_set
+    )
     if missing_in_payload:
         section.fail("contract-required files missing from index.xml payload:")
         for r in missing_in_payload:
             section.note(f" - {r}")
+
+    deferred_in_payload = sorted(
+        r for r in required if r in deferred_set and r not in payload_paths
+    )
+    if deferred_in_payload:
+        section.note(
+            "deferred to next release index (DEVELOPMENT_PAYLOAD): "
+            + ", ".join(deferred_in_payload)
+        )
 
     # Drift guard: anything the static/dynamic scan finds that the contract
     # doesn't cover (as required or optional) is a signal the contract needs
@@ -729,9 +788,13 @@ def check_production_payload_contract(root: Path, payload_paths: set[str]) -> Se
     return section
 
 
-def run_check(root: Path, network: bool = False) -> tuple[list[Section], int]:
+def run_check(
+    root: Path, network: bool = False, index_path: Path | None = None
+) -> tuple[list[Section], int]:
     sections: list[Section] = []
-    tree, index_raw, parse_errors = parse_index(root / "index.xml")
+    target_index = index_path if index_path is not None else (root / "index.xml")
+    is_custom_index = index_path is not None and index_path.resolve() != (root / "index.xml").resolve()
+    tree, index_raw, parse_errors = parse_index(target_index)
 
     sanity = check_xml_and_version(root, tree, index_raw)
     for err in parse_errors:
@@ -748,12 +811,13 @@ def run_check(root: Path, network: bool = False) -> tuple[list[Section], int]:
         payload_section.fail("skipped: index.xml could not be parsed")
     sections.append(payload_section)
 
-    runtime_section = check_runtime_dependencies(root, payload_paths)
+    deferred = load_deferred_development_payload(root, tree, is_custom_index=is_custom_index)
+    runtime_section = check_runtime_dependencies(root, payload_paths, deferred=deferred)
     sections.append(runtime_section)
     sections.append(check_bootstrap_guard_payload(root, payload_paths))
     sections.append(check_vendor_wheel_index_parity(root, sources, network=network))
     sections.append(check_immutable_payload_refs(root, sources, network=network))
-    sections.append(check_production_payload_contract(root, payload_paths))
+    sections.append(check_production_payload_contract(root, payload_paths, deferred=deferred))
 
     fail_count = sum(1 for s in sections if s.status == "FAIL")
     return sections, fail_count
@@ -779,12 +843,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="STEMwerk release gate / ReaPack payload audit")
     parser.add_argument("--check", action="store_true", help="Run release gate checks")
     parser.add_argument("--network", action="store_true", help="Also verify wheel <source> URLs hash-match the repo files")
+    parser.add_argument("--index", type=Path, default=None, help="Audit an alternate ReaPack index (strict mode, no dev exemptions)")
     args = parser.parse_args(argv)
 
     if not args.check:
         parser.error("only --check is supported")
 
-    sections, fail_count = run_check(ROOT, network=args.network)
+    sections, fail_count = run_check(ROOT, network=args.network, index_path=args.index)
     print_report(sections, fail_count)
     return 1 if fail_count else 0
 

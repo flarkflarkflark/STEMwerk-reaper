@@ -1,0 +1,1125 @@
+"""Shared STEMwerk setup selection and verified resource planning."""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+# The setup entry point uses isolated Python. Resolve bundled modules explicitly.
+sys.path.insert(0, str(HERE))
+import stemwerk_model_provision as provision
+import stemwerk_wheel_cache as wheel_cache
+
+REGISTRY = json.loads((HERE / "stemwerk_components.json").read_text(encoding="utf-8"))
+CATALOG = provision.load_catalog()
+MODELS = {
+    **json.loads((HERE / "stemwerk_core_models.json").read_text(encoding="utf-8")),
+    **CATALOG.MODEL_CATALOG,
+}
+LOCAL_ONLY = {model_id for model_id, model in MODELS.items() if model.get("provisioning_source") == "local"}
+DRUM_VENVS = {"cpu": ".venv-drumsep", "rocm": ".venv-drumsep-rocm"}
+DRUM_FAILURES = {
+    "python_missing", "verify_failed", "pip_check_failed", "model_missing",
+    "model_load_failed", "model_integrity_failed", "runtime_changed",
+    "drum_runtime_missing",
+}
+
+PCI_FAMILIES = {
+    "0x7550": "Navi 48",
+    "0x15bf": "Phoenix",
+}
+
+
+def supported(component, system, machine):
+    return component["required"] or system == "Linux" or (
+        system == "Darwin" and machine in {"arm64", "aarch64"}
+        and component["id"] == "drum_separation"
+    )
+
+
+def resolve(selected, system, machine):
+    """Resolve user selection to unique resources with explicit owners."""
+    selected = set(selected)
+    components = []
+    models = {}
+    assets = {}
+    runtimes = {}
+    for component in REGISTRY["components"]:
+        cid = component["id"]
+        if cid not in selected and not component["required"]:
+            continue
+        if not supported(component, system, machine):
+            raise ValueError("unsupported_component")
+        selected.discard(cid)
+        components.append(cid)
+        for runtime in component["runtime"]:
+            runtimes.setdefault(runtime, []).append(cid)
+        for model_id in component["models"]:
+            models.setdefault(model_id, []).append(cid)
+            for asset in MODELS[model_id]["assets"]:
+                entry = assets.setdefault(asset["file"], {
+                    **asset, "model": model_id,
+                    "source": "local" if model_id in LOCAL_ONLY else "download",
+                    "owners": [],
+                })
+                if entry["sha256"] != asset["sha256"]:
+                    raise ValueError("conflicting_model_identity")
+                if cid not in entry["owners"]:
+                    entry["owners"].append(cid)
+    if selected:
+        raise ValueError("unknown_component")
+    return {"schema": REGISTRY["schema"], "components": components, "models": models,
+            "assets": assets, "runtimes": runtimes}
+
+
+def asset_status(path, entry):
+    if path.is_symlink():
+        return "invalid"
+    return provision.verify_file(CATALOG, MODELS[entry["model"]], entry, str(path))["state"]
+
+
+def bundled_models(model):
+    folder = "drumsep-models" if model == "drumsep" else "models"
+    return HERE.parent / "_bundled" / folder
+
+
+def make_plan(selected, cache, system, machine):
+    plan = resolve(selected, system, machine)
+    for filename, asset in plan["assets"].items():
+        asset["state"] = asset_status(cache / filename, asset)
+        if asset["state"] != "ok" and asset["source"] == "download":
+            if asset_status(bundled_models(asset["model"]) / filename, asset) == "ok":
+                asset["source"] = "bundled"
+    missing = [asset for asset in plan["assets"].values() if asset["state"] != "ok"]
+    plan["model_bytes"] = sum(asset["size"] for asset in missing)
+    for source in ("download", "local"):
+        plan[source + "_bytes"] = sum(asset["size"] for asset in missing if asset["source"] == source)
+    plan["model_space_peak_bytes"] = plan["model_bytes"]
+    plan["free_model_bytes"] = provision._free_bytes(str(cache))
+    return plan
+
+
+def has_rocm_gfx_override(environ=None):
+    env = os.environ if environ is None else environ
+    return any(value and key.startswith("HSA_OVERRIDE_GFX_VERSION") for key, value in env.items())
+
+
+def is_rocm_qualified_adapter(record, environ=None):
+    if str(record.get("device", "")).lower() != "0x7550":
+        return False
+    if record.get("gfx_override") or has_rocm_gfx_override(environ):
+        return False
+    if str(record.get("arch", "")).partition(":")[0] != "gfx1201":
+        return False
+    simd_count = record.get("simd_count")
+    if simd_count is not None and simd_count != 112:
+        return False
+    marketing = str(record.get("marketing_name", "")).strip()
+    if marketing:
+        return marketing.casefold() == "amd radeon rx 9070"
+    return simd_count == 112
+
+
+def supported_backends_for_host(system, hardware, environ=None):
+    if system != "Linux":
+        return ["cpu"]
+    if any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
+        return ["auto", "cpu", "rocm"]
+    return ["auto", "cpu"]
+
+
+def recommended_backend_for_host(system, hardware, environ=None):
+    if system == "Linux" and any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
+        return "rocm"
+    return "cpu"
+
+
+def resolve_backend(requested, system, hardware, environ=None):
+    if requested == "auto":
+        return recommended_backend_for_host(system, hardware, environ)
+    if requested in {"cpu", "rocm"}:
+        return requested
+    raise ValueError("unsupported_backend")
+
+
+def drum_python(base, source):
+    return base / DRUM_VENVS[source] / "bin/python"
+
+
+def drum_marker_path(base, source):
+    suffix = "_rocm" if source == "rocm" else ""
+    return base / "state" / f"drumsep_runtime{suffix}.env"
+
+
+def drum_marker(base, source):
+    try:
+        return dict(line.split("=", 1) for line in drum_marker_path(base, source).read_text(
+            encoding="utf-8").splitlines() if "=" in line)
+    except (OSError, UnicodeError):
+        return {}
+
+
+def drum_identity(base, cache, source, *, stage_g=False):
+    """Identify the interpreter, installed stack, checked assets and resolver."""
+    python = drum_python(base, source)
+    venv = python.parent.parent
+    files = [python, venv, venv / "pyvenv.cfg"]
+    for site in sorted(venv.glob("lib/python*/site-packages")):
+        for pattern in ("*.dist-info/METADATA", "*.dist-info/RECORD"):
+            files.extend(sorted(site.glob(pattern)))
+        files.extend(site / module for module in (
+            "torch/__init__.py", "audio_separator/separator/separator.py",
+            "audio_separator/separator/architectures/mdxc_separator.py",
+            "audio_separator/separator/uvr_lib_v5/tfc_tdf_v3.py",
+        ))
+    pins = [(asset["file"], asset["sha256"], asset["size"]) for asset in MODELS["drumsep"]["assets"]]
+    files.extend(cache / name for name, _, _ in pins)
+    stamps = []
+    for path in files:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            stamps.append((str(path), None))
+        else:
+            stamps.append((str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
+                           stat.st_mtime_ns, stat.st_ctime_ns))
+    digest = hashlib.sha256(json.dumps([pins, stamps]).encode("utf-8"))
+    for source_file in (HERE / "stemwerk_drumsep_process.py", HERE.parent / "STEMwerk_Bootstrap_Linux.sh",
+                        HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py"):
+        contents = source_file.read_bytes()
+        if stage_g and source_file.name in REGISTRY["drumsep_stage_g_identity"]:
+            revision = REGISTRY["drumsep_stage_g_identity"][source_file.name]
+            if hashlib.sha256(contents).hexdigest() != revision["current_sha256"]:
+                return None
+            lines = contents.decode("utf-8").splitlines(keepends=True)
+            for start, end, replacement in reversed(revision["reverse_line_edits"]):
+                lines[start:end] = [replacement]
+            contents = "".join(lines).encode("utf-8")
+            if hashlib.sha256(contents).hexdigest() != revision["legacy_sha256"]:
+                return None
+        digest.update(contents)
+    return digest.hexdigest()
+
+
+def verified_drum_source(base, cache, state, backend):
+    """Check the backend receipt and return only its verified interpreter source."""
+    failure = state.get("component_verification", {}).get("drum_separation", {})
+    failed_backend = failure.get("backend")
+    if failure.get("status") == "failed" and (failed_backend == backend or failed_backend not in ("cpu", "rocm")):
+        return None, failure.get("reason") or "verify_failed"
+    receipt = state.get("drum_verification", {}).get(backend, {})
+    source = receipt.get("source")
+    allowed = ("cpu", "rocm") if backend == "cpu" else ("rocm",)
+    if not any(drum_python(base, candidate).is_file() for candidate in allowed):
+        return None, "drum_runtime_missing"
+    if not receipt:
+        marker = drum_marker(base, backend)
+        reason = marker.get("STATUS_REASON") if marker.get("STATUS") != "ok" else None
+        return None, reason or "receipt_missing"
+    if source not in allowed or not drum_python(base, source).is_file() or cache is None:
+        return None, "runtime_changed"
+    if receipt.get("status") != "ok":
+        return None, receipt.get("reason") or "verify_failed"
+    identity = receipt.get("identity")
+    if identity != drum_identity(base, cache, source):
+        if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+            return None, "runtime_changed"
+        # Stage H changed rendering, and Stage I changed provisioning. Neither
+        # changed the Stage G backend verification or the pinned model loader.
+        # Recompute the earlier receipt with today's *same* runtime and assets.
+        if identity != drum_identity(base, cache, source, stage_g=True):
+            return None, "runtime_changed"
+    if source == backend:
+        marker = drum_marker(base, source)
+        prefix = "DRUMSEP_ROCM_" if source == "rocm" else "DRUMSEP_"
+        if marker.get("STATUS") != "ok" or marker.get(prefix + "MODEL_STATUS") != "ok":
+            return None, marker.get("STATUS_REASON") or "verify_failed"
+        marker_python = marker.get(prefix + "PYTHON")
+        if marker_python and Path(marker_python) != drum_python(base, source):
+            return None, "runtime_changed"
+    return source, None
+
+
+def drum_readiness(base, cache, probes, state, backend):
+    source, reason = verified_drum_source(base, cache, state, backend)
+    if source is None:
+        return False, reason
+    return bool(probes.get("drum_sources", {}).get(source, {}).get(backend)), None
+
+
+def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None):
+    main_present = base is not None and (base / ".venv/bin/python").is_file()
+    drum_present = {
+        "cpu": base is not None and (base / ".venv-drumsep/bin/python").is_file(),
+        "rocm": base is not None and (base / ".venv-drumsep-rocm/bin/python").is_file(),
+    }
+    rocm_hw = any(is_rocm_qualified_adapter(row) for row in (hardware or []))
+    result = {}
+    for cid in plan["components"]:
+        owned_assets = [asset for asset in plan["assets"].values() if cid in asset["owners"]]
+        missing = [name for name, asset in plan["assets"].items()
+                   if cid in asset["owners"] and asset["state"] != "ok"]
+        runtime = [name for name, owners in plan["runtimes"].items() if cid in owners]
+        invalid = [name for name in missing if plan["assets"][name].get("state") == "invalid"]
+        row = {
+            "missing": missing,
+            # Subset of ``missing`` whose file exists but fails its pinned checks
+            # (corrupt/tampered), so the GUI can tell "absent" from "invalid".
+            "invalid": invalid,
+            "runtime": runtime,
+            "models_total": len(owned_assets),
+            "models_verified": len(owned_assets) - len(missing),
+            "models_ready": not missing,
+        }
+        if base is not None:
+            row["runtime_installed"] = main_present and (
+                "drum" not in runtime or drum_present["cpu"] or drum_present["rocm"]
+            )
+        for backend in ("cpu", "rocm"):
+            drum_ok = True
+            if "drum" in runtime:
+                drum_ok, reason = (drum_readiness(base, cache, probes, state or {}, backend)
+                                   if base is not None else (False, None))
+                row.setdefault("runtime_verified", {})[backend] = drum_ok
+                if reason:
+                    row.setdefault("runtime_details", {})[backend] = reason
+            runtime_ok = all(probes.get(name, {}).get(backend) for name in runtime if name != "drum")
+            if drum_ok and runtime_ok and ("drum" not in runtime or backend != "rocm" or rocm_hw):
+                row[backend] = "models_missing" if missing else "ready"
+            elif base is None:
+                row[backend] = "runtime_unverified" if backend == "cpu" else "backend_unverified"
+            elif backend == "rocm" and not rocm_hw:
+                row[backend] = "unsupported"
+            elif not main_present or ("drum" in runtime and not (
+                drum_present[backend] or (backend == "cpu" and drum_present["rocm"])
+            )):
+                row[backend] = "not_installed"
+            else:
+                row[backend] = "runtime_unverified" if backend == "cpu" else "backend_unverified"
+        if (state or {}).get("component_verification", {}).get(cid, {}).get("status") == "failed":
+            failed_backend = state["component_verification"][cid].get("backend")
+            # Distinguishes a recorded verification FAILURE from "not verified yet".
+            row["verification_failed"] = failed_backend if failed_backend in ("cpu", "rocm") else True
+            for target_b in (failed_backend,) if failed_backend in ("cpu", "rocm") else ("cpu", "rocm"):
+                if row.get(target_b) == "ready":
+                    row[target_b] = "runtime_unverified" if target_b == "cpu" else "backend_unverified"
+        result[cid] = row
+    return result
+
+
+def migrate(cache, system, machine):
+    ambiguous = []
+    for component in REGISTRY["components"]:
+        cid = component["id"]
+        if component["required"] or not supported(component, system, machine):
+            continue
+        plan = make_plan([cid], cache, system, machine)
+        if any(cid in entry["owners"] and entry["state"] != "missing"
+               for entry in plan["assets"].values()):
+            ambiguous.append(cid)
+    return {"schema": 1, "selected": ["normal_stems"], "ambiguous": ambiguous, "owned": []}
+
+
+def removable(before, after, owned):
+    return set(before["assets"]).intersection(owned).difference(after["assets"])
+
+
+def import_local(model_id, missing, cache, source):
+    """Verify all missing local files before publishing any of them."""
+    if not missing:
+        return
+    if source is None or not source.is_dir() or source.resolve() == cache.resolve():
+        raise ValueError("local_source_required")
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".stemwerk-import-", dir=cache) as tmp:
+        for asset in missing:
+            name = asset["file"]
+            origin = source / name
+            staged = Path(tmp) / name
+            if origin.is_symlink() or not origin.is_file() or origin.stat().st_size != asset["size"]:
+                raise ValueError("local_source_invalid")
+            with origin.open("rb") as reader, staged.open("xb") as writer:
+                remaining = asset["size"]
+                while remaining:
+                    chunk = reader.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        break
+                    writer.write(chunk)
+                    remaining -= len(chunk)
+                if reader.read(1):
+                    raise ValueError("local_source_invalid")
+                writer.flush()
+                os.fsync(writer.fileno())
+            if asset_status(staged, {**asset, "model": model_id}) != "ok":
+                raise ValueError("local_source_invalid")
+        for asset in missing:
+            target = cache / asset["file"]
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                raise ValueError("unsafe_model_target")
+        for asset in missing:
+            target = cache / asset["file"]
+            if target.exists():
+                provision._quarantine(str(target))
+            os.replace(Path(tmp) / asset["file"], target)
+        provision._fsync_dir(str(cache))
+
+
+def verify_models(plan, cache, component, local_source, emit, owned):
+    """Use package-managed sources for Normal/Drum and explicit files for Plus."""
+    for model_id, owners in plan["models"].items():
+        if component not in owners:
+            continue
+        model = MODELS[model_id]
+        missing = [a for a in model["assets"] if asset_status(
+            cache / a["file"], {**a, "model": model_id}) != "ok"]
+        if not missing:
+            continue
+        emit({"event": "stage", "stage": "model_import" if model_id in LOCAL_ONLY else "model_download",
+              "component": component, "model": model_id})
+        emit({"event": "model", "component": component, "model": model_id})
+        if model_id in LOCAL_ONLY:
+            import_local(model_id, missing, cache, local_source)
+        else:
+            bundle = bundled_models(model_id)
+            bundled = [asset for asset in missing if asset_status(
+                bundle / asset["file"], {**asset, "model": model_id}) == "ok"]
+            import_local(model_id, bundled, cache, bundle)
+            owned.update(asset["file"] for asset in bundled)
+            for asset in missing:
+                target = cache / asset["file"]
+                if target.is_symlink() or (target.exists() and not target.is_file()):
+                    raise ValueError("unsafe_model_target")
+            if len(bundled) != len(missing):
+                catalog = SimpleNamespace(**{**vars(CATALOG), "MODEL_CATALOG": MODELS})
+                outcome = provision.install_model(
+                    model_id, model_id, catalog=catalog, models_dir=str(cache),
+                    emit=lambda ev, cid=component: emit({**ev, "component": cid}) if isinstance(ev, dict) else None,
+                )
+                if outcome["status"] not in {"installed", "already_installed"}:
+                    raise ValueError(outcome["status"])
+        owned.update(a["file"] for a in missing)
+
+
+# Readiness probes import and check versions only. They never load model weights.
+MAIN_PROBE = """
+import importlib, importlib.metadata as md, json, sys
+import torch
+sys.path.insert(0, sys.argv[1])
+for package in ("audio_separator.separator.architectures.demucs_separator",
+                "stemwerk_core", "torchaudio", "onnxruntime", "samplerate"):
+    importlib.import_module(package)
+from stemwerk_core import devices
+hip = torch.version.hip
+main = md.version("audio-separator") == "0.23.0" and md.version("numpy") == "1.26.4"
+amd = main and torch.__version__ == "2.10.0+rocm7.0" and hip == "7.0.51831"
+cpu = main and (amd or (torch.__version__ in ("2.5.1", "2.5.1+cpu") and not hip and not torch.version.cuda))
+def imports(names):
+    try:
+        for name in names:
+            importlib.import_module(name)
+        return True
+    except Exception:
+        return False
+viperx = imports(("numpy", "scipy", "soundfile", "ml_collections", "yaml", "beartype",
+                  "einops", "rotary_embedding_torch"))
+foxjoy = (imports(("onnx", "onnxruntime", "onnx2torch"))
+          and md.version("onnx2torch") == "1.5.15")
+gpu = False
+if amd and not devices.has_rocm_gfx_override():
+    try:
+        _, adapters, arches = devices.discover_hip_devices()
+        gpu = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
+    except ValueError:
+        pass
+print(json.dumps({"main": {"cpu": cpu, "rocm": gpu},
+                  "viperx": {"cpu": cpu and viperx, "rocm": gpu and viperx},
+                  "foxjoy": {"cpu": cpu and foxjoy, "rocm": gpu and foxjoy}}))
+"""
+DRUM_PROBE = """
+import importlib, importlib.metadata as md, json
+import sys, torch
+sys.path.insert(0, sys.argv[1])
+from stemwerk_core import devices
+for package in ("audio_separator.separator", "numpy", "soundfile", "onnx", "onnxruntime", "onnx2torch"):
+    importlib.import_module(package)
+pins = {"audio-separator": "0.34.1", "numpy": "2.4.6", "onnx": "1.21.0",
+        "onnxruntime": "1.26.0", "onnx2torch": "1.5.15", "numba": "0.65.1"}
+versions = {name: md.version(name) for name in pins}
+pinned = versions == pins
+versions["torch"] = torch.__version__
+source = sys.argv[2]
+cpu = pinned and ((source == "cpu" and torch.__version__ == "2.12.0+cpu" and not torch.version.hip and not torch.version.cuda)
+                 or (source == "rocm" and torch.__version__ in ("2.10.0+rocm7.0", "2.9.1+rocm6.4") and bool(torch.version.hip)))
+gpu = False
+names = []
+if source == "rocm" and pinned and torch.__version__ == "2.10.0+rocm7.0" and torch.version.hip == "7.0.51831" and not devices.has_rocm_gfx_override():
+    try:
+        _, adapters, arches = devices.discover_hip_devices()
+        gpu = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
+        names = [adapter.name for adapter in adapters]
+    except ValueError:
+        pass
+print(json.dumps({"drum": {"cpu": cpu, "rocm": gpu}, "evidence": {
+    "versions": versions, "torch_hip": torch.version.hip or "", "device_names": names
+}}))
+"""
+
+
+def run_probe(python, code, *args):
+    if not python.is_file():
+        return {}
+    env = {**os.environ, "STEMWERK_PROCESSING_MAY_DOWNLOAD": "no"}
+    try:
+        result = subprocess.run([str(python), "-I", "-B", "-c", code, *args],
+                                env=env, capture_output=True, text=True, timeout=25)
+        if result.returncode == 0:
+            return json.loads(result.stdout.splitlines()[-1])
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        pass
+    return {}
+
+
+def runtime_probes(base, system):
+    if system != "Linux":
+        return {}
+    vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
+    probes = run_probe(base / ".venv/bin/python", MAIN_PROBE, vendor_core)
+    # The drum bootstraps use a separate dependency set. Read their own envs
+    # independently, even when the main env can execute both CPU and ROCm.
+    for source in DRUM_VENVS:
+        result = run_probe(drum_python(base, source), DRUM_PROBE, vendor_core, source)
+        if "drum" in result:
+            probes.setdefault("drum_sources", {})[source] = result["drum"]
+    # The existing Linux setup requires FFmpeg; a standalone ffprobe is
+    # optional on Linux and required separately by the macOS package.
+    candidates = [base / "bin/ffmpeg", base / "ffmpeg/ffmpeg", shutil.which("ffmpeg")]
+    try:
+        for line in (base / "state/bootstrap.env").read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key == "FFMPEG_PATH" and Path(value).is_absolute():
+                candidates.append(Path(value))
+    except (OSError, UnicodeError):
+        pass
+    for candidate in candidates:
+        if not candidate or not os.access(candidate, os.X_OK):
+            continue
+        try:
+            if subprocess.run([str(candidate), "-version"], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=3).returncode == 0:
+                return probes
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    probes.pop("main", None)
+    return probes
+
+
+def _gfx_name_from_target_version(raw_value):
+    try:
+        ver = int(raw_value)
+    except (TypeError, ValueError):
+        return ""
+    if ver <= 0:
+        return ""
+    major = ver // 10000
+    minor = (ver // 100) % 100
+    step = ver % 100
+    return f"gfx{major}{minor}{step:x}"
+
+
+def _kfd_gpu_nodes():
+    nodes_by_pci = {}
+    root = Path("/sys/devices/virtual/kfd/kfd/topology/nodes")
+    if not root.is_dir():
+        return nodes_by_pci
+    for node in sorted(root.glob("*")):
+        try:
+            gpu_id = (node / "gpu_id").read_text(encoding="utf-8").strip()
+            if not gpu_id or gpu_id == "0":
+                continue
+            props = {}
+            for line in (node / "properties").read_text(encoding="utf-8").splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2:
+                    props[parts[0]] = parts[1]
+            loc = int(props.get("location_id", "0"))
+            domain = int(props.get("domain", "0"))
+            bus = (loc >> 8) & 0xFF
+            dev = (loc >> 3) & 0x1F
+            fn = loc & 0x07
+            pci = f"{domain:04x}:{bus:02x}:{dev:02x}.{fn}"
+            arch = _gfx_name_from_target_version(props.get("gfx_target_version"))
+            simd = int(props["simd_count"]) if "simd_count" in props else None
+            nodes_by_pci[pci] = {"arch": arch, "simd_count": simd}
+        except (OSError, ValueError):
+            continue
+    return nodes_by_pci
+
+
+def _rocminfo_gpu_agents():
+    binary = shutil.which("rocminfo") or ("/opt/rocm/bin/rocminfo" if Path("/opt/rocm/bin/rocminfo").is_file() else None)
+    if not binary:
+        return []
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k not in {"HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"}
+        and not k.startswith("HSA_OVERRIDE_GFX_VERSION")
+    }
+    try:
+        proc = subprocess.run([binary], env=clean_env, capture_output=True, text=True, timeout=3)
+        text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    agents = []
+    current = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("Agent "):
+            if current and current.get("is_gpu") and str(current.get("arch", "")).startswith("gfx"):
+                agents.append(current)
+            current = {"arch": "", "marketing_name": "", "uuid": "", "is_gpu": False}
+            continue
+        if current is None or ":" not in line:
+            continue
+        key, val = [part.strip() for part in line.split(":", 1)]
+        if key == "Device Type":
+            current["is_gpu"] = "GPU" in val
+        elif key == "Name" and not current["arch"] and val.startswith("gfx"):
+            current["arch"] = val.partition(":")[0]
+        elif key == "Marketing Name" and val:
+            current["marketing_name"] = val
+        elif key == "Uuid" and val:
+            current["uuid"] = val
+    if current and current.get("is_gpu") and str(current.get("arch", "")).startswith("gfx"):
+        agents.append(current)
+    return agents
+
+
+def _short_amd_label(product, marketing_name="", simd_count=None):
+    text = str(marketing_name or "").strip()
+    if text:
+        rx = re.search(r"\b(RX\s*\d+(?:\s*(?:XTX|XT|GRE|M))?)\b", text, flags=re.IGNORECASE)
+        if rx:
+            return re.sub(r"\s+", " ", rx.group(1)).upper().replace("RX", "RX ") .replace("RX  ", "RX ")
+        igpu = re.search(r"\b(Radeon\s+\d+M)\b", text, flags=re.IGNORECASE)
+        if igpu:
+            cleaned = re.sub(r"\s+", " ", igpu.group(1))
+            return "Radeon " + cleaned.split(" ", 1)[1].upper()
+        stripped = re.sub(r"(?i)^AMD\s+", "", text)
+        stripped = re.sub(r"(?i)\s+Graphics$", "", stripped).strip()
+        if stripped:
+            return stripped
+    lower = str(product or "").lower()
+    if lower == "0x7550":
+        if simd_count == 112:
+            return "RX 9070"
+        if simd_count == 128:
+            return "RX 9070 XT"
+        if simd_count == 96:
+            return "RX 9070 GRE"
+        return "AMD Navi 48"
+    if lower == "0x15bf":
+        return "Radeon 780M"
+    return f"AMD {product}"
+
+
+def detected_amd():
+    kfd_map = _kfd_gpu_nodes()
+    agents = _rocminfo_gpu_agents()
+    unused_agents = list(agents)
+    override = has_rocm_gfx_override()
+    pci_rows = []
+    for device in sorted(Path("/sys/bus/pci/devices").glob("*"), key=lambda entry: entry.name):
+        try:
+            vendor = (device / "vendor").read_text(encoding="utf-8").strip().lower()
+            kind = (device / "class").read_text(encoding="utf-8").strip().lower()
+            product = (device / "device").read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if vendor == "0x1002" and kind.startswith("0x03"):
+            pci_rows.append((device, vendor, product))
+    count_7550 = sum(1 for _, _, prod in pci_rows if prod == "0x7550")
+    count_gfx1201 = sum(1 for a in agents if a.get("arch") == "gfx1201")
+    devices = []
+    for device, vendor, product in pci_rows:
+        sub_vendor, sub_device = "", ""
+        try:
+            sub_vendor = (device / "subsystem_vendor").read_text(encoding="utf-8").strip().lower()
+            sub_device = (device / "subsystem_device").read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            pass
+        kfd = kfd_map.get(device.name, {})
+        arch = kfd.get("arch", "")
+        simd_count = kfd.get("simd_count")
+        matched_agent = None
+        if arch:
+            for idx, agent in enumerate(unused_agents):
+                if agent.get("arch") == arch:
+                    matched_agent = unused_agents.pop(idx)
+                    break
+        elif product == "0x7550" and count_7550 == 1 and count_gfx1201 == 1:
+            for idx, agent in enumerate(unused_agents):
+                if agent.get("arch") == "gfx1201":
+                    matched_agent = unused_agents.pop(idx)
+                    arch = "gfx1201"
+                    break
+        elif product == "0x15bf":
+            for idx, agent in enumerate(unused_agents):
+                if agent.get("arch") == "gfx1103":
+                    matched_agent = unused_agents.pop(idx)
+                    arch = "gfx1103"
+                    break
+        marketing_name = matched_agent.get("marketing_name", "") if matched_agent else ""
+        label = _short_amd_label(product, marketing_name, simd_count)
+        record = {
+            "pci": device.name,
+            "device": product,
+            "pci_id": f"{vendor[2:]}:{product[2:]}",
+            "label": label,
+            "gfx_override": override,
+        }
+        if sub_vendor.startswith("0x") and sub_device.startswith("0x"):
+            record["subsystem"] = f"{sub_vendor[2:]}:{sub_device[2:]}"
+        if product in PCI_FAMILIES:
+            record["family"] = PCI_FAMILIES[product]
+        if arch:
+            record["arch"] = arch
+        if simd_count is not None:
+            record["simd_count"] = simd_count
+        if marketing_name:
+            record["marketing_name"] = marketing_name
+        record["rocm_qualified"] = is_rocm_qualified_adapter(record)
+        devices.append(record)
+    return devices
+
+
+STATE_NAME = "components.json"
+
+
+def load_state(base, cache, system, machine):
+    path = base / "state" / STATE_NAME
+    if path.is_symlink():
+        raise ValueError("unsafe_setup_path")
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return migrate(cache, system, machine)
+    if state.get("schema") != 1:
+        raise ValueError("invalid_component_state")
+    resolve(state["selected"], system, machine)
+    return state
+
+
+def save_state(base, state):
+    folder = base / "state"
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            json.dump(state, f)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(temp, folder / STATE_NAME)
+            provision._fsync_dir(str(folder))
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False):
+    wc_root = wheel_cache.cache_root(base)
+    env = {**os.environ, "AUDIO_SEPARATOR_MODEL_DIR": str(cache),
+           "PYTHONDONTWRITEBYTECODE": "1",
+           "STEMWERK_WHEEL_CACHE_DIR": str(wc_root)}
+    env.pop("PIP_NO_CACHE_DIR", None)
+    log = base / "logs" / "components.log"
+    log.parent.mkdir(exist_ok=True)
+    args = ["/bin/bash", str(HERE.parent / "STEMwerk_Bootstrap_Linux.sh"),
+            "--runtime-base", str(base), "--state-file", str(base / ("state/bootstrap.env" if mode == "component-main" else "state/components-drum.env")),
+            "--log-file", str(log), "--mode", mode, "--component-backend", backend]
+    if drum_source is not None:
+        args.extend(("--drumsep-source", drum_source))
+    if verify_cpu:
+        args.append("--verify-drumsep-cpu")
+    with log.open("a", encoding="utf-8") as f:
+        result = subprocess.run(args, env=env, stdout=subprocess.PIPE if drum_source else f,
+                                stderr=f, text=True, timeout=120 if drum_source else None)
+    verdicts = result.stdout.splitlines() if drum_source else []
+    if result.returncode:
+        if drum_source is not None:
+            reason = verdicts[0] if verdicts else None
+        elif mode in {"drumsep-runtime", "drumsep-rocm-runtime"}:
+            reason = drum_marker(base, backend).get("STATUS_REASON")
+        else:
+            reason = None
+        if reason in DRUM_FAILURES:
+            raise ValueError(reason)
+        raise ValueError("runtime_provision_failed")
+    if drum_source and (not verdicts or verdicts[0] != "ok"):
+        raise ValueError("verify_failed")
+    if verify_cpu:
+        return verdicts[1] if len(verdicts) == 2 else "verify_failed"
+
+
+def ensure_runtime(cid, base, cache, backend, probes, emit):
+    if cid == "normal_stems" and not probes.get("main", {}).get(backend):
+        emit({"event": "stage", "stage": "runtime_install", "component": cid, "backend": backend})
+        emit({"event": "runtime", "component": cid, "backend": backend})
+        bootstrap(base, cache, "component-main", backend)
+
+
+def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
+    sources = ("cpu", "rocm") if backend == "cpu" else ("rocm",)
+    existing = [source for source in sources if drum_python(base, source).exists()]
+    if not existing:
+        if verify_only:
+            raise ValueError("drum_runtime_missing")
+        emit({"event": "stage", "stage": "runtime_install", "component": "drum_separation", "backend": backend})
+        emit({"event": "runtime", "component": "drum_separation", "backend": backend})
+        mode = "drumsep-rocm-runtime" if backend == "rocm" else "drumsep-runtime"
+        bootstrap(base, cache, mode, backend)
+        receipts[backend] = {"status": "ok", "source": backend, "identity": drum_identity(base, cache, backend)}
+        return
+
+    emit({"event": "stage", "stage": "verify", "component": "drum_separation", "backend": backend})
+    for source in existing:
+        identity = drum_identity(base, cache, source)
+        verify_cpu = backend == "rocm" and not drum_python(base, "cpu").exists()
+        try:
+            cpu_reason = bootstrap(base, cache, "drumsep-verify-only", backend, drum_source=source,
+                                   verify_cpu=verify_cpu)
+            if identity != drum_identity(base, cache, source):
+                raise ValueError("runtime_changed")
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else (
+                "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
+            receipts[backend] = {"status": "failed", "source": source, "identity": identity, "reason": reason}
+        else:
+            receipts[backend] = {"status": "ok", "source": source, "identity": identity}
+            if verify_cpu:
+                receipts["cpu"] = {"status": "ok" if cpu_reason == "ok" else "failed",
+                                   "source": source, "identity": identity,
+                                   "reason": None if cpu_reason == "ok" else cpu_reason}
+                if cpu_reason != "ok":
+                    emit({"event": "backend_unverified", "component": "drum_separation",
+                          "backend": "cpu", "reason": cpu_reason})
+            return
+    raise ValueError(receipts[backend]["reason"])
+
+
+def retire_assets(cache, names):
+    # Remove only verified Setup-owned model files left with zero owners.
+    for name in sorted(names):
+        (cache / name).unlink(missing_ok=True)
+    if names:
+        provision._fsync_dir(str(cache))
+
+
+def apply_selection(base, cache, plan, system, machine, backend, source, emit, *, verify_only=False, plan_only=False):
+    verify_only = verify_only or plan_only
+    if system != "Linux":
+        raise ValueError("platform_provision_unavailable")
+    if provision.processing_downloads_disabled(os.environ):
+        raise ValueError("blocked_processing_context")
+    emit({"event": "stage", "stage": "hardware_detect"})
+    hardware = detected_amd()
+    requested_backend = backend
+    effective_backend = resolve_backend(backend, system, hardware)
+    if effective_backend == "rocm" and not any(is_rocm_qualified_adapter(row) for row in hardware):
+        raise ValueError("backend_unverified")
+    managed = (base, base / "state", base / "logs", base / "wheelcache", cache, base / STATE_NAME,
+               base / "state" / STATE_NAME, base / ".venv", base / ".venv-drumsep",
+               base / ".venv-drumsep-rocm", *(drum_marker_path(base, name) for name in DRUM_VENVS))
+    if any(path.is_symlink() for path in managed):
+        raise ValueError("unsafe_setup_path")
+    # Lock on the runtime directory itself; no lock file survives interruptions.
+    import fcntl
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "state").mkdir(exist_ok=True)
+    directory = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("operation_in_progress") from exc
+        state = load_state(base, cache, system, machine)
+        emit({"event": "stage", "stage": "resolve"})
+        before = make_plan(state["selected"], cache, system, machine)
+        emit({"event": "stage", "stage": "model_check"})
+        plan = make_plan(plan["components"], cache, system, machine)
+        if not verify_only and (plan["free_model_bytes"] is None or plan["free_model_bytes"] < plan["model_space_peak_bytes"]):
+            raise ValueError("insufficient_space")
+        emit({"event": "stage", "stage": "runtime_check", "backend": effective_backend})
+        probes = runtime_probes(base, system)
+        if plan_only:
+            current = readiness(plan, probes, base, hardware, cache=cache, state=state)
+            if not can_verify_drum_only(plan, state, current, effective_backend):
+                raise ValueError("verify_plan_changed")
+        errors = {}
+        # Keep previous intent until a component passes verification. New
+        # successful components are published even when an optional one fails.
+        selected = set(state["selected"])
+        owned = set(state["owned"])
+        targets = ["drum_separation"] if plan_only else plan["components"]
+        for cid in targets:
+            try:
+                if cid == "drum_separation":
+                    receipts = dict(state.get("drum_verification", {}))
+                    attempted = ("cpu", "rocm") if effective_backend == "rocm" else ("cpu",)
+                    for target in attempted:
+                        receipts.pop(target, None)
+                    state = {**state, "drum_verification": receipts}
+                    save_state(base, state)
+                emit({"event": "stage", "stage": "model_check", "component": cid})
+                if verify_only:
+                    for asset in plan["assets"].values():
+                        if cid in asset["owners"] and asset["state"] != "ok":
+                            raise ValueError("model_missing" if asset["state"] == "missing" else "model_integrity_failed")
+                else:
+                    verify_models(plan, cache, cid, source, emit, owned)
+                if cid == "drum_separation":
+                    ensure_drum_runtime(base, cache, effective_backend, receipts, emit, verify_only=verify_only)
+                    if effective_backend == "rocm" and "cpu" not in receipts:
+                        try:
+                            ensure_drum_runtime(base, cache, "cpu", receipts, emit, verify_only=True)
+                        except ValueError as exc:
+                            emit({"event": "backend_unverified", "component": cid, "backend": "cpu", "reason": str(exc)})
+                else:
+                    if not verify_only:
+                        ensure_runtime(cid, base, cache, effective_backend, probes, emit)
+                    emit({"event": "stage", "stage": "verify", "component": cid, "backend": effective_backend})
+                if cid in {"normal_stems", "drum_separation"}:
+                    probes = runtime_probes(base, system)
+                current = make_plan([cid], cache, system, machine)
+                # Ignore prior stale failure for cid itself when evaluating its fresh verification attempt.
+                fresh_ver = {k: v for k, v in state.get("component_verification", {}).items() if k != cid}
+                check_state = {**state, "component_verification": fresh_ver}
+                if readiness(current, probes, base, hardware, cache=cache, state=check_state)[cid][effective_backend] != "ready":
+                    raise ValueError("verification_failed")
+                asset_stamps = {}
+                for asset in current["assets"].values():
+                    if cid in asset["owners"]:
+                        try:
+                            st = (cache / asset["file"]).stat()
+                            asset_stamps[asset["file"]] = [st.st_size, st.st_mtime_ns]
+                        except OSError:
+                            pass
+                comp_ver = dict(state.get("component_verification", {}))
+                comp_ver[cid] = {"status": "ok", "backend": effective_backend, "asset_stamps": asset_stamps}
+                state = {**state, "component_verification": comp_ver}
+                selected.add(cid)
+                if verify_only and cid == "drum_separation":
+                    state = {**state, "ambiguous": [name for name in state.get("ambiguous", []) if name != cid]}
+            except (ValueError, OSError) as exc:
+                errors[cid] = str(exc) if isinstance(exc, ValueError) else "io_error"
+                comp_ver = dict(state.get("component_verification", {}))
+                comp_ver[cid] = {"status": "failed", "backend": effective_backend, "reason": errors[cid]}
+                state = {**state, "component_verification": comp_ver}
+                if cid == "drum_separation":
+                    for target in attempted:
+                        if receipts.get(target, {}).get("status") == "ok":
+                            receipts.pop(target)
+            state = {**state, "selected": sorted(selected), "owned": sorted(owned)}
+            save_state(base, state)
+            if cid not in errors:
+                emit({"event": "component_ready", "component": cid, "backend": effective_backend})
+            elif cid == "normal_stems":
+                break
+        if not errors and not verify_only:
+            emit({"event": "stage", "stage": "finalize"})
+            removed_cids = set(state.get("selected", [])) - set(plan["components"])
+            selected.intersection_update(plan["components"])
+            retired = removable(before, plan, owned)
+            retired = {name for name in retired if asset_status(cache / name, before["assets"][name]) == "ok"}
+            comp_ver = dict(state.get("component_verification", {}))
+            for removed_cid in removed_cids:
+                comp_ver.pop(removed_cid, None)
+            # Publish intent before retirement. A crash leaves extra verified
+            # files in the cache rather than a selected component missing files.
+            state = {
+                **state,
+                "selected": sorted(selected),
+                "owned": sorted(owned - retired),
+                "ambiguous": [],
+                "component_verification": comp_ver,
+                "backend_mode": requested_backend,
+                "backend": effective_backend,
+            }
+            if "drum_separation" not in selected:
+                state.pop("drum_verification", None)
+            save_state(base, state)
+            retire_assets(cache, retired)
+        return errors
+    finally:
+        os.close(directory)
+
+
+def can_verify_drum_only(plan, state, readiness_map, backend):
+    return (
+        set(plan["components"]) == set(state["selected"])
+        and "drum_separation" in plan["components"]
+        and plan["model_bytes"] == 0
+        and readiness_map.get("drum_separation", {}).get(backend) in {
+            "runtime_unverified", "backend_unverified"
+        }
+        and all(readiness_map.get(cid, {}).get(backend) == "ready"
+                for cid in plan["components"] if cid != "drum_separation")
+    )
+
+
+def compute_storage_estimate(base, plan, readiness_map, wc_summary, effective_backend, *, verify_only=False):
+    main_state = readiness_map.get("normal_stems", {}).get(effective_backend)
+    drum_state = readiness_map.get("drum_separation", {}).get(effective_backend)
+    main_needed = ("normal_stems" in plan["components"]) and main_state in {"not_installed", "runtime_unverified", "backend_unverified"}
+    drum_needed = ("drum_separation" in plan["components"]) and drum_state in {"not_installed", "runtime_unverified", "backend_unverified"}
+    runtime_needed = bool(main_needed or drum_needed) and not verify_only
+    return {
+        "model_download_bytes": plan["download_bytes"],
+        "model_local_bytes": plan["local_bytes"],
+        # Repairs quarantine invalid files, so plan for the full new model
+        # bytes without assuming a reduction in occupied disk space.
+        "model_storage_delta_bytes": plan["model_bytes"],
+        "cached_wheel_bytes": wc_summary["cached_bytes"],
+        "reused_torch_wheel_bytes": wc_summary["torch_cached_bytes"],
+        "runtime_needed": runtime_needed,
+        "runtime_download_bytes": None if runtime_needed else 0,
+        "runtime_download_unknown": runtime_needed,
+        "peak_temp_bytes": plan["model_space_peak_bytes"],
+        "verification_scratch_bytes": None if verify_only else 0,
+        "runtime_installed_delta_bytes": None if runtime_needed else 0,
+        "free_bytes": plan["free_model_bytes"],
+    }
+
+
+def _initial_preferred_backend(state, probes, base, supported_backends):
+    saved_mode = state.get("backend_mode")
+    if saved_mode in supported_backends:
+        return saved_mode
+    if probes.get("main", {}).get("rocm") and "rocm" in supported_backends:
+        return "rocm"
+    if (base / ".venv/bin/python").is_file() and probes.get("main", {}).get("cpu") and not probes.get("main", {}).get("rocm"):
+        return "cpu"
+    return "auto" if "auto" in supported_backends else "cpu"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("inspect", "plan", "apply", "verify-models", "recover-drum", "drum-status"))
+    parser.add_argument("--base", type=Path, required=True)
+    parser.add_argument("--models", type=Path, required=True)
+    parser.add_argument("--selected", default="")
+    parser.add_argument("--backend", choices=("auto", "cpu", "rocm"), default="auto")
+    parser.add_argument("--local-source", type=Path)
+    parser.add_argument("--consent", action="store_true")
+    parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--progress-events", action="store_true")
+    args = parser.parse_args()
+    system, machine = platform.system(), platform.machine()
+
+    def emit(result):
+        print(json.dumps(result, ensure_ascii=True), flush=True)
+
+    stage_emit = emit if (args.progress_events or args.action == "apply") else (lambda _: None)
+
+    try:
+        if not args.base.is_absolute() or not args.models.is_absolute():
+            raise ValueError("unsafe_setup_path")
+        if args.action == "verify-models":
+            plan = make_plan(args.selected.split(",") if args.selected else [], args.models, system, machine)
+            return 0 if plan["model_bytes"] == 0 else 2
+        state = load_state(args.base, args.models, system, machine)
+        if args.action == "drum-status":
+            if system != "Linux" or "drum_separation" not in state["selected"]:
+                return 2
+            ready = [backend for backend in ("cpu", "rocm")
+                     if verified_drum_source(args.base, args.models, state, backend)[0]]
+            print(" ".join(ready))
+            return 0
+        desired = state["selected"] if args.action == "inspect" else list(filter(None, args.selected.split(",")))
+        if args.action in {"apply", "recover-drum"}:
+            recovery = args.action == "recover-drum"
+            if not args.consent:
+                raise ValueError("declined_no_consent")
+            stage_emit({"event": "stage", "stage": "resolve"})
+            plan = make_plan(["drum_separation"] if recovery else desired, args.models, system, machine)
+            errors = apply_selection(args.base, args.models, plan, system, machine,
+                                     args.backend, args.local_source, emit,
+                                     verify_only=recovery or args.verify_only, plan_only=args.verify_only)
+            emit({"event": "result", "errors": errors, "ok": not errors})
+            return 2 if errors else 0
+        stage_emit({"event": "stage", "stage": "hardware_detect"})
+        hardware = detected_amd()
+        stage_emit({"event": "stage", "stage": "runtime_check"})
+        probes = runtime_probes(args.base, system)
+        stage_emit({"event": "stage", "stage": "model_check"})
+        plan = make_plan(desired, args.models, system, machine)
+        available = [entry["id"] for entry in REGISTRY["components"] if supported(entry, system, machine)]
+        inventory = make_plan(available, args.models, system, machine)
+        estimates = {}
+        for cid in available:
+            missing = [asset for asset in inventory["assets"].values()
+                       if cid in asset["owners"] and asset["state"] != "ok"]
+            estimates[cid] = {
+                "model_bytes": sum(asset["size"] for asset in missing),
+                "download_bytes": sum(asset["size"] for asset in missing if asset["source"] == "download"),
+                "local_bytes": sum(asset["size"] for asset in missing if asset["source"] == "local"),
+            }
+        supported_backends = supported_backends_for_host(system, hardware)
+        recommended_backend = recommended_backend_for_host(system, hardware)
+        preferred_backend = _initial_preferred_backend(state, probes, args.base, supported_backends)
+        requested_mode = preferred_backend if args.action == "inspect" else args.backend
+        if requested_mode not in supported_backends:
+            requested_mode = preferred_backend
+        effective_backend = resolve_backend(requested_mode, system, hardware)
+        before_plan = make_plan(state["selected"], args.models, system, machine)
+        retired = removable(before_plan, plan, set(state.get("owned", [])))
+        readiness_map = readiness(inventory, probes, args.base, hardware, cache=args.models, state=state)
+        wc_summary = wheel_cache.inspect_wheelcache_summary(
+            wheel_cache.cache_root(args.base), system, machine, effective_backend, probes
+        )
+        verify_only = (system == "Linux"
+                       and can_verify_drum_only(plan, state, readiness_map, effective_backend))
+        storage_estimate = compute_storage_estimate(
+            args.base, plan, readiness_map, wc_summary, effective_backend, verify_only=verify_only
+        )
+        emit({
+            "event": "result",
+            "ok": True,
+            "plan": plan,
+            "state": state,
+            "available": available,
+            "estimates": estimates,
+            "readiness": readiness_map,
+            "hardware": hardware,
+            "supported_backends": supported_backends,
+            "recommended_backend": recommended_backend,
+            "preferred_backend": preferred_backend,
+            "backend_mode": requested_mode,
+            "effective_backend": effective_backend,
+            "removable_count": len(retired),
+            "runtime_present": (args.base / ".venv/bin/python").is_file(),
+            "wheelcache": wc_summary,
+            "storage_estimate": storage_estimate,
+            "verify_only": verify_only,
+            "paths": {
+                "runtime_base": str(args.base),
+                "model_cache": str(args.models),
+                "wheelcache": wc_summary["root"],
+                "log_file": str(args.base / "logs" / "components.log"),
+            },
+        })
+        return 0
+    except (ValueError, OSError, KeyError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else "io_error"
+        emit({"event": "result", "ok": False, "reason": reason})
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

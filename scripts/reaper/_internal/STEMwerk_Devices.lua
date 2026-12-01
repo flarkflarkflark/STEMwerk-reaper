@@ -230,6 +230,7 @@ end
 local function parseDeviceListFromPythonOutput(out)
     if not out or out == "" then return nil, nil end
     local devices = {}
+    devices.plus = {}
     local envJson = nil
     local skipNote = nil
     local sawMachine = false
@@ -242,6 +243,13 @@ local function parseDeviceListFromPythonOutput(out)
             local id, name, typ = line:match("^STEMWERK_DEVICE\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
             if id and id ~= "" then
                 devices[#devices + 1] = { id = id, name = name ~= "" and name or id, type = typ or "", desc = "" }
+            end
+        elseif line:match("^STEMWERK_PLUS_DEVICE\t") then
+            local mode, id, backend, identity, name = line:match(
+                "^STEMWERK_PLUS_DEVICE\t([%w_]+)\t([%w_:]+)\t([%w_]+)\t([%w]+)\t([^\t]+)$")
+            if mode and id and identity then
+                devices.plus[mode] = devices.plus[mode] or {}
+                table.insert(devices.plus[mode], { id = id, name = name, type = backend, identity = identity })
             end
         elseif line:match("^STEMWERK_DEVICE_SKIPPED\t") then
             local id, name, reason = line:match("^STEMWERK_DEVICE_SKIPPED\t([^\t]*)\t([^\t]*)\t(.*)$")
@@ -428,6 +436,7 @@ function DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, now, opt
     now = now or os.time()
     opts = opts or {}
     local skipQuickBench = (OS == "Windows") and (opts.skipQuickBench == true)
+    RUNTIME_PLUS_DEVICES = devices and devices.plus or nil
 
     if not devices then
         debugLog("  probe FAILED -> safe device list (Auto/CPU)")

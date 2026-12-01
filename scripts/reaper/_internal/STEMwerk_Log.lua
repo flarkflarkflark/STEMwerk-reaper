@@ -103,7 +103,7 @@ end
 -- like the real path otherwise (same tmpPath, same payload).
 SW_LOG._openForWrite = SW_LOG._openForWrite or io.open
 
-function SW_LOG.writeCurrentProcessingState(runContext, status)
+function SW_LOG.writeCurrentProcessingState(runContext, status, wallClock, importedCount)
     if not runContext or not runContext.run_id or runContext.run_id == "" then
         return nil
     end
@@ -112,12 +112,23 @@ function SW_LOG.writeCurrentProcessingState(runContext, status)
     local sep = SW_LOG.isWindows() and "\\" or "/"
     local path = dir .. sep .. tostring(runContext.run_id) .. ".json"
     local tmpPath = path .. ".tmp"
+    local metrics = ""
+    if type(runContext.job_count) == "number" then
+        metrics = metrics .. '  "job_count": ' .. tostring(runContext.job_count) .. ',\n'
+    end
+    if type(wallClock) == "number" and wallClock > 0 and wallClock < math.huge then
+        metrics = metrics .. '  "wall_clock_total": ' .. string.format("%.3f", wallClock) .. ',\n'
+    end
+    if type(importedCount) == "number" and importedCount >= 0 and importedCount % 1 == 0 then
+        metrics = metrics .. '  "imported_output_count": ' .. tostring(importedCount) .. ',\n'
+    end
     local payload = "{\n"
         .. '  "schema": 1,\n'
         .. '  "run_id": ' .. sw_jsonStringField(runContext.run_id) .. ',\n'
         .. '  "run_dir_name": ' .. sw_jsonStringField(runContext.run_dir_name) .. ',\n'
         .. '  "started_utc": ' .. sw_jsonStringField(runContext.started_utc) .. ',\n'
         .. '  "status": ' .. sw_jsonStringField(status) .. ',\n'
+        .. metrics
         .. '  "updated_utc": ' .. sw_jsonStringField(os.date("!%Y-%m-%dT%H:%M:%SZ")) .. '\n'
         .. "}\n"
     local f = SW_LOG._openForWrite(tmpPath, "w")

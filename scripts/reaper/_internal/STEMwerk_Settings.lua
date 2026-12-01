@@ -142,6 +142,13 @@ function SETTINGS_MOD.load()
         SW_LOG.logExecResult("dks_settings_load_stemset_skipped reason=run_context_active", nil, "")
     end
 
+    -- Stage J1: resolve the Main presentation mode (see MAIN_CONTEXT.resolveUiMode).
+    if MAIN_CONTEXT and MAIN_CONTEXT.resolveUiMode then
+        C.SETTINGS.uiMode = MAIN_CONTEXT.resolveUiMode(function(key)
+            return C.reaper.GetExtState(C.EXT_SECTION, key)
+        end)
+    end
+
     local model = C.reaper.GetExtState(C.EXT_SECTION, "model")
     if model ~= "" then C.SETTINGS.model = model end
 
@@ -264,9 +271,11 @@ function SETTINGS_MOD.load()
         C.reaper.SetExtState(C.EXT_SECTION, "language", C.SETTINGS.language, true)
     end
 
-    for i, stem in ipairs(C.STEMS) do
-        local sel = C.reaper.GetExtState(C.EXT_SECTION, "stem_" .. stem.name)
-        if sel ~= "" then C.STEMS[i].selected = (sel == "1") end
+    for _, stem in ipairs(C.STEMS) do
+        if stem.persistSelection ~= false then
+            local sel = C.reaper.GetExtState(C.EXT_SECTION, "stem_" .. stem.name)
+            if sel ~= "" then stem.selected = (sel == "1") end
+        end
     end
 
     if tostring(C.SETTINGS.model or "") ~= "htdemucs_6s" then
@@ -325,6 +334,10 @@ function SETTINGS_MOD.save()
     C.reaper.SetExtState(C.EXT_SECTION, "tooltips", C.SETTINGS.tooltips and "1" or "0", true)
     C.reaper.SetExtState(C.EXT_SECTION, "keepTempFiles", C.SETTINGS.keepTempFiles and "1" or "0", true)
     C.reaper.SetExtState(C.EXT_SECTION, "language", C.SETTINGS.language, true)
+    if MAIN_CONTEXT and MAIN_CONTEXT.normalizeUiMode then
+        local uiMode = MAIN_CONTEXT.normalizeUiMode(C.SETTINGS.uiMode)
+        if uiMode then C.reaper.SetExtState(C.EXT_SECTION, MAIN_CONTEXT.UI_MODE_KEY, uiMode, true) end
+    end
     if tostring(C.SETTINGS.device or "") == "mps"
         and not (C.OS == "macOS" and (C.ARCH == "arm64" or C.ARCH == "aarch64")) then
         C.SETTINGS.device = "cpu"
@@ -334,7 +347,9 @@ function SETTINGS_MOD.save()
     C.reaper.SetExtState(C.EXT_SECTION, "workflow_source", tostring(C.SETTINGS.workflowSource or ""), true)
 
     for _, stem in ipairs(C.STEMS) do
-        C.reaper.SetExtState(C.EXT_SECTION, "stem_" .. stem.name, stem.selected and "1" or "0", true)
+        if stem.persistSelection ~= false then
+            C.reaper.SetExtState(C.EXT_SECTION, "stem_" .. stem.name, stem.selected and "1" or "0", true)
+        end
     end
 
     SETTINGS_MOD.persistWindowPos()

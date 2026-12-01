@@ -526,6 +526,47 @@ function HELPERS.refreshImportedMediaItems(items, sourcePaths)
     C.adjustTrackLayout()
 end
 
+-- Imported Plus takes own their PCM sources. Only build peaks while the
+-- project still owns the imported item, take and source captured at commit.
+function HELPERS.deferImportedPeakBuild(items)
+    if not (reaper.EnumProjects and reaper.ValidatePtr2 and reaper.defer
+        and reaper.PCM_Source_BuildPeaks and reaper.UpdateItemInProject) then return end
+    local project = reaper.EnumProjects(-1, "")
+    if not project then return end
+    local pending = {}
+    for _, item in ipairs(items) do
+        local take = reaper.GetActiveTake(item)
+        local source = take and reaper.GetMediaItemTake_Source(take)
+        if source then pending[#pending + 1] = {item = item, take = take, source = source, mode = 0} end
+    end
+    if #pending == 0 then return end
+
+    local index, update = 1, false
+    local function step()
+        if not C.isProjectStillOpen(project) then return end
+        local peak = pending[index]
+        local take = reaper.ValidatePtr2(project, peak.item, "MediaItem*") and reaper.GetActiveTake(peak.item)
+        if take == peak.take and reaper.GetMediaItemTake_Source(take) == peak.source then
+            local remaining = reaper.PCM_Source_BuildPeaks(peak.source, peak.mode)
+            if remaining and remaining ~= 0 then
+                peak.mode = 1
+                reaper.defer(step)
+                return
+            end
+            if peak.mode == 1 then reaper.PCM_Source_BuildPeaks(peak.source, 2) end
+            reaper.UpdateItemInProject(peak.item)
+            update = true
+        end
+        index = index + 1
+        if index <= #pending then
+            reaper.defer(step)
+        elseif update and reaper.EnumProjects(-1, "") == project then
+            reaper.UpdateArrange()
+        end
+    end
+    reaper.defer(step)
+end
+
 function HELPERS.forceArrangeRefresh()
     if reaper.PreventUIRefresh then
         pcall(reaper.PreventUIRefresh, 1)
@@ -535,27 +576,6 @@ function HELPERS.forceArrangeRefresh()
         pcall(reaper.PreventUIRefresh, -1)
     end
     C.adjustTrackLayout()
-end
-
-function HELPERS.scheduleResultWindowRefresh()
-    local step = 0
-    local function tick()
-        step = step + 1
-        HELPERS.forceArrangeRefresh()
-
-        if reaper.JS_Window_SetFocus then
-            local mainHwnd = reaper.GetMainHwnd and reaper.GetMainHwnd() or nil
-            if mainHwnd then
-                pcall(reaper.JS_Window_SetFocus, mainHwnd)
-            end
-        end
-
-        if step < 6 then
-            reaper.defer(tick)
-        end
-    end
-
-    reaper.defer(tick)
 end
 
 -- Best-effort: kill a Windows process tree from a pid file

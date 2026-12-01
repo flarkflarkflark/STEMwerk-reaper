@@ -100,21 +100,6 @@ def update_lua_version(text: str, version: str, label: str) -> tuple[str, list[s
     return text, notes, errors
 
 
-def update_app_version(text: str, version: str, label: str) -> tuple[str, list[str], list[str]]:
-    notes: list[str] = []
-    errors: list[str] = []
-    pattern = re.compile(r'^(local\s+APP_VERSION\s+=\s+")(.*?)(")', re.M)
-    match = pattern.search(text)
-    if not match:
-        errors.append(f"{label}: missing local APP_VERSION")
-        return text, notes, errors
-    current = match.group(2)
-    if current != version:
-        notes.append(f"{label}: APP_VERSION {current} -> {version}")
-        text = pattern.sub(lambda m: f"{m.group(1)}{version}{m.group(3)}", text)
-    return text, notes, errors
-
-
 def update_setup_guide(text: str, version: str) -> tuple[str, list[str], list[str]]:
     notes: list[str] = []
     errors: list[str] = []
@@ -221,9 +206,6 @@ def main() -> int:
     for rel in lua_version_files:
         path = ROOT / rel
         prepare_update(path, lambda t, p=rel: update_lua_version(t, version, p), rel)
-
-    app_version_path = ROOT / "scripts/reaper/STEMwerk.lua"
-    prepare_update(app_version_path, lambda t: update_app_version(t, version, "scripts/reaper/STEMwerk.lua"), "scripts/reaper/STEMwerk.lua")
 
     setup_guide = ROOT / "tools/STEMwerk_Setup_Guide_Linux_macOS.md"
     if setup_guide.exists():

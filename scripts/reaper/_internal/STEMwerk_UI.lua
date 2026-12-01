@@ -907,6 +907,13 @@ function getThemePresetLabel()
     if LANG and key and LANG[key] then
         return LANG[key]
     end
+    if key and type(T) == "function" then
+        local value = tostring(T(key) or "")
+        local humanized = tostring(key):gsub("_", " ")
+        if value ~= "" and value ~= key and value ~= humanized then
+            return value
+        end
+    end
     return preset and preset.label or presetId
 end
 

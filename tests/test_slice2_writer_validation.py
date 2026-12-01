@@ -76,7 +76,10 @@ def install_fake_soundfile(monkeypatch, info=None, blocks=(), info_raises=None, 
     fake.info = (lambda _path: (_ for _ in ()).throw(info_raises)) if info_raises is not None \
         else (lambda _path: info)
     fake.SoundFile = lambda path: FakeSoundFile(path, blocks)
-    fake.write = lambda path, data, samplerate: on_write(path, data, samplerate) if on_write else None
+    def write(path, data, samplerate, **kwargs):
+        fake.last_write_kwargs = dict(kwargs)
+        return on_write(path, data, samplerate) if on_write else None
+    fake.write = write
     monkeypatch.setitem(sys.modules, "soundfile", fake)
     return fake
 
@@ -511,9 +514,22 @@ def test_writer_roundtrip_stereo_wav(tmp_path):
     np.testing.assert_allclose(data[:, 1], -0.5, atol=1e-4)
     info = sf.info(str(p))
     assert info.frames == 800 and info.channels == 2
-    q = tmp_path / "direct.wav"
-    sf.write(str(q), src, 44100)
-    assert sf.info(str(p)).subtype == sf.info(str(q)).subtype
+    # Stage H2a: WAV stems are 32-bit float, not the library default PCM_16.
+    assert info.subtype == "FLOAT"
+
+
+def test_writer_preserves_float_samples_above_unity(tmp_path):
+    sf = pytest.importorskip("soundfile")
+    target = FakeWriterTarget()
+    src = np.zeros((1000, 2), dtype=np.float32)
+    src[:, 0] = 1.75
+    src[:, 1] = -2.5
+    src[10, 0] = 3.1e-8
+    p = tmp_path / "hot.wav"
+    sepmod._write_audio_soundfile_fixed(target, p, src)
+    data, _ = sf.read(str(p), always_2d=True, dtype="float32")
+    assert sf.info(str(p)).subtype == "FLOAT"
+    np.testing.assert_array_equal(data, src)
 
 
 def test_writer_roundtrip_mono_wav(tmp_path):

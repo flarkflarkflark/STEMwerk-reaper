@@ -42,7 +42,7 @@ def section(text, start, end):
 WORKER = '''import json,os,pathlib,shutil,sys,time
 record = pathlib.Path(os.environ['S1B1_RECORD'])
 with record.open('a') as out:
-    out.write(json.dumps({'argv':sys.argv[1:],'env':{k:v for k,v in os.environ.items() if k.startswith(('STEMWERK_','HSA_','IMAGEIO_','FFMPEG_'))}})+'\\n')
+    out.write(json.dumps({'argv':sys.argv[1:],'env':{k:v for k,v in os.environ.items() if k.startswith(('STEMWERK_','HSA_','IMAGEIO_','FFMPEG_','ROCR_','HIP_','CUDA_')) or k == 'AUDIO_SEPARATOR_MODEL_DIR'}})+'\\n')
 if os.environ.get('S1B1_MODE') == 'ffmpeg':
     source = sys.argv[sys.argv.index('-i') + 1]
     target = sys.argv[-1]
@@ -336,3 +336,38 @@ assert(state.running==false and state.cancelRequested==false)
         assert not list(tmp_path.glob('M_F2_*'))
     finally:
         gate.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("lua", LUAS)
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_plus_queue_posix_launch_keeps_single_progress_state(tmp_path, lua, exit_code):
+    extra = r"""
+local actual = _sep.startSeparationProcessForJob
+_sep.startSeparationProcessForJob = function(job, size)
+    job.jobId = 'item_1'
+    job.plusRunOptions = {
+        workflowMode = 'vocals_hq', workflowSource = 'normal',
+        model = 'BS-Roformer-Viperx-1297', device = 'cpu', deviceIdentity = 'cpu'
+    }
+    progressState.outputDir = 'single sentinel'
+    progressState.startTime = 12
+    progressState.cancelRequested = true
+    actual(job, size)
+    assert(progressState.outputDir == 'single sentinel')
+    assert(progressState.startTime == 12 and progressState.cancelRequested)
+    assert(job.doneFile == job.trackDir .. '/done.txt' and job.runContext == multiTrackQueue.runContext)
+end
+"""
+    _, records, source, output = run(tmp_path, lua, "multi-bg", "Linux", "plus queue",
+                                     extra=extra, exit_code=exit_code or None)
+    assert len(records) == 1
+    assert records[0]["argv"] == [
+        str(source), str(output), "--model", "BS-Roformer-Viperx-1297", "--device", "cpu",
+        "--workflow-mode", "vocals_hq", "--expected-workflow-adapter", "cpu", "--workflow-source", "normal",
+    ]
+    env = records[0]["env"]
+    assert env["STEMWERK_JOB_ID"] == "item_1" and env["STEMWERK_RUN_ID"] == "run 'id' $100"
+    assert env["STEMWERK_PROCESSING_MAY_DOWNLOAD"] == "no"
+    assert int((output / "exit_code.txt").read_text()) == exit_code
+    assert (output / "done.txt").read_text().strip() == ("DONE" if exit_code == 0 else "ERROR")
+    assert (output / "stdout.txt").read_text() == "PROGRESS:37:Recording fixture\n"

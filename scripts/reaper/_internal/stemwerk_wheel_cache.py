@@ -1,0 +1,669 @@
+"""Managed, ABI/platform/index-keyed shared wheel cache for STEMwerk environments."""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import unquote, urlsplit
+import zipfile
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
+
+_TRUTH = {"1", "true", "yes", "on"}
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def normalize_platform(system: str | None = None, machine: str | None = None) -> str:
+    sys_name = (system or platform.system() or "").strip().lower()
+    arch = (machine or platform.machine() or "").strip().lower()
+    if arch in {"amd64", "x64"}:
+        arch = "x86_64"
+    elif arch in {"aarch64", "arm64"}:
+        arch = "arm64" if sys_name == "darwin" else "aarch64"
+    if sys_name == "darwin":
+        return f"darwin_{arch or 'arm64'}"
+    if sys_name == "windows":
+        return f"win_{'amd64' if arch in {'x86_64', ''} else arch}"
+    return f"{sys_name or 'linux'}_{arch or 'x86_64'}"
+
+
+def python_abi_info(python_exe: str | Path) -> tuple[str, str, str]:
+    py = str(python_exe)
+    code = (
+        "import platform, sys; "
+        "print(f'cp{sys.version_info[0]}{sys.version_info[1]}|{platform.system()}|{platform.machine()}')"
+    )
+    proc = subprocess.run([py, "-c", code], capture_output=True, text=True, check=True, timeout=10)
+    raw = proc.stdout.strip().splitlines()[-1]
+    abi, sys_name, arch = raw.split("|", 2)
+    return abi, sys_name, arch
+
+
+def normalize_index_slug(index_url: str | None, backend: str = "") -> str:
+    if not index_url:
+        return "pypi"
+    parsed = urlsplit(str(index_url).strip())
+    path = parsed.path.strip("/")
+    if parsed.netloc == "download.pytorch.org" and path.startswith("whl/"):
+        slug = path[4:].strip("/") or "pytorch"
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", slug)
+    if backend and backend in path:
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", backend)
+    digest = hashlib.sha256(str(index_url).strip().encode("utf-8")).hexdigest()[:12]
+    host = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or "index")
+    return f"{host}-{digest}"
+
+
+def cache_root(base: str | Path | None = None, explicit: str | Path | None = None) -> Path:
+    if explicit:
+        return Path(explicit)
+    env_dir = os.environ.get("STEMWERK_WHEEL_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if base:
+        return Path(base) / "wheelcache"
+    raise ValueError("missing_wheelcache_root")
+
+
+def bucket_dir(root: Path, py_abi: str, plat: str, index_slug: str) -> Path:
+    return root / f"{py_abi}-{plat}" / index_slug
+
+
+@contextlib.contextmanager
+def bucket_lock(bucket: Path):
+    bucket.mkdir(parents=True, exist_ok=True)
+    lock_path = bucket / ".lock"
+    if fcntl is not None:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    else:
+        yield
+
+
+def _clean_stale_temps(bucket: Path) -> None:
+    if not bucket.is_dir():
+        return
+    for entry in bucket.iterdir():
+        if entry.name.startswith(".tmp-"):
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    entry.unlink()
+
+
+def parse_wheel_filename(filename: str) -> tuple[str, str, list[str], list[str], list[str]] | None:
+    if not filename.endswith(".whl"):
+        return None
+    stem = filename[:-4]
+    parts = stem.split("-")
+    if len(parts) < 5:
+        return None
+    if len(parts) == 6:
+        dist, ver, _build, py_tag, abi_tag, plat_tag = parts
+    elif len(parts) == 5:
+        dist, ver, py_tag, abi_tag, plat_tag = parts
+    else:
+        return None
+    return (
+        re.sub(r"[-_.]+", "-", dist).lower(),
+        ver,
+        py_tag.split("."),
+        abi_tag.split("."),
+        plat_tag.split("."),
+    )
+
+
+def wheel_matches_target(filename: str, expected_abi: str, expected_platform: str) -> bool:
+    parsed = parse_wheel_filename(filename)
+    if not parsed:
+        return False
+    _, _, py_tags, abi_tags, plat_tags = parsed
+    abi_ok = False
+    if expected_abi in abi_tags:
+        abi_ok = True
+    elif "none" in abi_tags and any(t in {"py3", "py2.py3", expected_abi, "cp3"} for t in py_tags):
+        abi_ok = True
+    elif "abi3" in abi_tags and any(t.startswith(("cp3", "py3")) for t in py_tags):
+        abi_ok = True
+    if not abi_ok:
+        return False
+
+    if "any" in plat_tags:
+        return True
+    if expected_platform == "linux_x86_64":
+        return any(t == "linux_x86_64" or (t.startswith(("manylinux", "musllinux")) and t.endswith("x86_64")) for t in plat_tags)
+    if expected_platform == "linux_aarch64":
+        return any(t == "linux_aarch64" or (t.startswith(("manylinux", "musllinux")) and t.endswith("aarch64")) for t in plat_tags)
+    if expected_platform == "darwin_arm64":
+        return any(t.startswith("macosx_") and t.endswith(("arm64", "universal2")) for t in plat_tags)
+    if expected_platform == "darwin_x86_64":
+        return any(t.startswith("macosx_") and t.endswith(("x86_64", "universal2")) for t in plat_tags)
+    if expected_platform == "win_amd64":
+        return "win_amd64" in plat_tags
+    if expected_platform == "win_arm64":
+        return "win_arm64" in plat_tags
+    return expected_platform in plat_tags
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_zip_wheel(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            if zf.testzip() is not None:
+                return False
+            names = zf.namelist()
+            if not any(name.endswith(".dist-info/WHEEL") for name in names):
+                return False
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return False
+    return True
+
+
+def meta_path_for(whl_path: Path) -> Path:
+    return whl_path.with_name(whl_path.name + ".meta.json")
+
+
+def _quarantine_wheel(whl_path: Path) -> None:
+    for p in (whl_path, meta_path_for(whl_path)):
+        with contextlib.suppress(OSError):
+            p.unlink()
+
+
+def verify_cached_wheel(
+    whl_path: Path,
+    expected_abi: str,
+    expected_platform: str,
+    expected_index_slug: str,
+) -> bool:
+    meta_path = meta_path_for(whl_path)
+    if whl_path.is_symlink() or not whl_path.is_file() or meta_path.is_symlink() or not meta_path.is_file():
+        _quarantine_wheel(whl_path)
+        return False
+    if not wheel_matches_target(whl_path.name, expected_abi, expected_platform):
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        st = whl_path.stat()
+        if (
+            meta.get("filename") != whl_path.name
+            or int(meta.get("size", -1)) != st.st_size
+            or meta.get("py_abi") != expected_abi
+            or meta.get("platform") != expected_platform
+            or meta.get("index_slug") != expected_index_slug
+        ):
+            _quarantine_wheel(whl_path)
+            return False
+        if not _verify_zip_wheel(whl_path):
+            _quarantine_wheel(whl_path)
+            return False
+        if _sha256_file(whl_path) != meta.get("sha256"):
+            _quarantine_wheel(whl_path)
+            return False
+        return True
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        _quarantine_wheel(whl_path)
+        return False
+
+
+def parse_spec_requirement(spec: str) -> tuple[str, str | None] | None:
+    text = str(spec or "").strip()
+    if not text or text.startswith("-"):
+        return None
+    text = re.sub(r"\[[^\]]*\]", "", text)
+    if "==" in text:
+        name, ver = text.split("==", 1)
+        ver = ver.split(";", 1)[0].strip()
+        return re.sub(r"[-_.]+", "-", name.strip()).lower(), ver
+    if text.endswith(".whl") and Path(text).name:
+        parsed = parse_wheel_filename(Path(text).name)
+        if parsed:
+            return parsed[0], parsed[1]
+    name = re.split(r"[<>=!~;\s]+", text, maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", name.strip()).lower(), None
+
+
+def list_verified_wheels(
+    bucket: Path,
+    expected_abi: str,
+    expected_platform: str,
+    expected_index_slug: str,
+) -> dict:
+    verified = {}
+    corrupt = []
+    if not bucket.is_dir():
+        return {"wheels": verified, "corrupt": corrupt}
+    for whl in sorted(bucket.glob("*.whl")):
+        if verify_cached_wheel(whl, expected_abi, expected_platform, expected_index_slug):
+            parsed = parse_wheel_filename(whl.name)
+            if parsed:
+                verified[whl.name] = {
+                    "path": whl,
+                    "pkg": parsed[0],
+                    "version": parsed[1],
+                    "size": whl.stat().st_size,
+                }
+        elif whl.exists() is False:
+            corrupt.append(whl.name)
+    return {"wheels": verified, "corrupt": corrupt}
+
+
+def specs_satisfied_by_wheels(specs: list[str], verified_wheels: dict, bundled_dirs: list[Path] | None = None) -> tuple[bool, list[str], int]:
+    available = [(info["pkg"], info["version"], info["size"]) for info in verified_wheels.values()]
+    for bdir in bundled_dirs or []:
+        if not bdir or not Path(bdir).is_dir():
+            continue
+        for whl in Path(bdir).glob("*.whl"):
+            parsed = parse_wheel_filename(whl.name)
+            if parsed and whl.is_file():
+                available.append((parsed[0], parsed[1], whl.stat().st_size))
+    missing = []
+    matched_bytes = 0
+    for spec in specs:
+        req = parse_spec_requirement(spec)
+        if not req:
+            continue
+        pkg, ver = req
+        hit = next(
+            (sz for apkg, aver, sz in available if apkg == pkg and (ver is None or aver == ver)),
+            None,
+        )
+        if hit is None:
+            missing.append(spec)
+        else:
+            matched_bytes += hit
+    return (len(missing) == 0), missing, matched_bytes
+
+
+def promote_downloaded_wheels(
+    stage_dir: Path,
+    bucket: Path,
+    py_abi: str,
+    plat: str,
+    index_slug: str,
+) -> list[Path]:
+    promoted = []
+    for whl in sorted(stage_dir.glob("*.whl")):
+        if not wheel_matches_target(whl.name, py_abi, plat) or not _verify_zip_wheel(whl):
+            raise ValueError(f"downloaded_wheel_corrupt:{whl.name}")
+        digest = _sha256_file(whl)
+        meta = {
+            "filename": whl.name,
+            "size": whl.stat().st_size,
+            "sha256": digest,
+            "py_abi": py_abi,
+            "platform": plat,
+            "index_slug": index_slug,
+            "verified_at": int(time.time()),
+        }
+        tmp_meta = stage_dir / (whl.name + ".meta.json")
+        with tmp_meta.open("w", encoding="utf-8") as f:
+            json.dump(meta, f, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        target_whl = bucket / whl.name
+        target_meta = meta_path_for(target_whl)
+        os.replace(tmp_meta, target_meta)
+        os.replace(whl, target_whl)
+        promoted.append(target_whl)
+    if promoted:
+        _fsync_dir(bucket)
+    return promoted
+
+
+def is_offline_env() -> bool:
+    for key in ("STEMWERK_OFFLINE", "HF_HUB_OFFLINE"):
+        if os.environ.get(key, "").strip().lower() in _TRUTH:
+            return True
+    return False
+
+
+def _dry_run_offline_ok(
+    python_exe: str,
+    bucket: Path,
+    find_links: list[Path],
+    pip_flags: list[str],
+    specs: list[str],
+) -> bool:
+    cmd = [python_exe, "-m", "pip", "install", "--dry-run", "--no-index", "--find-links", str(bucket)]
+    for fl in find_links:
+        if fl and Path(fl).is_dir():
+            cmd.extend(("--find-links", str(fl)))
+    cmd.extend(pip_flags)
+    cmd.extend(specs)
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    return proc.returncode == 0
+
+
+def _is_local_project_target(spec: str) -> bool:
+    base_spec = re.sub(r"\[[^\]]*\]$", "", str(spec or "").strip())
+    if not base_spec:
+        return False
+    if base_spec.startswith(("/", "./", "../")):
+        return Path(base_spec).is_dir() or (Path(base_spec).is_file() and not base_spec.endswith(".whl"))
+    return Path(base_spec).is_dir()
+
+
+def reused_wheel_count(report: dict, existing) -> int:
+    reused = set()
+    for item in report.get("install", []):
+        url = urlsplit(item.get("download_info", {}).get("url", ""))
+        if url.scheme == "file" and not url.netloc:
+            path = Path(unquote(url.path))
+            if path in existing:
+                reused.add(path)
+    return len(reused)
+
+
+def install_with_usage_report(command: list[str], bucket: Path, existing: set[Path]) -> int:
+    usage_log = os.getenv("STEMWERK_COMPONENT_WHEEL_USAGE")
+    if not usage_log or not existing:
+        return subprocess.run(command).returncode
+
+    with tempfile.TemporaryDirectory(prefix=".tmp-report-", dir=bucket) as directory:
+        report = Path(directory) / "install.json"
+        result = subprocess.run([*command, "--report", str(report)])
+        if result.returncode == 0:
+            try:
+                reused = reused_wheel_count(json.loads(report.read_text(encoding="utf-8")), existing)
+                if reused:
+                    with open(usage_log, "a", encoding="ascii") as stream:
+                        stream.write(f"{reused}\n")
+            except (OSError, ValueError, TypeError, AttributeError):
+                # Reporting must not turn a successful installation into a failure.
+                pass
+        return result.returncode
+
+
+def cache_and_install(
+    python_exe: str,
+    cache_base: Path,
+    specs: list[str],
+    *,
+    index_url: str | None = None,
+    find_links: list[Path] | None = None,
+    constraints: str | None = None,
+    no_deps: bool = False,
+    upgrade: bool = False,
+    force_reinstall: bool = False,
+    offline: bool = False,
+    backend: str = "",
+    prepare_only: bool = False,
+) -> dict:
+    py_abi, sys_name, arch = python_abi_info(python_exe)
+    plat = normalize_platform(sys_name, arch)
+    idx_slug = normalize_index_slug(index_url, backend)
+    bucket = bucket_dir(cache_base, py_abi, plat, idx_slug)
+    pypi_bucket = bucket_dir(cache_base, py_abi, plat, "pypi")
+    extra_links = [Path(p) for p in (find_links or []) if p]
+    if idx_slug != "pypi" and pypi_bucket.is_dir():
+        extra_links.append(pypi_bucket)
+
+    pip_flags = []
+    if no_deps:
+        pip_flags.append("--no-deps")
+    if upgrade:
+        pip_flags.append("--upgrade")
+    if force_reinstall:
+        pip_flags.append("--force-reinstall")
+    if constraints:
+        pip_flags.extend(("-c", str(constraints)))
+
+    offline_active = offline or is_offline_env()
+    if any(_is_local_project_target(s) for s in specs):
+        bucket.mkdir(parents=True, exist_ok=True)
+        cmd = [python_exe, "-m", "pip", "install", "--find-links", str(bucket)]
+        for fl in extra_links:
+            if fl.is_dir():
+                cmd.extend(("--find-links", str(fl)))
+        if offline_active:
+            cmd.append("--no-index")
+        cmd.extend(pip_flags)
+        cmd.extend(specs)
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            raise ValueError(f"wheelcache_install_failed:{proc.returncode}")
+        return {
+            "bucket": str(bucket),
+            "py_abi": py_abi,
+            "platform": plat,
+            "index_slug": idx_slug,
+            "cache_hit": offline_active,
+            "downloaded": [],
+            "corrupt_removed": [],
+        }
+    with bucket_lock(bucket):
+        _clean_stale_temps(bucket)
+        listed = list_verified_wheels(bucket, py_abi, plat, idx_slug)
+        spec_ok, missing_specs, _ = specs_satisfied_by_wheels(specs, listed["wheels"], extra_links)
+        cache_hit = spec_ok and _dry_run_offline_ok(python_exe, bucket, extra_links, pip_flags, specs)
+        downloaded = []
+        if not cache_hit:
+            if offline_active:
+                detail = ",".join(missing_specs) if missing_specs else ",".join(specs)
+                raise ValueError(f"wheelcache_offline_miss:{detail}")
+            if no_deps:
+                download_specs = missing_specs
+            else:
+                download_specs = [
+                    s for s in specs
+                    if not (
+                        specs_satisfied_by_wheels([s], listed["wheels"], extra_links)[0]
+                        and _dry_run_offline_ok(python_exe, bucket, extra_links, pip_flags, [s])
+                    )
+                ]
+            if not download_specs:
+                download_specs = list(specs)
+            with tempfile.TemporaryDirectory(prefix=".tmp-dl-", dir=bucket) as tmp:
+                tmp_path = Path(tmp)
+                dl_cmd = [python_exe, "-m", "pip", "download", "--dest", str(tmp_path),
+                          "--find-links", str(bucket)]
+                for fl in extra_links:
+                    if fl.is_dir():
+                        dl_cmd.extend(("--find-links", str(fl)))
+                if index_url:
+                    dl_cmd.extend(("--index-url", index_url))
+                if constraints:
+                    dl_cmd.extend(("-c", str(constraints)))
+                if no_deps:
+                    dl_cmd.append("--no-deps")
+                dl_cmd.extend(download_specs)
+                proc = subprocess.run(dl_cmd)
+                if proc.returncode != 0:
+                    raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
+                downloaded = [p.name for p in promote_downloaded_wheels(tmp_path, bucket, py_abi, plat, idx_slug)]
+
+        if prepare_only:
+            return {
+                "bucket": str(bucket),
+                "py_abi": py_abi,
+                "platform": plat,
+                "index_slug": idx_slug,
+                "cache_hit": cache_hit,
+                "downloaded": downloaded,
+                "corrupt_removed": listed["corrupt"],
+            }
+        install_cmd = [
+            python_exe, "-m", "pip", "install",
+            "--no-index", "--no-cache-dir", "--find-links", str(bucket),
+        ]
+        for fl in extra_links:
+            if fl.is_dir():
+                install_cmd.extend(("--find-links", str(fl)))
+        install_cmd.extend(pip_flags)
+        install_cmd.extend(specs)
+        existing = {bucket.resolve() / name for name in listed["wheels"]}
+        if idx_slug != "pypi" and pypi_bucket.is_dir() and os.getenv("STEMWERK_COMPONENT_WHEEL_USAGE"):
+            shared = list_verified_wheels(pypi_bucket, py_abi, plat, "pypi")["wheels"]
+            existing.update(pypi_bucket.resolve() / name for name in shared)
+        install_status = install_with_usage_report(install_cmd, bucket, existing)
+        if install_status != 0:
+            raise ValueError(f"wheelcache_install_failed:{install_status}")
+        return {
+            "bucket": str(bucket),
+            "py_abi": py_abi,
+            "platform": plat,
+            "index_slug": idx_slug,
+            "cache_hit": cache_hit,
+            "downloaded": downloaded,
+            "corrupt_removed": listed["corrupt"],
+        }
+
+
+def inspect_wheelcache_summary(
+    root: Path,
+    system: str,
+    machine: str,
+    backend: str,
+    probes: dict,
+    *,
+    py_abi: str = "cp312",
+) -> dict:
+    plat = normalize_platform(system, machine)
+    index_slugs = ["pypi", "rocm7.0"] if backend == "rocm" else ["pypi", "cpu"]
+    cached_bytes = 0
+    torch_cached_bytes = 0
+    buckets = {}
+    if root.is_dir():
+        for slug in index_slugs:
+            bdir = bucket_dir(root, py_abi, plat, slug)
+            if not bdir.is_dir():
+                continue
+            verified = list_verified_wheels(bdir, py_abi, plat, slug)["wheels"]
+            total = sum(info["size"] for info in verified.values())
+            buckets[slug] = {"path": str(bdir), "wheel_count": len(verified), "bytes": total}
+            cached_bytes += total
+            if slug != "pypi":
+                torch_cached_bytes += sum(
+                    info["size"] for info in verified.values()
+                    if info["pkg"] in {"torch", "torchvision", "torchaudio", "triton-rocm", "pytorch-triton-rocm"}
+                )
+    return {
+        "root": str(root),
+        "py_abi": py_abi,
+        "platform": plat,
+        "cached_bytes": cached_bytes,
+        "torch_cached_bytes": torch_cached_bytes,
+        "buckets": buckets,
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="STEMwerk shared managed wheelcache")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    inst = sub.add_parser("pip-install")
+    inst.add_argument("--python", required=True)
+    inst.add_argument("--cache-dir", required=True, type=Path)
+    inst.add_argument("--backend", default="")
+    inst.add_argument("--offline", action="store_true")
+    inst.add_argument("--prepare-only", action="store_true")
+    inst.add_argument("pip_args", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+
+    if args.cmd == "pip-install":
+        raw = list(args.pip_args)
+        if raw and raw[0] == "--":
+            raw = raw[1:]
+        index_url = None
+        find_links = []
+        constraints = None
+        no_deps = False
+        upgrade = False
+        force_reinstall = False
+        specs = []
+        i = 0
+        while i < len(raw):
+            tok = raw[i]
+            if tok == "--no-cache-dir":
+                i += 1
+            elif tok == "--no-deps":
+                no_deps = True
+                i += 1
+            elif tok in {"-U", "--upgrade"}:
+                upgrade = True
+                i += 1
+            elif tok == "--force-reinstall":
+                force_reinstall = True
+                i += 1
+            elif tok in {"--index-url", "-i"} and i + 1 < len(raw):
+                index_url = raw[i + 1]
+                i += 2
+            elif tok.startswith("--index-url="):
+                index_url = tok.split("=", 1)[1]
+                i += 1
+            elif tok in {"--find-links", "-f"} and i + 1 < len(raw):
+                find_links.append(Path(raw[i + 1]))
+                i += 2
+            elif tok in {"-c", "--constraint"} and i + 1 < len(raw):
+                constraints = raw[i + 1]
+                i += 2
+            elif tok.startswith("-"):
+                i += 1
+            else:
+                specs.append(tok)
+                i += 1
+        try:
+            outcome = cache_and_install(
+                args.python,
+                args.cache_dir,
+                specs,
+                index_url=index_url,
+                find_links=find_links,
+                constraints=constraints,
+                no_deps=no_deps,
+                upgrade=upgrade,
+                force_reinstall=force_reinstall,
+                offline=args.offline,
+                backend=args.backend,
+                prepare_only=args.prepare_only,
+            )
+            if args.prepare_only:
+                print(outcome["bucket"])
+            return 0
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2 if str(exc).startswith("wheelcache_offline_miss:") else 1
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

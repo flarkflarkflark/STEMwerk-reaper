@@ -628,7 +628,7 @@ class _FakeSoundFileInfo:
 def _install_fake_soundfile_module(monkeypatch):
     written = {}
 
-    def write(path, data, samplerate):
+    def write(path, data, samplerate, **kwargs):
         path_obj = Path(path)
         path_obj.write_bytes(b"RIFF" + (b"0" * 64))
         written[str(path_obj)] = _FakeSoundFileInfo(
@@ -636,6 +636,7 @@ def _install_fake_soundfile_module(monkeypatch):
             frames=int(data.shape[0]),
             channels=int(data.shape[1]) if len(data.shape) > 1 else 1,
         )
+        written.setdefault("_kwargs", {})[str(path_obj)] = dict(kwargs)
 
     def info(path):
         return written[str(Path(path))]
@@ -718,6 +719,8 @@ def test_direct_demix_accepts_cpu_device_and_writes_outputs(tmp_path, monkeypatc
 
     assert set(stems) == set(helper.EXPECTED_STEMS)
     assert written[str(Path(stems["kick"]))].samplerate == 44100
+    # Stage H2a: direct-demix stems are written as 32-bit float WAV.
+    assert written["_kwargs"][str(Path(stems["kick"]))] == {"format": "WAV", "subtype": "FLOAT"}
 
 
 def test_wrapper_helper_result_uses_runtime_and_requested_device_markers(tmp_path, monkeypatch):
@@ -908,9 +911,7 @@ def test_windows_explicit_cuda_wrapper_is_not_forced_to_cpu(tmp_path, monkeypatc
     assert payload["model_device"] == "cuda:0"
 
 
-def test_macos_and_linux_explicit_cpu_wrapper_route_unaffected_by_windows_override(tmp_path, monkeypatch):
-    """The new override is gated on sys.platform == "win32" -- macOS and
-    Linux wrapper-route behavior for explicit CPU must be untouched."""
+def test_linux_cpu_wrapper_ignores_gpu_autodetection_and_preserves_unmanaged_macos(tmp_path, monkeypatch):
     for plat in ("darwin", "linux"):
         helper = _load_helper()
         monkeypatch.setattr(helper.sys, "platform", plat)
@@ -925,7 +926,8 @@ def test_macos_and_linux_explicit_cpu_wrapper_route_unaffected_by_windows_overri
                 self.model_instance = _FakeModel(_complete_sources(), "cuda:0")
 
             def load_model(self, _model_name):
-                return None
+                model_device = "cpu" if self.torch_device == "cpu" else "cuda:0"
+                self.model_instance = _FakeModel(_complete_sources(), model_device)
 
             def separate(self, _input_path):
                 outputs = []
@@ -958,9 +960,11 @@ def test_macos_and_linux_explicit_cpu_wrapper_route_unaffected_by_windows_overri
 
         assert rc == 0
         assert payload["ok"] is True
-        # Unaffected: the fake's torch_device ("cuda") passes straight
-        # through, exactly as before this change, on non-Windows platforms.
-        assert payload["effective_device"] == "cuda", f"platform={plat} must be unaffected by the Windows-only override"
+        if plat == "linux":
+            assert payload["effective_device"] == payload["model_device"] == "cpu"
+            assert payload["separator_onnx_provider"] == ["CPUExecutionProvider"]
+        else:
+            assert payload["effective_device"] == "cuda"
 
 
 @pytest.mark.parametrize(

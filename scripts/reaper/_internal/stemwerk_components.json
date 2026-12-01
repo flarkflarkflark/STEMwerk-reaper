@@ -1,0 +1,133 @@
+{
+  "schema": 1,
+  "components": [
+    {"id": "normal_stems", "required": true, "runtime": ["main"], "models": ["normal.fast", "normal.quality", "normal.sixstem"]},
+    {"id": "drum_separation", "required": false, "runtime": ["main", "drum"], "models": ["drumsep"]},
+    {"id": "vocals_hq", "required": false, "runtime": ["main", "viperx"], "models": ["vocals_hq"]},
+    {"id": "vocal_dereverb", "required": false, "runtime": ["main", "viperx", "foxjoy"], "models": ["vocals_hq", "dereverb"]}
+  ],
+  "drumsep_stage_g_identity": {
+    "stemwerk_drumsep_process.py": {
+      "current_sha256": "8d80aa2ac0d3c5483a7a944ff5e45eae2e6c0dc20642ffd72a74809075f722bb",
+      "legacy_sha256": "a304740961272e5447e5440e850bbd6fb8a37f95c5849a8770f67daabe822289",
+      "reverse_line_edits": [
+        [
+          440,
+          476,
+          ""
+        ],
+        [
+          495,
+          495,
+          "    from audio_separator.separator.uvr_lib_v5 import spec_utils\n"
+        ],
+        [
+          497,
+          502,
+          "    mix = spec_utils.normalize(wave=mix, max_peak=concrete.normalization_threshold, min_peak=concrete.amplification_threshold)\n"
+        ],
+        [
+          511,
+          514,
+          "        stem_source = spec_utils.normalize(wave=value, max_peak=concrete.normalization_threshold, min_peak=concrete.amplification_threshold)\n"
+        ],
+        [
+          515,
+          516,
+          "        sf.write(str(out_path), stem_source.T, 44100, subtype=\"PCM_16\")\n"
+        ],
+        [
+          838,
+          838,
+          "    from audio_separator.separator.uvr_lib_v5 import spec_utils\n"
+        ],
+        [
+          850,
+          854,
+          "    mix = spec_utils.normalize(\n        wave=mix,\n        max_peak=separator.normalization_threshold,\n        min_peak=separator.amplification_threshold,\n    )\n"
+        ],
+        [
+          861,
+          862,
+          "        data = _direct_demix_frames_channels(normalized_sources[stem_name])\n"
+        ],
+        [
+          864,
+          865,
+          "            sf.write(str(target), data, sample_rate)\n"
+        ]
+      ]
+    },
+    "STEMwerk_Bootstrap_Linux.sh": {
+      "current_sha256": "15acceaf0421aa574029c0a055800e71806c87955719aa495349a453496a29ee",
+      "legacy_sha256": "2dfae40857e33be528495d4421db2166aa41c5bebb4d497906bb0715bc640855",
+      "reverse_line_edits": [
+        [
+          199,
+          203,
+          ""
+        ],
+        [
+          235,
+          269,
+          ""
+        ],
+        [
+          278,
+          288,
+          ""
+        ],
+        [
+          1663,
+          1670,
+          ""
+        ],
+        [
+          1740,
+          1743,
+          "  _probe=\"$(\"${_venv_py}\" - <<'PY' 2>/dev/null || true\n"
+        ],
+        [
+          1750,
+          1754,
+          "    if major > 2 or (major == 2 and minor >= 6):\n"
+        ],
+        [
+          2482,
+          2483,
+          ""
+        ],
+        [
+          2484,
+          2485,
+          ""
+        ],
+        [
+          2490,
+          2491,
+          ""
+        ],
+        [
+          2492,
+          2493,
+          ""
+        ],
+        [
+          2578,
+          2579,
+          ""
+        ],
+        [
+          2580,
+          2581,
+          ""
+        ],
+        [
+          2585,
+          2586,
+          ""
+        ]
+      ]
+    }
+  }
+}

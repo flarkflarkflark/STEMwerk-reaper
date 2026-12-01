@@ -67,43 +67,6 @@ local function setupPlatformLabel()
     return "Linux"
 end
 
-local function readSetupScriptVersion()
-    local info = debug.getinfo(1, "S")
-    local source = (info and info.source) or ""
-    local path = source:match("^@(.*)$")
-    if not path or path == "" then
-        return ""
-    end
-    local f = io.open(path, "r")
-    if not f then
-        return ""
-    end
-    for _ = 1, 40 do
-        local line = f:read("*l")
-        if not line then break end
-        local version = line:match("^%-%-%s*@version%s+([%w%._%-]+)")
-        if version and version ~= "" then
-            f:close()
-            return version
-        end
-    end
-    f:close()
-    return ""
-end
-
-local SETUP_VERSION = readSetupScriptVersion()
-
-local function setupWindowTitle(platformLabel)
-    local title = "STEMwerk Setup"
-    if platformLabel and platformLabel ~= "" then
-        title = title .. " [" .. tostring(platformLabel) .. "]"
-    end
-    if SETUP_VERSION ~= "" then
-        title = title .. " (v" .. SETUP_VERSION .. ")"
-    end
-    return title
-end
-
 local function getScriptDir()
     local info = debug.getinfo(1, "S")
     return (info and info.source and info.source:match("@?(.*[/\\])")) or ""
@@ -140,6 +103,19 @@ local INSTALL = PATH_HELPER and PATH_HELPER.resolveInstallRoot(RAW_SCRIPT_DIR, {
     canonicalMismatch = false,
     canonical = "",
 }
+
+local SETUP_VERSION = PATH_HELPER and PATH_HELPER.resolveVersion(RAW_SCRIPT_DIR) or ""
+
+local function setupWindowTitle(platformLabel)
+    local title = "STEMwerk Setup"
+    if platformLabel and platformLabel ~= "" then
+        title = title .. " [" .. tostring(platformLabel) .. "]"
+    end
+    if SETUP_VERSION ~= "" then
+        title = title .. " (v" .. SETUP_VERSION .. ")"
+    end
+    return title
+end
 
 local function warnInstallMismatch()
     if not INSTALL.ok then
@@ -233,7 +209,7 @@ local function launchMainStemwerkScript()
     return true
 end
 
-local function runSupportBundleAction()
+local function runSupportBundleAction(embedded)
     local scriptsDir = resolveSetupScriptsDir()
     local supportScript = tostring(scriptsDir or "") .. "STEMwerk_Save_Support_Bundle.lua"
     if not fileExists(supportScript) then
@@ -244,7 +220,13 @@ local function runSupportBundleAction()
         )
         return false
     end
-    local ok, err = pcall(dofile, supportScript)
+    local action, loadError = loadfile(supportScript)
+    local ok, err
+    if action then
+        ok, err = pcall(action, embedded)
+    else
+        err = loadError
+    end
     if not ok then
         msgBox(
             "STEMwerk Setup",
@@ -646,7 +628,7 @@ function setupRuntimeBaseRejectionPrompt(runtime)
         "Remove the saved location and use the default location for this computer instead?\n\n  <default>\n\nYes: the saved setting is removed and Setup continues.\nNo: nothing is changed and Setup closes."))
 end
 
-local function getRuntimeBase()
+local function getRuntimeBase(readOnly)
     local override = reaper and reaper.GetExtState and reaper.GetExtState(EXT_SECTION, "runtimeBase") or ""
     local rejected = nil
     if override ~= "" then
@@ -683,15 +665,17 @@ local function getRuntimeBase()
     end
     for _, base in ipairs(candidates) do
         base = normalizePlatformPath(base, false)
-        if ensureWritableDir(base) then
+        if (readOnly and setupDirectoryExists(base)) or (not readOnly and ensureWritableDir(base)) then
             return base
         end
     end
-    return (normalizePlatformPath(candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), false)), nil, false
+    local fallback = normalizePlatformPath(candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), false)
+    if readOnly then return fallback end
+    return fallback, nil, false
 end
 
-local function getRuntimePaths()
-    local rawBase, rejectedOverride, directoryWritable = getRuntimeBase()
+local function getRuntimePaths(readOnly)
+    local rawBase, rejectedOverride, directoryWritable = getRuntimeBase(readOnly)
     local base = normalizePlatformPath(rawBase, false)
     local runtimeRoot = base
     local runtimeState = base .. PATH_SEP .. "state"
@@ -852,6 +836,9 @@ function setLanguage(code)
     end
     SETTINGS.language = lang
     I18N.setLanguage(lang)
+    if type(I18N.LANG) == "function" then
+        LANG = I18N.LANG()
+    end
     saveSettings()
     return true
 end
@@ -6191,7 +6178,8 @@ function linuxSetupTick()
         -- Repair never downloads optional models; it only re-verifies them (P3b)
         -- and points a damaged one at Setup > Optional models. Once per run.
         if LINUX_SETUP.finalSuccess and LINUX_SETUP.mode == "repair"
-            and not LINUX_SETUP.optionalModelsReverified and OptionalModels then
+            and not LINUX_SETUP.optionalModelsReverified and OptionalModels
+            and not fileExists(RAW_SCRIPT_DIR .. "stemwerk_components.json") then
             LINUX_SETUP.optionalModelsReverified = true
             pcall(OptionalModels.reverifyAfterRepair, LINUX_SETUP.runtime)
         end
@@ -6201,10 +6189,6 @@ function linuxSetupTick()
             LINUX_SETUP.postActionRefreshQueued = true
             local runtime = LINUX_SETUP.runtime
             local separatorScript = LINUX_SETUP.separatorScript
-            -- Only the very first setup (flagged by the first-run flow, never by the
-            -- menu's Repair) offers the optional models, once the runtime is ready.
-            local offerOptionalModels = LINUX_SETUP.firstRunOptionalModels == true
-                and LINUX_SETUP.mode == "repair" and OptionalModels ~= nil
             local refreshStateFile = runtime.runtimeState .. PATH_SEP .. "bootstrap.env"
             local refreshCapFile = runtime.runtimeState .. PATH_SEP .. "capabilities.env"
             local attempts = 0
@@ -6217,13 +6201,7 @@ function linuxSetupTick()
                 if (stateReady and ffmpegReady) or attempts >= 12 then
                     if gfx then gfx.quit() end
                     LINUX_SETUP = nil
-                    if offerOptionalModels then
-                        OptionalModels.continueAfterSetup(runtime, separatorScript, function()
-                            verifyExistingSetup(runtime, separatorScript)
-                        end)
-                    else
-                        verifyExistingSetup(runtime, separatorScript)
-                    end
+                    verifyExistingSetup(runtime, separatorScript)
                     return
                 end
                 reaper.defer(reopenWithFreshState)
@@ -11403,15 +11381,370 @@ function buildSetupMenuChoices(runtime, state)
         if OS == "Linux" and machineCapability == "rocm" then
             choices[#choices + 1] = { id = "drumsep-rocm-runtime", accent = { 0.16, 0.56, 0.78 } }
         end
-        -- Optional models (P3b): every optional catalog model, installed only on
-        -- explicit consent. Offered on Linux and on BOTH macOS architectures: the
-        -- Intel-Mac Drum Kit policy above does not apply to models.
-        choices[#choices + 1] = { id = "optional-models", accent = { 0.62, 0.48, 0.90 } }
+        -- Legacy Linux payloads retain the model menu. Modular payloads route
+        -- optional assets through the component policy.
+        if OS == "Linux" and not fileExists(RAW_SCRIPT_DIR .. "stemwerk_components.json") then
+            choices[#choices + 1] = { id = "optional-models", accent = { 0.62, 0.48, 0.90 } }
+        end
         choices[#choices + 1] = { id = "delete-models", accent = { 0.88, 0.28, 0.28 } }
         choices[#choices + 1] = { id = "delete-runtime", accent = { 0.82, 0.22, 0.22 } }
     end
     choices[#choices + 1] = { id = "cancel", accent = { 0.38, 0.38, 0.42 } }
     return choices
+end
+
+do
+    local function readComponentText(path, tail)
+        local file = io.open(path, "rb")
+        if not file then return nil end
+        if tail then
+            local size = file:seek("end") or 0
+            file:seek("set", math.max(0, size - tail))
+        end
+        local content = file:read("*a")
+        file:close()
+        return content
+    end
+
+    function startModularComponentSetup(runtime, separatorScript)
+        local function componentFileSize(path)
+            local file = io.open(path, "rb")
+            if not file then return 0 end
+            local size = file:seek("end") or 0
+            file:close()
+            return size
+        end
+        -- ExecProcess can transport one printable argv token, without escapes.
+        -- Redirecting the wrapper subshell to "$d/guard" detaches ExecProcess pipes
+        -- (preserving U1c) and binds /proc/$!/fd/1 to "$d/guard" for owned-PID checks.
+        local componentLaunch = [=[tool=$1; base=$2; shift 2; python="$base/python/bin/python3"; if [ ! -x "$python" ]; then python=$(command -v python3) || exit 1; fi; umask 077; d=$(mktemp -d "${TMPDIR:-/tmp}/stemwerk-components.XXXXXXXX") || exit 1; ( STEMWERK_COMPONENT_WHEEL_USAGE="$d/wheel-usage" "$python" -I -B "$tool" "$@" > "$d/events" 2> "$d/errors"; printf "%s\n" "$?" > "$d/done" ) </dev/null > "$d/guard" 2>&1 & printf "%s\n" "$!" > "$d/pid"; printf "%s\n" "$d"]=]
+        local componentTerminateOwned = [=[pid=$1; dir=$2; [ -n "$pid" ] && [ -n "$dir" ] && [ ! -e "$dir/done" ] || exit 0; if [ -d /proc ]; then [ "$(readlink "/proc/$pid/fd/1" 2>/dev/null)" = "$dir/guard" ] || exit 0; fi; pkill -TERM -P "$pid" 2>/dev/null || true; kill -TERM "$pid" 2>/dev/null || true]=]
+
+        local registry = OptionalModels.decodeJson(readComponentText(RAW_SCRIPT_DIR .. "stemwerk_components.json"))
+        local path = RAW_SCRIPT_DIR .. "STEMwerk_Setup_Components.lua"
+        local tool = RAW_SCRIPT_DIR .. "stemwerk_component_setup.py"
+        if not registry or registry.schema ~= 1 or not fileExists(tool) or not fileExists(path) then
+            msgBox("STEMwerk", T("components_generic_error"), 0)
+            return
+        end
+        local okPathInput, pathInput = pcall(dofile, RAW_SCRIPT_DIR .. "STEMwerk_UI_PathInput.lua")
+        local M = dofile(path)
+        local allowedReasons = {
+            local_source_required = true, local_source_invalid = true, insufficient_space = true,
+            operation_in_progress = true, verification_failed = true, runtime_provision_failed = true,
+            backend_unverified = true, probe_timeout = true, apply_timeout = true,
+            apply_interrupted = true, helper_failed = true, wheelcache_offline_miss = true,
+        }
+        local function reason(code)
+            local raw = tostring(code or "")
+            local baseCode = raw:match("^([^:]+)") or raw
+            if raw == "model_load_failed" or raw == "model_integrity_failed" or raw == "model_missing"
+                or raw == "pip_check_failed" or raw == "verify_failed" or raw == "python_missing"
+                or raw == "runtime_changed" or raw == "drum_runtime_missing" then
+                return T("components_verification_failed") .. " (" .. raw .. ")"
+            end
+            if baseCode == "wheelcache_offline_miss" then
+                return T("components_wheelcache_offline_miss")
+            end
+            return T(allowedReasons[baseCode] and ("components_" .. baseCode) or "components_generic_error")
+        end
+        local function componentNow()
+            if reaper and type(reaper.time_precise) == "function" then
+                return reaper.time_precise()
+            end
+            return os.clock()
+        end
+        local function cleanupComponentJob(job, terminate)
+            if not job or not job.dir then return end
+            if terminate and job.pid and job.pid > 1 then
+                local killCmd = setupPosixArgvCommand(componentTerminateOwned, { tostring(job.pid), tostring(job.dir) })
+                if killCmd then setupPosixCapture(killCmd, 2000) end
+            end
+            for _, file in ipairs({"events", "errors", "done", "pid", "guard", "wheel-usage"}) do
+                os.remove(job.dir .. "/" .. file)
+            end
+            os.remove(job.dir)
+        end
+        local function componentPidAlive(pid, dir)
+            if not pid or pid <= 1 then return false end
+            if dir and fileExists(dir .. "/done") then return false end
+            if OS == "Linux" then
+                if not fileExists("/proc/" .. tostring(pid) .. "/stat") then return false end
+                if not dir then return true end
+                local checkCmd = setupPosixArgvCommand(
+                    '[ "$(readlink "/proc/$1/fd/1" 2>/dev/null)" = "$2/guard" ] && printf alive',
+                    { tostring(pid), tostring(dir) }
+                )
+                if not checkCmd then return false end
+                local rc, out = setupPosixCapture(checkCmd, 1500)
+                return rc == 0 and trim(out) == "alive"
+            end
+            local checkCmd = setupPosixArgvCommand('kill -0 "$1" 2>/dev/null && printf alive', { tostring(pid) })
+            if not checkCmd then return false end
+            local rc, out = setupPosixCapture(checkCmd, 1500)
+            return rc == 0 and trim(out) == "alive"
+        end
+        local function summarizeProgress(events, action, job)
+            local previous = job and job.progress
+            local summary = previous and { stage = previous.stage, component = previous.component,
+                backend = previous.backend, model = previous.model } or {}
+            for i = 1, #events do
+                local ev = events[i]
+                if ev.event == "stage" then
+                    summary.stage = ev.stage
+                    summary.component = ev.component
+                    summary.backend = ev.backend
+                    summary.model = ev.model
+                    summary.bytes, summary.total = nil, nil
+                elseif ev.event == "model" then
+                    summary.stage = summary.stage or "model_download"
+                    summary.component = ev.component or summary.component
+                    summary.model = ev.model or summary.model
+                elseif ev.event == "runtime" then
+                    summary.stage = "runtime_install"
+                    summary.bytes, summary.total = nil, nil
+                    summary.component = ev.component or summary.component
+                    summary.backend = ev.backend or summary.backend
+                elseif ev.event == "progress" then
+                    summary.bytes, summary.total = tonumber(ev.bytes), tonumber(ev.total)
+                    summary.component = ev.component or summary.component
+                    summary.model = ev.model or summary.model
+                end
+            end
+            if action == "apply" and summary.stage == "runtime_install" and runtime and runtime.runtimeState then
+                local stateName = summary.component == "drum_separation" and "components-drum.env" or "bootstrap.env"
+                local statePath = runtime.runtimeState .. PATH_SEP .. stateName
+                local record = readComponentText(statePath)
+                local fresh = not job or record ~= job.stateAtLaunch[stateName]
+                local st = fresh and parseStateFile(statePath) or {}
+                local stepCur = tonumber(st.STEP_INDEX or st.STEP_CURRENT or st.DRUMSEP_STEP_INDEX or "")
+                local stepTot = tonumber(st.STEP_TOTAL or st.DRUMSEP_STEP_TOTAL or "")
+                if stepCur and stepTot and stepCur >= 1 and stepCur <= stepTot then
+                    summary.stepCurrent = stepCur
+                    summary.stepTotal = stepTot
+                    summary.stepLabel = st.STEP_LABEL or st.DRUMSEP_STEP_LABEL
+                end
+            end
+            return next(summary) and summary or nil
+        end
+        local PROBE_TIMEOUT_S = 45
+        local DEAD_QUIET_GRACE_S = 2.0
+        local function launch(action, selected, backend, source, verifyOnly)
+            local cache = os.getenv("AUDIO_SEPARATOR_MODEL_DIR")
+            if not cache or cache == "" then cache = getModelCacheDir() end
+            local args = {tool, runtime.base, action, "--base", runtime.base, "--models", cache,
+                "--selected", selected, "--backend", backend or "auto", "--progress-events"}
+            if action == "apply" then
+                args[#args + 1] = "--consent"
+                if verifyOnly then args[#args + 1] = "--verify-only" end
+                if source then
+                    args[#args + 1] = "--local-source"
+                    args[#args + 1] = source
+                end
+            end
+            local stateAtLaunch = {}
+            if action == "apply" then
+                for _, name in ipairs({"bootstrap.env", "components-drum.env"}) do
+                    stateAtLaunch[name] = readComponentText(runtime.runtimeState .. PATH_SEP .. name)
+                end
+            end
+            local command = setupPosixArgvCommand(componentLaunch, args)
+            if not command then return nil end
+            local rc, output = setupPosixCapture(command, 5000)
+            local dir = trim(output)
+            if rc ~= 0 or not dir:match("^/[^%c]*/stemwerk%-components%.%w+$") then return nil end
+            local nowTs = componentNow()
+            return {
+                action = action,
+                stateAtLaunch = stateAtLaunch,
+                dir = dir,
+                pid = tonumber(trim(readComponentText(dir .. "/pid") or "")),
+                startedAt = nowTs,
+                lastActivityAt = nowTs,
+                lastAliveCheckAt = nowTs,
+                deadSince = nil,
+                lastEventsSize = 0,
+                lastLogSize = 0,
+            }
+        end
+        local function poll(job)
+            local nowTs = componentNow()
+            if not job.pid then
+                job.pid = tonumber(trim(readComponentText(job.dir .. "/pid") or ""))
+            end
+            local done = readComponentText(job.dir .. "/done")
+            local eventsSize = componentFileSize(job.dir .. "/events")
+            local eventsRaw = readComponentText(job.dir .. "/events", 65536) or ""
+            local events = OptionalModels.parseLines(eventsRaw)
+            local summary = summarizeProgress(events, job.action, job)
+            job.progress = summary
+            if job.action == "apply" then
+                local usage = readComponentText(job.dir .. "/wheel-usage") or ""
+                local wheels = 0
+                for count in usage:gmatch("(%d+)\n") do wheels = wheels + tonumber(count) end
+                if wheels > 0 then
+                    summary = summary or {}
+                    summary.wheelReuse = wheels
+                end
+            end
+            if eventsSize ~= job.lastEventsSize then
+                job.lastEventsSize = eventsSize
+                job.lastActivityAt = nowTs
+                job.deadSince = nil
+            end
+            if job.action == "apply" and runtime and runtime.runtimeLogs then
+                local logSize = componentFileSize(runtime.runtimeLogs .. PATH_SEP .. "components.log")
+                if logSize ~= job.lastLogSize then
+                    job.lastLogSize = logSize
+                    job.lastActivityAt = nowTs
+                    job.deadSince = nil
+                end
+            end
+            if done then
+                local exitCode = tonumber(trim(done))
+                local errTail = trim(readComponentText(job.dir .. "/errors", 4096) or "")
+                local result = OptionalModels.lastResult(events)
+                cleanupComponentJob(job, false)
+                if not result then
+                    result = {
+                        ok = false,
+                        reason = job.action == "apply" and "runtime_provision_failed" or "helper_failed",
+                        exit_code = exitCode,
+                    }
+                end
+                if not result.ok and errTail ~= "" then
+                    result.detail = errTail
+                end
+                return result, summary, true
+            end
+            -- Bounded watchdog applies only to local read-only probes (inspect/plan).
+            -- Live apply installations (multi-GB downloads / ROCm wheel extraction) are
+            -- never killed on wall-clock duration while the owned subprocess is alive.
+            if job.action ~= "apply" and (nowTs - job.startedAt) > PROBE_TIMEOUT_S then
+                local errTail = trim(readComponentText(job.dir .. "/errors", 4096) or "")
+                cleanupComponentJob(job, true)
+                return { ok = false, reason = "probe_timeout", detail = errTail }, nil, true
+            end
+            if job.pid and (nowTs - (job.lastAliveCheckAt or 0)) >= 1.5 then
+                job.lastAliveCheckAt = nowTs
+                if componentPidAlive(job.pid, job.dir) then
+                    job.deadSince = nil
+                else
+                    local lateDone = readComponentText(job.dir .. "/done")
+                    if not lateDone then
+                        job.deadSince = job.deadSince or nowTs
+                        if (nowTs - job.deadSince) >= DEAD_QUIET_GRACE_S then
+                            local errTail = trim(readComponentText(job.dir .. "/errors", 4096) or "")
+                            cleanupComponentJob(job, false)
+                            local code = job.action == "apply" and "apply_interrupted" or "helper_failed"
+                            return { ok = false, reason = code, detail = errTail }, nil, true
+                        end
+                    end
+                end
+            end
+            return nil, summary, false
+        end
+        M.open({
+            registry = registry,
+            version = SETUP_VERSION,
+            internalDir = RAW_SCRIPT_DIR,
+            runtimeBase = runtime and runtime.base or "",
+            modelCacheDir = getModelCacheDir(),
+            allowed = function(entry)
+                return OS == "Linux" or entry.required or
+                    (MAC_ARCH == "arm64" and entry.id == "drum_separation")
+            end,
+            text = T, reason = reason, size = linuxFontSize, color = setupThemeColor,
+            brand = drawStemwerkInline, button = drawButton, defer = reaper.defer,
+            uiControls = UI_CONTROLS, setLanguageFn = setLanguage,
+            saveSettings = saveSettings, updateTheme = updateTheme,
+            language = function() return SETTINGS.language end,
+            cycleLanguage = function()
+                setLanguage(({en = "nl", nl = "de", de = "en"})[SETTINGS.language] or "en")
+            end,
+            theme = function()
+                return getThemePresetLabel()
+            end,
+            cycleTheme = function()
+                if _G.FORCE_THEME_PRESET then return end
+                local presets = {"reaper_native", table.unpack(THEME_PRESET_ORDER)}
+                local labels = {}
+                for i, id in ipairs(presets) do
+                    local p = THEME_PRESETS[id]
+                    local lbl = p and p.nameKey and T(p.nameKey) or (p and p.label) or id
+                    local humanized = p and p.nameKey and p.nameKey:gsub("_", " ") or ""
+                    if lbl == "" or lbl == (p and p.nameKey) or lbl == humanized then
+                        lbl = (p and p.label) or id
+                    end
+                    labels[i] = (normalizeThemePreset(SETTINGS.themePreset) == id and "!" or "") .. lbl
+                end
+                if gfx and type(gfx.showmenu) == "function" then
+                    gfx.x, gfx.y = gfx.mouse_x, gfx.mouse_y
+                    local chosen = gfx.showmenu(table.concat(labels, "|"))
+                    if presets[chosen] then
+                        SETTINGS.themePreset = presets[chosen]
+                        updateTheme()
+                        saveSettings()
+                    end
+                else
+                    local cur = normalizeThemePreset(SETTINGS.themePreset)
+                    local idx = 1
+                    for i, id in ipairs(presets) do
+                        if id == cur then idx = i; break end
+                    end
+                    SETTINGS.themePreset = presets[(idx % #presets) + 1]
+                    updateTheme()
+                    saveSettings()
+                end
+            end,
+            appearance = function() return T(SETTINGS.darkMode and "components_dark" or "components_light") end,
+            toggleAppearance = function()
+                SETTINGS.darkMode = not SETTINGS.darkMode
+                updateTheme()
+                saveSettings()
+            end,
+            canApply = OS == "Linux", launch = launch, poll = poll,
+            initialSource = (function()
+                local saved = trim(getExt and getExt("lastLocalModelSource") or "")
+                if saved ~= "" and isDirectory and isDirectory(saved) then return saved end
+                return nil
+            end)(),
+            cancelJob = function(job)
+                if job and job.action ~= "apply" then
+                    cleanupComponentJob(job, true)
+                end
+            end,
+            -- Confirmation is integrated into the Setup window (no external Yes/No box).
+            supportBundle = function() runSupportBundleAction(true) end,
+            chooseSource = function(currentPath, manualOnly)
+                local seed = (currentPath and currentPath ~= "") and currentPath or trim(getExt and getExt("lastLocalModelSource") or "")
+                if not manualOnly and okPathInput and type(pathInput) == "table" and type(pathInput.hasBrowse) == "function" and pathInput.hasBrowse() then
+                    local browsed = pathInput.browseForFolder(seed or "")
+                    if browsed and browsed ~= "" and browsed:sub(1, 1) == "/" then
+                        if setExt then setExt("lastLocalModelSource", browsed, true) end
+                        return browsed
+                    end
+                    return nil
+                end
+                if not reaper.GetUserInputs then return nil end
+                local ok, value = reaper.GetUserInputs(T("components_source"), 1, T("components_source_path"), seed or "")
+                value = ok and trim(value) or ""
+                if value:sub(1, 1) == "/" then
+                    if setExt then setExt("lastLocalModelSource", value, true) end
+                    return value
+                end
+                return nil
+            end,
+            platformNeedsInstall = function() return not runtimeLooksPresent(runtime) end,
+            legacy = function()
+                if runtimeLooksPresent(runtime) then
+                    startExistingRuntimeSetupMenu(runtime, separatorScript)
+                else
+                    startLinuxSetup(runtime, separatorScript, "repair")
+                end
+            end,
+        })
+    end
 end
 
 do
@@ -11524,7 +11857,8 @@ do
         return
     end
 
-    local runtime = getRuntimePaths()
+
+    local runtime = getRuntimePaths(OS == "Linux" or OS == "macOS")
     if runtime.rejectedOverride then
         -- Issue #137: the saved runtime location belongs to another OS. Nothing is
         -- created, installed or re-saved. The saved value is only removed after an
@@ -11532,7 +11866,7 @@ do
         if msgBox("STEMwerk Setup", setupRuntimeBaseRejectionPrompt(runtime), 4) ~= 6 then return end
         if not (reaper and reaper.DeleteExtState) then return end
         reaper.DeleteExtState(EXT_SECTION, "runtimeBase", true)
-        runtime = getRuntimePaths()
+        runtime = getRuntimePaths(OS == "Linux" or OS == "macOS")
         if runtime.rejectedOverride then return end
     end
     if runtime.directoryWritable == false then
@@ -11547,44 +11881,14 @@ do
         setExt("separatorScript", separatorScript)
     end
 
-    -- H3b: pre-window leftover-trash consent only on first-run (before any Setup window exists).
-    if (OS == "Linux" or OS == "macOS") and not runtimeLooksPresent(runtime) then
-        -- No owned menu exists yet: show unknown size instead of blocking first-run consent.
-        setupLeftoverTrashOffer(runtime, { skipMeasurement = true })
+    if OS == "Linux" or OS == "macOS" then
+        startModularComponentSetup(runtime, separatorScript)
+        return
     end
-
     if OS == "Windows" then
         startExistingRuntimeSetupMenu(runtime, separatorScript)
         return
     end
-
-    if OS == "Linux" or OS == "macOS" then
-        if runtimeLooksPresent(runtime) then
-            startExistingRuntimeSetupMenu(runtime, separatorScript)
-            -- H3b: present leftover-trash consent inside the Setup window when applicable (U1a).
-            if setupLeftoverTrashOffer then setupLeftoverTrashOffer(runtime) end
-            return
-        end
-
-        if msgBox("STEMwerk Setup",
-            "Run this setup once in REAPER before using STEMwerk.lua.\n\n"
-            .. "STEMwerk will prepare a runtime in:\n  " .. runtime.base .. "\n\n"
-            .. "Downloaded models will be kept in:\n  " .. getModelCacheDir() .. "\n\n"
-            .. (OptionalModels and (OptionalModels.text("optmodel_first_run_note") .. "\n\n") or "")
-            .. "Continue with first-time setup?", 4) ~= 6 then
-            return
-        end
-
-        if OS == "macOS" and showSkippedMacBootstrapFinalWindow(runtime, separatorScript) then
-            return
-        end
-
-        startLinuxSetup(runtime, separatorScript, "repair")
-        -- Mark this run as the first-time setup (see the post-action hook above).
-        if LINUX_SETUP and LINUX_SETUP.mode == "repair" then LINUX_SETUP.firstRunOptionalModels = true end
-        return
-    end
-
     finishBootstrapAndShow(runtime, separatorScript)
 end
 

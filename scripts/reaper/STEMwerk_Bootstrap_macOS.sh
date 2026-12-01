@@ -135,6 +135,9 @@ run_install_model_only() {
 }
 
 if [ "${MODE}" = "install-model" ]; then
+  if [ "$(uname -m)" != "arm64" ]; then
+    exit 64
+  fi
   run_install_model_only
   exit $?
 fi

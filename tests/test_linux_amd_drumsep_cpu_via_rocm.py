@@ -300,8 +300,8 @@ def test_direct_kit_and_kit_split_both_call_shared_resolver():
     direct_idx = text.index("_is_direct_dks_source(args.workflow_mode, args.workflow_source)")
     extract_block = text[extract_idx : extract_idx + 3000]
     direct_block = text[direct_idx : direct_idx + 3000]
-    assert "_select_drumsep_runtime(device_preference)" in extract_block, "Kit Split must use the shared resolver"
-    assert "_select_drumsep_runtime(device_preference)" in direct_block, "Direct Kit must use the shared resolver"
+    assert "_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir))" in extract_block, "Kit Split must use the shared resolver"
+    assert "_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir))" in direct_block, "Direct Kit must use the shared resolver"
 
 
 # ===========================================================================
@@ -479,3 +479,34 @@ def test_rocm_namespace_disambiguation_is_scoped_to_linux_explicit_cuda_branch()
     # returns before explicit_cuda is ever evaluated.
     darwin_idx = text.index("if _is_darwin_arm64() and normalized_request in")
     assert darwin_idx < linux_idx, "macOS's mps-preferring branch must be evaluated before the Linux cuda:N branch"
+
+
+def test_modular_dispatch_uses_receipt_source_and_blocks_explicit_gpu_fallback(tmp_path, monkeypatch):
+    module = _load_audio_process()
+    _set_linux(module, monkeypatch)
+    setup = module._load_internal_module("test_modular_setup", "stemwerk_component_setup.py")
+    monkeypatch.setattr(module, "_load_internal_module", lambda *_: setup)
+    base = tmp_path / "runtime"
+    cache = tmp_path / "models"
+    cache.mkdir()
+    python = _make_fake_python(setup.drum_python(base, "rocm"))
+    (base / "state").mkdir()
+    setup.drum_marker_path(base, "rocm").write_text(
+        f"STATUS=ok\nDRUMSEP_ROCM_MODEL_STATUS=ok\nDRUMSEP_ROCM_PYTHON={python}\n"
+    )
+    identity = setup.drum_identity(base, cache, "rocm")
+    state = {"schema": 1, "selected": ["normal_stems", "drum_separation"],
+             "drum_verification": {backend: {"status": "ok", "source": "rocm", "identity": identity}
+                                   for backend in ("cpu", "rocm")}}
+    setup.save_state(base, state)
+    monkeypatch.setattr(setup, "run_probe", lambda *_: {"drum": {"cpu": True, "rocm": True}})
+    for request, backend in (("cpu", "cpu"), ("cuda:0", "rocm"), ("auto", "rocm")):
+        selected, kind, _ = module._select_drumsep_runtime(request, base, model_cache=cache)
+        assert (selected, kind) == (python, backend)
+
+    state["drum_verification"]["rocm"]["identity"] = "0" * 64
+    setup.save_state(base, state)
+    selected, kind, details = module._select_drumsep_runtime("cuda:0", base, model_cache=cache)
+    assert (selected, kind, details["rocm_detail"]) == (None, "broken", "runtime_changed")
+    selected, kind, _ = module._select_drumsep_runtime("auto", base, model_cache=cache)
+    assert (selected, kind) == (python, "cpu")

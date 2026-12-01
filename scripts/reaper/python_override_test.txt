@@ -1,0 +1,9 @@
+python override: python3
+fileExists: false
+ExecProcess rc=nil outLen=0
+ExecProcess out:
+
+io.popen rc=0 outLen=15
+io.popen out:
+Python 3.14.10
+

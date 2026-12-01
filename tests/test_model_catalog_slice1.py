@@ -103,7 +103,7 @@ def test_url_metadata_matches_verified_contract():
     assert cat.VOCALS_HQ_MODEL["assets"][0]["url"] == (
         "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt")
     assert cat.VOCALS_HQ_MODEL["assets"][1]["url"] == (
-        "https://raw.githubusercontent.com/TRvlvr/application_data/main/mdx_model_data/mdx_c_configs/model_bs_roformer_ep_317_sdr_12.9755.yaml")
+        "https://raw.githubusercontent.com/TRvlvr/application_data/22b79fc01ada8f3b9e3526ad0ed645af414a7cde/mdx_model_data/mdx_c_configs/model_bs_roformer_ep_317_sdr_12.9755.yaml")
     assert cat.DEREVERB_MODEL["assets"][0]["url"] == (
         "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Reverb_HQ_By_FoxJoy.onnx")
 

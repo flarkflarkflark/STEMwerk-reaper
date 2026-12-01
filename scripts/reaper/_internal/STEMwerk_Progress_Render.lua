@@ -61,6 +61,7 @@ local function inferDrumKitStageIndex(stageText)
         return 1
     end
     if lower:find("stage 2", 1, true)
+        or lower:find("drumsep batches", 1, true)
         or lower:find("queued for drumsep", 1, true)
         or lower:find("starting drum kit runtime", 1, true)
         or lower:find("splitting drum kit", 1, true)
@@ -70,6 +71,124 @@ local function inferDrumKitStageIndex(stageText)
         return 2
     end
     return nil
+end
+
+-- Only these worker messages carry measured work units. Their counters are
+-- stage-local; none is a unique-audio-duration or whole-workflow counter.
+local function parseWorkCounter(stage)
+    local text = tostring(stage or "")
+    local kind, count, total = text:match("(ViperX) chunks (%d+)/(%d+)")
+    local unit = "chunks"
+    if not kind then kind, count, total = text:match("(FoxJoy) chunks (%d+)/(%d+)") end
+    if not kind then
+        kind, count, total = text:match("(DrumSep) batches (%d+)/(%d+)")
+        unit = "batches"
+    end
+    local pass, passes
+    if not kind then
+        kind, count, total, pass, passes = text:match("(Demucs) segments (%d+)/(%d+) pass (%d+)/(%d+)")
+        unit = "segments"
+        pass, passes = tonumber(pass), tonumber(passes)
+        if kind and (pass < 1 or pass > passes) then return nil end
+    end
+    count, total = tonumber(count), tonumber(total)
+    if not kind or not count or not total or total <= 0 or count < 0 or count > total then return nil end
+    return { key = kind .. ":" .. unit, count = count, total = total, unit = unit, pass = pass, passes = passes,
+        passLocal = pass ~= nil and text:find("(pass-local)", 1, true) ~= nil }
+end
+
+local function workCounterText(counter)
+    if not counter then return nil end
+    local fraction = string.format("%d/%d", counter.count, counter.total)
+    if counter.unit == "segments" then
+        return string.format(progressUiLabel("progress_demucs_segments", "%s segments processed · pass %d/%d"),
+            fraction, counter.pass, counter.passes)
+    end
+    if counter.unit == "batches" then
+        return string.format(progressUiLabel("progress_batches", "%s batches processed"), fraction)
+    end
+    return string.format(progressUiLabel("plus_progress_chunks", "%s chunks processed"), fraction)
+end
+
+local function counterPercent(counter)
+    if type(counter) ~= "table" then return nil end
+    local count = tonumber(counter.count)
+    local total = tonumber(counter.total)
+    if not count or not total or total <= 0 or count < 0 or count > total then return nil end
+    local fraction = count / total
+    if counter.passLocal then
+        fraction = ((counter.pass - 1) + fraction) / counter.passes
+    end
+    return math.floor(fraction * 100)
+end
+
+local function inferPlusStageIndex(workflowMode, rawStage, rawPercent)
+    if workflowMode ~= "vocal_dereverb" then return nil end
+    local lower = tostring(rawStage or ""):lower()
+    if lower:find("stage 2/2", 1, true) or lower:find("stage 2", 1, true)
+        or lower:find("foxjoy", 1, true) or lower:find("de-reverb", 1, true) then
+        return 2
+    end
+    if lower:find("stage 1/2", 1, true) or lower:find("stage 1", 1, true)
+        or lower:find("viperx", 1, true) or lower:find("vocals hq", 1, true) then
+        return 1
+    end
+    return (tonumber(rawPercent) or 0) >= 50 and 2 or 1
+end
+
+-- A stage ETA needs at least three distinct counter observations spanning ten
+-- seconds. Reset on a stage/total change; suppress during long plateaus.
+local function observeCounterEta(state, counter, now)
+    if type(state) ~= "table" then return nil end
+    now = tonumber(now)
+    if not counter or not now or now ~= now or now == math.huge or now < 0 then
+        state.counterEta = nil
+        state.counterEtaId = nil
+        state.counterEtaCount = nil
+        state.counterEtaAt = nil
+        state.counterEtaFirstCount = nil
+        state.counterEtaFirstAt = nil
+        state.counterEtaObservations = nil
+        state.counterEtaRate = nil
+        state.counterEtaLastEstimatedCount = nil
+        return nil
+    end
+    local id = counter.key .. ":" .. counter.total .. (counter.passLocal and (":" .. counter.pass) or "")
+    if state.counterEtaId ~= id or (state.counterEtaCount and counter.count < state.counterEtaCount)
+        or (state.counterEtaAt and now < state.counterEtaAt) then
+        state.counterEtaId = id
+        state.counterEtaCount = nil
+        state.counterEtaFirstCount = counter.count
+        state.counterEtaFirstAt = now
+        state.counterEtaObservations = 1
+        state.counterEtaRate = nil
+        state.counterEtaLastEstimatedCount = nil
+        state.counterEta = nil
+    elseif counter.count > (state.counterEtaCount or -1) then
+        state.counterEtaObservations = (state.counterEtaObservations or 1) + 1
+    end
+    if counter.count ~= state.counterEtaCount then state.counterEtaAt = now end
+    state.counterEtaCount = counter.count
+    local gained = counter.count - (state.counterEtaFirstCount or counter.count)
+    local span = now - (state.counterEtaFirstAt or now)
+    if gained <= 0 or span < 10 or (state.counterEtaObservations or 0) < 3 or counter.count >= counter.total then
+        state.counterEta = nil
+        return nil
+    end
+    if counter.count > (state.counterEtaLastEstimatedCount or -1) then
+        state.counterEtaRate = span / gained
+        state.counterEtaLastEstimatedCount = counter.count
+    end
+    local secondsPerUnit = state.counterEtaRate or (span / gained)
+    if now - (state.counterEtaAt or now) > math.max(15, secondsPerUnit * 2.5) then
+        state.counterEta = nil
+        return nil
+    end
+    local estimate = (counter.total - counter.count) * secondsPerUnit
+    if estimate ~= estimate or estimate == math.huge or estimate <= 0 then return nil end
+    if state.counterEta then estimate = state.counterEta * 0.8 + estimate * 0.2 end
+    state.counterEta = estimate
+    return math.floor(estimate + 0.5)
 end
 
 local function multiTrackProgressTotalUnits(sourceCount, workflowSource)
@@ -141,12 +260,21 @@ local function normalizeProgressStage(stage)
     stage = stage:gsub("%s*%b[]", "")
     stage = stage:gsub("%s*%b()", "")
     stage = stage:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-    stage = stage:gsub("^[Ss]tage%s+%d+/%d+:%s*", "")
-    stage = stage:gsub("^[Ss]tap%s+%d+/%d+:%s*", "")
-    stage = stage:gsub("^[Ss]chritt%s+%d+/%d+:%s*", "")
+    stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*:%s*", "")
+    stage = stage:gsub("^[Ss]tap%s+%d+/%d+%s*:%s*", "")
+    stage = stage:gsub("^[Ss]chritt%s+%d+/%d+%s*:%s*", "")
+    if not isExtractDrumKitProgress() then
+        stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*%-%s*[^:]+:%s*", "")
+    end
     local lower = stage:lower()
     local flat = lower:gsub("[%s%.:]+$", "")
     local stageIndex = inferDrumKitStageIndex(rawStage or stage)
+    local counter = parseWorkCounter(rawStage)
+    if counter and counter.unit == "segments" then
+        local label = drumKitStageBaseLabel(stageIndex)
+            or progressUiLabel("progress_stage_processing", "Processing")
+        return decorateDrumKitStage(label, rawStage)
+    end
     if isDirectDrumKitProgress() and stage ~= "" then
         if flat == "starting backend"
             or flat == "starting drum kit runtime"
@@ -439,6 +567,124 @@ end
 
 -- ── Exports ───────────────────────────────────────────────────────────────────
 
+local function buildSingleActivityText(opts)
+    opts = opts or {}
+    local elapsed = tostring(opts.elapsed or "0:00")
+    local counter = opts.counter
+    local counterText = counter and workCounterText(counter) or nil
+    if counterText then
+        local out = counterText .. " · " .. elapsed
+        local etaSec = tonumber(opts.counterEta)
+        local fmt = opts.etaFormatter
+        if etaSec and etaSec > 0 and type(fmt) == "function" then
+            out = out .. " · " .. string.format(
+                progressUiLabel("progress_stage_eta_short", "Stage ETA %s"),
+                tostring(fmt(etaSec))
+            )
+        elseif tonumber(counter.count) and tonumber(counter.total) and counter.count < counter.total then
+            out = out .. " · " .. progressUiLabel("progress_stage_eta_estimating", "Stage ETA: estimating")
+        end
+        return out
+    end
+
+    local rawStage = tostring(opts.rawStage or opts.stage or "")
+    local plusRun = opts.plusRun
+    if plusRun and opts.plusActivityText then
+        local plusText = opts.plusActivityText(plusRun, rawStage, tonumber(opts.rawPercent) or 0, elapsed, T)
+        if plusText and plusText ~= "" then
+            return plusText
+        end
+    end
+
+    local cleaned = rawStage:gsub("%s*%b[]", "")
+    local innerElapsed = cleaned:match("%((%d+[^)]*)%)")
+    cleaned = cleaned:gsub("%s*%b()", "")
+    cleaned = cleaned:gsub("^[Ss]tage%s+%d+/%d+%s*%-%s*[^:]+:%s*", "")
+    cleaned = cleaned:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+
+    local effectiveElapsed = (innerElapsed and innerElapsed ~= "") and innerElapsed or elapsed
+    local phaseText = cleaned ~= "" and normalizeProgressStage(cleaned) or ""
+    if phaseText == "" then
+        phaseText = progressUiLabel("progress_stage_processing", "Processing")
+    end
+    return phaseText .. " · " .. effectiveElapsed
+end
+
+local function formatProcessingHardwareSummary(opts)
+    opts = opts or {}
+    local cpuLabel = opts.cpuLabel or "CPU"
+    local stageIdx = tonumber(opts.stageIdx)
+    local function cleanToken(v)
+        local s = tostring(v or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local low = s:lower()
+        if low == "" or low == "normal" or low == "drumsep" then return "" end
+        return s
+    end
+
+    local activeRt = ""
+    local activeDevRaw = ""
+    if stageIdx == 1 then
+        activeRt = cleanToken(opts.stage1Runtime)
+        activeDevRaw = opts.stage1DeviceName or opts.deviceName or ""
+    elseif stageIdx == 2 then
+        activeRt = cleanToken(opts.stage2Runtime)
+        activeDevRaw = opts.stage2DeviceName or opts.deviceName or ""
+    end
+    if activeRt == "" then
+        for _, cand in ipairs({
+            opts.runtimeSelected,
+            opts.stage2Runtime,
+            opts.stage1Runtime,
+            opts.backendRuntime,
+            opts.effectiveDevice,
+        }) do
+            local tok = cleanToken(cand)
+            if tok ~= "" then
+                activeRt = tok
+                break
+            end
+        end
+    end
+    if activeDevRaw == "" then
+        activeDevRaw = opts.deviceName or opts.stage1DeviceName or ""
+    end
+
+    local sanitizeFn = type(opts.sanitizeMethodFn) == "function" and opts.sanitizeMethodFn or function(v) return tostring(v or "") end
+    local resolveDevFn = type(opts.resolveDeviceFn) == "function" and opts.resolveDeviceFn or function(d) return tostring((d and d.deviceName) or "") end
+
+    local confirmedBackend = ""
+    if activeRt ~= "" then
+        confirmedBackend = sanitizeFn(activeRt)
+    end
+    if confirmedBackend == "" then
+        local fdd = tostring(opts.footerDeviceDetail or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local fddLower = fdd:lower()
+        if fdd ~= "" and not fddLower:find("auto", 1, true) then
+            confirmedBackend = sanitizeFn(fdd)
+        end
+    end
+    if confirmedBackend == "" then
+        return progressUiLabel("progress_backend_initializing", "Backend: initializing...")
+    end
+
+    if confirmedBackend == cpuLabel then
+        local cpuDev = resolveDevFn({ deviceName = opts.cpuDeviceName })
+        local fallback = tostring(opts.drumsepCpuFallback or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        if cpuDev ~= "" then
+            return cpuLabel .. " · " .. cpuDev
+        elseif fallback ~= "" and fallback ~= cpuLabel then
+            return cpuLabel .. " · " .. fallback
+        end
+        return cpuLabel
+    end
+
+    local resolvedDev = resolveDevFn({ deviceName = activeDevRaw })
+    if resolvedDev ~= "" then
+        return confirmedBackend .. " · " .. resolvedDev
+    end
+    return confirmedBackend
+end
+
 M.PROGRESS_BASE_W             = PROGRESS_BASE_W
 M.PROGRESS_BASE_H             = PROGRESS_BASE_H
 M.progressUiLabel             = progressUiLabel
@@ -448,6 +694,14 @@ M.normalizeMultiTrackProgress = normalizeMultiTrackProgress
 M.localizeProgressStagePrefix = localizeProgressStagePrefix
 M.readableTerminalAccent      = readableTerminalAccent
 M.formatProgressLine          = formatProgressLine
+M.parseWorkCounter            = parseWorkCounter
+M.workCounterText             = workCounterText
+M.counterPercent              = counterPercent
+M.inferPlusStageIndex         = inferPlusStageIndex
+M.inferDrumKitStageIndex      = inferDrumKitStageIndex
+M.observeCounterEta           = observeCounterEta
+M.buildSingleActivityText     = buildSingleActivityText
+M.formatProcessingHardwareSummary = formatProcessingHardwareSummary
 M.drawTerminalFx              = drawTerminalFx
 M.makeProgressWindowResizable = makeProgressWindowResizable
 M.waveformState               = waveformState

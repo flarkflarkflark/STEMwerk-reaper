@@ -24,6 +24,7 @@ EXPECTED_STEMS = ("kick", "snare", "toms", "hihat", "ride", "crash")
 DRUMSEP_MODEL_ALIAS = "MDX23C-DrumSep-aufr33-jarredou.ckpt"
 DRUMSEP_MODEL_FILENAME = "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt"
 DRUMSEP_MODEL_YAML = "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.yaml"
+DRUMSEP_ASSET_MANIFEST = Path(__file__).with_name("stemwerk_core_models.json")
 REAPER_FILENAMES = {
     "kick": "kick.wav",
     "snare": "snare.wav",
@@ -105,10 +106,27 @@ def _configure_managed_drumsep_checkpoint(separator: Any, resolution: ManagedDru
             "MDXC",
             "STEMwerk managed DrumSep 6stem",
             str(resolution.model_path),
-            resolution.config_path.name,
+            str(resolution.config_path.resolve()),
         )
 
     separator.download_model_files = resolve_model_files
+
+
+def load_verified_drumsep_model(separator: Any, model_dir: Path) -> None:
+    """Verify and load the pinned local MDXC pair without consulting a registry."""
+    assets = json.loads(DRUMSEP_ASSET_MANIFEST.read_text(encoding="utf-8"))["drumsep"]["assets"]
+    pins = {asset["file"]: asset for asset in assets}
+    for filename in (DRUMSEP_MODEL_FILENAME, DRUMSEP_MODEL_YAML):
+        path = model_dir / filename
+        if not path.is_file():
+            raise DirectDemixValidationError("model_missing", str(path))
+        asset = pins[filename]
+        if path.is_symlink() or path.stat().st_size != asset["size"] or _sha256_file(path) != asset["sha256"]:
+            raise DirectDemixValidationError("model_integrity_failed", str(path))
+
+    resolution = _resolve_managed_drumsep_checkpoint(model_dir, DRUMSEP_MODEL_FILENAME)
+    _configure_managed_drumsep_checkpoint(separator, resolution)
+    separator.load_model(resolution.model_name)
 
 
 def _probe_gpu_device(device: str) -> tuple[bool, str, dict[str, str]]:
@@ -420,6 +438,42 @@ def _uvr_equivalent_mdxc_reconstruction(concrete, mix):
     }
 
 
+def _reversible_input_scale(mix: Any, max_peak: Any, min_peak: Any) -> tuple[Any, float]:
+    """Stage H2a: common, reversible input scaling for a bounded-input model.
+
+    Applies exactly the bounds of audio-separator's spec_utils.normalize to
+    the input mix, but returns the factor so every stem is restored with one
+    common inverse factor. Relative stem levels are never changed.
+    """
+    import math
+
+    import numpy as np
+
+    data = np.asarray(mix)
+    peak = float(np.max(np.abs(data))) if data.size else 0.0
+    if not math.isfinite(peak):
+        raise ValueError("drumsep_input_nonfinite")
+    target = peak
+    if max_peak is not None and peak > float(max_peak):
+        target = float(max_peak)
+    elif min_peak is not None and peak < float(min_peak) and peak > 0.0:
+        target = float(min_peak)
+    if peak == 0.0 or target == peak:
+        return data, 1.0
+    scale = target / peak
+    return (data.astype(np.float64) * scale).astype(np.float32), scale
+
+
+def _restore_input_scale(stem: Any, scale: float) -> Any:
+    """Undo _reversible_input_scale on one stem with the shared factor."""
+    import numpy as np
+
+    data = np.asarray(stem)
+    if scale == 1.0:
+        return data.astype(np.float32, copy=False)
+    return (data.astype(np.float64) / scale).astype(np.float32)
+
+
 def _run_uvr_equivalent_mdxc_separation(separator: Any, input_path: Path, output_dir: Path) -> list[str] | None:
     """Run DrumSep separation using the UVR-equivalent reconstruction above
     instead of audio_separator.Separator.separate()'s MDXC accumulation,
@@ -439,10 +493,13 @@ def _run_uvr_equivalent_mdxc_separation(separator: Any, input_path: Path, output
         return None
 
     import soundfile as sf
-    from audio_separator.separator.uvr_lib_v5 import spec_utils
 
     mix = concrete.prepare_mix(str(input_path))
-    mix = spec_utils.normalize(wave=mix, max_peak=concrete.normalization_threshold, min_peak=concrete.amplification_threshold)
+    # Stage H2a: one reversible input factor instead of an unrestored input
+    # normalization followed by independent per-stem normalization.
+    mix, input_scale = _reversible_input_scale(
+        mix, concrete.normalization_threshold, concrete.amplification_threshold)
+    print(f"drumsep_input_scale={input_scale:.9g}", file=sys.stderr)
 
     import torch
 
@@ -452,9 +509,11 @@ def _run_uvr_equivalent_mdxc_separation(separator: Any, input_path: Path, output
     audio_file_base = Path(str(input_path)).stem
     raw_outputs: list[str] = []
     for stem_name, value in sources.items():
-        stem_source = spec_utils.normalize(wave=value, max_peak=concrete.normalization_threshold, min_peak=concrete.amplification_threshold)
+        if hasattr(value, "detach"):
+            value = value.detach().cpu().numpy()
+        stem_source = _restore_input_scale(value, input_scale)
         out_path = Path(output_dir) / f"{audio_file_base}_({stem_name}).wav"
-        sf.write(str(out_path), stem_source.T, 44100, subtype="PCM_16")
+        sf.write(str(out_path), stem_source.T, 44100, format="WAV", subtype="FLOAT")
         raw_outputs.append(str(out_path))
     return raw_outputs
 
@@ -777,7 +836,6 @@ def _run_drumsep_all_targets_direct_demix(
 ) -> dict[str, str]:
     del model_metadata
     import soundfile as sf
-    from audio_separator.separator.uvr_lib_v5 import spec_utils
 
     fallback_value = os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK")
     requested_device = str(device or "").strip().lower()
@@ -790,11 +848,10 @@ def _run_drumsep_all_targets_direct_demix(
 
     model = separator.model_instance
     mix = model.prepare_mix(str(input_path))
-    mix = spec_utils.normalize(
-        wave=mix,
-        max_peak=separator.normalization_threshold,
-        min_peak=separator.amplification_threshold,
-    )
+    # Stage H2a: reversible common input scaling; restored on every stem.
+    mix, input_scale = _reversible_input_scale(
+        mix, separator.normalization_threshold, separator.amplification_threshold)
+    print(f"drumsep_input_scale={input_scale:.9g}", file=sys.stderr)
     normalized_sources = _validate_direct_demix_sources(model.demix(mix=mix))
     sample_rate = int(getattr(separator, "sample_rate", 0) or 0)
     if sample_rate <= 0:
@@ -802,10 +859,10 @@ def _run_drumsep_all_targets_direct_demix(
 
     stems: dict[str, str] = {}
     for stem_name in EXPECTED_STEMS:
-        data = _direct_demix_frames_channels(normalized_sources[stem_name])
+        data = _restore_input_scale(_direct_demix_frames_channels(normalized_sources[stem_name]), input_scale)
         target = output_dir / REAPER_FILENAMES[stem_name]
         try:
-            sf.write(str(target), data, sample_rate)
+            sf.write(str(target), data, sample_rate, format="WAV", subtype="FLOAT")
         except Exception as exc:
             raise DirectDemixValidationError(
                 "output_write_failed",
@@ -937,34 +994,16 @@ def run(args: argparse.Namespace) -> int:
             and sys.platform == "darwin"
             and args.device in {"cpu", "mps"}
         )
-        # Windows explicit CPU, wrapper route: Separator.__init__ already ran
-        # its own setup_accelerated_inferencing_device() auto-detection
-        # above, which decides sep.torch_device purely from
-        # torch.cuda.is_available() -- independent of the mdx_params/
-        # demucs_params/mdxc_params device="cpu" kwargs already threaded
-        # through separator_kwargs. On a genuinely CUDA-only host this
-        # naturally agrees with the request. But when this interpreter is a
-        # CUDA-capable venv being used purely as a CPU host (see
-        # _select_drumsep_runtime's explicit_cpu_via_cuda_runtime tier),
-        # torch.cuda.is_available() can report True (and a real CUDA context
-        # can be created) even when CUDA_VISIBLE_DEVICES/
-        # NVIDIA_VISIBLE_DEVICES have been blanked for CPU isolation --
-        # confirmed on this exact venv/driver stack: device_count() and
-        # get_device_name(0) both correctly report no visible device, yet
-        # is_available() still returns True and a real tensor.to("cuda")
-        # still succeeds. Left unguarded, Separator would then silently
-        # separate on the GPU despite an explicit --device cpu request.
-        # Force the same authoritative override already applied for
-        # mps-direct-demix/direct-demix and the macOS managed wrapper above:
-        # this is idempotent (a no-op) whenever auto-detection already
-        # landed on CPU, and is the only way to guarantee true CPU execution
-        # otherwise.
-        windows_explicit_cpu_wrapper = (
+        # A GPU-capable runtime may be selected for CPU. Bind CPU before
+        # model loading even if Separator auto-detected an accelerator.
+        explicit_cpu_wrapper = (
             args.route == "wrapper"
-            and sys.platform == "win32"
             and args.device == "cpu"
+            and (sys.platform == "win32" or (
+                sys.platform.startswith("linux") and _observability_requested_device(args).lower() == "cpu"
+            ))
         )
-        if args.route in {"mps-direct-demix", "direct-demix"} or managed_macos_wrapper or windows_explicit_cpu_wrapper:
+        if args.route in {"mps-direct-demix", "direct-demix"} or managed_macos_wrapper or explicit_cpu_wrapper:
             _apply_separator_requested_device(sep, str(args.device or "cpu"))
         if directml_index is not None:
             _bind_separator_directml_adapter(sep, directml_index)

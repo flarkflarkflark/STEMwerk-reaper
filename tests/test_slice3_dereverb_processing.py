@@ -1018,11 +1018,17 @@ def test_dereverb_mode_is_dispatched_from_the_command_line(monkeypatch, tmp_path
     assert calls["dereverb"] == 1
 
 
-def test_vocal_dereverb_is_rejected_explicitly_and_never_routed_as_normal_stems(monkeypatch, tmp_path, capsys):
+def test_vocal_dereverb_dispatches_to_its_own_route(monkeypatch, tmp_path):
     calls = _drive_main(monkeypatch, tmp_path, "vocal_dereverb")
-    assert mod.main() == 1                      # _Stop would be raised if it fell through to the Normal route
-    assert calls["dereverb"] == 0
-    assert "vocal_dereverb_not_supported" in capsys.readouterr().err
+
+    def combined(args):
+        assert args.device == "cpu"
+        calls["combined"] = True
+        return 0
+
+    monkeypatch.setattr(mod, "_run_vocal_dereverb_route", combined)
+    assert mod.main() == 0
+    assert calls == {"dereverb": 0, "combined": True}
 
 
 @pytest.mark.parametrize("mode", ["", "stems", "drumkit", "dks_direct", "extract_dks", "karaoke"])

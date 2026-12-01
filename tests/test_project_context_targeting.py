@@ -129,7 +129,9 @@ class TestOriginCaptureOnce:
             "runSeparationWorkflow must accept the pre-captured origin "
             "project as an explicit parameter"
         )
-        create_pos = src.find("progressState.runContext = {\n        schema = 1,")
+        def_pos = src.find("function runSeparationWorkflow(originProjectContext)")
+        assert def_pos != -1
+        create_pos = src.find("progressState.runContext = {\n        schema = 1,", def_pos)
         assert create_pos != -1, "RunContext creation site in runSeparationWorkflow not found"
         dispatch_pos = src.find("_sep.runSingleTrackSeparation(trackList)", create_pos)
         assert dispatch_pos != -1
@@ -138,7 +140,7 @@ class TestOriginCaptureOnce:
             "the multi-track dispatch, so the SAME captured project is used "
             "whether the run stays single-track or switches to multi-track"
         )
-        window = src[max(0, create_pos - 500):create_pos + 400]
+        window = src[def_pos:create_pos + 400]
         assert "local requestingOriginProjectContext = originProjectContext" in window, (
             "RunContext creation must resolve from the parameter first, not "
             "call PROJECT_CONTEXT.capture unconditionally"

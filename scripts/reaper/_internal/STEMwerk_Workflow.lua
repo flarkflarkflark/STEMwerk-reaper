@@ -226,6 +226,26 @@ function WORKFLOW.configure(ctx)
     for k, v in pairs(ctx) do C[k] = v end
 end
 
+function WORKFLOW.finishPlusRun(status, timingResult)
+    local state = C.progressState
+    if not state.plusRun then return end
+
+    SW_LOG.writeCurrentProcessingState(state.runContext, status)
+    SW_TIMING.endJob("single", timingResult or status)
+    SW_TIMING.endRun(timingResult or status)
+    state.runContext = nil
+    state.plusRun = nil
+    state.plusValidation, state.plusValidationResult, state.plusExitWait = nil, nil, nil
+    state.workflowMode = ""
+    state.workflowSource = ""
+    state.requestedStage2Model = ""
+    state.running = false
+    state.timingDone = nil
+    isProcessingActive = false
+    if C.releaseActiveRunConfig then C.releaseActiveRunConfig() end
+    if C.onPlusRunFinished then C.onPlusRunFinished(status) end
+end
+
 local function isDirectDrumKitRoute(runOptions)
     local workflowMode = tostring((runOptions and runOptions.workflowMode) or "")
     return workflowMode == "drumkit"
@@ -253,6 +273,9 @@ end
 
 local function preflightNormalWorkflowDeviceRoute(runOptions)
     if isDirectDrumKitRoute(runOptions) then
+        return true
+    end
+    if runOptions and runOptions.deviceIdentity then
         return true
     end
 
@@ -363,10 +386,13 @@ function WORKFLOW.updateProgressFromFile()
     if not f then return end
 
     local lastProgress = nil
+    local plusRun = C.progressState.plusRun
+    local peakPercent = 0
     for line in f:lines() do
         local percent, stage = line:match("PROGRESS:(%d+):(.+)")
         if percent then
             local pct = tonumber(percent) or 0
+            if plusRun then peakPercent = math.max(peakPercent, math.min(100, pct)) end
             lastProgress = { percent = pct, stage = stage }
             -- Record milestones at the first observed threshold crossing, using
             -- the actual line values (e.g. 92/Writing stems) instead of a later 100/Complete fallback.
@@ -377,7 +403,8 @@ function WORKFLOW.updateProgressFromFile()
 
     if lastProgress then
         local prevPercent = tonumber(C.progressState.percent) or 0
-        local prevStage = tostring(C.progressState.stage or "")
+        local prevRawPercent = C.progressState.rawPercent
+        local prevStage = tostring(C.progressState.rawStage or C.progressState.stage or "")
         local workflowSource = tostring(C.progressState.workflowSource or "")
         -- The drum workflows emit STAGE-LOCAL percentages: Kit Split stage 2 and
         -- Direct Kit both restart their own counter, so painting them straight
@@ -385,6 +412,12 @@ function WORKFLOW.updateProgressFromFile()
         -- normalizer the multi-item queue already applies so both paths agree.
         -- The raw value is kept for diagnostics and milestone reporting.
         C.progressState.rawPercent = lastProgress.percent
+        C.progressState.rawStage = lastProgress.stage
+        C.progressState.counter = C.parseWorkCounter and C.parseWorkCounter(lastProgress.stage) or nil
+        if C.observeCounterEta then
+            C.progressState.counterEta = C.observeCounterEta(
+                C.progressState, C.progressState.counter, uiNow())
+        end
         if type(C.normalizeProgressPercent) == "function"
             and (workflowSource == "dks_extract" or workflowSource == "dks_direct") then
             C.progressState.percent = C.normalizeProgressPercent(
@@ -397,7 +430,12 @@ function WORKFLOW.updateProgressFromFile()
             C.progressState.percent = lastProgress.percent
         end
         C.progressState.stage = lastProgress.stage
-        if lastProgress.percent ~= prevPercent or tostring(lastProgress.stage or "") ~= prevStage then
+        if plusRun then
+            C.progressState.percent = math.max(prevPercent, peakPercent)
+            C.progressState.stage = DEREVERB_WORKFLOW.plusProgressLabel(
+                plusRun.workflowMode, C.progressState.percent, C.T, lastProgress.stage)
+        end
+        if lastProgress.percent ~= prevRawPercent or tostring(lastProgress.stage or "") ~= prevStage then
             touchProgressActivity("progress_update")
         end
     end
@@ -427,7 +465,7 @@ function WORKFLOW.checkSeparationDone()
 end
 
 -- Start separation process in background (Windows)
-function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions)
+function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions, queueJob)
         append_diag_log("[workflow] start")
         append_diag_log("[workflow] outputDir=" .. tostring(outputDir))
         append_diag_log("[workflow] stdoutFile=" .. tostring(outputDir .. PATH_SEP .. "stdout.txt"))
@@ -443,6 +481,18 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
     local doneFile = outputDir .. PATH_SEP .. "done.txt"
     local pidFile = outputDir .. PATH_SEP .. "pid.txt"
     local exitCodeFile = outputDir .. PATH_SEP .. "exit_code.txt"
+    local plus = runOptions and runOptions.deviceIdentity
+
+    local function failPlusLaunch(message)
+        debugLog(message)
+        SW_LOG.logExecResult("plus_worker_start_failed", -1, message)
+        local log = io.open(logFile, "a")
+        if log then log:write(message .. "\n"); log:close() end
+        SW_LOG.writeExitCode(exitCodeFile, -1)
+        local done = io.open(doneFile, "w")
+        if done then done:write("ERROR\n"); done:close() end
+        return false, message
+    end
 
     debugLog("startSeparationProcess")
     debugLog("  inputFile=" .. tostring(inputFile))
@@ -454,46 +504,61 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
     debugLog("  [LOG] stdoutFile=" .. tostring(stdoutFile))
     debugLog("  [LOG] separationLogFile=" .. tostring(logFile))
 
-    -- Store for progress tracking
-    C.progressState.outputDir = outputDir
-    C.progressState.stdoutFile = stdoutFile
-    C.progressState.logFile = logFile
-    C.progressState.pidFile = pidFile
-    C.progressState.exitCodeFile = exitCodeFile
-    C.progressState.percent = 0
-    C.progressState.stage = C.T("progress_starting_backend") or "Starting backend..."
-    C.progressState.startTime = os.time()
-    C.progressState._deviceId = nil
-    C.progressState._deviceName = nil
-    C.progressState._runtimeSelected = nil
-    C.progressState._normalizedDeviceRequest = nil
-    C.progressState._backendRuntime = nil
-    C.progressState._effectiveDevice = nil
-    C.progressState._drumsepHelperDeviceArg = nil
-    C.progressState._runtimeGpuCapable = nil
-    C.progressState._runtimeDeviceNames = nil
-    C.progressState._stage1Runtime = nil
-    C.progressState._stage1Device = nil
-    C.progressState._stage2Runtime = nil
-    C.progressState._stage2Device = nil
-    C.progressState._deviceInfoLastAt = nil
-    C.progressState.lastActivityAt = C.progressState.startTime
-    C.progressState.lastActivityReason = "process_start"
-    C.progressState.lastStdoutSize = getFileSizeSafe(stdoutFile)
-    C.progressState.lastLogSize = getFileSizeSafe(logFile)
-    C.progressState.lastDoneSize = getFileSizeSafe(doneFile)
-    C.progressState.lastStdoutChangeAt = C.progressState.startTime
-    C.progressState.lastLogChangeAt = C.progressState.startTime
-    C.progressState.lastDoneChangeAt = C.progressState.startTime
-    C.progressState.cancelRequested = false
-    C.progressState.timingDone = {}
-    if SW_TIMING then SW_TIMING.mark("single", "process_launch") end
-    C.progressState.execLogPath = SW_LOG.getLogPath()
-    local execLogPath = C.progressState.execLogPath or SW_LOG.getLogPath()
-    local jobTag = "single"
-    local runCtx = C.progressState.runContext
+    -- Queue launches use a private state. Only the single-item window consumes this setup.
+    local launchState = queueJob and {} or C.progressState
+    launchState.outputDir = outputDir
+    launchState.stdoutFile = stdoutFile
+    launchState.logFile = logFile
+    launchState.pidFile = pidFile
+    launchState.exitCodeFile = exitCodeFile
+    launchState.percent = 0
+    launchState.rawPercent = nil
+    launchState.rawStage = nil
+    launchState.counter = nil
+    launchState.counterEta = nil
+    launchState.counterEtaId = nil
+    launchState.counterEtaCount = nil
+    launchState.counterEtaAt = nil
+    launchState.stage = C.T("progress_starting_backend") or "Starting backend..."
+    launchState.startTime = os.time()
+    launchState._deviceId = nil
+    launchState._deviceName = nil
+    launchState._cpuDeviceName = nil
+    launchState._runtimeSelected = nil
+    launchState._normalizedDeviceRequest = nil
+    launchState._backendRuntime = nil
+    launchState._effectiveDevice = nil
+    launchState._drumsepHelperDeviceArg = nil
+    launchState._runtimeGpuCapable = nil
+    launchState._runtimeDeviceNames = nil
+    launchState._stage1Runtime = nil
+    launchState._stage1Device = nil
+    launchState._stage1DeviceName = nil
+    launchState._stage2Status = nil
+    launchState._stage2Runtime = nil
+    launchState._stage2Device = nil
+    launchState._stage2DeviceName = nil
+    launchState._stage1FallbackReason = nil
+    launchState._deviceInfoLastAt = nil
+    launchState.lastActivityAt = launchState.startTime
+    launchState.lastActivityReason = "process_start"
+    launchState.lastStdoutSize = getFileSizeSafe(stdoutFile)
+    launchState.lastLogSize = getFileSizeSafe(logFile)
+    launchState.lastDoneSize = getFileSizeSafe(doneFile)
+    launchState.lastStdoutChangeAt = launchState.startTime
+    launchState.lastLogChangeAt = launchState.startTime
+    launchState.lastDoneChangeAt = launchState.startTime
+    launchState.cancelRequested = false
+    launchState.timingDone = {}
+    if SW_TIMING then SW_TIMING.mark(queueJob and queueJob.index or "single", "process_launch") end
+    launchState.execLogPath = SW_LOG.getLogPath()
+    local execLogPath = launchState.execLogPath or SW_LOG.getLogPath()
+    -- Queue-launched Plus jobs carry their own stable job identity; the
+    -- single-item path keeps "single".
+    local jobTag = queueJob and queueJob.jobId or "single"
+    local runCtx = queueJob and queueJob.runContext or launchState.runContext
     local runIdArg = (runCtx and runCtx.run_id) or ""
-    local jobIdArg = "single"
+    local jobIdArg = jobTag
     local runDirNameArg = (runCtx and runCtx.run_dir_name) or ""
     local runStartedUtcArg = (runCtx and runCtx.started_utc) or ""
 
@@ -515,6 +580,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
 
     if not fileExistsLocal(inputFile) then
         local msg = "Input file missing: " .. tostring(inputFile)
+        if plus then return failPlusLaunch(msg) end
         debugLog(msg)
         SW_LOG.logExecResult("preflight: missing input", -1, msg)
         local lf = io.open(logFile, "w")
@@ -527,6 +593,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
     local inSz = fileSizeBytes(inputFile)
     if not inSz or inSz <= 1024 then
         local msg = "Input WAV is empty (0 samples): " .. tostring(inputFile)
+        if plus then return failPlusLaunch(msg) end
         debugLog(msg)
         SW_LOG.logExecResult("preflight: empty input", -1, msg)
         local lf = io.open(logFile, "w")
@@ -552,6 +619,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             local msg =
                 "Python not found at: " .. tostring(PYTHON_PATH) .. "\n\n"
                 .. "Run STEMwerk-SETUP.lua to repair the runtime."
+            if plus then return failPlusLaunch(msg) end
             debugLog(msg)
             SW_LOG.logExecResult("preflight: python missing", -1, msg)
             local lf = io.open(logFile, "w")
@@ -568,6 +636,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
                 .. tostring(numpyErr or "Unknown error") .. "\n\n"
                 .. "Fix (command):\n"
                 .. "  " .. tostring(PYTHON_PATH) .. " -m pip install \"numpy<2.4\""
+            if plus then return failPlusLaunch(msg) end
             debugLog(msg)
             SW_LOG.logExecResult("preflight: numpy incompatible", -1, msg)
             local lf = io.open(logFile, "w")
@@ -580,7 +649,8 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             end
             return false
         end
-        if not canRunFfmpeg() then
+        if (not runOptions or runOptions.workflowMode ~= "vocals_hq") and not canRunFfmpeg() then
+            if plus then return failPlusLaunch("FFmpeg is unavailable in the managed runtime.") end
             if type(C.verifyDependenciesReadyForProcessing) ~= "function" or not C.verifyDependenciesReadyForProcessing() then
                 return false
             end
@@ -588,6 +658,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
     end
     if not fileExistsLocal(SEPARATOR_SCRIPT) then
         local msg = "Separator script not found at: " .. tostring(SEPARATOR_SCRIPT)
+        if plus then return failPlusLaunch(msg) end
         debugLog(msg)
         SW_LOG.logExecResult("preflight: separator missing", -1, msg)
         local lf = io.open(logFile, "w")
@@ -608,7 +679,8 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
         -- Launch Python hidden WITHOUT a .bat/.cmd (prevents console windows).
         -- Use WMI Win32_Process.Create to get a PID for proper cancel.
         local requestedDeviceArg = (type(C.effectiveRunDevice) == "function" and C.effectiveRunDevice()) or SETTINGS.device or "auto"
-        local deviceArg = normalizeRequestedDeviceForRuntime(requestedDeviceArg)
+        local adapterIdentity = tostring((runOptions and runOptions.deviceIdentity) or "")
+        local deviceArg = adapterIdentity ~= "" and runOptions.device or normalizeRequestedDeviceForRuntime(requestedDeviceArg)
         local workflowModeArg = tostring((runOptions and runOptions.workflowMode) or "")
         local workflowSourceArg = tostring((runOptions and runOptions.workflowSource) or "")
         debugLog("ui_device_selected_before_run=" .. tostring(requestedDeviceArg))
@@ -619,11 +691,13 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
         local requestedStage2ModelArg = tostring((runOptions and runOptions.requestedStage2Model) or "")
         local commandValues = {
             PYTHON_PATH, SEPARATOR_SCRIPT, inputFile, outputDir, model, deviceArg,
-            workflowModeArg, workflowSourceArg, requestedStage2ModelArg,
+            workflowModeArg, workflowSourceArg, requestedStage2ModelArg, adapterIdentity,
         }
         for _, value in ipairs(commandValues) do
             if not C.quoteArg(value) then
-                debugLog("Invalid Windows process argument; separation was not started")
+                local reason = "Invalid Windows process argument; separation was not started"
+                if plus then return failPlusLaunch(reason) end
+                debugLog(reason)
                 SW_LOG.writeExitCode(exitCodeFile, -1)
                 local df = io.open(doneFile, "w")
                 if df then df:write("ERROR\n"); df:close() end
@@ -642,13 +716,16 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
         if workflowModeArg ~= "" then
             pythonCmd = pythonCmd .. " --workflow-mode " .. C.quoteArg(workflowModeArg)
         end
+        if adapterIdentity ~= "" then
+            pythonCmd = pythonCmd .. " --expected-workflow-adapter " .. C.quoteArg(adapterIdentity)
+        end
         if workflowSourceArg ~= "" then
             pythonCmd = pythonCmd .. " --workflow-source " .. C.quoteArg(workflowSourceArg)
         end
         if requestedStage2ModelArg ~= "" then
             pythonCmd = pythonCmd .. " --requested-stage2-model " .. C.quoteArg(requestedStage2ModelArg)
         end
-        C.progressState.lastCmd = pythonCmd
+        launchState.lastCmd = pythonCmd
         SW_LOG.logExecResult("LAUNCH: " .. pythonCmd, nil, "")
         if tostring(deviceArg) ~= tostring(requestedDeviceArg) then
             debugLog("  device=" .. tostring(requestedDeviceArg) .. " -> normalized to " .. tostring(deviceArg))
@@ -669,6 +746,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             workflowMode = workflowModeArg,
             workflowSource = workflowSourceArg,
             requestedStage2Model = requestedStage2ModelArg,
+            expectedWorkflowAdapter = adapterIdentity,
             stdoutFile = stdoutFile,
             stderrFile = logFile,
             pidFile = pidFile,
@@ -684,7 +762,9 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             vbsPath = outputDir .. PATH_SEP .. "run_hidden.vbs",
         })
         if not launcher then
-            debugLog("Windows launcher creation failed: " .. tostring(err))
+            local reason = "Windows launcher creation failed: " .. tostring(err)
+            if plus then return failPlusLaunch(reason) end
+            debugLog(reason)
             SW_LOG.writeExitCode(exitCodeFile, -1)
             local df = io.open(doneFile, "w")
             if df then df:write("ERROR\n"); df:close() end
@@ -692,8 +772,12 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
         end
         if reaper.ExecProcess then
             debugLog('Calling reaper.ExecProcess: ' .. launcher.command)
-            reaper.ExecProcess(launcher.command, -1)
+            local dispatch = reaper.ExecProcess(launcher.command, -1)
+            if plus and dispatch == nil then
+                return failPlusLaunch("Windows launcher dispatch failed.")
+            end
         else
+            if plus then return failPlusLaunch("Windows launcher dispatch unavailable.") end
             debugLog("Windows launcher dispatch unavailable")
             SW_LOG.writeExitCode(exitCodeFile, -1)
             local df = io.open(doneFile, "w")
@@ -705,7 +789,8 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
         -- Launch a tiny sh script that starts the Python worker in the background, writes a pid.txt,
         -- and writes done.txt only when the worker exits successfully.
         local requestedDeviceArg = tostring((type(C.effectiveRunDevice) == "function" and C.effectiveRunDevice()) or SETTINGS.device or "auto")
-        local deviceArg = normalizeRequestedDeviceForRuntime(requestedDeviceArg)
+        local adapterIdentity = tostring((runOptions and runOptions.deviceIdentity) or "")
+        local deviceArg = adapterIdentity ~= "" and runOptions.device or normalizeRequestedDeviceForRuntime(requestedDeviceArg)
         local modelArg  = tostring(model or SETTINGS.model or "htdemucs")
         local workflowModeArg = tostring((runOptions and runOptions.workflowMode) or "")
         local workflowSourceArg = tostring((runOptions and runOptions.workflowSource) or "")
@@ -727,13 +812,16 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
         if workflowModeArg ~= "" then
             pythonCmd = pythonCmd .. " --workflow-mode " .. WORKFLOW.quotePosixShellArg(workflowModeArg)
         end
+        if adapterIdentity ~= "" then
+            pythonCmd = pythonCmd .. " --expected-workflow-adapter " .. WORKFLOW.quotePosixShellArg(adapterIdentity)
+        end
         if workflowSourceArg ~= "" then
             pythonCmd = pythonCmd .. " --workflow-source " .. WORKFLOW.quotePosixShellArg(workflowSourceArg)
         end
         if requestedStage2ModelArg ~= "" then
             pythonCmd = pythonCmd .. " --requested-stage2-model " .. WORKFLOW.quotePosixShellArg(requestedStage2ModelArg)
         end
-        C.progressState.lastCmd = pythonCmd
+        launchState.lastCmd = pythonCmd
         SW_LOG.logExecResult("LAUNCH: " .. pythonCmd, nil, "")
         if tostring(deviceArg) ~= tostring(requestedDeviceArg) then
             debugLog("  device=" .. tostring(requestedDeviceArg) .. " -> normalized to " .. tostring(deviceArg))
@@ -747,8 +835,12 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
 
         -- Same gfx1031 ROCm decision as the multi-track launcher in STEMwerk.lua;
         -- the single-item worker must receive it in its own environment.
-        local gfx1031OverrideValue, gfx1031OverrideSource, gfx1031OverrideDetail = resolveGfx1031RocmOverrideEnv()
-        local gfx1031ExportSource = gfx1031OverrideSource ~= "not_linux" and gfx1031OverrideSource ~= "not_applicable"
+        local gfx1031OverrideValue, gfx1031OverrideSource, gfx1031OverrideDetail
+        if adapterIdentity == "" then
+            gfx1031OverrideValue, gfx1031OverrideSource, gfx1031OverrideDetail = resolveGfx1031RocmOverrideEnv()
+        end
+        local gfx1031ExportSource = gfx1031OverrideSource and gfx1031OverrideSource ~= "not_linux"
+            and gfx1031OverrideSource ~= "not_applicable"
 
         local launcherPath = outputDir .. PATH_SEP .. "run_bg.sh"
         local script = WORKFLOW.openPosixLauncher(launcherPath)
@@ -782,6 +874,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             script:write("WORKFLOW_MODE=" .. WORKFLOW.quotePosixShellArg(workflowModeArg) .. "\n")
             script:write("WORKFLOW_SOURCE=" .. WORKFLOW.quotePosixShellArg(workflowSourceArg) .. "\n")
             script:write("REQUESTED_STAGE2_MODEL=" .. WORKFLOW.quotePosixShellArg(requestedStage2ModelArg) .. "\n")
+            script:write("WORKFLOW_ADAPTER=" .. WORKFLOW.quotePosixShellArg(adapterIdentity) .. "\n")
             script:write("STDOUT=" .. WORKFLOW.quotePosixShellArg(stdoutFile) .. "\n")
             script:write("STDERR=" .. WORKFLOW.quotePosixShellArg(logFile) .. "\n")
             script:write("DONE=" .. WORKFLOW.quotePosixShellArg(doneFile) .. "\n")
@@ -811,6 +904,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             script:write("(\n")
             script:write('  set -- "$PY" -u "$SEP" "$IN" "$OUT" --model "$MODEL" --device "$DEVICE"\n')
             script:write('  if [ -n "$WORKFLOW_MODE" ]; then set -- "$@" --workflow-mode "$WORKFLOW_MODE"; fi\n')
+            script:write('  if [ -n "$WORKFLOW_ADAPTER" ]; then set -- "$@" --expected-workflow-adapter "$WORKFLOW_ADAPTER"; fi\n')
             script:write('  if [ -n "$WORKFLOW_SOURCE" ]; then set -- "$@" --workflow-source "$WORKFLOW_SOURCE"; fi\n')
             script:write('  if [ -n "$REQUESTED_STAGE2_MODEL" ]; then set -- "$@" --requested-stage2-model "$REQUESTED_STAGE2_MODEL"; fi\n')
             script:write('  "$@" >"$STDOUT" 2>"$STDERR" &\n')
@@ -828,6 +922,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             script:write(") &\n")
             local closed, closeError = script:close()
             if not closed then
+                if plus then return failPlusLaunch("Could not write the background launcher: " .. tostring(closeError)) end
                 -- Never dispatch a partial launcher. A bare return lets the progress loop consume the
                 -- published ERROR marker and show the failure; false (already reported) is only for
                 -- the case where no terminal status could be published, so report it here.
@@ -837,16 +932,20 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
                     "The background launcher could not be created, so no separation was started.\n\n"
                     .. "Reason: " .. tostring(closeError)
                     .. "\nFolder: " .. tostring(outputDir)
-                    .. "\nDebug log: " .. tostring(C.progressState.execLogPath or SW_LOG.getLogPath())
+                    .. "\nDebug log: " .. tostring(launchState.execLogPath or SW_LOG.getLogPath())
                     .. "\n\nThe source audio was not changed.", "error", false)
                 return false
             end
 
             local cmd = "/bin/sh " .. WORKFLOW.quotePosixShellArg(launcherPath) .. C.suppressStderr()
             debugLog("Executing (background) launcher: " .. cmd)
-            os.execute(cmd)
+            local ok, _, code = os.execute(cmd)
+            if plus and ok ~= true and ok ~= 0 then
+                return failPlusLaunch("Background launcher dispatch failed (exit " .. tostring(code or ok) .. ").")
+            end
             end
         else
+            if plus then return failPlusLaunch("Could not open the background launcher: " .. launcherPath) end
             -- If we couldn't write the launcher, fall back to a direct foreground run (old behavior).
             local extraArgs = ""
             if workflowModeArg ~= "" then
@@ -854,6 +953,9 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
             end
             if workflowSourceArg ~= "" then
                 extraArgs = extraArgs .. " --workflow-source " .. WORKFLOW.quotePosixShellArg(workflowSourceArg)
+            end
+            if adapterIdentity ~= "" then
+                extraArgs = extraArgs .. " --expected-workflow-adapter " .. WORKFLOW.quotePosixShellArg(adapterIdentity)
             end
             if requestedStage2ModelArg ~= "" then
                 extraArgs = extraArgs .. " --requested-stage2-model " .. WORKFLOW.quotePosixShellArg(requestedStage2ModelArg)
@@ -900,7 +1002,8 @@ function WORKFLOW.progressLoop()
     refreshProgressActivityFromFiles()
     local cancelClicked = false
 
-    if loopNow >= (C.progressState.nextPollAt or 0) then
+    local state = C.progressState
+    if not state.plusValidation and not state.plusValidationResult and loopNow >= (state.nextPollAt or 0) then
         C.progressState.nextPollAt = loopNow + UI_PACING.progressPollInterval
         local prevPercent = C.progressState.percent or 0
         WORKFLOW.updateProgressFromFile()
@@ -922,6 +1025,8 @@ function WORKFLOW.progressLoop()
     end
     local cancelRequested = cancelClicked or ((C.progressState and C.progressState.cancelRequested) and true or false)
     if char == -1 or char == 27 or cancelRequested then  -- Window closed, ESC pressed, or cancel button
+        local validatorActive = state.plusValidation or state.plusValidationResult
+        if state.plusValidation then DEREVERB_IMPORT.cancelPlusValidation(state.plusValidation) end
         -- Window closed by user
         C.progressState.cancelRequested = false
         C.progressState.running = false
@@ -935,13 +1040,17 @@ function WORKFLOW.progressLoop()
         if C.progressState.outputDir and C.progressState.outputDir ~= "" then
             SW_LOG.preserveDiagnosticsForRun(C.progressState.outputDir, { reason = "user_cancel" })
         end
-        if SW_TIMING then SW_TIMING.endJob("single", "user_cancel"); SW_TIMING.endRun("user_cancel") end
-        if C.progressState.runContext then
-            SW_LOG.writeCurrentProcessingState(C.progressState.runContext, "cancelled")
+        if C.progressState.plusRun then
+            WORKFLOW.finishPlusRun("cancelled", "user_cancel")
+        else
+            if SW_TIMING then SW_TIMING.endJob("single", "user_cancel"); SW_TIMING.endRun("user_cancel") end
+            if C.progressState.runContext then
+                SW_LOG.writeCurrentProcessingState(C.progressState.runContext, "cancelled")
+            end
         end
 
         -- Best-effort kill of running worker (otherwise cancel leaves a hidden Python process running)
-        HELPERS.killProcessFromPidFile(C.progressState.pidFile)
+        if not validatorActive then HELPERS.killProcessFromPidFile(C.progressState.pidFile) end
         if C.progressState.outputDir and C.progressState.outputDir ~= "" then
             SW_LOG.preserveDiagnosticsForRun(C.progressState.outputDir, { reason = "user_cancel" })
         end
@@ -955,9 +1064,54 @@ function WORKFLOW.progressLoop()
         return
     end
 
-    if WORKFLOW.checkSeparationDone() then
+    if state.plusValidation or state.plusValidationResult or WORKFLOW.checkSeparationDone() then
+        if state.plusRun and not state.plusValidationResult then
+            local approved, reason, stems
+            if state.plusValidation then
+                approved, reason, stems = DEREVERB_IMPORT.pollPlusValidation(state.plusValidation, loopNow)
+            else
+                local exitCode = SW_LOG.readExitCode(state.exitCodeFile)
+                local doneFile = state.outputDir .. PATH_SEP .. "done.txt"
+                local file = io.open(doneFile, "r")
+                local terminal = file and file:read("*l")
+                if file then file:close() end
+                local ready = exitCode == 0 and terminal == "DONE"
+                if (exitCode == nil or (exitCode == 0 and not ready)) and (state.plusExitWait or 0) < 8 then
+                    state.plusExitWait = (state.plusExitWait or 0) + 1
+                elseif ready then
+                    state.plusValidation, reason = DEREVERB_IMPORT.startPlusValidation({
+                        outputDir = state.outputDir,
+                        stdoutFile = state.stdoutFile,
+                        exitCodeFile = state.exitCodeFile,
+                        doneFile = doneFile,
+                        inputFile = WORKFLOW_TEMP_INPUT,
+                        runId = state.runContext and state.runContext.run_id,
+                        pythonPath = PYTHON_PATH,
+                        validatorScript = C.validatorScript,
+                        plusRun = state.plusRun,
+                        quoteArg = OS == "Windows" and C.validatorWindowsQuote or C.shellQuoteSingle,
+                    }, loopNow)
+                    if not state.plusValidation then approved = false end
+                    state.counter, state.counterEtaSeconds = nil, nil
+                    state.stage = C.T("plus_progress_validating")
+                    state.nextFrameAt = 0
+                else
+                    approved = false
+                    reason = exitCode == 0 and "worker_terminal_marker_missing" or ("worker_exit:" .. tostring(exitCode))
+                end
+            end
+            if approved ~= nil then
+                state.plusValidation = nil
+                state.plusValidationResult = { approved, reason, stems }
+                state.nextFrameAt = 0
+            end
+            -- Always return to the input loop before accepting or importing
+            -- a terminal result, including when it was already published.
+            reaper.defer(WORKFLOW.progressLoop)
+            return
+        end
         -- Done!
-        C.progressState.running = false
+        state.running = false
         WORKFLOW.updateProgressFromFile()
         if C.progressState.outputDir and C.progressState.outputDir ~= "" then
             SW_LOG.persistRunDiagnostics(C.progressState.outputDir)
@@ -970,7 +1124,7 @@ function WORKFLOW.progressLoop()
 
         gfx.quit()
         C.progressState.windowOpen = false
-        WORKFLOW.finishSeparationCallback()
+        WORKFLOW.finishSeparationCallback(state.plusValidationResult)
         return
     end
 
@@ -995,6 +1149,7 @@ function WORKFLOW.progressLoop()
             .. "log: " .. tostring(C.progressState.logFile or "unknown") .. "\n"
             .. "debug: " .. tostring(C.progressState.execLogPath or SW_LOG.getLogPath())
         debugLog("progressLoop stale timeout: idleForSec=" .. tostring(idleFor) .. " lastActivityReason=" .. tostring(C.progressState.lastActivityReason or "unknown"))
+        if C.progressState.plusRun then WORKFLOW.finishPlusRun("failed") end
         C.showMessage("Timeout", msg, "error", false)
         return
     end
@@ -1038,7 +1193,7 @@ local function importStemsRespectingOriginProject(stems)
 end
 
 -- Finish separation after progress completes
-function WORKFLOW.finishSeparationCallback()
+function WORKFLOW.finishSeparationCallback(plusValidationResult)
     -- Small delay to ensure files are written
     local checkCount = 0
     local persistAttempts = 0
@@ -1072,8 +1227,9 @@ function WORKFLOW.finishSeparationCallback()
         debugLog("lua_result_probe_workflow_source=" .. tostring(C.progressState.workflowSource or ""))
         append_diag_log("lua_result_probe_workflow_source=" .. tostring(C.progressState.workflowSource or ""))
         local stems = {}
+        local plusRun = C.progressState.plusRun
         local isDereverb = tostring(C.progressState.workflowMode or "") == "dereverb"
-        if not isDereverb then
+        if not isDereverb and not plusRun then
         local topLevelCount = 0
         for _, stem in ipairs(STEMS) do
             if stem.selected then
@@ -1139,14 +1295,20 @@ function WORKFLOW.finishSeparationCallback()
         end
         end -- generic probing is never reachable for De-Reverb
 
-        if next(stems) or isDereverb then
+        if next(stems) or isDereverb or plusRun then
             debugLog("[LOG] Output detected for job (finishSeparationCallback)")
             persistWithExitCodeRetry(function()
-                -- Success - process stems
-                isProcessingActive = false  -- Reset guard so workflow can be restarted after result
-                if tostring(C.progressState.workflowMode or "") == "dereverb" then
+                -- Plus keeps the guard through validation and the import transaction.
+                if not plusRun then isProcessingActive = false end
+                if isDereverb or plusRun then
                     local gateOk, gateReason, gateStems
-                    if DEREVERB_IMPORT and DEREVERB_IMPORT.gateDereverbImport then
+                    if plusRun then
+                        if plusValidationResult then
+                            gateOk, gateReason, gateStems = plusValidationResult[1], plusValidationResult[2], plusValidationResult[3]
+                        else
+                            gateOk, gateReason = false, "dereverb_gate_validator_unavailable"
+                        end
+                    elseif DEREVERB_IMPORT and DEREVERB_IMPORT.gateDereverbImport then
                         gateOk, gateReason, gateStems = DEREVERB_IMPORT.gateDereverbImport({
                             outputDir = C.progressState.outputDir,
                             stdoutFile = C.progressState.stdoutFile,
@@ -1164,11 +1326,18 @@ function WORKFLOW.finishSeparationCallback()
                     end
                     if not gateOk then
                         SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=" .. tostring(gateReason))
-                        C.showMessage(
-                            "De-Reverb Failed",
-                            "De-Reverb did not complete successfully (" .. tostring(gateReason) .. "). Outputs were not imported.",
-                            "error", false
-                        )
+                        if plusRun then
+                            WORKFLOW.finishPlusRun("failed")
+                            local detail = SW_LOG.readFileSnippet(C.progressState.logFile, 6000) or ""
+                            C.showMessage(plusRun.title, C.T("plus_worker_failed") .. "\n\n"
+                                .. tostring(gateReason) .. "\n" .. detail, "error", false)
+                        else
+                            C.showMessage(
+                                "De-Reverb Failed",
+                                "De-Reverb did not complete successfully (" .. tostring(gateReason) .. "). Outputs were not imported.",
+                                "error", false
+                            )
+                        end
                         C.cleanupTempWorkDir(C.progressState.outputDir, { success = false, keepStemPaths = stems })
                         return
                     end
@@ -1184,6 +1353,7 @@ function WORKFLOW.finishSeparationCallback()
                 end
                 local importOk, originReason = importStemsRespectingOriginProject(stems)
                 if originReason == "import_exception" then
+                    if plusRun then WORKFLOW.finishPlusRun("failed") end
                     debugLog("[LOG] Import raised while targeting origin project")
                     SW_LOG.logExecResult("workflow_success=yes", nil, "import_result=import_exception")
                     C.showMessage(
@@ -1196,7 +1366,9 @@ function WORKFLOW.finishSeparationCallback()
                 elseif originReason ~= "ok" then
                     debugLog("[LOG] Import blocked: origin project unavailable (" .. tostring(originReason) .. ")")
                     SW_LOG.logExecResult("workflow_success=yes", nil, "import_result=origin_project_unavailable reason=" .. tostring(originReason))
-                    if C.progressState.runContext then
+                    if plusRun then
+                        WORKFLOW.finishPlusRun("failed")
+                    elseif C.progressState.runContext then
                         SW_LOG.writeCurrentProcessingState(C.progressState.runContext, "completed")
                     end
                     C.showMessage(
@@ -1207,7 +1379,9 @@ function WORKFLOW.finishSeparationCallback()
                         "warning", false
                     )
                 elseif importOk == false then
-                    if isDereverb then
+                    if plusRun then
+                        debugLog("[LOG] Plus import failed; reason logged by processStemsResult")
+                    elseif isDereverb then
                         -- processStemsResult already logged the specific De-Reverb
                         -- failure reason. The Drum Kit Split (DKS) invariant label
                         -- below applies only to Direct Kit and Kit Split. Use the
@@ -1275,20 +1449,48 @@ function WORKFLOW.finishSeparationCallback()
 end
 
 -- Run separation with progress UI
-function WORKFLOW.runSeparationWithProgress(inputFile, outputDir, model, runOptions)
+function WORKFLOW.runSeparationWithProgress(inputFile, outputDir, model, runOptions, preparePlusInput)
+    local plus = runOptions and DEREVERB_WORKFLOW and DEREVERB_WORKFLOW.plusSpec(runOptions.workflowMode)
+    local function failPlusStartup(messageKey, detail, kind)
+        if C.progressState.windowOpen then closeProcessingWindow() end
+        WORKFLOW.finishPlusRun("failed")
+        C.showMessage(runOptions.title,
+            C.T(messageKey) .. (detail and detail ~= "" and ("\n\n" .. detail) or ""), kind, false)
+    end
+
     -- Load settings to get current theme
     C.loadSettings()
     C.updateTheme()
 
-    if preflightNormalWorkflowDeviceRoute(runOptions) == false then
-        if OS == "Windows" and C.progressState.windowOpen then
-            closeProcessingWindow()
+    if not plus then
+        if preflightNormalWorkflowDeviceRoute(runOptions) == false then
+            if OS == "Windows" and C.progressState.windowOpen then
+                closeProcessingWindow()
+            end
+            isProcessingActive = false
+            return
         end
-        isProcessingActive = false
-        return
     end
 
-    if type(C.verifyProcessingAssetsReady) == "function" and C.verifyProcessingAssetsReady(runOptions) == false then
+    -- Plus readiness applies only to this snapshot and is required before rendering or dispatch.
+    local assetsVerified, reason, detail
+    if type(C.verifyProcessingAssetsReady) == "function" then
+        assetsVerified, reason, detail = C.verifyProcessingAssetsReady(runOptions)
+    end
+    if plus then
+        if assetsVerified ~= true then
+            failPlusStartup(reason or "plus_preflight_error", detail, "warning")
+            return
+        end
+        if preparePlusInput then
+            local rendered, renderDetail = preparePlusInput()
+            if not rendered then
+                SW_LOG.logExecResult("plus_render_failed", -1, tostring(renderDetail or ""))
+                failPlusStartup("plus_render_failed", renderDetail, "warning")
+                return
+            end
+        end
+    elseif assetsVerified == false then
         if OS == "Windows" and C.progressState.windowOpen then
             closeProcessingWindow()
         end
@@ -1301,7 +1503,11 @@ function WORKFLOW.runSeparationWithProgress(inputFile, outputDir, model, runOpti
     end
 
     -- Start the process
-    local ok = WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions)
+    local ok, detail = WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions)
+    if plus and ok ~= true then
+        failPlusStartup("plus_worker_failed", detail, "error")
+        return
+    end
     if ok == false then
         if OS == "Windows" and C.progressState.windowOpen then
             closeProcessingWindow()
@@ -1419,220 +1625,93 @@ function WORKFLOW.runSeparation(inputFile, outputDir, model)
     return stems
 end
 
--- Replace only a portion of an item with stems (for time selection mode)
--- Splits the item at selection boundaries and replaces only the selected portion
-function WORKFLOW.replaceInPlacePartial(item, stemPaths, selStart, selEnd, nameBase)
-    local track = reaper.GetMediaItem_Track(item)
-    local sourcePlaybackState = snapshotActiveTakePlaybackState(item)
-    local origItemPos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
-    local origItemEnd = origItemPos + reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
-    local replaceStart = math.max(tonumber(selStart) or origItemPos, origItemPos)
-    local replaceEnd = math.min(tonumber(selEnd) or origItemEnd, origItemEnd)
+-- Build all new takes before changing the source item. Every stem owns its
+-- PCM source directly, and each envelope is inserted only once.
+local function replaceWithStemTakes(item, stemPaths, start, length, nameBase, split)
+    local entries = buildTakeImportStemEntries(stemPaths)
+    if #entries == 0 then return 0, nil end
 
-    if replaceEnd <= replaceStart then
+    local track = reaper.GetMediaItem_Track(item)
+    local sourceState = C.captureSourceState and C.captureSourceState(item, { start = start, len = length })
+    local playback = not sourceState and snapshotActiveTakePlaybackState(item)
+    local baseName = nameBase or getItemDisplayNameForTakes(item)
+    local imported, middle, right
+    local paths = {}
+    local originalChunk
+    if split then
+        local ok, chunk = reaper.GetItemStateChunk(item, "", false)
+        if not ok then return 0, nil end
+        originalChunk = chunk
+    end
+
+    reaper.Undo_BeginBlock()
+    local ok, err = pcall(function()
+        imported = assert(reaper.AddMediaItemToTrack(track), "add stem item failed")
+        reaper.SetMediaItemInfo_Value(imported, "D_POSITION", start)
+        reaper.SetMediaItemInfo_Value(imported, "D_LENGTH", length)
+        for i, entry in ipairs(entries) do
+            local take = assert(reaper.AddTakeToMediaItem(imported), "add stem take failed")
+            local source = assert(reaper.PCM_Source_CreateFromFile(entry.path), "open stem source failed")
+            reaper.SetMediaItemTake_Source(take, source)
+            local label = string.format("Take %d/%d: %s - %s", i, #entries, baseName, entry.stem.name)
+            reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", label, true)
+            local rgb = entry.stem.color
+            local color = C.rgbToReaperColor(rgb[1], rgb[2], rgb[3])
+            if i == 1 then HELPERS.applyItemColorIfEnabled(imported, color) end
+            if #entries > 1 then HELPERS.applyTakeColorIfEnabled(take, color) end
+            if sourceState then
+                assert(C.applySourceState(imported, take, sourceState) ~= false, "restore stem take state failed")
+            else
+                reaper.SetMediaItemTakeInfo_Value(take, "D_VOL", 1.0)
+                applyPlaybackStateToTake(take, playback)
+            end
+            paths[#paths + 1] = entry.path
+        end
+        reaper.SetActiveTake(reaper.GetTake(imported, 0))
+        middle = item
+        if split then
+            if start > split.start then
+                middle = assert(reaper.SplitMediaItem(item, start), "split source start failed")
+                reaper.SetMediaItemInfo_Value(item, "D_FADEOUTLEN", 0)
+                reaper.SetMediaItemInfo_Value(item, "D_FADEOUTLEN_AUTO", -1)
+            end
+            if split.finish < split.itemEnd then
+                right = assert(reaper.SplitMediaItem(middle, split.finish), "split source end failed")
+                reaper.SetMediaItemInfo_Value(right, "D_FADEINLEN", 0)
+                reaper.SetMediaItemInfo_Value(right, "D_FADEINLEN_AUTO", -1)
+            end
+        end
+        assert(reaper.DeleteTrackMediaItem(track, middle), "remove replaced source section failed")
+    end)
+    if not ok then
+        if imported then reaper.DeleteTrackMediaItem(track, imported) end
+        if right then reaper.DeleteTrackMediaItem(track, right) end
+        if middle and middle ~= item then reaper.DeleteTrackMediaItem(track, middle) end
+        if originalChunk and middle then
+            if not reaper.SetItemStateChunk(item, originalChunk, false) then
+                debugLog("In-place source rollback failed: " .. tostring(err))
+            end
+        end
+        reaper.Undo_EndBlock("STEMwerk: In-place import failed", -1)
+        debugLog("In-place import failed: " .. tostring(err))
         return 0, nil
     end
 
-    local stemEntries = buildTakeImportStemEntries(stemPaths)
-    if #stemEntries == 0 then
-        return 0, item
-    end
-
-    reaper.Undo_BeginBlock()
-
-    -- We need to split the item at selection boundaries
-    -- First, deselect all items and select only our target item
-    reaper.SelectAllMediaItems(0, false)
-    reaper.SetMediaItemSelected(item, true)
-
-    local leftItem = nil   -- Part before selection (if any)
-    local middleItem = item -- Part to replace
-    local rightItem = nil  -- Part after selection (if any)
-
-    -- Split at selection start if it's inside the item
-    if replaceStart > origItemPos and replaceStart < origItemEnd then
-        middleItem = reaper.SplitMediaItem(item, replaceStart)
-        leftItem = item
-        if middleItem then
-            reaper.SetMediaItemSelected(leftItem, false)
-            reaper.SetMediaItemSelected(middleItem, true)
-        else
-            -- Split failed, middle is still the original item
-            middleItem = item
-            leftItem = nil
-        end
-    end
-
-    -- Split at selection end if it's inside what remains
-    if middleItem then
-        local midPos = reaper.GetMediaItemInfo_Value(middleItem, "D_POSITION")
-        local midEnd = midPos + reaper.GetMediaItemInfo_Value(middleItem, "D_LENGTH")
-
-        if replaceEnd > midPos and replaceEnd < midEnd then
-            rightItem = reaper.SplitMediaItem(middleItem, replaceEnd)
-            if rightItem then
-                reaper.SetMediaItemSelected(rightItem, false)
-            end
-        end
-    end
-
-    -- Now delete the middle item and insert stems in its place
-    local selLen = replaceEnd - replaceStart
-    if middleItem then
-        reaper.DeleteTrackMediaItem(track, middleItem)
-    end
-
-    -- Create stem items at the selection position
-    local items = {}
-    local totalStems = #stemEntries
-    local baseName = nameBase or getItemDisplayNameForTakes(item)
-    local importedItems = {}
-    local importedPaths = {}
-    for idx, entry in ipairs(stemEntries) do
-        local stem = entry.stem
-        local stemPath = entry.path
-        local newItem = reaper.AddMediaItemToTrack(track)
-        reaper.SetMediaItemInfo_Value(newItem, "D_POSITION", replaceStart)
-        reaper.SetMediaItemInfo_Value(newItem, "D_LENGTH", selLen)
-
-        local take = reaper.AddTakeToMediaItem(newItem)
-        local source = reaper.PCM_Source_CreateFromFile(stemPath)
-        reaper.SetMediaItemTake_Source(take, source)
-        local takeLabel = string.format("Take %d/%d: %s - %s", idx, math.max(1, totalStems), baseName, stem.name)
-        reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", takeLabel, true)
-        -- Ensure take volume is at unity (1.0 = 0dB)
-        reaper.SetMediaItemTakeInfo_Value(take, "D_VOL", 1.0)
-        applyPlaybackStateToTake(take, sourcePlaybackState)
-
-        local stemColor = C.rgbToReaperColor(stem.color[1], stem.color[2], stem.color[3])
-        HELPERS.applyItemColorIfEnabled(newItem, stemColor)
-
-        items[#items + 1] = { item = newItem, take = take, color = stemColor, name = takeLabel }
-        importedItems[#importedItems + 1] = newItem
-        importedPaths[#importedPaths + 1] = stemPath
-    end
-
-    -- Merge into takes on the first item
-    if #items > 1 then
-        local mainItem = items[1].item
-        -- Set main item color to first stem color
-        HELPERS.applyItemColorIfEnabled(mainItem, items[1].color)
-
-        for i = 2, #items do
-            local srcTake = reaper.GetActiveTake(items[i].item)
-            if srcTake then
-                local newTake = reaper.AddTakeToMediaItem(mainItem)
-                reaper.SetMediaItemTake_Source(newTake, reaper.GetMediaItemTake_Source(srcTake))
-                reaper.GetSetMediaItemTakeInfo_String(newTake, "P_NAME", items[i].name, true)
-                -- Ensure take volume is at unity (1.0 = 0dB)
-                reaper.SetMediaItemTakeInfo_Value(newTake, "D_VOL", 1.0)
-                applyPlaybackStateToTake(newTake, sourcePlaybackState)
-            end
-            reaper.DeleteTrackMediaItem(track, items[i].item)
-        end
-
-        -- Now set the color for each take based on its stem
-        -- Iterate through all takes and set their colors
-        local numTakes = reaper.CountTakes(mainItem)
-        for t = 0, numTakes - 1 do
-            local take = reaper.GetTake(mainItem, t)
-            if take then
-                local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
-                -- Find the matching stem color
-                for _, stemData in ipairs(items) do
-                    if stemData.name == takeName then
-                        -- Set take color (I_CUSTOMCOLOR on the take)
-                        HELPERS.applyTakeColorIfEnabled(take, stemData.color)
-                        break
-                    end
-                end
-            end
-        end
-    end
-
-    HELPERS.refreshImportedMediaItems({ ((#items >= 1) and items[1].item or nil) }, importedPaths)
-    reaper.Undo_EndBlock("STEMwerk: Replace selection in-place", -1)
-    local mainItem = (#items >= 1) and items[1].item or nil
-    return #items, mainItem
+    HELPERS.refreshImportedMediaItems({ imported }, paths)
+    reaper.Undo_EndBlock(split and "STEMwerk: Replace selection in-place" or "STEMwerk: Replace in-place", -1)
+    return #entries, imported
 end
 
--- Replace item in-place with stems as takes
+function WORKFLOW.replaceInPlacePartial(item, stemPaths, selStart, selEnd, nameBase)
+    local pos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
+    local itemEnd = pos + reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+    local start = math.max(tonumber(selStart) or pos, pos)
+    local finish = math.min(tonumber(selEnd) or itemEnd, itemEnd)
+    if finish <= start then return 0, nil end
+    return replaceWithStemTakes(item, stemPaths, start, finish - start, nameBase,
+        { start = pos, finish = finish, itemEnd = itemEnd })
+end
+
 function WORKFLOW.replaceInPlace(item, stemPaths, itemPos, itemLen, nameBase)
-    local track = reaper.GetMediaItem_Track(item)
-    local sourcePlaybackState = snapshotActiveTakePlaybackState(item)
-    local stemEntries = buildTakeImportStemEntries(stemPaths)
-    if #stemEntries == 0 then
-        return 0, item
-    end
-
-    reaper.Undo_BeginBlock()
-    reaper.DeleteTrackMediaItem(track, item)
-
-    local items = {}
-    local totalStems = #stemEntries
-    local baseName = nameBase or getItemDisplayNameForTakes(item)
-    local importedPaths = {}
-    for idx, entry in ipairs(stemEntries) do
-        local stem = entry.stem
-        local stemPath = entry.path
-        local newItem = reaper.AddMediaItemToTrack(track)
-        reaper.SetMediaItemInfo_Value(newItem, "D_POSITION", itemPos)
-        reaper.SetMediaItemInfo_Value(newItem, "D_LENGTH", itemLen)
-
-        local take = reaper.AddTakeToMediaItem(newItem)
-        local source = reaper.PCM_Source_CreateFromFile(stemPath)
-        reaper.SetMediaItemTake_Source(take, source)
-        local takeLabel = string.format("Take %d/%d: %s - %s", idx, math.max(1, totalStems), baseName, stem.name)
-        reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", takeLabel, true)
-        -- Ensure take volume is at unity (1.0 = 0dB)
-        reaper.SetMediaItemTakeInfo_Value(take, "D_VOL", 1.0)
-        applyPlaybackStateToTake(take, sourcePlaybackState)
-
-        local stemColor = C.rgbToReaperColor(stem.color[1], stem.color[2], stem.color[3])
-        HELPERS.applyItemColorIfEnabled(newItem, stemColor)
-
-        items[#items + 1] = { item = newItem, take = take, color = stemColor, name = takeLabel }
-        importedPaths[#importedPaths + 1] = stemPath
-    end
-
-    -- Merge into takes
-    if #items > 1 then
-        local mainItem = items[1].item
-        -- Set main item color to first stem color
-        HELPERS.applyItemColorIfEnabled(mainItem, items[1].color)
-
-        for i = 2, #items do
-            local srcTake = reaper.GetActiveTake(items[i].item)
-            if srcTake then
-                local newTake = reaper.AddTakeToMediaItem(mainItem)
-                reaper.SetMediaItemTake_Source(newTake, reaper.GetMediaItemTake_Source(srcTake))
-                reaper.GetSetMediaItemTakeInfo_String(newTake, "P_NAME", items[i].name, true)
-                -- Ensure take volume is at unity (1.0 = 0dB)
-                reaper.SetMediaItemTakeInfo_Value(newTake, "D_VOL", 1.0)
-                applyPlaybackStateToTake(newTake, sourcePlaybackState)
-            end
-            reaper.DeleteTrackMediaItem(track, items[i].item)
-        end
-
-        -- Now set the color for each take based on its stem
-        local numTakes = reaper.CountTakes(mainItem)
-        for t = 0, numTakes - 1 do
-            local take = reaper.GetTake(mainItem, t)
-            if take then
-                local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
-                -- Find the matching stem color
-                for _, stemData in ipairs(items) do
-                    if stemData.name == takeName then
-                        HELPERS.applyTakeColorIfEnabled(take, stemData.color)
-                        break
-                    end
-                end
-            end
-        end
-    end
-
-    HELPERS.refreshImportedMediaItems({ ((#items >= 1) and items[1].item or nil) }, importedPaths)
-    reaper.Undo_EndBlock("STEMwerk: Replace in-place", -1)
-    local mainItem = (#items >= 1) and items[1].item or nil
-    return #items, mainItem
+    return replaceWithStemTakes(item, stemPaths, itemPos, itemLen, nameBase)
 end

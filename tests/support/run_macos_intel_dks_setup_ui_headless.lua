@@ -421,7 +421,7 @@ local freshIntelIds = idsOf(freshIntelChoices)
 existingRuntimeSetupMenuTick()
 local expectedFreshIntelIds = table.concat({
     "verify", "support-bundle", "open-logs", "open-runtime", "repair",
-    "rebuild-venv", "optional-models", "delete-models", "delete-runtime", "cancel",
+    "rebuild-venv", "delete-models", "delete-runtime", "cancel",
 }, ",")
 record(
     "fresh-intel-production-load-detects-x86_64-without-global-injection",
@@ -455,10 +455,8 @@ record(
 
 -- --- 0b: Shared renderer polish -- EN/NL/DE, size and zoom contracts ------
 
--- Card count of the healthy Intel-macOS grid: the original nine plus the
--- "optional-models" card (P3b: models are offered on Intel Macs, unlike Drum Kit).
--- The "nine" in the pinned marker names below is historical.
-local EXPECTED_CARD_COUNT = 10
+-- Intel retains the nine Normal setup and diagnostic actions.
+local EXPECTED_CARD_COUNT = 9
 local EXPECTED_MODES_TITLE = { en = "Modes", nl = "Modi", de = "Modi" }
 local EXPECTED_EXISTING_SUBTITLE = {
     en = "Existing runtime found. Choose what to do:",
@@ -827,8 +825,8 @@ for _, zoomCase in ipairs({ { steps = 16, label = "260%" }, { steps = 20, label 
     local modesComplete, modesDetail = completeModesLegend(highZoomChoices)
     record(
         "apple-silicon-modes-complete-" .. zoomCase.label,
-        #highZoomChoices == 11 and modesComplete and renderedUtf8Valid
-            and cardsAreUniformAndSeparated(highZoomCards, 11, 1120, 760)
+        #highZoomChoices == 10 and modesComplete and renderedUtf8Valid
+            and cardsAreUniformAndSeparated(highZoomCards, 10, 1120, 760)
             and cardsEndBeforeFooter(highZoomCards, zoomCase.label)
             and cardTextStaysInside(highZoomCards)
             and renderedContains("DrumKit") and renderedContains("CPU"),

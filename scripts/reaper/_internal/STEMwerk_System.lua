@@ -302,7 +302,7 @@ function M.writeWindowsProcessLauncher(opts)
     for _, name in ipairs(names) do
         if opts[name] == nil or not windowsPsLiteral(opts[name]) then return nil, "invalid_" .. name end
     end
-    local optional = { workflowMode = "", workflowSource = "", requestedStage2Model = "" }
+    local optional = { workflowMode = "", workflowSource = "", requestedStage2Model = "", expectedWorkflowAdapter = "" }
     for name in pairs(optional) do
         if opts[name] == nil then opts[name] = optional[name] end
         if not windowsPsLiteral(opts[name]) then return nil, "invalid_" .. name end
@@ -331,6 +331,7 @@ function M.writeWindowsProcessLauncher(opts)
         { "workflowMode", "--workflow-mode" },
         { "workflowSource", "--workflow-source" },
         { "requestedStage2Model", "--requested-stage2-model" },
+        { "expectedWorkflowAdapter", "--expected-workflow-adapter" },
     }) do
         if opts[entry[1]] ~= "" then
             workerValues[#workerValues + 1] = entry[2]

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 import platform
+import re
 import subprocess
+import sys
 import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -348,3 +351,162 @@ def runtime_kind_for_device(device_id: Optional[str]) -> str:
     if device == "cuda" or device.startswith("cuda:"):
         return _torch_cuda_flavor()
     return "unknown"
+
+
+class RocmDeviceUnavailable(ValueError):
+    """HIP could not enumerate or bind the requested device."""
+
+
+def discover_hip_devices():
+    """Enumerate the process-visible HIP namespace and compiled targets."""
+    try:
+        import torch
+
+        if not getattr(getattr(torch, "version", None), "hip", None):
+            raise ValueError("the Plus ROCm route requires HIP-enabled PyTorch")
+        adapters = (
+            [torch.cuda.get_device_properties(i) for i in range(torch.cuda.device_count())]
+            if torch.cuda.is_available()
+            else []
+        )
+        supported_arches = torch.cuda.get_arch_list() if adapters else []
+    except (ImportError, OSError, RuntimeError) as exc:
+        raise RocmDeviceUnavailable(f"could not enumerate HIP devices: {exc}") from exc
+    return torch, adapters, supported_arches
+
+
+def rx9070_capability_error(adapter, supported_arches):
+    """Describe the Linux B-G1 engine's hardware requirements."""
+    arch = str(getattr(adapter, "gcnArchName", "")).partition(":")[0]
+    if arch != "gfx1201" or adapter.name.strip().casefold() != "amd radeon rx 9070":
+        return f"is {adapter.name} ({arch or 'unknown architecture'}), expected RX 9070 (gfx1201)"
+    if not adapter.total_memory or arch not in supported_arches:
+        return f"lacks reported VRAM or PyTorch support for {arch}"
+    return None
+
+
+def has_rocm_gfx_override():
+    return any(value and key.startswith("HSA_OVERRIDE_GFX_VERSION") for key, value in os.environ.items())
+
+
+def bind_rocm_device(selector):
+    """Bind an RX 9070 using the index in the process-visible HIP device list."""
+    match = re.fullmatch(r"cuda:(0|[1-9][0-9]*)", str(selector))
+    if not match:
+        raise ValueError("expected an indexed ROCm device such as cuda:1")
+    if not sys.platform.startswith("linux"):
+        raise ValueError("the Plus ROCm route requires Linux")
+    if has_rocm_gfx_override():
+        raise ValueError("unset HSA_OVERRIDE_GFX_VERSION and its per-device variants to verify the adapter")
+
+    torch, adapters, supported_arches = discover_hip_devices()
+    index = int(match[1])
+    if index >= len(adapters):
+        raise RocmDeviceUnavailable(f"{selector} is not visible to HIP ({len(adapters)} visible devices)")
+    adapter = adapters[index]
+    if reason := rx9070_capability_error(adapter, supported_arches):
+        raise ValueError(f"{selector} {reason}")
+
+    try:
+        torch.cuda.set_device(index)
+        if torch.cuda.current_device() != index:
+            raise RuntimeError("current HIP device differs from the requested index")
+    except (OSError, RuntimeError) as exc:
+        raise RocmDeviceUnavailable(f"could not bind {selector}: {exc}") from exc
+    return torch.device(str(selector)), adapters
+
+
+class CudaDeviceUnavailable(ValueError):
+    """CUDA could not enumerate or bind the selected NVIDIA adapter."""
+
+
+def is_nvidia_cuda_build():
+    try:
+        import torch
+    except (ImportError, OSError, RuntimeError):
+        return False
+    version = getattr(torch, "version", None)
+    return bool(getattr(version, "cuda", None)) and not getattr(version, "hip", None)
+
+
+def discover_cuda_devices():
+    """Return compatible adapters in PyTorch's process-visible CUDA namespace."""
+    import hashlib
+    from collections import Counter
+    from uuid import UUID
+
+    if sys.platform not in {"linux", "win32"}:
+        raise ValueError("the Plus CUDA route requires Linux or Windows")
+    if not is_nvidia_cuda_build():
+        raise ValueError("the Plus CUDA route requires NVIDIA CUDA-enabled PyTorch")
+
+    import torch
+
+    if torch.__version__ != "2.10.0+cu128" or torch.version.cuda != "12.8":
+        raise ValueError("the Plus CUDA route requires PyTorch 2.10.0+cu128 and CUDA 12.8")
+    try:
+        if not torch.cuda.is_available():
+            return []
+        # Initialize through CUDA so adapter properties use the runtime's
+        # ordinals, including CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER.
+        torch.cuda.init()
+        properties = [torch.cuda.get_device_properties(i) for i in range(torch.cuda.device_count())]
+        targets = [
+            (int(match[1]), int(match[2]))
+            for arch in torch.cuda.get_arch_list()
+            if (match := re.fullmatch(r"sm_([0-9]+)([0-9])", arch))
+        ]
+    except (OSError, RuntimeError, AssertionError) as exc:
+        raise CudaDeviceUnavailable(f"could not enumerate NVIDIA CUDA devices: {exc}") from exc
+
+    uuids = []
+    for props in properties:
+        raw_uuid = str(getattr(props, "uuid", "")).lower().removeprefix("gpu-")
+        try:
+            uuid = UUID(raw_uuid)
+        except ValueError:
+            uuid = None
+        uuids.append(str(uuid) if uuid and uuid.int else "")
+    counts = Counter(uuids)
+
+    adapters = []
+    for index, (props, uuid) in enumerate(zip(properties, uuids, strict=True)):
+        # CUDA cubins run on the same compute major with an equal or newer minor.
+        if not (uuid and counts[uuid] == 1 and props.total_memory > 0
+                and "MIG" not in props.name.upper()
+                and any(major == props.major and minor <= props.minor for major, minor in targets)):
+            continue
+        adapters.append({
+            "device": f"cuda:{index}",
+            "name": props.name,
+            "uuid": f"gpu-{uuid}",
+            "identity": hashlib.sha256(f"nvidia-cuda:{uuid}".encode("ascii")).hexdigest(),
+            "compute_capability": f"{props.major}.{props.minor}",
+            "vram_bytes": props.total_memory,
+        })
+    return adapters
+
+
+def bind_cuda_device(selector, expected_adapter):
+    """Bind a visible ordinal only if it still identifies the selected NVIDIA GPU."""
+    if not re.fullmatch(r"cuda:(0|[1-9][0-9]*)", str(selector)):
+        raise ValueError("expected an indexed NVIDIA device such as cuda:1")
+    if not expected_adapter:
+        raise ValueError("the Plus CUDA route requires the selected adapter identity")
+    adapters = discover_cuda_devices()
+    adapter = next((row for row in adapters if row["device"] == selector), None)
+    if adapter is None:
+        raise CudaDeviceUnavailable(f"{selector} is not visible or compatible with this CUDA build")
+    if adapter["identity"] != expected_adapter:
+        raise CudaDeviceUnavailable("the visible adapter changed since selection")
+
+    import torch
+
+    index = int(selector.split(":")[1])
+    try:
+        torch.cuda.set_device(index)
+        if torch.cuda.current_device() != index:
+            raise RuntimeError("current CUDA device differs from the requested index")
+    except (OSError, RuntimeError) as exc:
+        raise CudaDeviceUnavailable(f"could not bind {selector}: {exc}") from exc
+    return torch.device(selector), adapter

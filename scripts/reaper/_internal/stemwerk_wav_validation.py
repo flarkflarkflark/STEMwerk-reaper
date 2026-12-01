@@ -6,7 +6,8 @@ already runtime dependencies of every STEMwerk runtime -- no new
 dependencies.
 
 Design rules:
-  * Never writes, downloads, repairs or modifies anything.
+  * WAV checks only read. The optional background supervisor publishes a
+    separate validation receipt in the job directory.
   * Never treats silence as invalid: legitimate separation outputs may be
     silent (a stem with no energy), so no peak/RMS thresholds are imposed.
   * A requested duration check fails closed: invalid expected_duration
@@ -347,8 +348,14 @@ def find_unexpected_entries(output_root, allowed_names) -> list:
     return sorted(unexpected)
 
 
+_PLUS_OUTPUTS = {
+    "vocals_hq": ("vocals", "instrumental"),
+    "vocal_dereverb": ("dry_vocal", "vocal_reverb", "instrumental"),
+}
+
+
 def validate_dereverb_preimport(run_dir, stdout_file, exit_file, done_file,
-                               input_file, run_id):
+                               input_file, run_id, job_id=None, *, workflow="dereverb"):
     """Read-only, strict final check of one completed De-Reverb run.
 
     The worker creates an exclusive child directory and records its run id in
@@ -400,6 +407,19 @@ def validate_dereverb_preimport(run_dir, stdout_file, exit_file, done_file,
     if len(lines) != 1:
         raise ValueError("result_count_invalid")
     stems = strict_json(lines[0])
+    if workflow in _PLUS_OUTPUTS:
+        if job_id is not None:
+            context = root / "worker_context.json"
+            if context.is_symlink() or not context.is_file():
+                raise ValueError("worker_context_missing")
+            context_data = strict_json(read_limited(context))
+            if (not isinstance(context_data, dict) or context_data.get("schema") != 1
+                    or context_data.get("run_id") != run_id or context_data.get("job_id") != job_id
+                    or context_data.get("run_dir_name") != root.parent.name or root.name != job_id):
+                raise ValueError("worker_context_identity_mismatch")
+        return _validate_plus_preimport(workflow, root, stems, input_file, run_id, read_limited, strict_json, job_id)
+    if workflow != "dereverb":
+        raise ValueError("workflow_invalid")
     if not isinstance(stems, dict) or set(stems) != {"dry", "reverb"}:
         raise ValueError("output_keys_invalid")
     if any(not isinstance(p, str) or not p for p in stems.values()):
@@ -454,23 +474,148 @@ def validate_dereverb_preimport(run_dir, stdout_file, exit_file, done_file,
     return str(dry), str(reverb)
 
 
-def _dereverb_preimport_cli(argv):
+def _validate_plus_preimport(workflow, root, stems, input_file, run_id, read_limited, strict_json, job_id=None):
+    import re
+    import soundfile as sf
+
+    keys = _PLUS_OUTPUTS[workflow]
+    if not isinstance(stems, dict) or set(stems) != set(keys):
+        raise ValueError("output_keys_invalid")
+    if any(not isinstance(value, str) or not value for value in stems.values()):
+        raise ValueError("output_path_invalid")
+    paths = tuple(Path(stems[key]) for key in keys)
+    if any(not path.is_absolute() or ".." in path.parts for path in paths):
+        raise ValueError("output_path_invalid")
+    output_dir = paths[0].parent
+    if any(path.parent != output_dir for path in paths):
+        raise ValueError("output_not_in_current_run")
+    nested = output_dir.name == "outputs"
+    run = output_dir.parent if nested else output_dir
+    if (workflow == "vocal_dereverb" and not nested) or run.parent != root:
+        raise ValueError("output_not_in_current_run")
+    if not re.fullmatch(re.escape(workflow) + r"_[A-Za-z0-9_]+", run.name):
+        raise ValueError("output_run_dir_invalid")
+    if any(directory.is_symlink() or directory.resolve(strict=True) != directory
+           for directory in (run, output_dir)):
+        raise ValueError("output_run_dir_symlink")
+    if reason := check_output_layout(stems, output_dir, keys):
+        raise ValueError(f"output_layout:{reason}")
+    expected_names = {path.name for path in paths}
+    if nested:
+        if {path.name for path in output_dir.iterdir()} != expected_names:
+            raise ValueError("unexpected_outputs")
+    elif find_unexpected_entries(output_dir, expected_names):
+        raise ValueError("unexpected_outputs")
+
+    metadata_path = run / f"{workflow}_source_metadata.json"
+    if metadata_path.is_symlink() or not metadata_path.is_file():
+        raise ValueError("metadata_missing")
+    meta = strict_json(read_limited(metadata_path))
+    if not isinstance(meta, dict) or meta.get("schema") != 1:
+        raise ValueError("metadata_schema_invalid")
+    if meta.get("run_id") != run_id:
+        raise ValueError("metadata_run_id_mismatch")
+    if job_id is not None and meta.get("job_id") != job_id:
+        raise ValueError("metadata_job_id_mismatch")
+    source = meta["source"]
+    engine = meta["engine_output"]
+    if source["path"] != str(Path(input_file).resolve(strict=True)):
+        raise ValueError("metadata_source_mismatch")
+    source_info = sf.info(str(input_file))
+    frames, rate, channels = source_info.frames, source_info.samplerate, source_info.channels
+    if (frames, rate, channels) != (source["frames"], source["samplerate"], source["channels"]):
+        raise ValueError("metadata_input_mismatch")
+    expected_frames = max(1, (frames * 44100 + rate // 2) // rate)
+    if (engine["format"], engine["subtype"], engine["samplerate"], engine["channels"], engine["frames"]) != (
+        "WAV", "FLOAT", 44100, 2, expected_frames,
+    ):
+        raise ValueError("metadata_engine_mismatch")
+    for path in paths:
+        result = validate_wav(path, expected_format="WAV", expected_samplerate=44100, expected_channels=2)
+        if not result.ok:
+            raise ValueError(f"invalid_output:{path.name}:{result.reason}")
+        if sf.info(path).subtype != "FLOAT":
+            raise ValueError(f"output_subtype_invalid:{path.name}")
+        if result.frames != expected_frames:
+            raise ValueError(f"output_frames_mismatch:{path.name}")
+    return tuple(str(path) for path in paths)
+
+
+def _dereverb_preimport_cli(argv, *, workflow="dereverb"):
     import sys
-    if len(argv) != 6:
+    if len(argv) != 6 and not (workflow in _PLUS_OUTPUTS and len(argv) == 7):
         print("ERROR:invalid_arguments")
         return 2
     try:
-        dry, reverb = validate_dereverb_preimport(*argv)
+        outputs = validate_dereverb_preimport(*argv, workflow=workflow)
     except Exception as exc:
         print("ERROR:%s" % str(exc).replace("\n", " ")[:200])
         return 2
-    sys.stdout.write("OK:%d:%s%d:%s" % (len(dry.encode("utf-8")), dry,
-                                      len(reverb.encode("utf-8")), reverb))
+    sys.stdout.write("OK:" + "".join(f"{len(path.encode('utf-8'))}:{path}" for path in outputs))
     return 0
+
+
+_PLUS_VALIDATOR_TIMEOUT_SECONDS = 120
+
+
+def _supervise_plus_validation(command, receipt, *, timeout=_PLUS_VALIDATOR_TIMEOUT_SECONDS):
+    """Bound the read-only validator and publish its final response atomically."""
+    import subprocess
+    import time
+
+    cancel = receipt.with_suffix(receipt.suffix + ".cancel")
+    if cancel.exists():
+        return
+    deadline = time.monotonic() + timeout
+    code, output = 2, b"ERROR:validator_launch_failed"
+    try:
+        worker = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except OSError:
+        pass
+    else:
+        try:
+            while not cancel.exists():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    output = b"ERROR:validator_timeout"
+                    break
+                try:
+                    output, _ = worker.communicate(timeout=min(0.1, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+                code = worker.returncode
+                break
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+                worker.communicate()
+    if cancel.exists():
+        return
+    temporary = receipt.with_suffix(receipt.suffix + ".tmp")
+    with temporary.open("xb") as stream:
+        stream.write(f"{code}\n".encode("ascii") + output)
+    os.replace(temporary, receipt)
 
 
 if __name__ == "__main__":
     import sys
-    if len(sys.argv) < 2 or sys.argv[1] != "--dereverb-preimport":
-        raise SystemExit(2)
-    raise SystemExit(_dereverb_preimport_cli(sys.argv[2:]))
+    if len(sys.argv) > 3 and sys.argv[1] == "--plus-preimport-background":
+        receipt, workflow, *args = sys.argv[2:]
+        if workflow not in _PLUS_OUTPUTS or len(args) not in {6, 7}:
+            raise SystemExit(2)
+        directory = Path(args[0]).resolve(strict=True)
+        receipt = Path(receipt)
+        if receipt.parent.resolve(strict=True) != directory or not receipt.name.startswith("plus_validation_"):
+            raise SystemExit(2)
+        _supervise_plus_validation(
+            [sys.executable, "-B", __file__, "--plus-preimport", workflow, *args], receipt,
+        )
+        raise SystemExit(0)
+    if len(sys.argv) > 2 and sys.argv[1] == "--plus-preimport" and sys.argv[2] in _PLUS_OUTPUTS:
+        raise SystemExit(_dereverb_preimport_cli(sys.argv[3:], workflow=sys.argv[2]))
+    if len(sys.argv) > 1 and sys.argv[1] == "--dereverb-preimport":
+        raise SystemExit(_dereverb_preimport_cli(sys.argv[2:]))
+    raise SystemExit(2)

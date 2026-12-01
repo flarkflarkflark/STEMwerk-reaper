@@ -234,7 +234,10 @@ PROJECT_CONTEXT = {{
 GUI = {{ _lastThemeRefresh = "", applyLiveGeometry = function(w, h) return w, h, 0, 0 end }}
 THEME = {{ text = {{1, 1, 1}}, inputBg = {{0, 0, 0}}, border = {{1, 1, 1}} }}
 UI_TOKENS = {{ result = {{ padding = {{}}, fonts = {{}} }} }}
+DEREVERB_WORKFLOW = {{ plusSpec = function() return nil end }}
+_wrapTextToWidth = dofile({_lua_path(MAIN_LUA.parent / "_internal/STEMwerk_UI_Draw.lua")})._wrapTextToWidth
 gfx = {{
+    texth = 11,
     mouse_cap = 0,
     x = 0,
     y = 0,
@@ -346,7 +349,7 @@ renderResultMessageBox = function(...)
 end
 function drawResultWindow()
     renderResultMessageBox({{ w = 840, h = 600, PS = function(value) return value end }})
-    return true
+    return "dismiss"
 end
 
 local originalExecute = os.execute

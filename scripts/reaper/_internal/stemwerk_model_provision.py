@@ -467,6 +467,8 @@ def install_model(
     model = _lookup(catalog, model_id)
     if model is None:
         return _result(base, "unknown_model", reason="unknown_or_not_optional")
+    if model.get("provisioning_source") == "local":
+        return _result(base, "declined_no_consent", reason="local_source_required")
     problems = _model_problems(catalog, model) + _url_problems(catalog, model, allow_http)
     if problems:
         return _result(base, "error", reason="catalog_incomplete", problems=problems)

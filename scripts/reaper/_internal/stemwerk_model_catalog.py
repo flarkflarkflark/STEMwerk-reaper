@@ -6,9 +6,9 @@ in 2.3.2.x:
   * Vocals HQ  -- ``model_bs_roformer_ep_317_sdr_12.9755.ckpt`` (+ YAML)
   * De-Reverb  -- ``Reverb_HQ_By_FoxJoy.onnx``
 
-Metadata (URLs, SHA-256, expected sizes) is transcribed verbatim from the
-verified STEMwerkPLUS ``catalog/model_contract.json`` (contract v2, snapshot
-2026-07-21). This module intentionally imports nothing beyond the standard
+Asset identities, hashes and sizes come from the verified STEMwerkPLUS
+``catalog/model_contract.json``. The Vocals HQ YAML URL uses the upstream
+commit verified in B-1b0. This module intentionally imports nothing beyond the standard
 library so the bootstrap preflight and unit tests can load it in a clean
 interpreter (no torch / audio_separator / yaml).
 
@@ -28,23 +28,40 @@ from typing import Dict, List, Mapping, Optional, Tuple
 # Model descriptors (canonical metadata from STEMwerkPLUS model_contract.json)
 # ---------------------------------------------------------------------------
 
+_VIPERX_CHECKPOINT_URL = (
+    "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/"
+    "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+)
+_VIPERX_YAML_URL = (
+    "https://raw.githubusercontent.com/TRvlvr/application_data/"
+    "22b79fc01ada8f3b9e3526ad0ed645af414a7cde/mdx_model_data/mdx_c_configs/"
+    "model_bs_roformer_ep_317_sdr_12.9755.yaml"
+)
+
 VOCALS_HQ_MODEL = {
+    "provisioning_source": "local",
     "logical_id": "vocals_hq",
     "display_name": "Vocals HQ (BS-Roformer-Viperx-1297)",
     "catalog_group": "MDXC",
     "catalog_entry_name": "Roformer Model: BS-Roformer-Viperx-1297",
     "model_family": "bs_roformer",
     "primary_asset": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+    "optional": True,
+    "default_selected": False,
+    "verification": ["size", "sha256"],
+    "credit": "ViperX (weights); Ultimate Vocal Remover project (hosting and configuration)",
     "assets": [
         {
             "file": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
-            "url": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+            "url": _VIPERX_CHECKPOINT_URL,
+            "urls": [_VIPERX_CHECKPOINT_URL],
             "size": 639331213,
             "sha256": "5b84f37e8d444c8cb30c79d77f613a41c05868ff9c9ac6c7049c00aefae115aa",
         },
         {
             "file": "model_bs_roformer_ep_317_sdr_12.9755.yaml",
-            "url": "https://raw.githubusercontent.com/TRvlvr/application_data/main/mdx_model_data/mdx_c_configs/model_bs_roformer_ep_317_sdr_12.9755.yaml",
+            "url": _VIPERX_YAML_URL,
+            "urls": [_VIPERX_YAML_URL],
             "size": 2273,
             "sha256": "2bfdd16c656bd9519aba757cc4f8834b7ede675eb1e00ec4772d74ae1c41af7f",
         },
@@ -52,6 +69,7 @@ VOCALS_HQ_MODEL = {
 }
 
 DEREVERB_MODEL = {
+    "provisioning_source": "local",
     "logical_id": "dereverb",
     "display_name": "De-Reverb (Reverb HQ By FoxJoy)",
     "catalog_group": "MDX",
@@ -83,8 +101,8 @@ DEREVERB_MODEL = {
 }
 
 MODEL_CATALOG: Dict[str, Dict] = {
-    "vocals_hq": VOCALS_HQ_MODEL,
     "dereverb": DEREVERB_MODEL,
+    "vocals_hq": VOCALS_HQ_MODEL,
 }
 
 # Ordered list of the optional 2.3.2.x model identities this slice provisions.

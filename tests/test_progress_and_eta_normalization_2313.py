@@ -9,14 +9,7 @@ which folds stage 2 into the second half and latches the running maximum -- but
 the single-item path assigned the raw percentage straight onto the bar, so the
 same run looked coherent with two items selected and jumped 26% -> 3% with one.
 
-ETA: the queue estimate divided remaining audio by a throughput measured from
-queue start, so model load and warm-up were counted as processing time; queued
-jobs contributed their full duration to the remaining work while contributing
-nothing to the completed term. Early on that produced a confident, wildly high
-number (16:18 at 4%), and the moment a job finished the ratio inverted to ~0:01.
-There was no confidence gate, no smoothing, and no reseed at job boundaries.
-
-Both fixes are reporting-only: no worker, scheduler or device behaviour changes.
+The normalization is reporting-only.
 Lua is extracted from production by declaration anchor, never by line number.
 """
 
@@ -70,10 +63,6 @@ def _progress_preamble() -> str:
             _extract_lua_function(src, "normalizeMultiTrackProgress"),
         ]
     )
-
-
-def _eta_preamble() -> str:
-    return _extract_lua_function(MAIN_LUA.read_text(encoding="utf-8", errors="replace"), "estimateQueueEta")
 
 
 def _normalize_sequence(samples: list[tuple[int, str]], workflow: str) -> list[int]:
@@ -206,96 +195,6 @@ def test_single_and_multi_item_call_sites_share_one_normalizer_contract():
     workflow = _extract_lua_function(WORKFLOW_LUA.read_text(encoding="utf-8"), "WORKFLOW.updateProgressFromFile")
     for argument in ("lastProgress.percent,", "lastProgress.stage,", "workflowSource,", "prevPercent"):
         assert argument in workflow, f"single-item call site missing {argument}"
-
-
-# --- ETA ----------------------------------------------------------------------
-
-
-def _eta(**opts) -> int:
-    fields = []
-    for key, value in opts.items():
-        if isinstance(value, bool):
-            fields.append(f"{key} = {'true' if value else 'false'}")
-        else:
-            fields.append(f"{key} = {value}")
-    return int(_run(_eta_preamble(), f"print(estimateQueueEta({{ {', '.join(fields)} }}))"))
-
-
-def test_the_reported_absurd_early_eta_is_now_suppressed():
-    """elapsed 95s, 4% overall, one job barely started: previously 16:18."""
-    assert _eta(totalAudioDur=44.0, completedAudioDur=1.8, elapsedSinceFirstJob=95, overallProgress=4) == 0
-
-
-@pytest.mark.parametrize(
-    "elapsed, progress",
-    [(5, 40), (19, 40), (60, 2), (60, 9), (0, 0)],
-    ids=["too-early", "just-under-elapsed-gate", "barely-any-progress", "just-under-progress-gate", "nothing-yet"],
-)
-def test_insufficient_samples_produce_no_number(elapsed, progress):
-    assert _eta(totalAudioDur=44.0, completedAudioDur=5.0, elapsedSinceFirstJob=elapsed, overallProgress=progress) == 0
-
-
-def test_eta_appears_once_the_signal_is_stable():
-    eta = _eta(totalAudioDur=44.0, completedAudioDur=22.0, elapsedSinceFirstJob=60, overallProgress=50)
-    assert eta > 0
-    # half the audio took 60s, so the remaining half should be near 60s.
-    assert 45 <= eta <= 75, eta
-
-
-def test_unknown_pending_duration_suppresses_the_estimate():
-    assert _eta(
-        totalAudioDur=44.0,
-        completedAudioDur=22.0,
-        elapsedSinceFirstJob=60,
-        overallProgress=50,
-        pendingUnknownDuration=True,
-    ) == 0
-
-
-def test_a_finishing_queue_never_reports_an_absurdly_small_eta():
-    """The 0:01 flash at the job boundary: remaining work is tiny but non-zero."""
-    eta = _eta(totalAudioDur=44.0, completedAudioDur=43.9, elapsedSinceFirstJob=90, overallProgress=99)
-    assert eta == 0 or eta >= 5, eta
-
-
-def test_completed_queue_reports_no_eta():
-    assert _eta(totalAudioDur=44.0, completedAudioDur=44.0, elapsedSinceFirstJob=90, overallProgress=100) == 0
-
-
-def test_smoothing_damps_a_sudden_jump_but_still_tracks():
-    stale = _eta(
-        totalAudioDur=44.0, completedAudioDur=22.0, elapsedSinceFirstJob=60, overallProgress=50, previousEta=600
-    )
-    fresh = _eta(totalAudioDur=44.0, completedAudioDur=22.0, elapsedSinceFirstJob=60, overallProgress=50)
-    assert fresh < stale < 600, "a stale estimate must be pulled toward the fresh one, not adopted or ignored"
-
-
-@pytest.mark.parametrize(
-    "opts",
-    [
-        {"totalAudioDur": 0, "completedAudioDur": 0, "elapsedSinceFirstJob": 60, "overallProgress": 50},
-        {"totalAudioDur": 44.0, "completedAudioDur": 0, "elapsedSinceFirstJob": 60, "overallProgress": 50},
-        {"totalAudioDur": 44.0, "completedAudioDur": 44.0, "elapsedSinceFirstJob": 0, "overallProgress": 50},
-        {"totalAudioDur": 10.0, "completedAudioDur": 44.0, "elapsedSinceFirstJob": 60, "overallProgress": 50},
-    ],
-    ids=["no-audio", "nothing-completed", "no-elapsed", "completed-exceeds-total"],
-)
-def test_no_division_by_zero_nan_or_negative_eta(opts):
-    value = _eta(**opts)
-    assert value >= 0 and value == value, value
-
-
-def test_eta_is_reseeded_at_job_boundaries():
-    src = MAIN_LUA.read_text(encoding="utf-8")
-    assert "multiTrackQueue.etaCompletedJobs ~= completedJobs" in src
-    assert "multiTrackQueue.etaSmoothed = nil" in src, "a finished job must not carry its estimate forward"
-
-
-def test_eta_throughput_excludes_queue_warmup():
-    src = MAIN_LUA.read_text(encoding="utf-8")
-    assert "elapsedSinceFirstJob = (firstJobStartTime and (os.time() - firstJobStartTime)) or 0," in src, (
-        "throughput must be measured from the first started job, not from queue creation"
-    )
 
 
 def test_old_unguarded_percent_extrapolation_is_gone():

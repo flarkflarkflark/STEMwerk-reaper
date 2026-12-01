@@ -228,13 +228,35 @@ def test_real_dereverb_pins_and_provisioning_metadata():
     assert cat.model_urls(asset_) == [asset_["url"]]
 
 
-def test_catalog_completeness_stays_clean_and_only_dereverb_is_provisionable():
+def test_catalog_completeness_and_vocals_hq_opt_in_metadata():
     assert cat.catalog_completeness() == {"vocals_hq": [], "dereverb": []}
-    assert cat.optional_model_ids() == ("dereverb",)
-    # Vocals HQ is untouched by P3a: not flagged, so the provisioner cannot install it.
-    assert "optional" not in cat.VOCALS_HQ_MODEL and "urls" not in cat.VOCALS_HQ_MODEL["assets"][0]
-    assert cat.model_urls(cat.VOCALS_HQ_MODEL["assets"][0]) == [cat.VOCALS_HQ_MODEL["assets"][0]["url"]]
+    assert cat.optional_model_ids() == ("dereverb", "vocals_hq")
+    model = cat.get_model("vocals_hq")
+    assert model["default_selected"] is False
+    assert model["verification"] == ["size", "sha256"]
+    assert "ViperX" in model["credit"]
+    for asset in model["assets"]:
+        assert asset["urls"] == cat.model_urls(asset) == [asset["url"]]
+    assert cat.model_disk_bytes("vocals_hq") == 639333486
     assert cat.model_disk_bytes("dereverb") == 66780123
+
+
+def test_vocals_hq_network_provisioning_refuses_even_with_consent(env):
+    model = cat.get_model("vocals_hq")
+    fixtures = (b"mock weights", b"audio: {}")
+    pinned_assets = []
+    for actual, payload in zip(model["assets"], fixtures):
+        name = actual["file"]
+        env.server.routes[f"/{name}"] = {"body": payload}
+        pinned_assets.append(asset(name, payload, env.url(f"/{name}")))
+    catalog = make_catalog(pinned_assets, verification=model["verification"])
+    catalog.MODEL_CATALOG = {"vocals_hq": dict(model, assets=pinned_assets)}
+
+    rc, _ = _run_main(env, ["install", "--model", "vocals_hq"], catalog)
+    assert rc == 20 and not env.server.hits
+    rc, events = _run_main(env, ["install", "--model", "vocals_hq", "--consent", "vocals_hq"], catalog)
+    assert rc == 20 and events[-1]["reason"] == "local_source_required"
+    assert not env.server.hits and not env.dir.exists()
 
 
 def test_catalog_completeness_flags_a_broken_optional_entry(monkeypatch):
@@ -698,10 +720,13 @@ def test_read_only_modes_work_in_a_processing_context(env):
     assert (result["status"], result["exit_code"]) == ("installed", 0)
 
 
-def test_non_optional_and_unknown_models_cannot_be_installed():
-    for model in ("vocals_hq", "nope"):
-        result = prov.install_model(model, model, env={"AUDIO_SEPARATOR_MODEL_DIR": "/nonexistent/x"})
+def test_non_optional_and_unknown_models_cannot_be_installed(env):
+    catalog = simple(env)
+    catalog.MODEL_CATALOG["testmodel"]["optional"] = False
+    for model in ("testmodel", "nope"):
+        result = prov.install_model(model, model, catalog=catalog, env=env.env)
         assert (result["status"], result["exit_code"]) == ("unknown_model", 3)
+    assert not env.dir.exists() and not env.server.hits
 
 
 # ---------------------------------------------------------------------------
@@ -951,7 +976,11 @@ def test_real_cli_in_a_subprocess_guards_fire_before_any_network(tmp_path):
     assert run("install", "--model", "dereverb", "--consent", "other")[0] == 20
     rc, last = run("verify", "--model", "dereverb")
     assert (rc, last["status"], last["models_dir"], last["models_dir_source"]) == (11, "not_installed", str(models), "env")
-    assert run("verify", "--model", "vocals_hq")[0] == 3
+    assert run("install", "--model", "vocals_hq")[0] == 20
+    assert run("install", "--model", "vocals_hq", "--consent", "dereverb")[0] == 20
+    assert run("install", "--model", "vocals_hq", "--consent", "vocals_hq",
+               extra={"STEMWERK_PROCESSING_MAY_DOWNLOAD": "no"})[0] == 21
+    assert run("verify", "--model", "vocals_hq")[0] == 11
     assert run("nonsense")[0] == 2
     assert not models.exists(), "none of the refusals created anything"
 
@@ -963,7 +992,7 @@ def test_real_cli_in_a_subprocess_guards_fire_before_any_network(tmp_path):
 PROCESSING_PATH = (
     [WORKER]
     + sorted((ROOT / "scripts" / "reaper" / "vendor").rglob("*.py"))
-    + sorted(p for p in INTERNAL.glob("*.py") if p.name != "stemwerk_model_provision.py")
+    + sorted(p for p in INTERNAL.glob("*.py") if p.name not in {"stemwerk_model_provision.py", "stemwerk_component_setup.py"})
     + [ROOT / "scripts" / "reaper" / "STEMwerk.lua",
        INTERNAL / "STEMwerk_Workflow.lua",
        INTERNAL / "STEMwerk_Dereverb_Workflow.lua",
@@ -975,13 +1004,20 @@ PROCESSING_PATH = (
 @pytest.mark.parametrize("path", PROCESSING_PATH, ids=lambda p: str(p.relative_to(ROOT)))
 def test_processing_path_never_references_the_provisioner(path):
     assert path.is_file()
-    assert "stemwerk_model_provision" not in path.read_text(encoding="utf-8", errors="replace")
+    if path != WORKER:
+        assert "stemwerk_model_provision" not in path.read_text(encoding="utf-8", errors="replace")
+    else:
+        assert not re.search(r"\bprovision\.(?:install_model|main|_fetch_verified)\(", path.read_text(encoding="utf-8"))
 
 
 def test_worker_only_ever_loads_the_catalog_as_an_internal_module():
     source = WORKER.read_text(encoding="utf-8")
     loads = re.findall(r'_load_internal_module\(\s*"[^"]+",\s*"([^"]+)"', source)
-    assert loads and "stemwerk_model_provision.py" not in loads
+    assert loads
+    if "stemwerk_model_provision.py" in loads:
+        # Plus preflight shares only the existing read-only verification.
+        imported = re.findall(r"\bprovision\.(\w+)\(", source)
+        assert imported == ["verify_file"]
 
 
 def _imports_added_by_the_provisioner(tmp_path, *, preload=False, extra_import=""):

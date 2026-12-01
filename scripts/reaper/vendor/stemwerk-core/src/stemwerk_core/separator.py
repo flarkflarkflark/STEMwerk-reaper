@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import io
+import logging
 import math
 import os
 import re
+import stat
 import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -14,7 +18,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
 import yaml
 
-from .devices import runtime_kind_for_device, select_device
+from .devices import (
+    CudaDeviceUnavailable, RocmDeviceUnavailable, bind_cuda_device, bind_rocm_device,
+    runtime_kind_for_device, select_device,
+)
 from .models import resolve_audio_separator_model_id, resolve_model_name
 from .progress import ProgressCallback
 
@@ -390,7 +397,7 @@ def _local_mdx_arch_params(separator: Any) -> Dict[str, Any]:
     return arch
 
 
-def _load_local_mdx_asset(separator: Any, requested_model_name: str, spec: Any) -> None:
+def _load_local_mdx_asset(separator: Any, requested_model_name: str, spec: Any, *, gpu_device=None) -> None:
     version = _pkg_version("audio-separator")
     if version not in _LOCAL_MDX_AUDIO_SEPARATOR_VERSIONS:
         raise RuntimeError("local_mdx_unsupported_audio_separator_version:%s" % (version or "unknown"))
@@ -428,8 +435,322 @@ def _load_local_mdx_asset(separator: Any, requested_model_name: str, spec: Any) 
         "sample_rate": separator.sample_rate,
         "use_soundfile": separator.use_soundfile,
     }
-    separator.model_instance = MDXSeparator(common_config=common_params, arch_config=arch_params)
+    engine_class = MDXSeparator
+    if gpu_device is not None:
+        class LocalGpuMDX(MDXSeparator):
+            def load_model(self):
+                import onnx2torch
+                import torch
+
+                # Keep the existing segment geometry and explicitly choose
+                # PyTorch even when ORT could accept a matching segment size.
+                with torch.device("cpu"):
+                    model = onnx2torch.convert(self.model_path)
+                self.model_run = model.to(gpu_device).eval()
+
+        engine_class = LocalGpuMDX
+
+    separator.model_instance = engine_class(common_config=common_params, arch_config=arch_params)
     separator.model_friendly_name = "MDX local asset: %s" % name.split(".")[0]
+
+
+def _demix_local_mdx_reverb(model, mix):
+    """Apply the pinned MDX window geometry, dividing only retained audio."""
+    import numpy as np
+    import torch
+
+    model.initialize_model_settings()
+    chunk_size, trim = model.chunk_size, model.trim
+    step = int((1 - model.overlap) * chunk_size)
+    generated = chunk_size - 2 * trim
+    if generated <= 0 or step <= 0:
+        raise RuntimeError("local_mdx_chunk_geometry_invalid")
+    frames = mix.shape[1]
+    padding = generated + trim - frames % generated
+    mixture = np.pad(mix, ((0, 0), (trim, padding)))
+    result = np.zeros_like(mixture)
+    divider = np.zeros(mixture.shape[1], dtype=np.float32)
+
+    starts = range(0, mixture.shape[1], step)
+    chunk_progress = getattr(model, "chunk_progress", None)
+    with torch.no_grad():
+        for completed, start in enumerate(starts, start=1):
+            end = min(start + chunk_size, mixture.shape[1])
+            length = end - start
+            chunk = np.pad(mixture[:, start:end], ((0, 0), (0, chunk_size - length)))
+            tensor = torch.from_numpy(chunk).unsqueeze(0).to(model.torch_device)
+            prediction = model.run_model(tensor)
+            if prediction.shape != (1, 2, chunk_size):
+                raise RuntimeError(f"local_mdx_output_shape_invalid:{prediction.shape}")
+            retained = prediction[0, :, :length].copy()
+            if model.overlap:
+                window = np.hanning(length)
+                retained *= window
+                divider[start:end] += window
+            else:
+                divider[start:end] += 1
+            result[:, start:end] += retained
+            if chunk_progress is not None:
+                chunk_progress(completed, len(starts))
+
+    # Hann windows have zero-weight endpoints in the padding discarded by MDX.
+    # A zero divider inside the retained region is a processing failure.
+    audio = slice(trim, trim + frames)
+    if np.any(divider[audio] <= 0):
+        raise RuntimeError("local_mdx_overlap_uncovered")
+    reverb = result[:, audio]
+    reverb /= divider[audio]
+    reverb *= model.compensate
+    return reverb
+
+
+def _separate_local_mdx_float(model, input_path, output_path):
+    """Use the model's input gain and write complementary stems at source gain."""
+    import numpy as np
+    import soundfile as sf
+
+    samples, samplerate = sf.read(input_path, dtype="float32", always_2d=True)
+    if samplerate != model.sample_rate or samples.shape[1] != 2 or not len(samples):
+        raise ValueError("local_mdx_input_invalid:expected nonempty stereo audio at the engine sample rate")
+    if model.invert_using_spec or model.output_format != "WAV":
+        raise ValueError("local_mdx_fidelity_configuration_invalid")
+
+    peak = float(np.max(np.abs(samples)))
+    if not math.isfinite(peak) or peak == 0:
+        raise ValueError("local_mdx_input_invalid:expected finite non-silent audio")
+    target_peak = min(max(peak, model.amplification_threshold), model.normalization_threshold)
+    mix = samples.T
+    model_input = mix
+    if target_peak != peak:
+        model_input = np.empty_like(mix)
+        np.multiply(mix, target_peak / peak, out=model_input, dtype=np.float64)
+    reverb = _demix_local_mdx_reverb(model, model_input)
+    if target_peak != peak:
+        np.multiply(reverb, peak / target_peak, out=reverb, dtype=np.float64)
+    dry = mix - reverb
+
+    outputs = []
+    for label, stem in ((model.secondary_stem_name, dry), (model.primary_stem_name, reverb)):
+        path = output_path / f"{input_path.stem}_({label})_{model.model_name}.wav"
+        with path.open("xb") as handle:
+            sf.write(handle, stem.T, samplerate, format="WAV", subtype="FLOAT")
+        outputs.append(str(path))
+    return outputs
+
+
+_LOCAL_ROFORMER_AUDIO_SEPARATOR_VERSIONS = frozenset({"0.23.0", "0.24.4"})
+_LOCAL_ROFORMER_SAMPLE_RATE = 44100
+
+
+def _copy_verified_roformer_asset(model_dir, asset, destination):
+    """Verify the bytes copied to a private stream for subsequent loading."""
+    name, size, expected = (asset[key] for key in ("file", "size", "sha256"))
+    if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+            or name in (".", "..") or type(size) is not int or size <= 0
+            or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)):
+        raise ValueError("local_roformer_invalid_asset_pin")
+    path = Path(model_dir) / name
+    try:
+        before = path.lstat()
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"local_roformer_asset_missing:{name}") from exc
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
+    reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if (not stat.S_ISREG(before.st_mode) or before.st_size != size
+            or getattr(before, "st_file_attributes", 0) & reparse_point):
+        raise RuntimeError(f"local_roformer_asset_invalid:{name}")
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise RuntimeError(f"local_roformer_asset_invalid:{name}") from exc
+    with os.fdopen(fd, "rb") as source:
+        opened = os.fstat(source.fileno())
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_size != size
+                or not os.path.samestat(before, opened) or not os.path.samestat(path.lstat(), opened)):
+            raise RuntimeError(f"local_roformer_asset_invalid:{name}")
+        digest = hashlib.sha256()
+        remaining = size
+        while remaining:
+            chunk = source.read(min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            destination.write(chunk)
+            remaining -= len(chunk)
+        if remaining or source.read(1) or digest.hexdigest() != expected:
+            raise RuntimeError(f"local_roformer_asset_invalid:{name}")
+    destination.seek(0)
+
+
+def _read_local_roformer_config(verified_yaml):
+    class RoformerSafeLoader(yaml.SafeLoader):
+        pass
+
+    def construct_tuple(loader, node):
+        return tuple(loader.construct_sequence(node, deep=True))
+
+    RoformerSafeLoader.add_constructor("tag:yaml.org,2002:python/tuple", construct_tuple)
+    try:
+        config = yaml.load(verified_yaml, Loader=RoformerSafeLoader)
+        audio, model = config["audio"], config["model"]
+        inference, training = config["inference"], config["training"]
+        chunk_frames = audio["hop_length"] * (inference["dim_t"] - 1)
+        overlap = inference["num_overlap"]
+        if (audio["sample_rate"] != _LOCAL_ROFORMER_SAMPLE_RATE or audio["num_channels"] != 2
+                or model["stereo"] is not True or model["num_stems"] != 1
+                or model["stft_hop_length"] != audio["hop_length"]
+                or type(chunk_frames) is not int or chunk_frames <= 0 or chunk_frames != audio["chunk_size"]
+                or type(overlap) is not int or overlap <= 0 or chunk_frames % overlap
+                or not isinstance(model["freqs_per_bands"], tuple)
+                or training["instruments"] != ["Vocals", "Instrumental"]
+                or training["target_instrument"] != "Vocals"):
+            raise ValueError("unexpected model configuration")
+    except (KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise RuntimeError(f"local_roformer_config_invalid:{exc}") from exc
+    return config, chunk_frames
+
+
+_ROCM_SDPA_BATCH_SIZE = 8
+
+
+def _rocm_math_sdpa(q, k, v):
+    import torch
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from torch.nn.functional import scaled_dot_product_attention
+
+    # Each batch entry is an independent band or time slice. Bound the score
+    # tensors without splitting a sequence or changing its attention weights.
+    with sdpa_kernel(SDPBackend.MATH):
+        return torch.cat([
+            scaled_dot_product_attention(query, key, value, dropout_p=0.0)
+            for query, key, value in zip(
+                q.split(_ROCM_SDPA_BATCH_SIZE), k.split(_ROCM_SDPA_BATCH_SIZE), v.split(_ROCM_SDPA_BATCH_SIZE), strict=True,
+            )
+        ])
+
+
+def _demix_roformer_on_gpu(engine, mix, chunk_frames, stride, chunk_progress=None):
+    """Use the MDXC 0.23.0 window schedule with host-side overlap-add."""
+    import torch
+    from scipy.signal.windows import hamming
+
+    frames = mix.shape[1]
+    if frames < chunk_frames or stride <= 0:
+        raise ValueError("local_roformer_chunk_geometry_invalid")
+
+    window = torch.tensor(hamming(chunk_frames), device="cpu", dtype=torch.float32)
+    vocals = torch.zeros((2, frames), device="cpu", dtype=torch.float32)
+    weights = torch.zeros(frames, device="cpu", dtype=torch.float32)
+    samples = torch.from_numpy(mix)
+    offsets = range(0, frames, stride)
+    with torch.no_grad():
+        for completed, offset in enumerate(offsets, start=1):
+            # Upstream repeats the last full window for every overhanging
+            # offset. Preserve the count and order at the end of the track.
+            start = min(offset, frames - chunk_frames)
+            end = start + chunk_frames
+            chunk = samples[:, start:end].unsqueeze(0).to(engine.torch_device)
+            prediction = engine.model_run(chunk)[0].cpu()
+            del chunk
+            if prediction.shape != (2, chunk_frames):
+                raise RuntimeError(f"local_roformer_output_shape_invalid:{prediction.shape}")
+            engine.overlap_add(vocals, prediction, window, start, chunk_frames)
+            weights[start:end] += window
+            if chunk_progress is not None:
+                chunk_progress(completed, len(offsets))
+
+    vocals.div_(weights.clamp_min_(1e-10))
+    vocal_samples = vocals.numpy()
+    return {"Vocals": vocal_samples, "Instrumental": mix - vocal_samples}
+
+
+def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
+    """Build the pinned Vocals HQ MDXC engine on CPU from verified local bytes.
+
+    The application supplies its trusted catalog pins in checkpoint, YAML order.
+    The engine consumes stereo, channel-first float32 arrays via MDXC.demix.
+    Checkpoint deserialization is independent of the inference device.
+    """
+    gpu_device = None
+    if device != "cpu":
+        try:
+            if cuda_adapter:
+                gpu_device, _ = bind_cuda_device(device, cuda_adapter)
+            else:
+                gpu_device, _ = bind_rocm_device(device)
+        except (CudaDeviceUnavailable, RocmDeviceUnavailable) as exc:
+            raise ValueError(f"local_roformer_device_unavailable:{exc}") from exc
+        except ValueError as exc:
+            raise ValueError(f"local_roformer_device_unsupported:{exc}") from exc
+    version = _pkg_version("audio-separator")
+    supported = {"0.23.0"} if gpu_device is not None else _LOCAL_ROFORMER_AUDIO_SEPARATOR_VERSIONS
+    if version not in supported:
+        raise RuntimeError(f"local_roformer_unsupported_audio_separator_version:{version or 'unknown'}")
+    if os.environ.get("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "").strip().lower() in {"1", "y", "yes", "true"}:
+        raise RuntimeError("local_roformer_unsafe_torch_environment")
+    checkpoint_pin, yaml_pin = assets
+
+    # The cache can be replaced or edited during a run. Deserialize the exact
+    # bytes hashed into the private snapshot, without reopening the cache file.
+    with tempfile.TemporaryFile(mode="w+b") as checkpoint, io.BytesIO() as yaml_bytes:
+        _copy_verified_roformer_asset(model_dir, checkpoint_pin, checkpoint)
+        _copy_verified_roformer_asset(model_dir, yaml_pin, yaml_bytes)
+        config, chunk_frames = _read_local_roformer_config(yaml_bytes)
+
+        import torch
+        from audio_separator.separator.architectures.mdxc_separator import MDXCSeparator
+        from audio_separator.separator.uvr_lib_v5.roformer.bs_roformer import BSRoformer
+        from ml_collections import ConfigDict
+
+        class LocalRoformer(MDXCSeparator):
+            chunk_progress = None
+
+            def load_model(self):
+                self.model_data_cfgdict = ConfigDict(config)
+                try:
+                    state_dict = torch.load(checkpoint, map_location="cpu", weights_only=True)
+                except Exception as exc:
+                    raise RuntimeError(f"local_roformer_checkpoint_load_failed:{exc}") from exc
+                with torch.device("cpu"):
+                    model = BSRoformer(**config["model"])
+                try:
+                    model.load_state_dict(state_dict, strict=True)
+                except RuntimeError as exc:
+                    raise RuntimeError(f"local_roformer_state_dict_incompatible:{exc}") from exc
+                if gpu_device is not None:
+                    from audio_separator.separator.uvr_lib_v5.roformer.attend import Attend
+
+                    # Override this model's dispatch. The upstream method
+                    # re-enables alternate kernels inside its own context.
+                    for module in model.modules():
+                        if isinstance(module, Attend) and module.flash:
+                            module.flash_attn = _rocm_math_sdpa
+                self.model_run = model.to(self.torch_device).eval()
+
+            def demix(self, mix):
+                if gpu_device is None:
+                    return super().demix(mix)
+                return _demix_roformer_on_gpu(
+                    self, mix, chunk_frames, int(self.overlap * self.sample_rate), self.chunk_progress,
+                )
+
+        config["is_roformer"] = True
+        inference_device = gpu_device if gpu_device is not None else torch.device("cpu")
+        common_config = {
+            "logger": logging.getLogger(__name__),
+            "log_level": logging.INFO,
+            "torch_device": inference_device,
+            "torch_device_cpu": torch.device("cpu"),
+            "model_name": checkpoint_pin["file"],
+            "model_data": config,
+            "sample_rate": _LOCAL_ROFORMER_SAMPLE_RATE,
+        }
+        # These MDXC versions interpret overlap as the stride in seconds.
+        # The YAML describes the number of overlapping chunks instead.
+        stride = chunk_frames / config["inference"]["num_overlap"] / _LOCAL_ROFORMER_SAMPLE_RATE
+        engine = LocalRoformer(common_config=common_config, arch_config={"overlap": stride})
+    return engine, chunk_frames
 
 
 def _processing_downloads_disabled() -> bool:
@@ -468,8 +789,8 @@ def _write_audio_soundfile_fixed(self, stem_path, stem_source):
     with DOUBLED frame counts (a 60 s source becomes a 120 s mono WAV) and
     truncating float samples to int16. soundfile natively expects
     (frames, channels): write the array directly so frame count, channel
-    count, channel ordering, sample rate and the default subtype are
-    preserved exactly.
+    count, channel ordering and sample rate are preserved exactly. WAV
+    output is written as 32-bit float (Stage H2a), without normalization.
 
     Accepted layouts: 1-D (frames,) mono and 2-D (frames, channels) with 1
     or 2 channels. Any other layout is rejected with a clear error instead
@@ -498,7 +819,12 @@ def _write_audio_soundfile_fixed(self, stem_path, stem_source):
             "stemwerk_soundfile_write_rejected: unsupported array layout ndim=%d "
             "(expected (frames,) mono or (frames, channels))" % source.ndim
         )
-    sf.write(str(stem_path), source, self.sample_rate)
+    if str(stem_path).lower().endswith(".wav"):
+        # Stage H2a: keep the model's float output. The library default WAV
+        # subtype is PCM_16, which quantizes and clips samples above unity.
+        sf.write(str(stem_path), source, self.sample_rate, format="WAV", subtype="FLOAT")
+    else:
+        sf.write(str(stem_path), source, self.sample_rate)
 
 
 def _defective_writer_signature(source_text):
@@ -602,6 +928,90 @@ class SeparationResult:
     elapsed: float
 
 
+# audio-separator 0.23.0 bundles its own Demucs fork. Its tqdm iterator
+# advances after each split future is consumed and accumulated into the mix.
+_DEMUCS_APPLY_SHA256 = "f2831fafa0fd6ce068cf65be4ec20e214b7b2abe158db9cef56e22f53fe3af75"
+_DEMUCS_ARCH_SHA256 = "c5b5a552319724eff8f220fa2477cea256a0d2e9c087bf6c396c3d86bc6fe3c8"
+
+
+def _demucs_source_matches(function, expected):
+    try:
+        source = Path(function.__code__.co_filename).read_bytes().replace(b"\r\n", b"\n")
+        return hashlib.sha256(source).hexdigest() == expected
+    except (AttributeError, OSError):
+        return False
+
+
+def _observed_demucs_apply(apply, report):
+    """Observe this invocation's split loop without altering library globals.
+
+    Per-pass exact counters: each pass's total is the length of the futures
+    list the original library actually created for that pass, revealed the
+    moment the pass starts. The original draws a random offset per pass, so
+    the split count per pass cannot be known upfront without consuming
+    random values early; observing the submitted futures is exact and does
+    not touch the random sequence, weights, or output path. Reports are
+    (completed_in_pass, pass_size, current_pass, total_passes).
+    """
+    from types import FunctionType, SimpleNamespace
+
+    def observed(model, mix, **kwargs):
+        shifts = kwargs.get("shifts", 1)
+        split = kwargs.get("split", True)
+        if not split or not kwargs.get("progress"):
+            return apply(model, mix, **kwargs)
+        scope = apply.__globals__.copy()
+        members = list(model.models) if isinstance(model, scope["BagOfModels"]) else [model]
+        total_passes = len(members) * max(1, shifts)
+        if total_passes <= 0 or mix.shape[-1] <= 0:
+            return apply(model, mix, **kwargs)
+        current_pass = 0
+        trustworthy = True
+        tqdm = scope["tqdm"].tqdm
+
+        def observe(futures):
+            nonlocal current_pass, trustworthy
+            current_pass += 1
+            pass_size = len(futures)
+            if current_pass > total_passes or pass_size <= 0:
+                trustworthy = False
+            completed = 0
+            for future in tqdm(futures):
+                yield future
+                completed += 1
+                if trustworthy:
+                    report(completed, pass_size, current_pass, total_passes)
+
+        scope["tqdm"] = SimpleNamespace(tqdm=observe)
+        run = FunctionType(apply.__code__, scope, apply.__name__, apply.__defaults__, apply.__closure__)
+        scope["apply_model"] = run
+        return run(model, mix, **kwargs)
+
+    return observed
+
+
+def _demucs_progress_separator(separator, report):
+    """Return a private adapter for the reviewed dependency or the original."""
+    from copy import copy
+    from types import FunctionType, MethodType
+
+    if _pkg_version("audio-separator") != "0.23.0":
+        return separator
+    model = getattr(separator, "model_instance", None)
+    demix = getattr(model, "demix_demucs", None)
+    if not _demucs_source_matches(demix, _DEMUCS_ARCH_SHA256):
+        return separator
+    scope = demix.__func__.__globals__.copy()
+    apply = scope.get("apply_model")
+    if not _demucs_source_matches(apply, _DEMUCS_APPLY_SHA256):
+        return separator
+    scope["apply_model"] = _observed_demucs_apply(apply, report)
+    adapted = copy(separator)
+    adapted.model_instance = copy(model)
+    adapted.model_instance.demix_demucs = MethodType(FunctionType(demix.__func__.__code__, scope), adapted.model_instance)
+    return adapted
+
+
 class StemSeparator:
     """High-level wrapper around audio-separator for stem separation."""
 
@@ -611,6 +1021,9 @@ class StemSeparator:
         device: str = "auto",
         quality: str = DEFAULT_QUALITY,
         local_mdx_models: Optional[Dict[str, Dict[str, Any]]] = None,
+        *,
+        preserve_local_mdx_gain: bool = False,
+        cuda_adapter: str = "",
     ) -> None:
         self.model = model
         self.device = device
@@ -618,14 +1031,17 @@ class StemSeparator:
         if normalized_quality not in QUALITY_PRESETS:
             raise ValueError(f"Unknown quality preset '{quality}'. Use one of {sorted(QUALITY_PRESETS)}.")
         self.quality = normalized_quality
-        # Opt-in local-only MDX-Net assets {model filename: pinned spec}. The
-        # default (empty) leaves every existing route completely untouched.
+        # The gain-preserving path uses a fresh pinned MDX instance and its own WAV writer.
+        self.preserve_local_mdx_gain = preserve_local_mdx_gain
+        self.cuda_adapter = cuda_adapter
+        # Opt-in local-only MDX-Net assets {model filename: pinned spec}.
         self.local_mdx_models: Dict[str, Dict[str, Any]] = {}
         for _mdx_name, _mdx_spec in (local_mdx_models or {}).items():
             _validate_local_mdx_spec(_mdx_spec)
             self.local_mdx_models[str(_mdx_name)] = _mdx_spec
         self.on_progress: Optional[ProgressCallback] = None
         self.on_phase: Optional[Callable[[str], None]] = None
+        self.on_local_mdx_chunk: Optional[Callable[[int, int], None]] = None
         # Authoritative final runtime evidence for the most recent separate()
         # call, populated once the device is resolved AND the separator has
         # actually been configured for it. Stays empty until then so callers
@@ -705,10 +1121,25 @@ class StemSeparator:
         model_name: str,
         separator_device: str,
         use_directml: bool,
+        *,
+        gpu_device=None,
     ) -> Tuple[Any, bool, str, bool]:
         from audio_separator.separator import Separator
 
-        _patch_audio_separator_soundfile_writer()
+        separator_class = Separator
+        if gpu_device is not None:
+            import torch
+
+            class LocalGpuSeparator(Separator):
+                def setup_torch_device(self, system_info):
+                    self.torch_device = gpu_device
+                    self.torch_device_cpu = torch.device("cpu")
+                    self.onnx_execution_provider = None
+
+            separator_class = LocalGpuSeparator
+
+        if not self.preserve_local_mdx_gain:
+            _patch_audio_separator_soundfile_writer()
 
         init_params = inspect.signature(Separator.__init__).parameters
         legacy_directml_mode = False
@@ -737,9 +1168,10 @@ class StemSeparator:
             segment_size,
         )
         with _SEPARATOR_CACHE_LOCK:
-            separator = _SEPARATOR_CACHE.get(cache_key)
-            if separator is not None:
-                return separator, False, str(separator_device), bool(use_directml)
+            if not self.preserve_local_mdx_gain:
+                separator = _SEPARATOR_CACHE.get(cache_key)
+                if separator is not None:
+                    return separator, False, str(separator_device), bool(use_directml)
 
             kwargs: Dict[str, Any] = {
                 "output_dir": ".",
@@ -765,7 +1197,7 @@ class StemSeparator:
                     "segments_enabled": True,
                 }
 
-            separator = Separator(**kwargs)
+            separator = separator_class(**kwargs)
             if legacy_directml_mode:
                 # Additive context only -- the library's own construction-time
                 # device status above is never filtered, rewritten or
@@ -797,7 +1229,8 @@ class StemSeparator:
                 _mark_directml_mode(separator, "legacy" if legacy_directml_mode else "native")
             else:
                 _mark_directml_mode(separator, "")
-            _SEPARATOR_CACHE[cache_key] = separator
+            if not self.preserve_local_mdx_gain:
+                _SEPARATOR_CACHE[cache_key] = separator
             return separator, True, str(separator_device), bool(use_directml)
 
     def _set_separator_output(self, separator: Any, output_path: Path) -> None:
@@ -821,6 +1254,8 @@ class StemSeparator:
 
         output_path.mkdir(parents=True, exist_ok=True)
         model_name = resolve_model_name(self.model)
+        if self.preserve_local_mdx_gain and str(model_name) not in self.local_mdx_models:
+            raise ValueError("local_mdx_fidelity_configuration_invalid:local pinned model required")
 
         self._emit_progress(0.0, "Initializing")
         # Closest safe model/backend setup wrapper: device selection, separator
@@ -833,9 +1268,27 @@ class StemSeparator:
 
         import torch
 
-        device_id, device_name = select_device(self.device)
+        gpu_device = None
+        if self.preserve_local_mdx_gain and str(self.device).lower() != "cpu":
+            try:
+                if self.cuda_adapter:
+                    gpu_device, adapter = bind_cuda_device(self.device, self.cuda_adapter)
+                    device_name = adapter["name"]
+                else:
+                    gpu_device, adapters = bind_rocm_device(self.device)
+                    device_name = adapters[int(str(gpu_device).split(":")[1])].name
+            except (CudaDeviceUnavailable, RocmDeviceUnavailable) as exc:
+                raise ValueError(f"local_mdx_device_unavailable:{exc}") from exc
+            except ValueError as exc:
+                raise ValueError(f"local_mdx_device_unsupported:{exc}") from exc
+            if _pkg_version("audio-separator") != "0.23.0":
+                backend = "CUDA" if self.cuda_adapter else "ROCm"
+                raise RuntimeError(f"local_mdx_unsupported_audio_separator_version:{backend} requires 0.23.0")
+            device_id = str(gpu_device)
+        else:
+            device_id, device_name = select_device(self.device)
 
-        if isinstance(device_id, str) and device_id.startswith("cuda:"):
+        if gpu_device is None and isinstance(device_id, str) and device_id.startswith("cuda:"):
             try:
                 idx = int(device_id.split(":")[1])
                 torch.cuda.set_device(idx)
@@ -866,6 +1319,7 @@ class StemSeparator:
             model_name,
             str(separator_device),
             use_directml,
+            gpu_device=gpu_device,
         )
 
         effective_device_id = device_id
@@ -909,7 +1363,7 @@ class StemSeparator:
             directml_bound=directml_bound,
         )
 
-        self._emit_progress(1.0, f"Initializing [{effective_device_name}]")
+        self._emit_progress(0, f"Initializing [{effective_device_name}]")
 
         if created:
             loading_done = threading.Event()
@@ -918,9 +1372,7 @@ class StemSeparator:
                 start = time.time()
                 while not loading_done.is_set():
                     elapsed = time.time() - start
-                    progress_ratio = 1 - (0.5 ** (elapsed / 15))
-                    percent = int(1 + progress_ratio * 9)
-                    percent = min(10, percent)
+                    percent = 0  # Model loading has no measured work total.
 
                     if elapsed < 60:
                         self._emit_progress(percent, f"Loading model ({elapsed:.0f}s) [{effective_device_name}]")
@@ -934,14 +1386,19 @@ class StemSeparator:
             loading_worker = threading.Thread(target=loading_progress_thread, daemon=True)
             loading_worker.start()
 
-            self._emit_progress(3.0, f"Loading AI model [{effective_device_name}]")
+            self._emit_progress(0, f"Loading AI model [{effective_device_name}]")
 
             audio_ver = _pkg_version("audio-separator") or ""
             demucs_name = model_name[:-5] if str(model_name).endswith(".yaml") else str(model_name)
             local_mdx_spec = self.local_mdx_models.get(str(model_name))
             if local_mdx_spec is not None:
                 separator.logger.info(f"Loading local-only MDX asset {model_name}...")
-                _load_local_mdx_asset(separator, model_name, local_mdx_spec)
+                try:
+                    _load_local_mdx_asset(separator, model_name, local_mdx_spec, gpu_device=gpu_device)
+                except BaseException:
+                    loading_done.set()
+                    loading_worker.join(timeout=1.0)
+                    raise
             elif audio_ver.startswith("0.14") and demucs_name in {"htdemucs", "htdemucs_ft", "htdemucs_6s", "hdemucs_mmi"}:
                 warnings.warn(
                     f"audio-separator {audio_ver} treats Demucs identifiers as UVR models; skipping load_model('{demucs_name}')."
@@ -985,77 +1442,71 @@ class StemSeparator:
             loading_done.set()
             loading_worker.join(timeout=1.0)
         else:
-            self._emit_progress(6.0, f"Using cached model [{effective_device_name}]")
+            self._emit_progress(0, f"Using cached model [{effective_device_name}]")
 
         self._set_separator_output(separator, output_path)
         self._emit_phase("model_setup_end")
 
-        self._emit_progress(11.0, f"Starting separation [{effective_device_name}]")
-
-        duration_seconds = 0.0
-        try:
-            import soundfile as sf
-
-            info = sf.info(str(input_path))
-            duration_seconds = float(info.duration)
-        except Exception:
-            duration_seconds = 180.0
-
-        if effective_device_id == "cpu":
-            estimated_time = duration_seconds * 4.0
-        else:
-            estimated_time = duration_seconds * 0.5
+        self._emit_progress(0, f"Starting separation [{effective_device_name}]")
 
         processing_done = threading.Event()
+        counted_progress = threading.Event()
+        emit_lock = threading.Lock()
 
         def progress_thread() -> None:
             start = time.time()
-            last_percent = 11
             while not processing_done.is_set():
                 elapsed = time.time() - start
-                if estimated_time > 0:
-                    progress_ratio = 1 - (0.5 ** (elapsed / estimated_time))
-                    percent = int(12 + progress_ratio * 76)
-                else:
-                    percent = min(88, int(12 + elapsed * 2))
-
-                percent = min(88, max(last_percent, percent))
-                last_percent = percent
-
                 mins_elapsed = int(elapsed) // 60
                 secs_elapsed = int(elapsed) % 60
-
-                if percent > 15:
-                    progress_fraction = (percent - 12) / 78.0
-                    if progress_fraction > 0.05:
-                        total_est = elapsed / progress_fraction
-                        remaining = max(0.0, total_est - elapsed)
-                        mins_remaining = int(remaining) // 60
-                        secs_remaining = int(remaining) % 60
-                        eta_str = f" | ETA {mins_remaining}:{secs_remaining:02d}"
-                    else:
-                        eta_str = ""
-                else:
-                    eta_str = ""
-
-                self._emit_progress(
-                    percent,
-                    f"Processing ({mins_elapsed}:{secs_elapsed:02d}{eta_str}) [{effective_device_name}]",
-                )
+                # Indeterminate fallback only: once the observed Demucs split
+                # counters report real work, the ticker stops so the two
+                # sources can never fight over the displayed percent.
+                with emit_lock:
+                    if counted_progress.is_set() or processing_done.is_set():
+                        return
+                    self._emit_progress(
+                        0,
+                        f"Processing ({mins_elapsed}:{secs_elapsed:02d}) [{effective_device_name}]",
+                    )
                 processing_done.wait(0.3)
 
-        progress_worker = threading.Thread(target=progress_thread, daemon=True)
-        progress_worker.start()
+        active_separator = separator
+        if self.on_progress is not None and not self.preserve_local_mdx_gain:
+            def report_demucs(count, total, current_pass, passes):
+                if total <= 0 or passes <= 0 or current_pass < 1 or current_pass > passes:
+                    return
+                # Each pass is one full-mix inference sweep, so passes carry
+                # equal weight; the segment counter is exact within the pass.
+                fraction = ((current_pass - 1) + count / total) / passes
+                percent = min(99, int(100 * fraction))
+                with emit_lock:
+                    counted_progress.set()
+                    self._emit_progress(percent, f"Demucs segments {count}/{total} pass {current_pass}/{passes} (pass-local)")
+
+            active_separator = _demucs_progress_separator(separator, report_demucs)
+
+        progress_worker = None
+        if self.on_progress is not None:
+            progress_worker = threading.Thread(target=progress_thread, daemon=True)
+            progress_worker.start()
 
         self._emit_phase("separate_start")
         try:
-            output_files = separator.separate(str(input_path)) or []
+            if self.preserve_local_mdx_gain:
+                model = separator.model_instance
+                if self.on_local_mdx_chunk is not None:
+                    model.chunk_progress = self.on_local_mdx_chunk
+                output_files = _separate_local_mdx_float(model, input_path, output_path)
+            else:
+                output_files = active_separator.separate(str(input_path)) or []
         finally:
             processing_done.set()
-            progress_worker.join(timeout=1.0)
+            if progress_worker is not None:
+                progress_worker.join(timeout=1.0)
             self._emit_phase("separate_end")
 
-        self._emit_progress(92.0, "Writing stems")
+        self._emit_progress(0, "Writing stems")
 
         local_mdx_spec = self.local_mdx_models.get(str(model_name))
         extra_identities = None
