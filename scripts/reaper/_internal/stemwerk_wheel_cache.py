@@ -397,11 +397,11 @@ def reused_wheel_count(report: dict, existing) -> int:
 def install_with_usage_report(command: list[str], bucket: Path, existing: set[Path]) -> int:
     usage_log = os.getenv("STEMWERK_COMPONENT_WHEEL_USAGE")
     if not usage_log or not existing:
-        return subprocess.run(command).returncode
+        return subprocess.run(command, stdout=sys.stderr).returncode
 
     with tempfile.TemporaryDirectory(prefix=".tmp-report-", dir=bucket) as directory:
         report = Path(directory) / "install.json"
-        result = subprocess.run([*command, "--report", str(report)])
+        result = subprocess.run([*command, "--report", str(report)], stdout=sys.stderr)
         if result.returncode == 0:
             try:
                 reused = reused_wheel_count(json.loads(report.read_text(encoding="utf-8")), existing)
@@ -428,6 +428,7 @@ def cache_and_install(
     offline: bool = False,
     backend: str = "",
     prepare_only: bool = False,
+    binary_flags: list[str] | None = None,
 ) -> dict:
     py_abi, sys_name, arch = python_abi_info(python_exe)
     plat = normalize_platform(sys_name, arch)
@@ -438,7 +439,7 @@ def cache_and_install(
     if idx_slug != "pypi" and pypi_bucket.is_dir():
         extra_links.append(pypi_bucket)
 
-    pip_flags = []
+    pip_flags = list(binary_flags or [])
     if no_deps:
         pip_flags.append("--no-deps")
     if upgrade:
@@ -450,6 +451,8 @@ def cache_and_install(
 
     offline_active = offline or is_offline_env()
     if any(_is_local_project_target(s) for s in specs):
+        if prepare_only:
+            raise ValueError("wheelcache_prepare_local_project_unsupported")
         bucket.mkdir(parents=True, exist_ok=True)
         cmd = [python_exe, "-m", "pip", "install", "--find-links", str(bucket)]
         for fl in extra_links:
@@ -459,7 +462,7 @@ def cache_and_install(
             cmd.append("--no-index")
         cmd.extend(pip_flags)
         cmd.extend(specs)
-        proc = subprocess.run(cmd)
+        proc = subprocess.run(cmd, stdout=sys.stderr)
         if proc.returncode != 0:
             raise ValueError(f"wheelcache_install_failed:{proc.returncode}")
         return {
@@ -506,8 +509,9 @@ def cache_and_install(
                     dl_cmd.extend(("-c", str(constraints)))
                 if no_deps:
                     dl_cmd.append("--no-deps")
+                dl_cmd.extend(binary_flags or [])
                 dl_cmd.extend(download_specs)
-                proc = subprocess.run(dl_cmd)
+                proc = subprocess.run(dl_cmd, stdout=sys.stderr)
                 if proc.returncode != 0:
                     raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
                 downloaded = [p.name for p in promote_downloaded_wheels(tmp_path, bucket, py_abi, plat, idx_slug)]
@@ -610,6 +614,7 @@ def main(argv=None) -> int:
         upgrade = False
         force_reinstall = False
         specs = []
+        binary_flags = []
         i = 0
         while i < len(raw):
             tok = raw[i]
@@ -624,23 +629,43 @@ def main(argv=None) -> int:
             elif tok == "--force-reinstall":
                 force_reinstall = True
                 i += 1
-            elif tok in {"--index-url", "-i"} and i + 1 < len(raw):
+            elif tok in {"--index-url", "-i"} and i + 1 < len(raw) and not raw[i + 1].startswith("-"):
                 index_url = raw[i + 1]
                 i += 2
-            elif tok.startswith("--index-url="):
+            elif tok.startswith("--index-url=") and tok.split("=", 1)[1]:
                 index_url = tok.split("=", 1)[1]
                 i += 1
-            elif tok in {"--find-links", "-f"} and i + 1 < len(raw):
+            elif tok in {"--find-links", "-f"} and i + 1 < len(raw) and not raw[i + 1].startswith("-"):
                 find_links.append(Path(raw[i + 1]))
                 i += 2
-            elif tok in {"-c", "--constraint"} and i + 1 < len(raw):
+            elif tok in {"-c", "--constraint"} and i + 1 < len(raw) and not raw[i + 1].startswith("-"):
                 constraints = raw[i + 1]
                 i += 2
-            elif tok.startswith("-"):
+            elif tok.startswith("--find-links=") and tok.split("=", 1)[1]:
+                find_links.append(Path(tok.split("=", 1)[1]))
                 i += 1
+            elif tok.startswith("--constraint=") and tok.split("=", 1)[1]:
+                constraints = tok.split("=", 1)[1]
+                i += 1
+            elif tok in {"--only-binary", "--no-binary"} and i + 1 < len(raw) and not raw[i + 1].startswith("-"):
+                binary_flags.extend((tok, raw[i + 1]))
+                i += 2
+            elif tok.startswith(("--only-binary=", "--no-binary=")) and tok.split("=", 1)[1]:
+                binary_flags.append(tok)
+                i += 1
+            elif tok == "--prefer-binary":
+                binary_flags.append(tok)
+                i += 1
+            elif tok == "--no-index":
+                args.offline = True
+                i += 1
+            elif tok.startswith("-"):
+                parser.error(f"unsupported or incomplete pip option: {tok}")
             else:
                 specs.append(tok)
                 i += 1
+        if not specs:
+            parser.error("at least one package or local project is required")
         try:
             outcome = cache_and_install(
                 args.python,
@@ -655,6 +680,7 @@ def main(argv=None) -> int:
                 offline=args.offline,
                 backend=args.backend,
                 prepare_only=args.prepare_only,
+                binary_flags=binary_flags,
             )
             if args.prepare_only:
                 print(outcome["bucket"])

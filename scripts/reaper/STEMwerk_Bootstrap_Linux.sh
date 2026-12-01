@@ -271,6 +271,14 @@ pip_install_with_scope() {
   _scope="$1"
   _py="$2"
   shift 2
+  # Binary policy must also see the reviewed managed diffq wheel when pip
+  # download resolves dependencies independently of the installed environment.
+  if [ "${_scope}" = "main" ] && command -v is_managed_python_312_linux_x86_64 >/dev/null 2>&1 && is_managed_python_312_linux_x86_64; then
+    _vendor_wheels="${SCRIPT_DIR}/vendor/wheels/linux-x86_64-cp312"
+    if [ -d "${_vendor_wheels}" ]; then
+      set -- --find-links "${_vendor_wheels}" "$@"
+    fi
+  fi
   _dir=""
   case "${_scope}" in
     main) _dir="$(bundled_main_wheelhouse_dir || true)" ;;

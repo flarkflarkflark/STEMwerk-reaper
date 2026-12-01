@@ -126,3 +126,44 @@ def test_strict_readiness_still_requires_full_components():
     worker = (ROOT / 'scripts/reaper/audio_separator_process.py').read_text()
     assert 'if not _is_demucs_model(model_name):' in worker
     assert 'os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"' in worker
+
+
+@pytest.mark.parametrize('flags', [['--only-binary=diffq'], ['--only-binary', 'diffq'],
+    ['--no-binary=some-package', '--prefer-binary']])
+def test_binary_flags_reach_download_and_install(tmp_path, monkeypatch, flags):
+    monkeypatch.setattr(wheels, 'python_abi_info', lambda _: ('cp312', 'Linux', 'x86_64'))
+    commands = []
+    monkeypatch.setattr(wheels.subprocess, 'run', lambda cmd, **kw: commands.append(cmd) or SimpleNamespace(returncode=0))
+    args = ['pip-install', '--python', 'fake', '--cache-dir', str(tmp_path), '--', *flags, 'audio-separator==0.23.0']
+    assert wheels.main(args) == 0
+    for cmd in commands:
+        assert all(flag in cmd for flag in flags)
+    assert {cmd[3] for cmd in commands} == {'download', 'install'}
+
+
+@pytest.mark.parametrize('flag', ['--mystery', '--only-binary', '--index-url', '--find-links', '--constraint', '--only-binary='])
+def test_unsupported_or_incomplete_option_fails_before_mutation(tmp_path, monkeypatch, flag):
+    monkeypatch.setattr(wheels, 'cache_and_install', lambda *a, **k: pytest.fail('must not provision'))
+    with pytest.raises(SystemExit) as exc:
+        wheels.main(['pip-install', '--python', 'fake', '--cache-dir', str(tmp_path / 'unused'), '--', flag])
+    assert exc.value.code == 2 and not (tmp_path / 'unused').exists()
+
+
+def test_prepare_only_stdout_is_exact_path_cold_and_warm(tmp_path):
+    from tests.test_stage_i3_modular_provisioning import _build_wheel, _install_fake_pip_python
+    upstream, log = tmp_path / 'upstream', tmp_path / 'events'
+    _build_wheel(upstream / 'pypi', 'einops', '0.8.2')
+    fake = tmp_path / 'python'
+    _install_fake_pip_python(fake, upstream, log)
+    driver = fake.with_name('_fake_pip_driver.py')
+    driver.write_text(driver.read_text().replace('if args[:3] == ["-m", "pip", "download"]:',
+        'if args[:3] == ["-m", "pip", "download"]:\n    print("download diagnostic stdout")'))
+    cache = tmp_path / 'cache'
+    cmd = [sys.executable, '-B', str(INTERNAL / 'stemwerk_wheel_cache.py'), 'pip-install',
+        '--python', str(fake), '--cache-dir', str(cache), '--prepare-only', '--', 'einops==0.8.2']
+    for cold in (True, False):
+        p = subprocess.run(cmd, text=True, capture_output=True, check=True)
+        assert p.stdout == str(cache / 'cp312-linux_x86_64/pypi') + '\n'
+        assert ('download diagnostic stdout' in p.stderr) == cold
+    events = [json.loads(row) for row in log.read_text().splitlines()]
+    assert [row['event'] for row in events] == ['download']
