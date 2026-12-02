@@ -1440,12 +1440,18 @@ function M.open(ctx)
         local rtBase = paths.runtime_base or ctx.runtimeBase or ""
         local mCache = paths.model_cache or ctx.modelCacheDir or ""
         local wcRoot = paths.wheelcache or ""
-        local wcBytes = view and view.wheelcache and tonumber(view.wheelcache.cached_bytes) or 0
+        local wc = view and view.wheelcache
+        local wcBytes = wc and tonumber(wc.cached_bytes) or 0
+        local wcStatus = wc and wc.estimate_status or nil
         local logPath = paths.log_file or (rtBase ~= "" and (rtBase .. "/logs/components.log") or "")
         if rtBase ~= "" then doc[#doc + 1] = { text = "Runtime: " .. tostring(rtBase), font = FONT.small, color = faint } end
         if mCache ~= "" then doc[#doc + 1] = { text = "Models: " .. tostring(mCache), font = FONT.small, color = faint } end
         if wcRoot ~= "" then
-            doc[#doc + 1] = { text = "Wheelcache: " .. tostring(wcRoot) .. " (" .. formatSize(wcBytes, tr) .. ")",
+            local wcSummaryText = (wcStatus == "unknown") and tr("components_plan_unknown") or formatSize(wcBytes, tr)
+            if wc and wc.integrity_verified == false and wcStatus ~= "empty" and wcStatus ~= "unknown" then
+                wcSummaryText = wcSummaryText .. " · " .. tr("components_wheelcache_estimated")
+            end
+            doc[#doc + 1] = { text = "Wheelcache: " .. tostring(wcRoot) .. " (" .. wcSummaryText .. ")",
                 font = FONT.small, color = faint }
         end
         if logPath ~= "" then doc[#doc + 1] = { text = "Log: " .. tostring(logPath), font = FONT.small, color = faint } end

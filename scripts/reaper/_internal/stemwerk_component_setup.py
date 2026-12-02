@@ -1562,14 +1562,22 @@ def compute_storage_estimate(base, plan, readiness_map, wc_summary, effective_ba
     main_needed = ("normal_stems" in plan["components"]) and main_state in {"not_installed", "runtime_unverified", "backend_unverified"}
     drum_needed = ("drum_separation" in plan["components"]) and drum_state in {"not_installed", "runtime_unverified", "backend_unverified"}
     runtime_needed = bool(main_needed or drum_needed) and not verify_only
+    wc_status = wc_summary.get("estimate_status")
+    wc_integrity_verified = bool(wc_summary.get("integrity_verified", False))
+    wc_bytes = None if wc_status == "unknown" else wc_summary["cached_bytes"]
+    torch_wc_bytes = None if wc_status == "unknown" else wc_summary["torch_cached_bytes"]
     return {
         "model_download_bytes": plan["download_bytes"],
         "model_local_bytes": plan["local_bytes"],
         # Repairs quarantine invalid files, so plan for the full new model
         # bytes without assuming a reduction in occupied disk space.
         "model_storage_delta_bytes": plan["model_bytes"],
-        "cached_wheel_bytes": wc_summary["cached_bytes"],
-        "reused_torch_wheel_bytes": wc_summary["torch_cached_bytes"],
+        "cached_wheel_bytes": wc_bytes,
+        "cached_wheel_bytes_estimated": wc_bytes is not None and not wc_integrity_verified,
+        "cached_wheel_integrity_verified": wc_integrity_verified,
+        "cached_wheel_verified_bytes": wc_summary.get("integrity_verified_bytes", 0),
+        "cached_wheel_status": wc_status or ("verified" if wc_integrity_verified else "estimated"),
+        "reused_torch_wheel_bytes": torch_wc_bytes,
         "runtime_needed": runtime_needed,
         "runtime_download_bytes": None if runtime_needed else 0,
         "runtime_download_unknown": runtime_needed,

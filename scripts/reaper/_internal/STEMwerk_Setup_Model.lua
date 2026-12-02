@@ -172,7 +172,8 @@ function M.planRows(view)
         if est.runtime_needed then
             add("download_runtime", (not est.runtime_download_unknown) and tonumber(est.runtime_download_bytes) or nil, "acquire")
         end
-        add("wheels_cached", tonumber(est.cached_wheel_bytes), "reuse")
+        add("wheels_cached", tonumber(est.cached_wheel_bytes), "reuse",
+            est.cached_wheel_bytes_estimated == true or est.cached_wheel_integrity_verified == false)
         add("installed_models", tonumber(est.model_storage_delta_bytes), "storage")
         if est.runtime_needed then add("installed_runtime", nil, "storage") end
         if view.verify_only then

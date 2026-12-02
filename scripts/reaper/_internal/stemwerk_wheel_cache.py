@@ -22,6 +22,7 @@ except ImportError:  # Windows
 
 
 _TRUTH = {"1", "true", "yes", "on"}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _fsync_dir(path: Path) -> None:
@@ -259,6 +260,90 @@ def parse_spec_requirement(spec: str) -> tuple[str, str | None] | None:
             return parsed[0], parsed[1]
     name = re.split(r"[<>=!~;\s]+", text, maxsplit=1)[0]
     return re.sub(r"[-_.]+", "-", name.strip()).lower(), None
+
+
+def inspect_cached_wheel_metadata(
+    whl_path: Path,
+    expected_abi: str,
+    expected_platform: str,
+    expected_index_slug: str,
+) -> tuple[bool, str, int | None]:
+    """Read-only metadata and size check for informational cache inventory.
+
+    Never deletes, quarantines, repairs, writes metadata, decompresses ZIP
+    entries, or hashes wheel payloads. Matching metadata and file size is an
+    inventory estimate only and does not prove wheel integrity.
+    """
+    if whl_path.is_symlink() or not whl_path.is_file():
+        return False, "invalid_wheel_entry", None
+    if not wheel_matches_target(whl_path.name, expected_abi, expected_platform):
+        return False, "incompatible_target", None
+    meta_path = meta_path_for(whl_path)
+    if meta_path.is_symlink():
+        return False, "unsafe_metadata", None
+    if not meta_path.is_file():
+        return False, "missing_metadata", None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False, "malformed_metadata", None
+    if not isinstance(meta, dict):
+        return False, "malformed_metadata", None
+    size_val = meta.get("size")
+    sha_val = meta.get("sha256")
+    verified_at = meta.get("verified_at")
+    if (
+        meta.get("filename") != whl_path.name
+        or not isinstance(size_val, int)
+        or isinstance(size_val, bool)
+        or size_val < 0
+        or not isinstance(sha_val, str)
+        or not _SHA256_RE.fullmatch(sha_val)
+        or meta.get("py_abi") != expected_abi
+        or meta.get("platform") != expected_platform
+        or meta.get("index_slug") != expected_index_slug
+        or ("verified_at" in meta and (not isinstance(verified_at, int) or isinstance(verified_at, bool) or verified_at < 0))
+    ):
+        return False, "invalid_metadata", None
+    try:
+        st = whl_path.stat()
+    except OSError:
+        return False, "stat_failed", None
+    if size_val != st.st_size:
+        return False, "size_mismatch", None
+    return True, "metadata_matched", st.st_size
+
+
+def list_estimated_wheels(
+    bucket: Path,
+    expected_abi: str,
+    expected_platform: str,
+    expected_index_slug: str,
+) -> dict:
+    """Read-only bucket scan returning metadata-estimated wheels without mutation."""
+    wheels = {}
+    unverified = []
+    invalid_metadata = 0
+    if bucket.is_symlink() or not bucket.is_dir():
+        return {"wheels": wheels, "unverified": unverified, "invalid_metadata": invalid_metadata}
+    for whl in sorted(bucket.glob("*.whl")):
+        ok, reason, size = inspect_cached_wheel_metadata(
+            whl, expected_abi, expected_platform, expected_index_slug
+        )
+        if ok and size is not None:
+            parsed = parse_wheel_filename(whl.name)
+            if parsed:
+                wheels[whl.name] = {
+                    "path": whl,
+                    "pkg": parsed[0],
+                    "version": parsed[1],
+                    "size": size,
+                }
+                continue
+        unverified.append({"name": whl.name, "reason": reason})
+        if reason != "incompatible_target":
+            invalid_metadata += 1
+    return {"wheels": wheels, "unverified": unverified, "invalid_metadata": invalid_metadata}
 
 
 def list_verified_wheels(
@@ -573,27 +658,58 @@ def inspect_wheelcache_summary(
     index_slugs = ["pypi", "rocm7.0"] if backend == "rocm" else (["pypi", "cu128", "cpu"] if backend == "cuda" else ["pypi", "cpu"])
     cached_bytes = 0
     torch_cached_bytes = 0
+    unverified_entries = 0
+    invalid_metadata_entries = 0
     buckets = {}
-    if root.is_dir():
+    if root.is_dir() and not root.is_symlink():
         for slug in index_slugs:
             bdir = bucket_dir(root, py_abi, plat, slug)
-            if not bdir.is_dir():
+            if not bdir.is_dir() or bdir.is_symlink():
                 continue
-            verified = list_verified_wheels(bdir, py_abi, plat, slug)["wheels"]
-            total = sum(info["size"] for info in verified.values())
-            buckets[slug] = {"path": str(bdir), "wheel_count": len(verified), "bytes": total}
+            listed = list_estimated_wheels(bdir, py_abi, plat, slug)
+            estimated = listed["wheels"]
+            total = sum(info["size"] for info in estimated.values())
+            bucket_unverified = len(listed["unverified"])
+            bucket_invalid_meta = listed["invalid_metadata"]
+            buckets[slug] = {
+                "path": str(bdir),
+                "wheel_count": len(estimated),
+                "bytes": total,
+                "estimated": True,
+                "integrity_verified": False,
+                "unverified_entries": bucket_unverified,
+                "invalid_metadata_entries": bucket_invalid_meta,
+            }
             cached_bytes += total
+            unverified_entries += bucket_unverified
+            invalid_metadata_entries += bucket_invalid_meta
             if slug != "pypi":
                 torch_cached_bytes += sum(
-                    info["size"] for info in verified.values()
+                    info["size"] for info in estimated.values()
                     if info["pkg"] in {"torch", "torchvision", "torchaudio", "triton-rocm", "pytorch-triton-rocm"}
                 )
+    if cached_bytes == 0 and invalid_metadata_entries > 0:
+        estimate_status = "unknown"
+    elif cached_bytes > 0 and invalid_metadata_entries > 0:
+        estimate_status = "partial"
+    elif cached_bytes > 0:
+        estimate_status = "estimated"
+    else:
+        estimate_status = "empty"
     return {
         "root": str(root),
         "py_abi": py_abi,
         "platform": plat,
+        "inventory_mode": "metadata_estimate",
+        "integrity_verified": False,
+        "integrity_verified_bytes": 0,
         "cached_bytes": cached_bytes,
+        "estimated_cached_bytes": cached_bytes,
         "torch_cached_bytes": torch_cached_bytes,
+        "estimated_torch_cached_bytes": torch_cached_bytes,
+        "unverified_entries": unverified_entries,
+        "invalid_metadata_entries": invalid_metadata_entries,
+        "estimate_status": estimate_status,
         "buckets": buckets,
     }
 
