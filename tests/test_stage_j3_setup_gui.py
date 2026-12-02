@@ -183,7 +183,8 @@ def test_mandatory_failure_is_recorded_before_stopping_optional_verification(tmp
 
 
 @pytest.mark.parametrize("scenario", [
-    "apply_success", "apply_contradiction", "apply_stale", "apply_refresh_failed", "apply_partial",
+    "apply_success", "apply_contradiction", "apply_stale", "apply_refresh_failed", "apply_refresh_timeout",
+    "apply_provisioning_failed", "apply_partial",
 ])
 def test_setup_apply_outcome_reconciles_with_readiness(scenario):
     subprocess.run([

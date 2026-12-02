@@ -3,6 +3,8 @@
 local root, lang, theme, dark, output, scenario = table.unpack(arg)
 local cudaScenario = scenario == "apply_cuda" or scenario == "apply_cuda_partial"
 local partialScenario = scenario == "apply_partial" or scenario == "apply_cuda_partial"
+local provFailScenario = scenario == "apply_provisioning_failed"
+local retryPlanAttempts = 0
 local internal = root .. "/scripts/reaper/_internal/"
 local strings = dofile(root .. "/i18n/languages.lua")
 
@@ -381,13 +383,23 @@ componentModule.open({
             }
         elseif applyScenario and action == "apply" then
             applyFinished = true
+            local workerOk = (not partialScenario) and (not provFailScenario)
+            local workerErrs = partialScenario and {drum_separation = "verification_failed"}
+                or (provFailScenario and {normal_stems = "runtime_provision_failed"} or {})
             pollQueue = {
-                { {ok = not partialScenario, errors = partialScenario
-                    and {drum_separation = "verification_failed"} or {}}, nil, true },
+                { {ok = workerOk, errors = workerErrs, reason = provFailScenario and "runtime_provision_failed" or nil}, nil, true },
             }
         elseif applyScenario and action == "plan" then
-            local result = scenario == "apply_refresh_failed" and applyFinished
-                and {ok = false, reason = "probe_timeout"} or refreshedView(selection, backend)
+            local result
+            if scenario == "apply_refresh_failed" and applyFinished then
+                result = {ok = false, reason = "helper_failed"}
+            elseif scenario == "apply_refresh_timeout" and applyFinished then
+                retryPlanAttempts = retryPlanAttempts + 1
+                result = (retryPlanAttempts <= 2) and {ok = false, reason = "probe_timeout"}
+                    or refreshedView(selection, backend)
+            else
+                result = refreshedView(selection, backend)
+            end
             pollQueue = {{nil, {stage = "model_check"}, false}, {result, nil, true}}
         elseif scenario == "timeout" and action == "plan" then
             pollQueue = {
@@ -455,7 +467,7 @@ if applyScenario then
     clickLabel(text("components_install_action"))
     clickLabel(text("components_confirm_go"))
     assert(observed.job == "plan", "worker result must launch reconciliation")
-    assert(allText():find(text(partialScenario and "components_apply_failed"
+    assert(allText():find(text((partialScenario or provFailScenario) and "components_apply_failed"
         or "components_reconcile_pending"), 1, true), "worker completion needs a distinct status during refresh")
     stepFrame()
     assert(observed.job == "plan")
@@ -479,7 +491,36 @@ if applyScenario then
             for _, item in ipairs(observed.actions) do actions[item.id] = item end
             assert(actions.drum_separation.class == "verification_failed" and actions.drum_separation.action == "repair")
             assert(actions.normal_stems.class == "ready" and actions.normal_stems.action == "keep")
+        elseif provFailScenario then
+            assert(observed.statusKind == "error")
+            assert(observed.statusText:find(text("components_apply_failed"), 1, true))
+            assert(not observed.statusText:find(text("components_reconcile_refresh_timeout"), 1, true))
+            assert(not allText():find(text("components_st_ready"), 1, true))
+        elseif scenario == "apply_refresh_timeout" then
+            assert(observed.statusKind == "warning", "post-apply timeout must not falsely mark provisioning failed")
+            assert(observed.statusText:find(text("components_reconcile_refresh_timeout"), 1, true))
+            assert(not observed.statusText:find(text("components_reconcile_failed"), 1, true))
+            assert(not allText():find(text("components_st_ready"), 1, true), "must not infer readiness from earlier receipt")
+            assert(allText():find(text("components_retry"), 1, true), "must offer actionable Retry")
+            -- First Retry also times out -> must still preserve provisioning success warning, no apply call.
+            local applyCalls = 0
+            for _, d in ipairs(dispatched) do if d.action == "apply" then applyCalls = applyCalls + 1 end end
+            clickLabel(text("components_retry"))
+            stepFrame()
+            stepFrame()
+            assert(observed.statusKind == "warning")
+            assert(observed.statusText:find(text("components_reconcile_refresh_timeout"), 1, true))
+            -- Second Retry succeeds -> transitions to ready without calling apply again.
+            clickLabel(text("components_retry"))
+            stepFrame()
+            stepFrame()
+            local applyCallsAfter = 0
+            for _, d in ipairs(dispatched) do if d.action == "apply" then applyCallsAfter = applyCallsAfter + 1 end end
+            assert(applyCallsAfter == applyCalls, "Retry must not reinstall/re-apply")
+            assert(observed.statusKind == "ready")
+            assert(allText():gsub("\n", " "):find(text("components_st_ready"), 1, true))
         elseif scenario == "apply_refresh_failed" then
+            assert(observed.statusKind == "error")
             assert(observed.statusText:find(text("components_reconcile_failed"), 1, true))
             assert(not allText():find(text("components_st_ready"), 1, true))
         else
