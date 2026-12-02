@@ -23,6 +23,31 @@ except ImportError:  # Windows
 
 _TRUTH = {"1", "true", "yes", "on"}
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_BACKEND_LOCAL_PACKAGES = frozenset({
+    "torch",
+    "torchvision",
+    "torchaudio",
+    "pytorch-triton",
+    "triton-rocm",
+    "pytorch-triton-rocm",
+})
+
+
+def _wheel_compatible_with_bucket(filename: str, expected_index_slug: str) -> bool:
+    """Reject backend-specific (+cpu/+cu*/+rocm*) torch wheels outside their matching bucket."""
+    parsed = parse_wheel_filename(filename)
+    if not parsed:
+        return False
+    pkg, ver, _, _, _ = parsed
+    if pkg not in _BACKEND_LOCAL_PACKAGES or "+" not in ver:
+        return True
+    local_tag = ver.split("+", 1)[1].strip().lower()
+    slug = (expected_index_slug or "pypi").strip().lower()
+    if slug == "pypi":
+        return False
+    if slug == "cpu" or slug.startswith(("cu", "rocm")):
+        return local_tag == slug
+    return True
 
 
 def _fsync_dir(path: Path) -> None:
@@ -221,6 +246,8 @@ def verify_cached_wheel(
         return False
     if not wheel_matches_target(whl_path.name, expected_abi, expected_platform):
         return False
+    if not _wheel_compatible_with_bucket(whl_path.name, expected_index_slug):
+        return False
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         st = whl_path.stat()
@@ -278,6 +305,8 @@ def inspect_cached_wheel_metadata(
         return False, "invalid_wheel_entry", None
     if not wheel_matches_target(whl_path.name, expected_abi, expected_platform):
         return False, "incompatible_target", None
+    if not _wheel_compatible_with_bucket(whl_path.name, expected_index_slug):
+        return False, "incompatible_backend", None
     meta_path = meta_path_for(whl_path)
     if meta_path.is_symlink():
         return False, "unsafe_metadata", None
@@ -341,7 +370,7 @@ def list_estimated_wheels(
                 }
                 continue
         unverified.append({"name": whl.name, "reason": reason})
-        if reason != "incompatible_target":
+        if reason not in {"incompatible_target", "incompatible_backend"}:
             invalid_metadata += 1
     return {"wheels": wheels, "unverified": unverified, "invalid_metadata": invalid_metadata}
 
@@ -404,6 +433,8 @@ def promote_downloaded_wheels(
     py_abi: str,
     plat: str,
     index_slug: str,
+    *,
+    skip_names: set[str] | frozenset[str] | None = None,
 ) -> list[Path]:
     staged_entries = sorted(p for p in stage_dir.iterdir() if not p.name.endswith(".whl.meta.json"))
     non_wheels = [
@@ -419,11 +450,20 @@ def promote_downloaded_wheels(
         )
         raise ValueError(f"wheelcache_sdist_unsupported:{detail}")
 
+    skip_set = set(skip_names or ())
     prepared = []
     verified_at = int(time.time())
     for whl in staged_entries:
+        if whl.name in skip_set:
+            # pip download copies --find-links wheels into --dest; do not duplicate
+            # or retag wheels already verified in sibling buckets or this bucket.
+            with contextlib.suppress(OSError):
+                whl.unlink()
+            continue
         if not wheel_matches_target(whl.name, py_abi, plat) or not _verify_zip_wheel(whl):
             raise ValueError(f"downloaded_wheel_corrupt:{whl.name}")
+        if not _wheel_compatible_with_bucket(whl.name, index_slug):
+            raise ValueError(f"wheelcache_incompatible_backend_wheel:{whl.name}:{index_slug}")
         digest = _sha256_file(whl)
         meta = {
             "filename": whl.name,
@@ -625,10 +665,10 @@ def cache_and_install(
                 proc = subprocess.run(dl_cmd, stdout=sys.stderr)
                 if proc.returncode != 0:
                     raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
-                promoted = promote_downloaded_wheels(tmp_path, bucket, py_abi, plat, idx_slug)
+                promoted = promote_downloaded_wheels(
+                    tmp_path, bucket, py_abi, plat, idx_slug, skip_names=known_names
+                )
                 downloaded = [p.name for p in promoted if p.name not in known_names]
-                # pip download may copy already cached wheels into this bucket.
-                existing.update(p.resolve() for p in promoted if p.name in known_names)
                 print(f"wheelcache_downloaded_count={len(downloaded)}", file=sys.stderr)
 
         if prepare_only:

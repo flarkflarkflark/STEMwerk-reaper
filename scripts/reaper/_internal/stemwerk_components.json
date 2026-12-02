@@ -200,7 +200,7 @@
   },
   "nvidia_provisioning_identity": {
     "STEMwerk_Bootstrap_Linux.sh": {
-      "current_sha256": "6139d7d6b29471f1d8b80e01fa3cdd41f7324b13fcd19cda7b2e2e9bbe2b9d8c",
+      "current_sha256": "7aad516bcc595f5ca209ed7c813e0ea93f68264b491b0bb383d3305a4786ea77",
       "baseline_sha256": "15acceaf0421aa574029c0a055800e71806c87955719aa495349a453496a29ee",
       "reverse_line_edits": [
         [
@@ -230,272 +230,337 @@
         ],
         [
           268,
-          269,
+          296,
           "    STEMWERK_ACTIVE_MAIN_TORCH_CACHE=\"$(\"${VENV_PY}\" -B \"${_wc_helper}\" pip-install --prepare-only --python \"${VENV_PY}\" --cache-dir \"${_wc_dir}\" --backend \"${_pm_mode}\" -- \"${_pm_t}\" \"${_pm_v}\" \"${_pm_a}\" 2>>\"${LOG_FILE}\" || true)\"\n"
         ],
         [
-          276,
-          284,
+          303,
+          311,
           ""
         ],
         [
-          289,
-          292,
+          316,
+          321,
           ""
         ],
         [
-          512,
-          513,
+          541,
+          542,
           "  _probe=\"$(STEMWERK_BACKEND=\"${_backend}\" \"${_py}\" - <<'PY' 2>/dev/null || true\n"
         ],
         [
-          514,
-          515,
+          543,
+          544,
           ""
         ],
         [
-          518,
-          530,
+          547,
+          559,
           "for mod_name in (\"audio_separator\", \"onnxruntime\", \"stemwerk_core\", \"torchaudio\"):\n    try:\n        __import__(mod_name)\n    except Exception as exc:\n        errors.append(mod_name + \"_import_failed:\" + str(exc))\n"
         ],
         [
-          557,
-          565,
+          586,
+          594,
           "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
         ],
         [
-          901,
-          902,
+          930,
+          931,
           ""
         ],
         [
-          961,
-          966,
+          990,
+          995,
           ""
         ],
         [
-          1084,
-          1095,
+          1113,
+          1124,
           "  _probe=\"$(\"${VENV_PY}\" - <<'PY' 2>/dev/null || true\nimport importlib\nerrors = []\ntry:\n    import audio_separator  # noqa: F401\nexcept Exception as exc:\n    errors.append(\"audio_separator:\" + str(exc))\nfor name in (\n"
         ],
         [
-          1112,
-          1119,
+          1141,
+          1148,
           "):\n    try:\n        importlib.import_module(name)\n    except Exception as exc:\n        errors.append(name + \":\" + str(exc))\nif errors:\n    print(\"missing|\" + \";\".join(errors))\nelse:\n"
         ],
         [
-          1120,
-          1122,
+          1149,
+          1151,
           ""
         ],
         [
-          1542,
-          1543,
+          1567,
+          1629,
+          ""
+        ],
+        [
+          1631,
+          1635,
+          ""
+        ],
+        [
+          1637,
+          1638,
           "  if ! pip_install_with_scope drumsep \"${_py}\" --no-cache-dir --no-deps \\\n"
         ],
         [
-          1546,
-          1547,
+          1641,
+          1642,
           "  pip_install_with_scope drumsep \"${_py}\" --no-cache-dir \\\n"
         ],
         [
-          1553,
-          1554,
+          1648,
+          1649,
           "    \"beartype==0.18.5\" \"einops==0.8.2\" \"julius==0.2.7\" \\\n"
         ],
         [
-          1779,
-          1780,
+          1717,
+          1718,
+          ""
+        ],
+        [
+          1722,
+          1723,
+          ""
+        ],
+        [
+          1728,
+          1729,
+          ""
+        ],
+        [
+          1730,
+          1732,
+          ""
+        ],
+        [
+          1735,
+          1737,
+          ""
+        ],
+        [
+          1805,
+          1806,
+          ""
+        ],
+        [
+          1809,
+          1810,
+          ""
+        ],
+        [
+          1821,
+          1822,
+          ""
+        ],
+        [
+          1823,
+          1825,
+          ""
+        ],
+        [
+          1828,
+          1830,
+          ""
+        ],
+        [
+          1888,
+          1889,
           "  _probe=\"$(STEMWERK_BACKEND=\"${BACKEND:-}\" \"${_venv_py}\" - <<'PY' 2>/dev/null || true\n"
         ],
         [
-          1790,
-          1799,
+          1899,
+          1908,
           "    if backend == \"rocm\" and (major, minor) == (2, 10) and hip:\n"
         ],
         [
-          1838,
-          1858,
+          1947,
+          1967,
           ""
         ],
         [
-          1863,
-          1867,
+          1972,
+          1976,
           ""
         ],
         [
-          1900,
-          1907,
+          2009,
+          2016,
           "      log_step \"Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})\"\n      if bundled_main_has_required_torch_stack; then\n        pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n"
         ],
         [
-          1909,
-          1914,
+          2018,
+          2023,
           ""
         ],
         [
-          1915,
-          1918,
+          2024,
+          2027,
           "        \"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n        _pip_rc=$?\n"
         ],
         [
-          1957,
-          1961,
+          2066,
+          2070,
           "if core(torch_ver) == expected_torch and core(torchaudio_ver) == expected_torchaudio:\n"
         ],
         [
-          1986,
-          1987,
+          2095,
+          2096,
           ""
         ],
         [
-          1999,
-          2000,
+          2108,
+          2109,
           "if core(torch_ver) != expected_torch:\n"
         ],
         [
-          2002,
-          2003,
+          2111,
+          2112,
           "if core(torchvision_ver) != expected_torchvision:\n"
         ],
         [
-          2005,
-          2006,
+          2114,
+          2115,
           "if core(torchaudio_ver) != expected_torchaudio:\n"
         ],
         [
-          2010,
-          2016,
+          2119,
+          2125,
           ""
         ],
         [
-          2039,
-          2058,
+          2148,
+          2167,
           ""
         ],
         [
-          2059,
-          2060,
+          2168,
+          2169,
           "  pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \\\n"
         ],
         [
-          2063,
-          2072,
+          2172,
+          2181,
           "    \"librosa==0.11.0\" >> \"${LOG_FILE}\" 2>&1\n"
         ],
         [
-          2227,
-          2233,
+          2259,
+          2261,
           ""
         ],
         [
-          2542,
-          2547,
+          2338,
+          2344,
           ""
         ],
         [
-          2619,
-          2620,
+          2653,
+          2658,
+          ""
+        ],
+        [
+          2730,
+          2731,
           "      prepare_main_torch_wheelcache \"cuda\"\n"
         ],
         [
-          2621,
-          2627,
+          2732,
+          2738,
           "      STEMWERK_ACTIVE_MAIN_TORCH_CACHE=\"\"\n"
         ],
         [
-          2851,
-          2859,
-          ""
-        ],
-        [
-          2861,
-          2862,
-          "          if [ \"${COMPONENT_BACKEND}\" = \"rocm\" ]; then\n"
-        ],
-        [
-          2869,
-          2870,
-          "        \"${VENV_PY}\" - <<'PY' 2>/dev/null\n"
-        ],
-        [
-          2871,
-          2872,
-          ""
-        ],
-        [
-          2875,
-          2878,
-          "        ver = str(getattr(m, \"__version__\", \"\")).split(\"+\", 1)[0]\n"
-        ],
-        [
-          2941,
-          2942,
+          2962,
+          2970,
           ""
         ],
         [
           2972,
-          2977,
+          2973,
+          "          if [ \"${COMPONENT_BACKEND}\" = \"rocm\" ]; then\n"
+        ],
+        [
+          2980,
+          2981,
+          "        \"${VENV_PY}\" - <<'PY' 2>/dev/null\n"
+        ],
+        [
+          2982,
+          2983,
+          ""
+        ],
+        [
+          2986,
+          2989,
+          "        ver = str(getattr(m, \"__version__\", \"\")).split(\"+\", 1)[0]\n"
+        ],
+        [
+          3052,
+          3053,
+          ""
+        ],
+        [
+          3083,
+          3088,
           "    if [ \"${audio_install_rc}\" -ne 0 ] && [ \"${PACKAGE}\" != \"audio-separator==0.23.0\" ]; then\n"
         ],
         [
-          2999,
-          3000,
+          3110,
+          3111,
           "    if [ \"${audio_install_rc}\" -ne 0 ] && [ \"${managed_diffq_required}\" -eq 0 ]; then\n"
         ],
         [
-          3012,
-          3013,
+          3123,
+          3124,
           "    if [ \"${audio_install_rc}\" -ne 0 ]; then\n"
         ],
         [
-          3046,
-          3101,
+          3157,
+          3212,
           ""
         ],
         [
-          3147,
-          3159,
+          3258,
+          3270,
           "      if ! \"${VENV_PY}\" -c \"import onnxruntime\" >/dev/null 2>&1; then\n"
-        ],
-        [
-          3217,
-          3218,
-          "  RUNTIME_VERIFY_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
-        ],
-        [
-          3220,
-          3221,
-          ""
-        ],
-        [
-          3223,
-          3229,
-          ""
-        ],
-        [
-          3235,
-          3245,
-          "try:\n    import numba  # noqa: F401\nexcept Exception as exc:\n    errors.append(\"numba_import_failed:\" + str(exc))\ntry:\n    import audio_separator  # noqa: F401\nexcept Exception as exc:\n    errors.append(\"audio_separator_import_failed:\" + str(exc))\nfor mod_name in (\n    \"beartype\",\n    \"diffq\",\n    \"einops\",\n    \"julius\",\n    \"librosa\",\n    \"llvmlite\",\n    \"ml_collections\",\n    \"onnx\",\n    \"onnx2torch\",\n    \"pydub\",\n    \"requests\",\n    \"resampy\",\n    \"rotary_embedding_torch\",\n    \"samplerate\",\n    \"scipy\",\n    \"six\",\n    \"tqdm\",\n    \"yaml\",\n):\n    try:\n        __import__(mod_name)\n    except Exception as exc:\n        errors.append(\"audio_separator_dep_import_failed:\" + mod_name + \":\" + str(exc))\nfor mod_name in (\"onnxruntime\", \"stemwerk_core\"):\n    try:\n        __import__(mod_name)\n    except Exception as exc:\n        errors.append(mod_name + \"_import_failed:\" + str(exc))\n"
-        ],
-        [
-          3271,
-          3279,
-          "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
         ],
         [
           3328,
           3329,
+          "  RUNTIME_VERIFY_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
+        ],
+        [
+          3331,
+          3332,
+          ""
+        ],
+        [
+          3334,
+          3340,
+          ""
+        ],
+        [
+          3346,
+          3356,
+          "try:\n    import numba  # noqa: F401\nexcept Exception as exc:\n    errors.append(\"numba_import_failed:\" + str(exc))\ntry:\n    import audio_separator  # noqa: F401\nexcept Exception as exc:\n    errors.append(\"audio_separator_import_failed:\" + str(exc))\nfor mod_name in (\n    \"beartype\",\n    \"diffq\",\n    \"einops\",\n    \"julius\",\n    \"librosa\",\n    \"llvmlite\",\n    \"ml_collections\",\n    \"onnx\",\n    \"onnx2torch\",\n    \"pydub\",\n    \"requests\",\n    \"resampy\",\n    \"rotary_embedding_torch\",\n    \"samplerate\",\n    \"scipy\",\n    \"six\",\n    \"tqdm\",\n    \"yaml\",\n):\n    try:\n        __import__(mod_name)\n    except Exception as exc:\n        errors.append(\"audio_separator_dep_import_failed:\" + mod_name + \":\" + str(exc))\nfor mod_name in (\"onnxruntime\", \"stemwerk_core\"):\n    try:\n        __import__(mod_name)\n    except Exception as exc:\n        errors.append(mod_name + \"_import_failed:\" + str(exc))\n"
+        ],
+        [
+          3382,
+          3390,
+          "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
+        ],
+        [
+          3439,
+          3440,
           "  VENV_TORCH_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
         ],
         [
-          3358,
-          3365,
+          3469,
+          3476,
           "    ok = ((major, minor) < (2, 6)) or allow_rocm7_gfx1201\n"
         ],
         [
-          3374,
-          3375,
+          3485,
+          3486,
           "        ok = ok and cuda_avail and cuda_cnt > 0\n"
         ]
       ]
