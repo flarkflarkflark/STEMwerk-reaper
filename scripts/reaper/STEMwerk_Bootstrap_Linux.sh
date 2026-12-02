@@ -265,6 +265,8 @@ prepare_main_torch_wheelcache() {
     STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- "$@" --index-url "${_pm_idx}" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
   elif [ "${_pm_mode}" = "cpu" ]; then
     STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend cpu -- "$@" --index-url "https://download.pytorch.org/whl/cpu" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
+  elif [ "${_pm_mode}" = "cuda" ]; then
+    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- "$@" --index-url "https://pypi.org/simple" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
   else
     STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- "$@" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
   fi
@@ -276,15 +278,17 @@ prepare_drumsep_torch_wheelcache() {
   _pd_idx="${3:-}"
   STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
   wheelcache_pip_available || return 0
-  [ -n "${_pd_py}" ] && [ -x "${_pd_py}" ] || return 0
+  [ -n "${_pd_py}" ] && [ -x "${_pd_py}" ] || return 1
   _wc_dir="$(stemwerk_wheelcache_dir)"
   _wc_helper="${SCRIPT_DIR}/_internal/stemwerk_wheel_cache.py"
+  _pd_out=""
+  _pd_rc=0
   if [ "${_pd_mode}" = "rocm" ]; then
     _pd_idx="${_pd_idx:-${DRUMSEP_ACTIVE_ROCM_TORCH_INDEX_URL}}"
     _pd_t="torch==${DRUMSEP_ACTIVE_ROCM_TORCH_VERSION}"
     _pd_v="torchvision==${DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION}"
     _pd_a="torchaudio==${DRUMSEP_ACTIVE_ROCM_TORCHAUDIO_VERSION}"
-    STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE="$("${_pd_py}" -B "${_wc_helper}" pip-install --prepare-only --python "${_pd_py}" --cache-dir "${_wc_dir}" --backend rocm -- --index-url "${_pd_idx}" "${_pd_t}" "${_pd_v}" "${_pd_a}" 2>>"${_drumsep_log:-${LOG_FILE}}" || true)"
+    _pd_out="$("${_pd_py}" -B "${_wc_helper}" pip-install --prepare-only --python "${_pd_py}" --cache-dir "${_wc_dir}" --backend rocm -- --index-url "${_pd_idx}" "${_pd_t}" "${_pd_v}" "${_pd_a}" 2>>"${_drumsep_log:-${LOG_FILE}}")" || _pd_rc=$?
   else
     _pd_idx="${_pd_idx:-${DRUMSEP_CPU_TORCH_INDEX_URL}}"
     _pd_t="torch==${DRUMSEP_TORCH_VERSION}+cpu"
@@ -293,8 +297,15 @@ prepare_drumsep_torch_wheelcache() {
     if [ -d "${BUNDLED_PAYLOAD_DIR}/drumsep-wheels" ]; then
       set -- --find-links "${BUNDLED_PAYLOAD_DIR}/drumsep-wheels"
     fi
-    STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE="$("${_pd_py}" -B "${_wc_helper}" pip-install --prepare-only --python "${_pd_py}" --cache-dir "${_wc_dir}" --backend cpu -- "$@" --index-url "${_pd_idx}" "${_pd_t}" "${_pd_v}" 2>>"${_drumsep_log:-${LOG_FILE}}" || true)"
+    _pd_out="$("${_pd_py}" -B "${_wc_helper}" pip-install --prepare-only --python "${_pd_py}" --cache-dir "${_wc_dir}" --backend cpu -- "$@" --index-url "${_pd_idx}" "${_pd_t}" "${_pd_v}" 2>>"${_drumsep_log:-${LOG_FILE}}")" || _pd_rc=$?
   fi
+  if [ "${_pd_rc}" -ne 0 ] || [ -z "${_pd_out}" ] || [ ! -d "${_pd_out}" ]; then
+    log_step "drumsep_torch_wheelcache_prepare_failed mode=${_pd_mode} rc=${_pd_rc}"
+    STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+    return 1
+  fi
+  STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE="${_pd_out}"
+  return 0
 }
 
 pip_install_with_scope() {
@@ -1631,52 +1642,49 @@ write_drumsep_pip_constraints() {
   _dc_py="$1"
   _dc_mode="${2:-cpu}"
   [ -n "${RUNTIME_BASE:-}" ] || return 1
+  [ -n "${_dc_py}" ] && [ -x "${_dc_py}" ] || return 1
   mkdir -p "${RUNTIME_BASE}/state" >/dev/null 2>&1 || return 1
   DRUMSEP_CONSTRAINTS_FILE="${RUNTIME_BASE}/state/drumsep_pip_constraints.txt"
   _dc_tmp="${DRUMSEP_CONSTRAINTS_FILE}.tmp.$$"
   if [ "${_dc_mode}" = "rocm" ]; then
-    _dc_pins="$(DRUMSEP_MODE="rocm" "${_dc_py}" -I -B - <<PY 2>/dev/null || true
-import importlib.metadata as md
-for name, fallback in (
-    ("torch", "${DRUMSEP_ACTIVE_ROCM_TORCH_VERSION:-${DRUMSEP_ROCM_TORCH_VERSION}}"),
-    ("torchvision", "${DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION:-${DRUMSEP_ROCM_TORCHVISION_VERSION}}"),
-    ("torchaudio", "${DRUMSEP_ACTIVE_ROCM_TORCHAUDIO_VERSION:-${DRUMSEP_ROCM_TORCHAUDIO_VERSION}}"),
-):
+    _dc_exp_t="${DRUMSEP_ACTIVE_ROCM_TORCH_VERSION:-${DRUMSEP_ROCM_TORCH_VERSION}}"
+    _dc_exp_v="${DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION:-${DRUMSEP_ROCM_TORCHVISION_VERSION}}"
+    _dc_exp_a="${DRUMSEP_ACTIVE_ROCM_TORCHAUDIO_VERSION:-${DRUMSEP_ROCM_TORCHAUDIO_VERSION}}"
+    if ! DRUMSEP_MODE="rocm" "${_dc_py}" -I -B - "${_dc_exp_t}" "${_dc_exp_v}" "${_dc_exp_a}" <<'PY' >/dev/null 2>&1
+import importlib.metadata as md, sys
+for name, expected in zip(("torch", "torchvision", "torchaudio"), sys.argv[1:4]):
     try:
-        ver = md.version(name)
-    except Exception:
-        ver = fallback
-    if ver:
-        print(f"{name}=={ver}")
+        actual = md.version(name)
+    except md.PackageNotFoundError:
+        continue
+    if actual != expected:
+        raise SystemExit(1)
 PY
-)"
-  else
-    _dc_pins="$(DRUMSEP_MODE="cpu" "${_dc_py}" -I -B - <<PY 2>/dev/null || true
-import importlib.metadata as md
-for name, fallback in (
-    ("torch", "${DRUMSEP_TORCH_VERSION}+cpu"),
-    ("torchvision", "${DRUMSEP_TORCHVISION_VERSION}+cpu"),
-):
-    try:
-        ver = md.version(name)
-    except Exception:
-        ver = fallback
-    if ver:
-        print(f"{name}=={ver}")
-PY
-)"
-  fi
-  if [ -z "${_dc_pins}" ]; then
-    if [ "${_dc_mode}" = "rocm" ]; then
-      _dc_pins="$(printf "torch==%s\ntorchvision==%s\ntorchaudio==%s\n" \
-        "${DRUMSEP_ACTIVE_ROCM_TORCH_VERSION:-${DRUMSEP_ROCM_TORCH_VERSION}}" \
-        "${DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION:-${DRUMSEP_ROCM_TORCHVISION_VERSION}}" \
-        "${DRUMSEP_ACTIVE_ROCM_TORCHAUDIO_VERSION:-${DRUMSEP_ROCM_TORCHAUDIO_VERSION}}")"
-    else
-      _dc_pins="$(printf "torch==%s+cpu\ntorchvision==%s+cpu\n" "${DRUMSEP_TORCH_VERSION}" "${DRUMSEP_TORCHVISION_VERSION}")"
+    then
+      DRUMSEP_CONSTRAINTS_FILE=""
+      return 1
     fi
+    _dc_pins="$(printf "torch==%s\ntorchvision==%s\ntorchaudio==%s" "${_dc_exp_t}" "${_dc_exp_v}" "${_dc_exp_a}")"
+  else
+    _dc_exp_t="${DRUMSEP_TORCH_VERSION}+cpu"
+    _dc_exp_v="${DRUMSEP_TORCHVISION_VERSION}+cpu"
+    if ! DRUMSEP_MODE="cpu" "${_dc_py}" -I -B - "${_dc_exp_t}" "${_dc_exp_v}" <<'PY' >/dev/null 2>&1
+import importlib.metadata as md, sys
+for name, expected in zip(("torch", "torchvision"), sys.argv[1:3]):
+    try:
+        actual = md.version(name)
+    except md.PackageNotFoundError:
+        continue
+    if actual != expected:
+        raise SystemExit(1)
+PY
+    then
+      DRUMSEP_CONSTRAINTS_FILE=""
+      return 1
+    fi
+    _dc_pins="$(printf "torch==%s\ntorchvision==%s" "${_dc_exp_t}" "${_dc_exp_v}")"
   fi
-  {
+  if ! {
     printf "%s\n" "${_dc_pins}"
     printf "audio-separator==%s\n" "${DRUMSEP_AUDIO_SEPARATOR_VERSION}"
     printf "numpy==%s\n" "${DRUMSEP_NUMPY_VERSION}"
@@ -1685,16 +1693,35 @@ PY
     printf "onnx2torch==%s\n" "${DRUMSEP_ONNX2TORCH_VERSION}"
     printf "onnx2torch-py313==%s\n" "${DRUMSEP_ONNX2TORCH_PY313_VERSION}"
     printf "numba==%s\n" "${DRUMSEP_NUMBA_VERSION}"
+    printf "beartype==0.18.5\n"
+    printf "einops==0.8.2\n"
     printf "julius==0.2.8\n"
-  } > "${_dc_tmp}" && mv -f "${_dc_tmp}" "${DRUMSEP_CONSTRAINTS_FILE}"
+    printf "librosa==0.11.0\n"
+    printf "ml-collections==1.1.0\n"
+    printf "pydub==0.25.1\n"
+    printf "PyYAML==6.0.3\n"
+    printf "requests==2.34.2\n"
+    printf "resampy==0.4.3\n"
+    printf "rotary-embedding-torch==0.6.5\n"
+    printf "samplerate==0.1.0\n"
+    printf "scipy==1.17.1\n"
+    printf "six==1.17.0\n"
+    printf "tqdm==4.67.3\n"
+  } > "${_dc_tmp}" || ! mv -f "${_dc_tmp}" "${DRUMSEP_CONSTRAINTS_FILE}" || [ ! -s "${DRUMSEP_CONSTRAINTS_FILE}" ]; then
+    rm -f "${_dc_tmp}" >/dev/null 2>&1 || true
+    DRUMSEP_CONSTRAINTS_FILE=""
+    return 1
+  fi
+  return 0
 }
 
 install_drumsep_mdxc_packages() {
   _py="$1"
-  set --
-  if [ -n "${DRUMSEP_CONSTRAINTS_FILE:-}" ] && [ -f "${DRUMSEP_CONSTRAINTS_FILE}" ]; then
-    set -- -c "${DRUMSEP_CONSTRAINTS_FILE}"
+  if [ -z "${DRUMSEP_CONSTRAINTS_FILE:-}" ] || [ ! -s "${DRUMSEP_CONSTRAINTS_FILE}" ]; then
+    log_step "drumsep_constraints_missing: refusing unconstrained MDXC installation"
+    return 1
   fi
+  set -- -c "${DRUMSEP_CONSTRAINTS_FILE}"
   # audio-separator also declares diffq for its Demucs model family. STEMwerk's
   # managed Direct Kit model is MDX23C and never imports that compiled module.
   if ! pip_install_with_scope drumsep "${_py}" --no-cache-dir --no-deps --only-binary=:all: "$@" \
@@ -1777,7 +1804,11 @@ install_drumsep_rocm_runtime() {
   fi
 
   set_progress "3" "${STEP_TOTAL}" "Installing ROCm torch stack"
-  prepare_drumsep_torch_wheelcache "rocm" "${_py}" "${DRUMSEP_ACTIVE_ROCM_TORCH_INDEX_URL}"
+  if ! prepare_drumsep_torch_wheelcache "rocm" "${_py}" "${DRUMSEP_ACTIVE_ROCM_TORCH_INDEX_URL}"; then
+    STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+    write_drumsep_rocm_state "install_failed" "missing" "rocm_torch_install_failed"
+    return 1
+  fi
   if ! pip_install_with_scope drumsep "${_py}" --no-cache-dir --index-url "${DRUMSEP_ACTIVE_ROCM_TORCH_INDEX_URL}" \
     "torch==${DRUMSEP_ACTIVE_ROCM_TORCH_VERSION}" \
     "torchvision==${DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION}" \
@@ -1788,7 +1819,12 @@ install_drumsep_rocm_runtime() {
   fi
 
   set_progress "4" "${STEP_TOTAL}" "Installing DrumSep packages"
-  write_drumsep_pip_constraints "${_py}" "rocm" || true
+  if ! write_drumsep_pip_constraints "${_py}" "rocm"; then
+    STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+    DRUMSEP_CONSTRAINTS_FILE=""
+    write_drumsep_rocm_state "install_failed" "missing" "package_install_failed"
+    return 1
+  fi
   if ! install_drumsep_mdxc_packages "${_py}" >> "${_log}" 2>&1; then
     STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
     DRUMSEP_CONSTRAINTS_FILE=""
@@ -1858,9 +1894,18 @@ install_drumsep_runtime() {
       clear_drumsep_substep_state
       set_drumsep_substep_progress "3" "${_drumsep_step_total}" "Installing DrumSep packages"
       if command -v wheelcache_pip_available >/dev/null 2>&1 && wheelcache_pip_available && [ -z "$(bundled_drumsep_wheelhouse_dir || true)" ]; then
-        prepare_drumsep_torch_wheelcache "cpu" "${_drumsep_py}" "${DRUMSEP_CPU_TORCH_INDEX_URL}"
+        if ! prepare_drumsep_torch_wheelcache "cpu" "${_drumsep_py}" "${DRUMSEP_CPU_TORCH_INDEX_URL}"; then
+          STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+          write_drumsep_state "install_failed" "missing" "package_install_failed"
+          return 1
+        fi
       fi
-      write_drumsep_pip_constraints "${_drumsep_py}" "cpu" || true
+      if ! write_drumsep_pip_constraints "${_drumsep_py}" "cpu"; then
+        STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+        DRUMSEP_CONSTRAINTS_FILE=""
+        write_drumsep_state "install_failed" "missing" "package_install_failed"
+        return 1
+      fi
       _drumsep_repair_plan="$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" "${_drumsep_py}" -I -B - <<'PYREPAIR' 2>/dev/null || true
 import os, sys
 sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
@@ -1951,7 +1996,11 @@ EOF
       return 1
     fi
   elif command -v wheelcache_pip_available >/dev/null 2>&1 && wheelcache_pip_available; then
-    prepare_drumsep_torch_wheelcache "cpu" "${_drumsep_py}" "${DRUMSEP_CPU_TORCH_INDEX_URL}"
+    if ! prepare_drumsep_torch_wheelcache "cpu" "${_drumsep_py}" "${DRUMSEP_CPU_TORCH_INDEX_URL}"; then
+      STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+      write_drumsep_state "install_failed" "missing" "cpu_torch_install_failed"
+      return 1
+    fi
     if ! pip_install_with_scope drumsep "${_drumsep_py}" --index-url "${DRUMSEP_CPU_TORCH_INDEX_URL}" \
       "torch==${DRUMSEP_TORCH_VERSION}+cpu" \
       "torchvision==${DRUMSEP_TORCHVISION_VERSION}+cpu" >> "${_drumsep_log}" 2>&1; then
@@ -1967,7 +2016,12 @@ EOF
       return 1
     fi
   fi
-  write_drumsep_pip_constraints "${_drumsep_py}" "cpu" || true
+  if ! write_drumsep_pip_constraints "${_drumsep_py}" "cpu"; then
+    STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+    DRUMSEP_CONSTRAINTS_FILE=""
+    write_drumsep_state "install_failed" "missing" "package_install_failed"
+    return 1
+  fi
   if ! install_drumsep_mdxc_packages "${_drumsep_py}" >> "${_drumsep_log}" 2>&1; then
     STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
     DRUMSEP_CONSTRAINTS_FILE=""

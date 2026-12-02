@@ -23,30 +23,209 @@ except ImportError:  # Windows
 
 _TRUTH = {"1", "true", "yes", "on"}
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_BACKEND_LOCAL_PACKAGES = frozenset({
-    "torch",
-    "torchvision",
-    "torchaudio",
-    "pytorch-triton",
-    "triton-rocm",
-    "pytorch-triton-rocm",
+_TORCH_CORE_PACKAGES = frozenset({"torch", "torchvision", "torchaudio"})
+_TRITON_CUDA_PACKAGES = frozenset({"triton", "pytorch-triton"})
+_TRITON_ROCM_PACKAGES = frozenset({"triton-rocm", "pytorch-triton-rocm"})
+_DIRECTML_PACKAGES = frozenset({"torch-directml"})
+_ACCELERATOR_EXACT_PACKAGES = frozenset({
+    "cuda-toolkit",
+    "cuda-bindings",
+    "cuda-pathfinder",
+    "cuda-python",
+    "cudnn",
+    "nccl",
+    "cupy",
 })
+_BACKEND_LOCAL_PACKAGES = frozenset(
+    _TORCH_CORE_PACKAGES | _TRITON_CUDA_PACKAGES | _TRITON_ROCM_PACKAGES
+)
+_CUDA_PKG_SUFFIX_RE = re.compile(r"-cu(\d+)$")
 
 
-def _wheel_compatible_with_bucket(filename: str, expected_index_slug: str) -> bool:
-    """Reject backend-specific (+cpu/+cu*/+rocm*) torch wheels outside their matching bucket."""
+def _canonicalize_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", str(name or "")).strip().lower()
+
+
+def _is_accelerator_dependency(pkg_name: str) -> str | None:
+    """Return accelerator family ('cuda', 'rocm', 'directml') if pkg is accelerator-only."""
+    pkg = _canonicalize_name(pkg_name)
+    if not pkg:
+        return None
+    if pkg in _TRITON_ROCM_PACKAGES or pkg == "rocm" or pkg.startswith(("rocm-", "hip-")):
+        return "rocm"
+    if pkg in _DIRECTML_PACKAGES:
+        return "directml"
+    if (
+        pkg in _TRITON_CUDA_PACKAGES
+        or pkg in _ACCELERATOR_EXACT_PACKAGES
+        or pkg.startswith(("nvidia-", "cuda-", "cupy-"))
+    ):
+        return "cuda"
+    return None
+
+
+def _cuda_slug_major(slug: str) -> str | None:
+    m = re.match(r"^cu(\d+)", slug)
+    if not m:
+        return None
+    digits = m.group(1)
+    # cu128 -> "12", cu130 -> "13", cu12 -> "12"
+    return digits[:2] if len(digits) >= 2 else digits
+
+
+def _wheel_compatible_with_bucket(
+    filename: str,
+    expected_index_slug: str,
+    *,
+    expected_platform: str = "",
+    wheel_metadata: dict | None = None,
+) -> bool:
+    """Reject backend-incompatible, untagged accelerator, and mismatched dependency wheels."""
     parsed = parse_wheel_filename(filename)
     if not parsed:
         return False
     pkg, ver, _, _, _ = parsed
-    if pkg not in _BACKEND_LOCAL_PACKAGES or "+" not in ver:
-        return True
-    local_tag = ver.split("+", 1)[1].strip().lower()
     slug = (expected_index_slug or "pypi").strip().lower()
-    if slug == "pypi":
+    plat = (expected_platform or "").strip().lower()
+    is_darwin = plat.startswith("darwin_")
+    local_tag = ver.split("+", 1)[1].strip().lower() if "+" in ver else ""
+
+    if wheel_metadata is not None:
+        meta_name = _canonicalize_name(wheel_metadata.get("name", ""))
+        meta_ver = str(wheel_metadata.get("version", "")).strip()
+        if meta_name and meta_name != pkg:
+            return False
+        if meta_ver and meta_ver != ver:
+            return False
+        if not _requires_dist_compatible(
+            wheel_metadata.get("requires_dist", ()), slug, plat
+        ):
+            return False
+
+    acc_kind = _is_accelerator_dependency(pkg)
+    if acc_kind is not None:
+        if slug in {"pypi", "cpu"}:
+            return False
+        if slug.startswith("cu"):
+            if acc_kind != "cuda":
+                return False
+            if local_tag and local_tag != slug:
+                return False
+            slug_major = _cuda_slug_major(slug)
+            pkg_cu = _CUDA_PKG_SUFFIX_RE.search(pkg)
+            if slug_major and pkg_cu:
+                cu_digits = pkg_cu.group(1)
+                pkg_major = cu_digits[:2] if len(cu_digits) >= 2 else cu_digits
+                if pkg_major != slug_major:
+                    return False
+            if slug_major and pkg == "cuda-toolkit":
+                ver_major = re.match(r"^(\d+)", ver)
+                if ver_major and ver_major.group(1) != slug_major:
+                    return False
+            return True
+        if slug.startswith("rocm"):
+            if acc_kind != "rocm":
+                return False
+            return (not local_tag) or (local_tag == slug)
+        if slug == "directml":
+            return acc_kind == "directml"
+        if acc_kind in {"rocm", "directml"}:
+            return False
+        return (not local_tag) or (local_tag == slug)
+
+    if pkg in _TORCH_CORE_PACKAGES:
+        if slug == "pypi":
+            return is_darwin and not local_tag
+        if slug == "cpu":
+            if is_darwin:
+                return local_tag in {"", "cpu"}
+            return local_tag == "cpu"
+        if slug.startswith(("cu", "rocm")):
+            return local_tag == slug
+        if slug == "directml":
+            return local_tag in {"", "cpu"}
+        # Custom CUDA PyPI index slugs (e.g. pypi.org-<hash>) allow untagged CUDA torch
+        if local_tag:
+            return local_tag == slug
+        return True
+
+    if local_tag and slug == "pypi":
         return False
-    if slug == "cpu" or slug.startswith(("cu", "rocm")):
+    if local_tag and (slug == "cpu" or slug.startswith(("cu", "rocm"))):
         return local_tag == slug
+    return True
+
+
+def _marker_environment_for(expected_abi: str, expected_platform: str) -> dict[str, str]:
+    py_ver = "3.12"
+    m = re.match(r"^cp(\d)(\d+)$", str(expected_abi or ""))
+    if m:
+        py_ver = f"{m.group(1)}.{m.group(2)}"
+    plat = (expected_platform or "").lower()
+    if plat.startswith("win_"):
+        sys_plat, os_name, sys_name = "win32", "nt", "Windows"
+        machine = "AMD64" if "amd64" in plat else "ARM64"
+    elif plat.startswith("darwin_"):
+        sys_plat, os_name, sys_name = "darwin", "posix", "Darwin"
+        machine = "arm64" if "arm64" in plat else "x86_64"
+    else:
+        sys_plat, os_name, sys_name = "linux", "posix", "Linux"
+        machine = "aarch64" if "aarch64" in plat else "x86_64"
+    return {
+        "python_version": py_ver,
+        "python_full_version": f"{py_ver}.0",
+        "sys_platform": sys_plat,
+        "os_name": os_name,
+        "platform_system": sys_name,
+        "platform_machine": machine,
+        "implementation_name": "cpython",
+        "platform_python_implementation": "CPython",
+        "extra": "",
+    }
+
+
+def _requires_dist_compatible(
+    requires_dist: list[str] | tuple[str, ...],
+    slug: str,
+    plat: str,
+    *,
+    expected_abi: str = "cp312",
+) -> bool:
+    is_darwin = plat.startswith("darwin_")
+    for raw in requires_dist:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        req_part, _, marker_part = text.partition(";")
+        if marker_part:
+            # Skip optional extras; only evaluate unconditional / runtime markers.
+            if re.search(r"\bextra\s*==", marker_part):
+                continue
+            try:
+                from packaging.markers import Marker
+            except ImportError:
+                try:
+                    from pip._vendor.packaging.markers import Marker
+                except ImportError:
+                    Marker = None
+            if Marker is not None:
+                try:
+                    if not Marker(marker_part.strip()).evaluate(_marker_environment_for(expected_abi, plat)):
+                        continue
+                except Exception:
+                    pass
+        dep_name = _canonicalize_name(re.split(r"[<>=!~;\s\[\]]+", req_part.strip(), maxsplit=1)[0])
+        acc_kind = _is_accelerator_dependency(dep_name)
+        if acc_kind is None:
+            continue
+        if slug in {"cpu", "pypi"} and not is_darwin:
+            return False
+        if slug.startswith("rocm") and acc_kind in {"cuda", "directml"}:
+            return False
+        if slug.startswith("cu") and acc_kind in {"rocm", "directml"}:
+            return False
+        if slug == "directml" and acc_kind in {"cuda", "rocm"}:
+            return False
     return True
 
 
@@ -169,11 +348,13 @@ def parse_wheel_filename(filename: str) -> tuple[str, str, list[str], list[str],
     )
 
 
-def wheel_matches_target(filename: str, expected_abi: str, expected_platform: str) -> bool:
-    parsed = parse_wheel_filename(filename)
-    if not parsed:
-        return False
-    _, _, py_tags, abi_tags, plat_tags = parsed
+def _tags_match_target(
+    py_tags: list[str],
+    abi_tags: list[str],
+    plat_tags: list[str],
+    expected_abi: str,
+    expected_platform: str,
+) -> bool:
     abi_ok = False
     if expected_abi in abi_tags:
         abi_ok = True
@@ -201,6 +382,14 @@ def wheel_matches_target(filename: str, expected_abi: str, expected_platform: st
     return expected_platform in plat_tags
 
 
+def wheel_matches_target(filename: str, expected_abi: str, expected_platform: str) -> bool:
+    parsed = parse_wheel_filename(filename)
+    if not parsed:
+        return False
+    _, _, py_tags, abi_tags, plat_tags = parsed
+    return _tags_match_target(py_tags, abi_tags, plat_tags, expected_abi, expected_platform)
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -209,19 +398,66 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _verify_zip_wheel(path: Path) -> bool:
+def _read_wheel_archive_metadata(path: Path) -> dict | None:
     if path.is_symlink() or not path.is_file():
-        return False
+        return None
     try:
         with zipfile.ZipFile(path, "r") as zf:
             if zf.testzip() is not None:
-                return False
+                return None
             names = zf.namelist()
-            if not any(name.endswith(".dist-info/WHEEL") for name in names):
-                return False
+            wheel_file = next((name for name in names if name.endswith(".dist-info/WHEEL")), None)
+            if not wheel_file:
+                return None
+            wheel_text = zf.read(wheel_file).decode("utf-8", errors="replace")
+            wheel_tags = []
+            for line in wheel_text.splitlines():
+                if line.startswith("Tag:"):
+                    tag_val = line.split(":", 1)[1].strip()
+                    parts = tag_val.split("-")
+                    if len(parts) == 3:
+                        wheel_tags.append(tuple(parts))
+            meta_file = next((name for name in names if name.endswith(".dist-info/METADATA")), None)
+            name_val = ""
+            ver_val = ""
+            requires_dist = []
+            if meta_file:
+                meta_text = zf.read(meta_file).decode("utf-8", errors="replace")
+                for line in meta_text.splitlines():
+                    if not line.strip():
+                        break
+                    if line.startswith("Name:") and not name_val:
+                        name_val = line.split(":", 1)[1].strip()
+                    elif line.startswith("Version:") and not ver_val:
+                        ver_val = line.split(":", 1)[1].strip()
+                    elif line.startswith("Requires-Dist:"):
+                        requires_dist.append(line.split(":", 1)[1].strip())
+            return {
+                "name": name_val,
+                "version": ver_val,
+                "requires_dist": requires_dist,
+                "wheel_tags": wheel_tags,
+            }
     except (zipfile.BadZipFile, OSError, ValueError):
-        return False
-    return True
+        return None
+
+
+def _verify_zip_wheel(
+    path: Path,
+    *,
+    expected_abi: str | None = None,
+    expected_platform: str | None = None,
+) -> dict | None:
+    info = _read_wheel_archive_metadata(path)
+    if info is None:
+        return None
+    if expected_abi and expected_platform and info["wheel_tags"]:
+        if not any(
+            _tags_match_target([py], [abi], [plat], expected_abi, expected_platform)
+            for py, abi, plat in info["wheel_tags"]
+        ):
+            return None
+    return info
 
 
 def meta_path_for(whl_path: Path) -> Path:
@@ -239,14 +475,19 @@ def verify_cached_wheel(
     expected_abi: str,
     expected_platform: str,
     expected_index_slug: str,
+    *,
+    quarantine: bool = True,
 ) -> bool:
     meta_path = meta_path_for(whl_path)
     if whl_path.is_symlink() or not whl_path.is_file() or meta_path.is_symlink() or not meta_path.is_file():
-        _quarantine_wheel(whl_path)
+        if quarantine:
+            _quarantine_wheel(whl_path)
         return False
     if not wheel_matches_target(whl_path.name, expected_abi, expected_platform):
         return False
-    if not _wheel_compatible_with_bucket(whl_path.name, expected_index_slug):
+    if not _wheel_compatible_with_bucket(
+        whl_path.name, expected_index_slug, expected_platform=expected_platform
+    ):
         return False
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -258,17 +499,31 @@ def verify_cached_wheel(
             or meta.get("platform") != expected_platform
             or meta.get("index_slug") != expected_index_slug
         ):
-            _quarantine_wheel(whl_path)
+            if quarantine:
+                _quarantine_wheel(whl_path)
             return False
-        if not _verify_zip_wheel(whl_path):
-            _quarantine_wheel(whl_path)
+        wheel_info = _verify_zip_wheel(
+            whl_path, expected_abi=expected_abi, expected_platform=expected_platform
+        )
+        if wheel_info is None:
+            if quarantine:
+                _quarantine_wheel(whl_path)
+            return False
+        if not _wheel_compatible_with_bucket(
+            whl_path.name,
+            expected_index_slug,
+            expected_platform=expected_platform,
+            wheel_metadata=wheel_info,
+        ):
             return False
         if _sha256_file(whl_path) != meta.get("sha256"):
-            _quarantine_wheel(whl_path)
+            if quarantine:
+                _quarantine_wheel(whl_path)
             return False
         return True
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        _quarantine_wheel(whl_path)
+        if quarantine:
+            _quarantine_wheel(whl_path)
         return False
 
 
@@ -305,7 +560,9 @@ def inspect_cached_wheel_metadata(
         return False, "invalid_wheel_entry", None
     if not wheel_matches_target(whl_path.name, expected_abi, expected_platform):
         return False, "incompatible_target", None
-    if not _wheel_compatible_with_bucket(whl_path.name, expected_index_slug):
+    if not _wheel_compatible_with_bucket(
+        whl_path.name, expected_index_slug, expected_platform=expected_platform
+    ):
         return False, "incompatible_backend", None
     meta_path = meta_path_for(whl_path)
     if meta_path.is_symlink():
@@ -460,9 +717,14 @@ def promote_downloaded_wheels(
             with contextlib.suppress(OSError):
                 whl.unlink()
             continue
-        if not wheel_matches_target(whl.name, py_abi, plat) or not _verify_zip_wheel(whl):
+        if not wheel_matches_target(whl.name, py_abi, plat):
             raise ValueError(f"downloaded_wheel_corrupt:{whl.name}")
-        if not _wheel_compatible_with_bucket(whl.name, index_slug):
+        wheel_info = _verify_zip_wheel(whl, expected_abi=py_abi, expected_platform=plat)
+        if wheel_info is None:
+            raise ValueError(f"downloaded_wheel_corrupt:{whl.name}")
+        if not _wheel_compatible_with_bucket(
+            whl.name, index_slug, expected_platform=plat, wheel_metadata=wheel_info
+        ):
             raise ValueError(f"wheelcache_incompatible_backend_wheel:{whl.name}:{index_slug}")
         digest = _sha256_file(whl)
         meta = {
