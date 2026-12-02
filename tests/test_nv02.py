@@ -46,15 +46,21 @@ pip_install_with_scope main {str(fake)!r} -c constraints audio-separator==0.23.0
 @pytest.mark.parametrize('operation', ['install', 'repair'])
 def test_download_and_install_resolve_exact_cuda_local_version(tmp_path, monkeypatch, operation):
     from tests.test_stage_i3_modular_provisioning import _build_wheel
+    stage = tmp_path / 'stage-cu128'
+    _build_wheel(stage, 'torch', '2.10.0+cu128')
     cuda = tmp_path / 'cp312-linux_x86_64/cu128'; cuda.mkdir(parents=True)
-    _build_wheel(cuda, 'torch', '2.10.0+cu128')
+    wheels.promote_downloaded_wheels(stage, cuda, 'cp312', 'linux_x86_64', 'cu128')
     constraints = tmp_path / 'constraints'; constraints.write_text('torch==2.10.0+cu128\n')
     monkeypatch.setattr(wheels, 'python_abi_info', lambda _: ('cp312', 'Linux', 'x86_64'))
     commands = []
+    staged_snapshots = []
     def run(cmd, **kwargs):
         commands.append(cmd)
+        if '--find-links' in cmd:
+            fl_dir = Path(cmd[cmd.index('--find-links') + 1])
+            staged_snapshots.append((cmd[3], sorted(p.name for p in fl_dir.glob('*.whl'))))
         if 'download' in cmd:
-            assert str(cuda) in cmd and str(constraints) in cmd
+            assert str(constraints) in cmd
             assert '--index-url' not in cmd
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(wheels.subprocess, 'run', run)
@@ -62,8 +68,10 @@ def test_download_and_install_resolve_exact_cuda_local_version(tmp_path, monkeyp
         backend='cuda', find_links=[cuda], constraints=str(constraints))
     assert any('download' in cmd for cmd in commands)
     for cmd in commands:
-        assert str(cuda) in cmd and str(tmp_path / 'cp312-linux_x86_64/pypi') in cmd
+        assert str(cuda) not in cmd and str(tmp_path / 'cp312-linux_x86_64/pypi') not in cmd
+        assert '.tmp-verified-' in ' '.join(cmd)
         assert not any('/rocm' in arg or arg.endswith('/cpu') for arg in cmd)
+    assert staged_snapshots and all('torch-2.10.0+cu128-' in name for _, names in staged_snapshots for name in names)
 
 
 def fake_cuda(monkeypatch, *, defect=None):
