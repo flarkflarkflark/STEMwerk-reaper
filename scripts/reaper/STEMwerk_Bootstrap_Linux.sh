@@ -963,7 +963,7 @@ set_status() {
 
 audio_dependency_failure_is_deterministic() {
   [ -f "$1" ] || return 1
-  grep -Eiq 'ResolutionImpossible|No matching distribution found|wheelcache_offline_miss:|unsupported or incomplete pip option:' "$1"
+  grep -Eiq 'ResolutionImpossible|No matching distribution found|wheelcache_offline_miss:|wheelcache_sdist_unsupported:|unsupported or incomplete pip option:' "$1"
 }
 
 detect_build_tools_missing_log() {
@@ -1540,18 +1540,18 @@ install_drumsep_mdxc_packages() {
   _py="$1"
   # audio-separator also declares diffq for its Demucs model family. STEMwerk's
   # managed Direct Kit model is MDX23C and never imports that compiled module.
-  if ! pip_install_with_scope drumsep "${_py}" --no-cache-dir --no-deps \
+  if ! pip_install_with_scope drumsep "${_py}" --no-cache-dir --no-deps --only-binary=:all: \
     "audio-separator==${DRUMSEP_AUDIO_SEPARATOR_VERSION}"; then
     return 1
   fi
-  pip_install_with_scope drumsep "${_py}" --no-cache-dir \
+  pip_install_with_scope drumsep "${_py}" --no-cache-dir --only-binary=:all: \
     "numpy==${DRUMSEP_NUMPY_VERSION}" \
     "onnxruntime==${DRUMSEP_ONNXRUNTIME_VERSION}" \
     "onnx==${DRUMSEP_ONNX_VERSION}" \
     "onnx2torch==${DRUMSEP_ONNX2TORCH_VERSION}" \
     "onnx2torch-py313==${DRUMSEP_ONNX2TORCH_PY313_VERSION}" \
     "numba==${DRUMSEP_NUMBA_VERSION}" \
-    "beartype==0.18.5" "einops==0.8.2" "julius==0.2.7" \
+    "beartype==0.18.5" "einops==0.8.2" "julius==0.2.8" \
     "librosa==0.11.0" "ml_collections==1.1.0" "pydub==0.25.1" "pyyaml==6.0.3" \
     "requests==2.34.2" "resampy==0.4.3" "rotary-embedding-torch==0.6.5" \
     "samplerate==0.1.0" "scipy==1.17.1" "six==1.17.0" "tqdm==4.67.3"

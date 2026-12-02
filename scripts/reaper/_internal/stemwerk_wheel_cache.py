@@ -405,8 +405,23 @@ def promote_downloaded_wheels(
     plat: str,
     index_slug: str,
 ) -> list[Path]:
-    promoted = []
-    for whl in sorted(stage_dir.glob("*.whl")):
+    staged_entries = sorted(p for p in stage_dir.iterdir() if not p.name.endswith(".whl.meta.json"))
+    non_wheels = [
+        p.name for p in staged_entries
+        if p.is_symlink() or not p.is_file() or not p.name.endswith(".whl")
+    ]
+    if non_wheels:
+        detail = ",".join(non_wheels)
+        print(
+            f"wheelcache_sdist_unsupported: managed wheelcache requires binary wheels; "
+            f"cannot silently discard downloaded non-wheel artifact(s): {detail}",
+            file=sys.stderr,
+        )
+        raise ValueError(f"wheelcache_sdist_unsupported:{detail}")
+
+    prepared = []
+    verified_at = int(time.time())
+    for whl in staged_entries:
         if not wheel_matches_target(whl.name, py_abi, plat) or not _verify_zip_wheel(whl):
             raise ValueError(f"downloaded_wheel_corrupt:{whl.name}")
         digest = _sha256_file(whl)
@@ -417,7 +432,7 @@ def promote_downloaded_wheels(
             "py_abi": py_abi,
             "platform": plat,
             "index_slug": index_slug,
-            "verified_at": int(time.time()),
+            "verified_at": verified_at,
         }
         tmp_meta = stage_dir / (whl.name + ".meta.json")
         with tmp_meta.open("w", encoding="utf-8") as f:
@@ -425,6 +440,10 @@ def promote_downloaded_wheels(
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
+        prepared.append((whl, tmp_meta))
+
+    promoted = []
+    for whl, tmp_meta in prepared:
         target_whl = bucket / whl.name
         target_meta = meta_path_for(target_whl)
         os.replace(tmp_meta, target_meta)

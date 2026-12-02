@@ -200,7 +200,7 @@
   },
   "nvidia_provisioning_identity": {
     "STEMwerk_Bootstrap_Linux.sh": {
-      "current_sha256": "97918081facf84675028b81fc07416ac15484c42245682d738cf924059ba24db",
+      "current_sha256": "6139d7d6b29471f1d8b80e01fa3cdd41f7324b13fcd19cda7b2e2e9bbe2b9d8c",
       "baseline_sha256": "15acceaf0421aa574029c0a055800e71806c87955719aa495349a453496a29ee",
       "reverse_line_edits": [
         [
@@ -287,6 +287,21 @@
           1120,
           1122,
           ""
+        ],
+        [
+          1542,
+          1543,
+          "  if ! pip_install_with_scope drumsep \"${_py}\" --no-cache-dir --no-deps \\\n"
+        ],
+        [
+          1546,
+          1547,
+          "  pip_install_with_scope drumsep \"${_py}\" --no-cache-dir \\\n"
+        ],
+        [
+          1553,
+          1554,
+          "    \"beartype==0.18.5\" \"einops==0.8.2\" \"julius==0.2.7\" \\\n"
         ],
         [
           1779,
