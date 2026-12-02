@@ -1810,6 +1810,10 @@ local function appendDrumsepRuntimeBlock(lines, title, runtimePython, stateData,
     appendKey(lines, "python_exists", fileExists(runtimePython) and "yes" or "no")
     appendKey(lines, "runtime_status", trim(stateData.STATUS or stateData.DRUMSEP_CUDA_RUNTIME_STATUS or stateData.DRUMSEP_DIRECTML_RUNTIME_STATUS or stateData.DRUMSEP_RUNTIME_STATUS or stateData.DRUMSEP_ROCM_RUNTIME_STATUS) ~= "" and trim(stateData.STATUS or stateData.DRUMSEP_CUDA_RUNTIME_STATUS or stateData.DRUMSEP_DIRECTML_RUNTIME_STATUS or stateData.DRUMSEP_RUNTIME_STATUS or stateData.DRUMSEP_ROCM_RUNTIME_STATUS) or "unknown")
     appendKey(lines, "runtime_reason", trim(stateData.STATUS_REASON or stateData.DRUMSEP_CUDA_RUNTIME_DETAIL or stateData.DRUMSEP_DIRECTML_RUNTIME_DETAIL or stateData.DRUMSEP_RUNTIME_DETAIL or stateData.DRUMSEP_ROCM_RUNTIME_DETAIL) ~= "" and trim(stateData.STATUS_REASON or stateData.DRUMSEP_CUDA_RUNTIME_DETAIL or stateData.DRUMSEP_DIRECTML_RUNTIME_DETAIL or stateData.DRUMSEP_RUNTIME_DETAIL or stateData.DRUMSEP_ROCM_RUNTIME_DETAIL) or "unknown")
+    local failureDetail = trim(stateData.DRUMSEP_FAILURE_DETAIL or stateData.DRUMSEP_ROCM_FAILURE_DETAIL or "")
+    if failureDetail ~= "" then
+        appendKey(lines, "runtime_failure_detail", failureDetail)
+    end
     if probe and probe.data then
         appendKey(lines, "audio_separator_version", probe.data.audio_separator or "unknown")
         appendKey(lines, "numpy_version", probe.data.numpy or "unknown")
@@ -3073,6 +3077,9 @@ local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLo
         appendKey(lines, "provisioning_" .. component .. "_health", item.status)
         appendKey(lines, "provisioning_" .. component .. "_attempt_id", item.receipt.ATTEMPT_ID or "none")
         appendKey(lines, "provisioning_" .. component .. "_reason", item.receipt.BOOTSTRAP_STATUS_REASON or item.receipt.STATUS_REASON or "none")
+        if trim(item.receipt.FAILURE_DETAIL or "") ~= "" then
+            appendKey(lines, "provisioning_" .. component .. "_detail", trim(item.receipt.FAILURE_DETAIL))
+        end
         local id = item.receipt.ATTEMPT_ID or ""
         if item.currentFailure and not seenAttempts[id] then provisioningFatalErrors = provisioningFatalErrors + 1 end
         seenAttempts[id] = true

@@ -11443,6 +11443,11 @@ do
                 or raw == "runtime_changed" or raw == "drum_runtime_missing" then
                 return T("components_verification_failed") .. " (" .. raw .. ")"
             end
+            if baseCode == "package_install_failed" or baseCode == "cpu_torch_install_failed"
+                or baseCode == "rocm_torch_install_failed" or baseCode == "pip_upgrade_failed"
+                or baseCode == "venv_create_failed" or baseCode == "wheelcache_sdist_unsupported" then
+                return T("components_runtime_provision_failed") .. " (" .. raw .. ")"
+            end
             if baseCode == "wheelcache_offline_miss" then
                 return T("components_wheelcache_offline_miss")
             end

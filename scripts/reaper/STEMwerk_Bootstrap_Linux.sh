@@ -765,6 +765,46 @@ drumsep_rocm_runtime_python() {
   printf "%s/.venv-drumsep-rocm/bin/python\n" "${RUNTIME_BASE}"
 }
 
+extract_safe_package_failure_detail() {
+  _err_log="$1"
+  [ -f "${_err_log}" ] || return 0
+  "${PYTHON:-python3}" -I -B - "${_err_log}" <<'PYDETAIL' 2>/dev/null || true
+from pathlib import Path
+import re, sys
+
+lines = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()
+picked = ""
+patterns = (
+    "wheelcache_sdist_unsupported:",
+    "wheelcache_incompatible_backend_wheel:",
+    "wheelcache_offline_miss:",
+    "ERROR: No matching distribution found for ",
+    "ERROR: Could not find a version that satisfies the requirement ",
+    "ERROR: ResolutionImpossible",
+    "No matching distribution found for ",
+)
+for raw in reversed(lines[-120:]):
+    line = raw.strip()
+    if any(pat in line for pat in patterns):
+        picked = line
+        break
+if not picked:
+    for raw in reversed(lines[-80:]):
+        line = raw.strip()
+        if line.startswith("ERROR:"):
+            picked = line
+            break
+if picked:
+    picked = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", picked)
+    picked = re.sub(r"(https?://)[^/@\s]+@", r"\1***@", picked)
+    picked = re.sub(r"(https?://[^\s?#]+)[?#][^\s]*", r"\1", picked)
+    picked = re.sub(r"\s+", " ", picked).strip()
+    if len(picked) > 180:
+        picked = picked[:177].rstrip() + "..."
+    print(picked)
+PYDETAIL
+}
+
 write_drumsep_state() {
   _status="$1"
   _model_status="${2:-missing}"
@@ -775,6 +815,14 @@ write_drumsep_state() {
   _model_file="${_model_dir}/${DRUMSEP_MODEL_FILE}"
   _model_yaml="${_model_dir}/${DRUMSEP_MODEL_YAML}"
   _last_check="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)"
+  _failure_detail=""
+  if [ "${_status}" != "ok" ]; then
+    case "${_detail}" in
+      package_install_failed|cpu_torch_install_failed|pip_upgrade_failed|pip_check_failed)
+        _failure_detail="$(extract_safe_package_failure_detail "$(drumsep_log_file)")"
+        ;;
+    esac
+  fi
 
   _versions=""
   if [ -x "${_py}" ]; then
@@ -801,6 +849,7 @@ PY
   {
     echo "STATUS=${_status}"
     [ -n "${_detail}" ] && echo "STATUS_REASON=${_detail}"
+    [ -n "${_failure_detail}" ] && echo "DRUMSEP_FAILURE_DETAIL=${_failure_detail}"
     echo "DRUMSEP_RUNTIME_STATUS=${_status}"
     [ -n "${_detail}" ] && echo "DRUMSEP_RUNTIME_DETAIL=${_detail}"
     echo "DRUMSEP_PYTHON=${_py}"
@@ -833,6 +882,14 @@ write_drumsep_rocm_state() {
   _model_yaml="${_model_dir}/${DRUMSEP_MODEL_YAML}"
   _last_check="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)"
   _tmp_dir="${DRUMSEP_ROCM_TMPDIR:-}"
+  _rocm_failure_detail=""
+  if [ "${_status}" != "ok" ]; then
+    case "${_detail}" in
+      package_install_failed|rocm_torch_install_failed|pip_upgrade_failed|pip_check_failed)
+        _rocm_failure_detail="$(extract_safe_package_failure_detail "$(drumsep_rocm_log_file)")"
+        ;;
+    esac
+  fi
 
   _versions=""
   if [ -x "${_py}" ]; then
@@ -894,6 +951,7 @@ PY
   {
     echo "STATUS=${_status}"
     [ -n "${_detail}" ] && echo "STATUS_REASON=${_detail}"
+    [ -n "${_rocm_failure_detail}" ] && echo "DRUMSEP_ROCM_FAILURE_DETAIL=${_rocm_failure_detail}"
     echo "DRUMSEP_ROCM_RUNTIME_STATUS=${_status}"
     [ -n "${_detail}" ] && echo "DRUMSEP_ROCM_RUNTIME_DETAIL=${_detail}"
     echo "DRUMSEP_ROCM_PYTHON=${_py}"
@@ -992,7 +1050,7 @@ set_status() {
 
 audio_dependency_failure_is_deterministic() {
   [ -f "$1" ] || return 1
-  grep -Eiq 'ResolutionImpossible|No matching distribution found|wheelcache_offline_miss:|wheelcache_sdist_unsupported:|unsupported or incomplete pip option:' "$1"
+  grep -Eiq 'ResolutionImpossible|No matching distribution found|wheelcache_offline_miss:|wheelcache_sdist_unsupported:|wheelcache_incompatible_backend_wheel:|unsupported or incomplete pip option:' "$1"
 }
 
 detect_build_tools_missing_log() {
@@ -1456,10 +1514,14 @@ try:
             raise ValueError(f"{distribution} expected {expected}, found {actual}")
     import torch
     from audio_separator.separator import Separator
+    from stemwerk_component_setup import evaluate_drumsep_runtime_dependencies
     from stemwerk_drumsep_process import (
         DirectDemixValidationError, _apply_separator_requested_device, load_verified_drumsep_model,
     )
 
+    dep_report = evaluate_drumsep_runtime_dependencies(source=source, backend=backend, check_torch=True)
+    if not dep_report["ok"]:
+        raise RuntimeError("drumsep_dependency_consistency_failed:" + ";".join(dep_report["errors"]))
     version = str(torch.__version__)
     hip = torch.version.hip
     if source == "cpu":
@@ -1759,6 +1821,24 @@ install_drumsep_rocm_runtime() {
   return 0
 }
 
+verify_drumsep_cpu_torch_stack() {
+  _vt_py="$1"
+  [ -n "${_vt_py}" ] && [ -x "${_vt_py}" ] || return 1
+  "${_vt_py}" -m pip --version >/dev/null 2>&1 || return 1
+  "${_vt_py}" -I -B - "${DRUMSEP_TORCH_VERSION}+cpu" "${DRUMSEP_TORCHVISION_VERSION}+cpu" <<'PYDRUMTORCH' >/dev/null 2>&1
+import importlib.metadata as md, sys
+import torch, torchvision
+
+exp_t, exp_v = sys.argv[1], sys.argv[2]
+if md.version("torch") != exp_t or md.version("torchvision") != exp_v:
+    raise SystemExit(1)
+if str(getattr(torch, "__version__", "")) != exp_t or str(getattr(torchvision, "__version__", "")) != exp_v:
+    raise SystemExit(1)
+if getattr(torch.version, "hip", None) or getattr(torch.version, "cuda", None):
+    raise SystemExit(1)
+PYDRUMTORCH
+}
+
 install_drumsep_runtime() {
   _drumsep_log="$(drumsep_log_file)"
   _drumsep_py="$(drumsep_runtime_python)"
@@ -1772,6 +1852,74 @@ install_drumsep_runtime() {
     if verify_drumsep_runtime; then
       log_step "Existing DrumSep runtime verified; skipping reinstall"
       return 0
+    fi
+    if verify_drumsep_cpu_torch_stack "${_drumsep_py}"; then
+      log_step "drumsep_torch_stack_preserved=targeted_repair_without_reinstall"
+      clear_drumsep_substep_state
+      set_drumsep_substep_progress "3" "${_drumsep_step_total}" "Installing DrumSep packages"
+      if command -v wheelcache_pip_available >/dev/null 2>&1 && wheelcache_pip_available && [ -z "$(bundled_drumsep_wheelhouse_dir || true)" ]; then
+        prepare_drumsep_torch_wheelcache "cpu" "${_drumsep_py}" "${DRUMSEP_CPU_TORCH_INDEX_URL}"
+      fi
+      write_drumsep_pip_constraints "${_drumsep_py}" "cpu" || true
+      _drumsep_repair_plan="$(STEMWERK_SETUP_INTERNAL="${SCRIPT_DIR}/_internal" "${_drumsep_py}" -I -B - <<'PYREPAIR' 2>/dev/null || true
+import os, sys
+sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+from stemwerk_component_setup import evaluate_drumsep_runtime_dependencies, repair_targets_for_drumsep_dependencies
+plan = repair_targets_for_drumsep_dependencies(
+    evaluate_drumsep_runtime_dependencies(source="cpu", backend="cpu", check_torch=False)
+)
+for pkg in plan["force_reinstall_no_deps"]:
+    print("reinstall|" + pkg)
+for pkg in plan["install_packages"]:
+    print("install|" + pkg)
+PYREPAIR
+)"
+      _repair_rc=0
+      if [ -n "${_drumsep_repair_plan}" ]; then
+        set --
+        if [ -n "${DRUMSEP_CONSTRAINTS_FILE:-}" ] && [ -f "${DRUMSEP_CONSTRAINTS_FILE}" ]; then
+          set -- -c "${DRUMSEP_CONSTRAINTS_FILE}"
+        fi
+        while IFS='|' read -r _rkind _rpkg; do
+          [ -n "${_rpkg}" ] || continue
+          if [ "${_rkind}" = "reinstall" ]; then
+            pip_install_with_scope drumsep "${_drumsep_py}" --no-cache-dir --only-binary=:all: "$@" --force-reinstall --no-deps "${_rpkg}" >> "${_drumsep_log}" 2>&1 || _repair_rc=1
+          fi
+        done <<EOF
+${_drumsep_repair_plan}
+EOF
+      fi
+      if [ "${_repair_rc}" -ne 0 ] || ! install_drumsep_mdxc_packages "${_drumsep_py}" >> "${_drumsep_log}" 2>&1; then
+        STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+        DRUMSEP_CONSTRAINTS_FILE=""
+        if audio_dependency_failure_is_deterministic "${_drumsep_log}"; then
+          write_drumsep_state "install_failed" "missing" "package_install_failed"
+          return 1
+        fi
+        log_step "Targeted DrumSep repair failed; falling back to clean rebuild"
+      else
+        STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+        DRUMSEP_CONSTRAINTS_FILE=""
+        if verify_drumsep_package_integrity "${_drumsep_py}" >> "${_drumsep_log}" 2>&1; then
+          set_drumsep_substep_progress "4" "${_drumsep_step_total}" "Verifying DrumSep runtime"
+          if ! ensure_drumsep_assets "${_drumsep_py}" "$(model_cache_dir)"; then
+            case "${DRUMSEP_PREFETCH_DETAIL:-}" in
+              asset_integrity_mismatch:*)
+                write_drumsep_state "install_failed" "missing" "model_integrity_failed"
+                ;;
+              *)
+                write_drumsep_state "install_failed" "missing" "model_download_failed"
+                ;;
+            esac
+            return 1
+          fi
+          if verify_drumsep_runtime; then
+            log_step "DrumSep targeted repair verification complete"
+            return 0
+          fi
+        fi
+        log_step "Targeted DrumSep post-repair verification failed; falling back to clean rebuild"
+      fi
     fi
     log_step "Existing DrumSep runtime failed verification; rebuilding"
   fi

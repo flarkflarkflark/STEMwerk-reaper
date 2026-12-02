@@ -533,7 +533,10 @@ function M.open(ctx)
         local stage = prog and prog.stage or "hardware_detect"
         local text = tr(STAGE_KEY[stage] or "components_stage_runtime_check")
         if stage == "runtime_install" then
-            text = text .. " (" .. backendDisplayName(effectiveBackend()) .. ")"
+            local stageBackend = (prog and prog.backend)
+                or (st.component and model.componentBackend(view, st.component, effectiveBackend()))
+                or effectiveBackend()
+            text = text .. " (" .. backendDisplayName(stageBackend) .. ")"
         end
         if st.component then text = text .. " · " .. componentName(st.component) end
         if prog and prog.stepLabel and prog.stepLabel ~= "" then
@@ -564,7 +567,12 @@ function M.open(ctx)
             local failed = {}
             for _, id in ipairs(ids) do
                 if outcome.errors[id] then
-                    failed[#failed + 1] = componentName(id) .. ": " .. ctx.reason(outcome.errors[id])
+                    local msg = componentName(id) .. ": " .. ctx.reason(outcome.errors[id])
+                    local detail = outcome.details and outcome.details[id]
+                    if type(detail) == "string" and detail ~= "" then
+                        msg = msg .. " [" .. detail .. "]"
+                    end
+                    failed[#failed + 1] = msg
                 end
             end
             if #failed > 0 then
@@ -771,6 +779,7 @@ function M.open(ctx)
                 model.logPush(activity, "info", outcomeText(lastOutcome))
             else
                 local errors = result and type(result.errors) == "table" and result.errors or nil
+                local details = result and type(result.details) == "table" and result.details or nil
                 for id, reason in pairs(errors or {}) do
                     failedReadiness[id] = failedReadiness[id] or {}
                     failedReadiness[id][applyOperation.backend] = reason
@@ -779,9 +788,17 @@ function M.open(ctx)
                     kind = "error",
                     key = "components_apply_failed",
                     errors = errors,
+                    details = details,
                     reason = result and result.reason or nil,
                     detail = result and result.detail or nil,
                 }
+                if details then
+                    for _, id in ipairs(ids) do
+                        if type(details[id]) == "string" and details[id] ~= "" then
+                            logDetail(componentName(id) .. ": " .. details[id])
+                        end
+                    end
+                end
                 logDetail(lastOutcome.detail)
             end
             launch("plan", false)

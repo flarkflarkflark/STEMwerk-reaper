@@ -113,16 +113,61 @@ else:
     raise AssertionError(f"Unexpected Python call: {args}")
 
 def module(name, **attrs):
-    sys.modules[name] = Namespace(**attrs)
+    mod = Namespace(**attrs)
+    sys.modules[name] = mod
+    return mod
 
-pins = {"audio-separator": "0.34.1", "numpy": "2.4.6", "onnx": "1.21.0",
-        "onnxruntime": "1.26.0", "onnx2torch": "1.5.15", "numba": "0.65.1"}
-importlib.metadata.version = lambda name: pins.get(name, "")
-for name in ("numpy", "onnx", "onnxruntime", "onnx2torch", "soundfile"):
+has_rocm = ".venv-drumsep-rocm" in str(Path(__file__).parent.parent)
+_FAKE_PINS = {
+    "audio-separator": "0.34.1",
+    "numpy": "2.4.6",
+    "onnx": "1.21.0",
+    "onnxruntime": "1.26.0",
+    "onnx2torch": "1.5.15",
+    "onnx2torch-py313": "1.6.0",
+    "numba": "0.65.1",
+    "beartype": "0.18.5",
+    "einops": "0.8.2",
+    "julius": "0.2.8",
+    "librosa": "0.11.0",
+    "llvmlite": "0.47.0",
+    "ml-collections": "1.1.0",
+    "pydub": "0.25.1",
+    "PyYAML": "6.0.3",
+    "requests": "2.34.2",
+    "resampy": "0.4.3",
+    "rotary-embedding-torch": "0.6.5",
+    "samplerate": "0.1.0",
+    "scipy": "1.17.1",
+    "six": "1.17.0",
+    "tqdm": "4.67.3",
+    "soundfile": "0.14.0",
+    "torch": "2.10.0+rocm7.0" if has_rocm else "2.12.0+cpu",
+    "torchvision": "0.25.0+rocm7.0" if has_rocm else "0.27.0+cpu",
+}
+if has_rocm:
+    _FAKE_PINS["torchaudio"] = "2.10.0+rocm7.0"
+def _fake_version(name):
+    if name not in _FAKE_PINS:
+        raise importlib.metadata.PackageNotFoundError(name)
+    return _FAKE_PINS[name]
+importlib.metadata.version = _fake_version
+importlib.metadata.distributions = lambda: [
+    Namespace(metadata={"Name": pkg}, version=ver, requires=["diffq>=0.2"] if pkg == "audio-separator" else [])
+    for pkg, ver in _FAKE_PINS.items()
+]
+for name in (
+    "numpy", "onnx", "onnxruntime", "onnx2torch", "soundfile", "numba", "llvmlite",
+    "beartype", "einops", "julius", "librosa", "ml_collections", "pydub",
+    "requests", "resampy", "rotary_embedding_torch", "samplerate", "scipy",
+    "six", "tqdm", "yaml",
+):
     module(name)
+module("torchvision", __version__=_FAKE_PINS["torchvision"])
+if has_rocm:
+    module("torchaudio", __version__=_FAKE_PINS["torchaudio"])
 amd = Namespace(name="AMD Radeon RX 9070", gcnArchName="gfx1201", total_memory=16)
 igpu = Namespace(name="AMD Radeon 780M Graphics", gcnArchName="gfx1103", total_memory=2)
-has_rocm = ".venv-drumsep-rocm" in str(Path(__file__).parent.parent)
 adapters = [igpu, amd] if has_rocm and os.environ.get("CUDA_VISIBLE_DEVICES") != "" and not os.environ.get("TEST_NO_GPU") else []
 cuda = Namespace(is_available=lambda: bool(adapters), device_count=lambda: len(adapters),
                  get_device_properties=lambda i: adapters[i], get_device_name=lambda i: adapters[i].name,
@@ -154,8 +199,10 @@ class Separator:
         params = lambda: iter([Namespace(device=self.torch_device)])
         self.model_instance = Namespace(model_run=Namespace(parameters=params))
 
-module("audio_separator")
-module("audio_separator.separator", Separator=Separator)
+module("audio_separator", __path__=[])
+module("audio_separator.separator", __path__=[], Separator=Separator)
+module("audio_separator.separator.architectures", __path__=[])
+module("audio_separator.separator.architectures.mdxc_separator")
 exec(compile(code, "<bootstrap verifier>", "exec"))
 """
 

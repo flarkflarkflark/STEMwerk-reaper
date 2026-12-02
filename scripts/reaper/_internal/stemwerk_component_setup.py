@@ -92,8 +92,84 @@ DRUM_VENVS = {"cpu": ".venv-drumsep", "rocm": ".venv-drumsep-rocm"}
 DRUM_FAILURES = {
     "python_missing", "verify_failed", "pip_check_failed", "model_missing",
     "model_load_failed", "model_integrity_failed", "runtime_changed",
-    "drum_runtime_missing",
+    "drum_runtime_missing", "package_install_failed", "cpu_torch_install_failed",
+    "rocm_torch_install_failed", "pip_upgrade_failed", "venv_create_failed",
+    "wheelcache_sdist_unsupported", "wheelcache_offline_miss",
 }
+DRUMSEP_CPU_TORCH_PINS = {
+    "torch": "2.12.0+cpu",
+    "torchvision": "0.27.0+cpu",
+}
+DRUMSEP_ROCM_TORCH_STACKS = (
+    ("2.10.0+rocm7.0", "0.25.0+rocm7.0", "2.10.0+rocm7.0", "7.0.51831"),
+    ("2.9.1+rocm6.4", "0.24.1+rocm6.4", "2.9.1+rocm6.4", None),
+)
+DRUMSEP_MDXC_PINS = {
+    "audio-separator": "0.34.1",
+    "numpy": "2.4.6",
+    "onnxruntime": "1.26.0",
+    "onnx": "1.21.0",
+    "onnx2torch": "1.5.15",
+    "onnx2torch-py313": "1.6.0",
+    "numba": "0.65.1",
+    "beartype": "0.18.5",
+    "einops": "0.8.2",
+    "julius": "0.2.8",
+    "librosa": "0.11.0",
+    "ml-collections": "1.1.0",
+    "pydub": "0.25.1",
+    "PyYAML": "6.0.3",
+    "requests": "2.34.2",
+    "resampy": "0.4.3",
+    "rotary-embedding-torch": "0.6.5",
+    "samplerate": "0.1.0",
+    "scipy": "1.17.1",
+    "six": "1.17.0",
+    "tqdm": "4.67.3",
+}
+DRUMSEP_RUNTIME_IMPORTS = (
+    "audio_separator",
+    "audio_separator.separator",
+    "audio_separator.separator.architectures.mdxc_separator",
+    "torch",
+    "torchvision",
+    "onnxruntime",
+    "soundfile",
+    "numpy",
+    "numba",
+    "llvmlite",
+    "beartype",
+    "einops",
+    "julius",
+    "librosa",
+    "ml_collections",
+    "onnx",
+    "onnx2torch",
+    "pydub",
+    "requests",
+    "resampy",
+    "rotary_embedding_torch",
+    "samplerate",
+    "scipy",
+    "six",
+    "tqdm",
+    "yaml",
+)
+DRUMSEP_ALLOWED_MISSING = {"audio-separator": ("diffq", "diffq-fixed")}
+_URL_USERINFO_RE = re.compile(r"(https?://)[^/@\s]+@")
+_URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)[?#][^\s]*")
+_CONTROL_WS_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
+
+
+def _sanitize_failure_detail(raw, *, limit=180):
+    text = str(raw or "")
+    text = _CONTROL_WS_RE.sub(" ", text)
+    text = _URL_USERINFO_RE.sub(r"\1***@", text)
+    text = _URL_QUERY_RE.sub(r"\1", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        text = text[: limit - 3].rstrip() + "..."
+    return text
 
 PCI_FAMILIES = {
     "0x7550": "Navi 48",
@@ -498,6 +574,135 @@ def repair_targets_for_main_dependencies(report):
     }
 
 
+def evaluate_drumsep_runtime_dependencies(
+    *,
+    source="cpu",
+    backend=None,
+    check_imports=True,
+    check_metadata=True,
+    check_torch=True,
+    distributions=None,
+    environ=None,
+):
+    """Verify DrumSep backend versions, imports, and transitive closure."""
+    import importlib
+    import importlib.metadata as md
+
+    target_backend = backend or source
+    errors = []
+    missing_imports = []
+    version_mismatches = []
+
+    for dist_name, expected in DRUMSEP_MDXC_PINS.items():
+        try:
+            actual = md.version(dist_name)
+        except Exception:
+            errors.append(f"missing_pinned_distribution:{dist_name}")
+            version_mismatches.append(dist_name)
+        else:
+            if actual != expected:
+                errors.append(f"pin_mismatch:{dist_name}:{actual}!={expected}")
+                version_mismatches.append(dist_name)
+
+    if check_torch:
+        if source == "cpu":
+            for dist_name, expected in DRUMSEP_CPU_TORCH_PINS.items():
+                try:
+                    actual = md.version(dist_name)
+                except Exception:
+                    errors.append(f"missing_pinned_distribution:{dist_name}")
+                else:
+                    if actual != expected:
+                        errors.append(f"pin_mismatch:{dist_name}:{actual}!={expected}")
+            try:
+                import torch
+                import torchvision
+
+                t_ver = str(getattr(torch, "__version__", ""))
+                tv_ver = str(getattr(torchvision, "__version__", ""))
+                hip = getattr(getattr(torch, "version", None), "hip", None)
+                cuda = getattr(getattr(torch, "version", None), "cuda", None)
+                if t_ver != DRUMSEP_CPU_TORCH_PINS["torch"] or hip or cuda:
+                    errors.append(f"torch_backend_mismatch:expected_cpu:{t_ver}")
+                if tv_ver != DRUMSEP_CPU_TORCH_PINS["torchvision"]:
+                    errors.append(f"torchvision_backend_mismatch:expected_cpu:{tv_ver}")
+            except Exception as exc:
+                errors.append(f"torch_import_failed:{exc}")
+        elif source == "rocm":
+            try:
+                import torch
+                import torchvision
+                import torchaudio
+
+                t_ver = str(getattr(torch, "__version__", ""))
+                tv_ver = str(getattr(torchvision, "__version__", ""))
+                ta_ver = str(getattr(torchaudio, "__version__", ""))
+                hip = getattr(getattr(torch, "version", None), "hip", None)
+                valid_stack = any(
+                    (t_ver, tv_ver, ta_ver) == stack[:3]
+                    and bool(hip)
+                    and (stack[3] is None or hip == stack[3] or target_backend == "cpu")
+                    for stack in DRUMSEP_ROCM_TORCH_STACKS
+                )
+                if target_backend == "rocm":
+                    rx_stack = DRUMSEP_ROCM_TORCH_STACKS[0]
+                    valid_stack = (t_ver, tv_ver, ta_ver) == rx_stack[:3] and hip == rx_stack[3]
+                if not valid_stack:
+                    errors.append(f"torch_backend_mismatch:expected_rocm:{t_ver}")
+                for dist_name, loaded_ver in (("torch", t_ver), ("torchvision", tv_ver), ("torchaudio", ta_ver)):
+                    try:
+                        if md.version(dist_name) != loaded_ver:
+                            errors.append(f"pin_mismatch:{dist_name}:{md.version(dist_name)}!={loaded_ver}")
+                    except Exception:
+                        errors.append(f"missing_pinned_distribution:{dist_name}")
+            except Exception as exc:
+                errors.append(f"torch_import_failed:{exc}")
+
+    if check_imports:
+        imports = (*DRUMSEP_RUNTIME_IMPORTS, "torchaudio") if source == "rocm" else DRUMSEP_RUNTIME_IMPORTS
+        for mod_name in imports:
+            try:
+                importlib.import_module(mod_name)
+            except Exception as exc:
+                errors.append(f"import_failed:{mod_name}:{exc}")
+                missing_imports.append(mod_name)
+
+    required_roots = tuple(DRUMSEP_MDXC_PINS) + (("torch", "torchvision", "torchaudio") if source == "rocm" else ("torch", "torchvision"))
+    metadata_report = (
+        evaluate_distribution_consistency(
+            required_roots=required_roots,
+            allowed_missing=DRUMSEP_ALLOWED_MISSING,
+            distributions=distributions,
+            environ=environ,
+        )
+        if check_metadata
+        else {
+            "ok": True,
+            "errors": [],
+            "checked_distributions": 0,
+            "installed_versions": {},
+            "missing_packages": [],
+            "conflicting_packages": [],
+        }
+    )
+    errors.extend(metadata_report["errors"])
+    return {
+        "ok": not errors,
+        "errors": sorted(set(errors)),
+        "missing_imports": sorted(set(missing_imports)),
+        "version_mismatches": sorted(set(version_mismatches)),
+        "metadata_errors": metadata_report["errors"],
+        "installed_versions": metadata_report["installed_versions"],
+        "missing_packages": metadata_report["missing_packages"],
+        "conflicting_packages": metadata_report["conflicting_packages"],
+    }
+
+
+def repair_targets_for_drumsep_dependencies(report):
+    """Identify non-torch DrumSep packages needing targeted repair/reinstall."""
+    return repair_targets_for_main_dependencies(report)
+
+
 def cuda_runtime_available(*, require_device=True):
     """Complete CUDA component dependency readiness, separate from torch identity.
 
@@ -702,6 +907,13 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
                 row.setdefault("runtime_verified", {})[backend] = drum_ok
                 if reason:
                     row.setdefault("runtime_details", {})[backend] = reason
+                elif not drum_ok and base is not None:
+                    drum_dep_map = probes.get("drum_dependency_consistency", {})
+                    receipt_src = (state or {}).get("drum_verification", {}).get(backend, {}).get("source")
+                    src_key = receipt_src if receipt_src in drum_dep_map else backend
+                    drum_dep = drum_dep_map.get(src_key)
+                    if isinstance(drum_dep, dict) and drum_dep.get("ok") is False:
+                        row.setdefault("runtime_details", {}).setdefault(backend, "dependency_consistency_failed")
             runtime_ok = all(probes.get(name, {}).get(backend) for name in runtime if name != "drum")
             if drum_ok and runtime_ok and ("drum" not in runtime or backend != "rocm" or rocm_hw):
                 row[backend] = "models_missing" if missing else "ready"
@@ -718,10 +930,15 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
                 dep_check = probes.get("dependency_consistency")
                 if isinstance(dep_check, dict) and dep_check.get("ok") is False and "main" in runtime:
                     row.setdefault("runtime_details", {}).setdefault(backend, "dependency_consistency_failed")
-        if (state or {}).get("component_verification", {}).get(cid, {}).get("status") == "failed":
-            failed_backend = state["component_verification"][cid].get("backend")
+        comp_ver_entry = (state or {}).get("component_verification", {}).get(cid, {})
+        if comp_ver_entry.get("status") == "failed":
+            failed_backend = comp_ver_entry.get("backend")
             # Distinguishes a recorded verification FAILURE from "not verified yet".
             row["verification_failed"] = failed_backend if failed_backend in ("cpu", "rocm", "cuda") else True
+            failure_detail = _sanitize_failure_detail(comp_ver_entry.get("detail", ""))
+            if failure_detail:
+                for target_b in (failed_backend,) if failed_backend in ("cpu", "rocm", "cuda") else ("cpu", "rocm", "cuda"):
+                    row.setdefault("runtime_failure_details", {})[target_b] = failure_detail
             for target_b in (failed_backend,) if failed_backend in ("cpu", "rocm", "cuda") else ("cpu", "rocm", "cuda"):
                 if row.get(target_b) == "ready":
                     row[target_b] = "runtime_unverified" if target_b == "cpu" else "backend_unverified"
@@ -907,32 +1124,36 @@ print(json.dumps({
 }))
 """
 DRUM_PROBE = """
-import importlib, importlib.metadata as md, json
-import sys, torch
-sys.path.insert(0, sys.argv[1])
-from stemwerk_core import devices
-for package in ("audio_separator.separator", "numpy", "soundfile", "onnx", "onnxruntime", "onnx2torch"):
-    importlib.import_module(package)
-pins = {"audio-separator": "0.34.1", "numpy": "2.4.6", "onnx": "1.21.0",
-        "onnxruntime": "1.26.0", "onnx2torch": "1.5.15", "numba": "0.65.1"}
-versions = {name: md.version(name) for name in pins}
-pinned = versions == pins
-versions["torch"] = torch.__version__
+import importlib.metadata as md, importlib.util, json, pathlib, sys
+import torch
 source = sys.argv[2]
-cpu = pinned and ((source == "cpu" and torch.__version__ == "2.12.0+cpu" and not torch.version.hip and not torch.version.cuda)
-                 or (source == "rocm" and torch.__version__ in ("2.10.0+rocm7.0", "2.9.1+rocm6.4") and bool(torch.version.hip)))
+setup_dir = sys.argv[3] if len(sys.argv) > 3 else str(pathlib.Path(sys.argv[1]).parents[2] / "_internal")
+sys.path.insert(0, setup_dir)
+from stemwerk_component_setup import evaluate_drumsep_runtime_dependencies
+spec = importlib.util.spec_from_file_location(
+    "_stemwerk_setup_devices",
+    str(pathlib.Path(sys.argv[1]) / "stemwerk_core/devices.py"),
+)
+devices = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(devices)
+dep_report = evaluate_drumsep_runtime_dependencies(source=source, backend=source, check_torch=True)
+versions = dict(dep_report.get("installed_versions") or {})
+versions["torch"] = getattr(torch, "__version__", "")
+cpu = dep_report["ok"]
 gpu = False
 names = []
-if source == "rocm" and pinned and torch.__version__ == "2.10.0+rocm7.0" and torch.version.hip == "7.0.51831" and not devices.has_rocm_gfx_override():
+if source == "rocm" and dep_report["ok"] and torch.__version__ == "2.10.0+rocm7.0" and torch.version.hip == "7.0.51831" and not devices.has_rocm_gfx_override():
     try:
         _, adapters, arches = devices.discover_hip_devices()
         gpu = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
         names = [adapter.name for adapter in adapters]
     except ValueError:
         pass
-print(json.dumps({"drum": {"cpu": cpu, "rocm": gpu}, "evidence": {
-    "versions": versions, "torch_hip": torch.version.hip or "", "device_names": names
-}}))
+print(json.dumps({
+    "drum": {"cpu": cpu, "rocm": gpu},
+    "dependency_consistency": {"ok": dep_report["ok"], "errors": dep_report["errors"]},
+    "evidence": {"versions": versions, "torch_hip": torch.version.hip or "", "device_names": names},
+}))
 """
 
 
@@ -958,9 +1179,11 @@ def runtime_probes(base, system):
     # The drum bootstraps use a separate dependency set. Read their own envs
     # independently, even when the main env can execute both CPU and ROCm.
     for source in DRUM_VENVS:
-        result = run_probe(drum_python(base, source), DRUM_PROBE, vendor_core, source)
+        result = run_probe(drum_python(base, source), DRUM_PROBE, vendor_core, source, str(HERE))
         if "drum" in result:
             probes.setdefault("drum_sources", {})[source] = result["drum"]
+        if "dependency_consistency" in result:
+            probes.setdefault("drum_dependency_consistency", {})[source] = result["dependency_consistency"]
     # The existing Linux setup requires FFmpeg; a standalone ffprobe is
     # optional on Linux and required separately by the macOS package.
     candidates = [base / "bin/ffmpeg", base / "ffmpeg/ffmpeg", shutil.which("ffmpeg")]
@@ -1318,6 +1541,18 @@ def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False)
             if state.get("PROVISIONING_ATTEMPT_ID") == record["ATTEMPT_ID"]:
                 record.update(BOOTSTRAP_STATUS=state.get("STATUS", "unknown"),
                               BOOTSTRAP_STATUS_REASON=state.get("STATUS_REASON", ""))
+        elif mode in {"drumsep-runtime", "drumsep-rocm-runtime"}:
+            marker_source = "rocm" if mode == "drumsep-rocm-runtime" else "cpu"
+            marker = drum_marker(base, marker_source)
+            if marker:
+                record.update(
+                    BOOTSTRAP_STATUS=marker.get("STATUS", "unknown"),
+                    BOOTSTRAP_STATUS_REASON=marker.get("STATUS_REASON", ""),
+                )
+                detail_key = "DRUMSEP_ROCM_FAILURE_DETAIL" if marker_source == "rocm" else "DRUMSEP_FAILURE_DETAIL"
+                failure_detail = _sanitize_failure_detail(marker.get(detail_key, ""))
+                if failure_detail:
+                    record["FAILURE_DETAIL"] = failure_detail
         record.update(FINISHED_UTC=now(), LOG_END_BYTES=log.stat().st_size if log.exists() else 0)
         write_provisioning_attempt(base, record)
 
@@ -1518,7 +1753,14 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             except (ValueError, OSError) as exc:
                 errors[cid] = str(exc) if isinstance(exc, ValueError) else "io_error"
                 comp_ver = dict(state.get("component_verification", {}))
-                comp_ver[cid] = {"status": "failed", "backend": target_backend, "reason": errors[cid]}
+                entry = {"status": "failed", "backend": target_backend, "reason": errors[cid]}
+                if cid == "drum_separation":
+                    marker = drum_marker(base, target_backend)
+                    detail_key = "DRUMSEP_ROCM_FAILURE_DETAIL" if target_backend == "rocm" else "DRUMSEP_FAILURE_DETAIL"
+                    detail = _sanitize_failure_detail(marker.get(detail_key, ""))
+                    if detail:
+                        entry["detail"] = detail
+                comp_ver[cid] = entry
                 state = {**state, "component_verification": comp_ver}
                 if cid == "drum_separation":
                     for target in attempted:
@@ -1533,7 +1775,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 attempt["CHILD_ATTEMPT_IDS"] = retained["CHILD_ATTEMPT_IDS"]
                 attempt["CHILD_ATTEMPT_ID"] = retained["CHILD_ATTEMPT_IDS"].split(",")[-1]
                 child = read_attempt(base / "state/provisioning_attempts" / (attempt["CHILD_ATTEMPT_ID"] + ".env"))
-                for key in ("BOOTSTRAP_STATUS", "BOOTSTRAP_STATUS_REASON"):
+                for key in ("BOOTSTRAP_STATUS", "BOOTSTRAP_STATUS_REASON", "FAILURE_DETAIL"):
                     if key in child:
                         attempt[key] = child[key]
             log = base / "logs/components.log"
@@ -1678,7 +1920,22 @@ def main():
             errors = apply_selection(args.base, args.models, plan, system, machine,
                                      args.backend, args.local_source, emit,
                                      verify_only=recovery or args.verify_only, plan_only=args.verify_only)
-            emit({"event": "result", "errors": errors, "ok": not errors})
+            details = {}
+            if errors:
+                try:
+                    post_state = load_state(args.base, args.models, system, machine)
+                except (ValueError, OSError):
+                    post_state = {}
+                for cid in errors:
+                    detail = _sanitize_failure_detail(
+                        post_state.get("component_verification", {}).get(cid, {}).get("detail", "")
+                    )
+                    if detail:
+                        details[cid] = detail
+            payload = {"event": "result", "errors": errors, "ok": not errors}
+            if details:
+                payload["details"] = details
+            emit(payload)
             return 2 if errors else 0
         stage_emit({"event": "stage", "stage": "hardware_detect"})
         hardware = detected_amd() + detected_cuda()
