@@ -1603,6 +1603,13 @@ def ensure_runtime(cid, base, cache, backend, probes, emit):
         bootstrap(base, cache, "component-main", backend)
 
 
+_UNRECOVERABLE_DRUM_VERIFY_REASONS = frozenset({
+    "model_missing",
+    "model_integrity_failed",
+    "model_load_failed",
+})
+
+
 def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
     sources = ("cpu", "rocm") if backend == "cpu" else ("rocm",)
     existing = [source for source in sources if drum_python(base, source).exists()]
@@ -1639,7 +1646,45 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
                     emit({"event": "backend_unverified", "component": "drum_separation",
                           "backend": "cpu", "reason": cpu_reason})
             return
-    raise ValueError(receipts[backend]["reason"])
+
+    last_reason = receipts[backend]["reason"]
+    if verify_only or last_reason in _UNRECOVERABLE_DRUM_VERIFY_REASONS:
+        raise ValueError(last_reason)
+
+    emit({"event": "stage", "stage": "runtime_install", "component": "drum_separation", "backend": backend})
+    emit({"event": "runtime", "component": "drum_separation", "backend": backend})
+    mode = "drumsep-rocm-runtime" if backend == "rocm" else "drumsep-runtime"
+    try:
+        bootstrap(base, cache, mode, backend)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else (
+            "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
+        receipts[backend] = {
+            "status": "failed",
+            "source": backend,
+            "identity": drum_identity(base, cache, backend),
+            "reason": reason,
+        }
+        raise ValueError(reason) from exc
+
+    identity = drum_identity(base, cache, backend)
+    receipts[backend] = {"status": "ok", "source": backend, "identity": identity}
+    if backend == "rocm" and not drum_python(base, "cpu").exists():
+        try:
+            cpu_reason = bootstrap(
+                base, cache, "drumsep-verify-only", "cpu", drum_source="rocm", verify_cpu=False
+            )
+            receipts["cpu"] = {
+                "status": "ok" if cpu_reason == "ok" else "failed",
+                "source": "rocm",
+                "identity": identity,
+                "reason": None if cpu_reason == "ok" else cpu_reason,
+            }
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            cpu_reason = str(exc) if isinstance(exc, ValueError) else (
+                "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
+            receipts["cpu"] = {"status": "failed", "source": "rocm", "identity": identity, "reason": cpu_reason}
+            emit({"event": "backend_unverified", "component": "drum_separation", "backend": "cpu", "reason": cpu_reason})
 
 
 def retire_assets(cache, names):
@@ -1819,13 +1864,16 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
 
 
 def can_verify_drum_only(plan, state, readiness_map, backend):
+    target = component_backend("drum_separation", backend)
+    drum_row = readiness_map.get("drum_separation", {})
+    detail = (drum_row.get("runtime_details") or {}).get(target, "")
+    if drum_row.get("verification_failed") or (detail and detail not in {"receipt_missing", "runtime_changed"}):
+        return False
     return (
         set(plan["components"]) == set(state["selected"])
         and "drum_separation" in plan["components"]
         and plan["model_bytes"] == 0
-        and readiness_map.get("drum_separation", {}).get(component_backend("drum_separation", backend)) in {
-            "runtime_unverified", "backend_unverified"
-        }
+        and drum_row.get(target) in {"runtime_unverified", "backend_unverified"}
         and all(readiness_map.get(cid, {}).get(backend) == "ready"
                 for cid in plan["components"] if cid != "drum_separation")
     )

@@ -1929,6 +1929,12 @@ PYREPAIR
           [ -n "${_rpkg}" ] || continue
           if [ "${_rkind}" = "reinstall" ]; then
             pip_install_with_scope drumsep "${_drumsep_py}" --no-cache-dir --only-binary=:all: "$@" --force-reinstall --no-deps "${_rpkg}" >> "${_drumsep_log}" 2>&1 || _repair_rc=1
+          elif [ "${_rkind}" = "install" ]; then
+            if [ "${_rpkg}" = "audio-separator" ]; then
+              pip_install_with_scope drumsep "${_drumsep_py}" --no-cache-dir --only-binary=:all: "$@" --force-reinstall --no-deps "${_rpkg}" >> "${_drumsep_log}" 2>&1 || _repair_rc=1
+            else
+              pip_install_with_scope drumsep "${_drumsep_py}" --no-cache-dir --only-binary=:all: "$@" --upgrade "${_rpkg}" >> "${_drumsep_log}" 2>&1 || _repair_rc=1
+            fi
           fi
         done <<EOF
 ${_drumsep_repair_plan}
@@ -1937,34 +1943,33 @@ EOF
       if [ "${_repair_rc}" -ne 0 ] || ! install_drumsep_mdxc_packages "${_drumsep_py}" >> "${_drumsep_log}" 2>&1; then
         STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
         DRUMSEP_CONSTRAINTS_FILE=""
-        if audio_dependency_failure_is_deterministic "${_drumsep_log}"; then
-          write_drumsep_state "install_failed" "missing" "package_install_failed"
-          return 1
-        fi
-        log_step "Targeted DrumSep repair failed; falling back to clean rebuild"
-      else
-        STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
-        DRUMSEP_CONSTRAINTS_FILE=""
-        if verify_drumsep_package_integrity "${_drumsep_py}" >> "${_drumsep_log}" 2>&1; then
-          set_drumsep_substep_progress "4" "${_drumsep_step_total}" "Verifying DrumSep runtime"
-          if ! ensure_drumsep_assets "${_drumsep_py}" "$(model_cache_dir)"; then
-            case "${DRUMSEP_PREFETCH_DETAIL:-}" in
-              asset_integrity_mismatch:*)
-                write_drumsep_state "install_failed" "missing" "model_integrity_failed"
-                ;;
-              *)
-                write_drumsep_state "install_failed" "missing" "model_download_failed"
-                ;;
-            esac
-            return 1
-          fi
-          if verify_drumsep_runtime; then
-            log_step "DrumSep targeted repair verification complete"
-            return 0
-          fi
-        fi
-        log_step "Targeted DrumSep post-repair verification failed; falling back to clean rebuild"
+        write_drumsep_state "install_failed" "missing" "package_install_failed"
+        return 1
       fi
+      STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+      DRUMSEP_CONSTRAINTS_FILE=""
+      if ! verify_drumsep_package_integrity "${_drumsep_py}" >> "${_drumsep_log}" 2>&1; then
+        write_drumsep_state "install_failed" "missing" "pip_check_failed"
+        return 1
+      fi
+      set_drumsep_substep_progress "4" "${_drumsep_step_total}" "Verifying DrumSep runtime"
+      if ! ensure_drumsep_assets "${_drumsep_py}" "$(model_cache_dir)"; then
+        case "${DRUMSEP_PREFETCH_DETAIL:-}" in
+          asset_integrity_mismatch:*)
+            write_drumsep_state "install_failed" "missing" "model_integrity_failed"
+            ;;
+          *)
+            write_drumsep_state "install_failed" "missing" "model_download_failed"
+            ;;
+        esac
+        return 1
+      fi
+      if verify_drumsep_runtime; then
+        log_step "DrumSep targeted repair verification complete"
+        return 0
+      fi
+      log_step "Targeted DrumSep post-repair verification failed; preserving healthy CPU torch stack"
+      return 1
     fi
     log_step "Existing DrumSep runtime failed verification; rebuilding"
   fi
