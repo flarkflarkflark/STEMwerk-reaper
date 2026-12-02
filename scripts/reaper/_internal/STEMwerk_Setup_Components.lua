@@ -367,6 +367,7 @@ function M.open(ctx)
     local reportedWheelUses = 0
     local planCurrent = false
     local applyOperation
+    local sessionProvisionedOk = false
     local failedReadiness = {}
     local source = ctx.initialSource
     local details = ids[1] or "normal_stems"
@@ -624,14 +625,28 @@ function M.open(ctx)
         applyOperation = nil
         if operation.workerSucceeded then
             if result and result.ok and refreshedApplyIsVerified(result, operation) then
+                sessionProvisionedOk = false
                 for _, id in ipairs(operation.components) do
                     if failedReadiness[id] then failedReadiness[id][operation.backend] = nil end
                 end
                 lastOutcome = {kind = "ready", key = "components_applied"}
             elseif result and result.ok then
+                sessionProvisionedOk = false
                 lastOutcome = {kind = "warning", key = "components_reconcile_unconfirmed"}
+            elseif result and result.reason == "probe_timeout" then
+                lastOutcome = {
+                    kind = "warning",
+                    key = "components_reconcile_refresh_timeout",
+                    reason = result.reason,
+                    retryable = true,
+                }
             else
-                lastOutcome = {kind = "error", key = "components_reconcile_failed", reason = result and result.reason}
+                lastOutcome = {
+                    kind = "error",
+                    key = "components_reconcile_failed",
+                    reason = result and result.reason,
+                    retryable = true,
+                }
             end
         elseif result and result.ok then
             retainFailedReadiness(result)
@@ -657,6 +672,7 @@ function M.open(ctx)
         planCurrent = false
         lastProgressKey = nil
         if action == "apply" then
+            sessionProvisionedOk = false
             applyOperation = {mode = backendMode, backend = effectiveBackend(), components = {}, verifyOnly = verifyOnly}
             for _, id in ipairs(ids) do
                 if selected[id] then table.insert(applyOperation.components, id) end
@@ -682,7 +698,7 @@ function M.open(ctx)
     end
 
     local function clearStatusAfterUserChange()
-        if lastOutcome and lastOutcome.kind ~= "error" then lastOutcome = nil end
+        if lastOutcome and lastOutcome.kind ~= "error" and not lastOutcome.retryable then lastOutcome = nil end
     end
 
     local function computeIdleMessage()
@@ -746,6 +762,7 @@ function M.open(ctx)
 
         if action == "apply" then
             applyOperation.workerSucceeded = result and result.ok == true
+            sessionProvisionedOk = applyOperation.workerSucceeded
             -- The previous plan predates the worker. Keep hardware and intent while
             -- the new plan establishes which components can actually be used.
             if view then view.readiness = nil end
@@ -771,7 +788,7 @@ function M.open(ctx)
         elseif result and result.ok then
             view = result
             planCurrent = true
-            if applyOperation then finishReconciliation(result) else retainFailedReadiness(result) end
+            if applyOperation then finishReconciliation(result) else sessionProvisionedOk = false; retainFailedReadiness(result) end
             local supported = supportedBackends()
             if action == "inspect" then
                 for _, id in ipairs(ids) do
@@ -793,13 +810,25 @@ function M.open(ctx)
             finishReconciliation(result)
         else
             local errCode = result and result.reason or "helper_failed"
-            lastOutcome = {
-                kind = "error",
-                fromProbeError = true,
-                reason = errCode,
-                detail = result and result.detail or nil,
-            }
-            model.logPush(activity, "error", outcomeText(lastOutcome))
+            if sessionProvisionedOk and errCode == "probe_timeout" then
+                lastOutcome = {
+                    kind = "warning",
+                    fromProbeError = true,
+                    key = "components_reconcile_refresh_timeout",
+                    reason = errCode,
+                    retryable = true,
+                    detail = result and result.detail or nil,
+                }
+            else
+                lastOutcome = {
+                    kind = "error",
+                    fromProbeError = true,
+                    reason = errCode,
+                    retryable = true,
+                    detail = result and result.detail or nil,
+                }
+            end
+            model.logPush(activity, lastOutcome.kind == "error" and "error" or "info", outcomeText(lastOutcome))
             logDetail(lastOutcome.detail)
         end
     end
@@ -1655,8 +1684,9 @@ function M.open(ctx)
         -- Fixed bands: header on top; status + actions + footer at the bottom.
         local geometry = model.GEOMETRY
         local headerH = S(geometry.header)
+        local needsExpandedStatus = lastOutcome and (lastOutcome.kind == "error" or lastOutcome.retryable)
         local statusH = S(job and geometry.statusActive
-            or (lastOutcome and lastOutcome.kind == "error" and geometry.statusError or geometry.status))
+            or (needsExpandedStatus and geometry.statusError or geometry.status))
         local btnRowH = S(geometry.actions)
         local recBackend = recommendedBackend()
         local gpuShort = qualifiedGpuLabel()
@@ -2054,7 +2084,11 @@ function M.open(ctx)
         elseif lastOutcome then
             statusText = outcomeText(lastOutcome)
             statusKind = lastOutcome.kind
-            if lastOutcome.kind == "error" then detailText = tr("components_recovery_hint") end
+            if lastOutcome.kind == "error" then
+                detailText = tr("components_recovery_hint")
+            elseif lastOutcome.retryable then
+                detailText = tr("components_reconcile_timeout_hint")
+            end
         else
             statusText, statusKind = computeIdleMessage()
         end
@@ -2070,11 +2104,12 @@ function M.open(ctx)
 
         local textX = pad + S(14)
         local textW = contentW - S(28)
-        local bold = (statusKind == "error" or statusKind == "ready" or statusKind == "active")
+        local bold = (statusKind == "error" or statusKind == "ready" or statusKind == "active"
+            or (lastOutcome and lastOutcome.retryable))
         local stCol = fg
         local lines = model.wrapText(statusText, textW, function(s) setFont(S(FONT.body), bold); return measure(s) end)
         local lineY = statusY + S(4)
-        local maxLines = (not job and statusKind == "error") and 2 or 1
+        local maxLines = (not job and (statusKind == "error" or (lastOutcome and lastOutcome.retryable))) and 2 or 1
         for i = 1, math.min(#lines, maxLines) do
             local ln = lines[i]
             if i == maxLines and #lines > maxLines then
@@ -2169,10 +2204,10 @@ function M.open(ctx)
                 end, tr("components_tooltip_source") .. (source and ("\n" .. source) or ""), job ~= nil)
             ux = ux + sourceW + gap
 
-            local isErrorState = lastOutcome and lastOutcome.kind == "error"
-            local refreshLabel = isErrorState and tr("components_retry") or tr("components_refresh")
+            local isRetryState = lastOutcome and (lastOutcome.kind == "error" or lastOutcome.retryable)
+            local refreshLabel = isRetryState and tr("components_retry") or tr("components_refresh")
             drawPillControl("refresh", refreshLabel, ux, btnRowY, refreshW, btnRowH,
-                isErrorState and "attention" or "secondary", focus == (#buttons + 1), function()
+                isRetryState and "attention" or "secondary", focus == (#buttons + 1), function()
                     launch(view and "plan" or "inspect", true)
                 end, nil, tr("components_tooltip_refresh"), job ~= nil)
             ux = ux + refreshW + gap
