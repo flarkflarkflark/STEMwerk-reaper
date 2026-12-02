@@ -154,12 +154,19 @@ def bundled_models(model):
     return HERE.parent / "_bundled" / folder
 
 
-def make_plan(selected, cache, system, machine):
+def make_plan(selected, cache, system, machine, *, status_cache=None):
     plan = resolve(selected, system, machine)
+    def check_asset(path, entry):
+        if status_cache is None:
+            return asset_status(path, entry)
+        key = (str(path), entry["model"], entry["file"], entry["sha256"])
+        if key not in status_cache:
+            status_cache[key] = asset_status(path, entry)
+        return status_cache[key]
     for filename, asset in plan["assets"].items():
-        asset["state"] = asset_status(cache / filename, asset)
+        asset["state"] = check_asset(cache / filename, asset)
         if asset["state"] != "ok" and asset["source"] == "download":
-            if asset_status(bundled_models(asset["model"]) / filename, asset) == "ok":
+            if check_asset(bundled_models(asset["model"]) / filename, asset) == "ok":
                 asset["source"] = "bundled"
     missing = [asset for asset in plan["assets"].values() if asset["state"] != "ok"]
     plan["model_bytes"] = sum(asset["size"] for asset in missing)
@@ -722,13 +729,13 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
     return result
 
 
-def migrate(cache, system, machine):
+def migrate(cache, system, machine, *, status_cache=None):
     ambiguous = []
     for component in REGISTRY["components"]:
         cid = component["id"]
         if component["required"] or not supported(component, system, machine):
             continue
-        plan = make_plan([cid], cache, system, machine)
+        plan = make_plan([cid], cache, system, machine, status_cache=status_cache)
         if any(cid in entry["owners"] and entry["state"] != "missing"
                for entry in plan["assets"].values()):
             ambiguous.append(cid)
@@ -817,12 +824,14 @@ def verify_models(plan, cache, component, local_source, emit, owned):
 
 # Readiness probes import and check versions only. They never load model weights.
 MAIN_PROBE = """
-import importlib, importlib.metadata as md, importlib.util, json, pathlib, sys
+import importlib.metadata as md, importlib.util, json, pathlib, sys
 import torch
 sys.path.insert(0, sys.argv[2])
 from stemwerk_component_setup import (
+    _expected_main_pins,
     cuda_stack_available,
     evaluate_main_runtime_dependencies,
+    is_cuda_qualified_adapter,
 )
 spec = importlib.util.spec_from_file_location(
     "_stemwerk_setup_devices",
@@ -832,13 +841,36 @@ devices = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(devices)
 hip = torch.version.hip
 cuda_stack = cuda_stack_available(require_device=False)
-cuda_device = cuda_stack and cuda_stack_available(require_device=True)
+cuda_device = False
+if cuda_stack:
+    try:
+        cuda_device = any(is_cuda_qualified_adapter(adapter)
+                          for adapter in devices.discover_cuda_devices())
+    except (Exception, SystemExit):
+        cuda_device = False
 rocm_stack = torch.__version__ == "2.10.0+rocm7.0" and hip == "7.0.51831"
 cpu_stack = cuda_stack or rocm_stack or (
     torch.__version__ in ("2.5.1", "2.5.1+cpu") and not hip and not torch.version.cuda
 )
 base_deps = evaluate_main_runtime_dependencies(scope="main")
-cuda_deps = evaluate_main_runtime_dependencies(profile="cuda", scope="main") if cuda_stack else base_deps
+if cuda_stack:
+    base_pins = _expected_main_pins(profile=None, scope="main")
+    cuda_errors = list(base_deps["errors"])
+    for dist_name, expected in _expected_main_pins(profile="cuda", scope="main").items():
+        if dist_name in base_pins:
+            continue
+        try:
+            actual = md.version(dist_name)
+        except Exception:
+            cuda_errors.append(f"missing_pinned_distribution:{dist_name}")
+        else:
+            if actual != expected:
+                cuda_errors.append(f"pin_mismatch:{dist_name}:{actual}!={expected}")
+    dep_errors = sorted(set(cuda_errors))
+    cuda_deps_ok = not dep_errors
+else:
+    dep_errors = base_deps["errors"]
+    cuda_deps_ok = base_deps["ok"]
 rocm_device = False
 if rocm_stack and not devices.has_rocm_gfx_override():
     try:
@@ -848,25 +880,26 @@ if rocm_stack and not devices.has_rocm_gfx_override():
         pass
 cpu = cpu_stack and base_deps["ok"]
 gpu = rocm_stack and rocm_device and base_deps["ok"]
-cuda = cuda_stack and cuda_device and cuda_deps["ok"]
-def imports(names):
-    try:
-        for name in names:
-            importlib.import_module(name)
-        return True
-    except Exception:
-        return False
-viperx = imports(("numpy", "scipy", "soundfile", "ml_collections", "yaml", "beartype",
-                  "einops", "rotary_embedding_torch"))
-foxjoy = (imports(("onnx", "onnxruntime", "onnx2torch"))
-          and md.version("onnx2torch") == "1.5.15")
+cuda = cuda_stack and cuda_device and cuda_deps_ok
+missing_imports = set(base_deps["missing_imports"])
+viperx = not any(name in missing_imports for name in (
+    "numpy", "scipy", "soundfile", "ml_collections", "yaml", "beartype",
+    "einops", "rotary_embedding_torch",
+))
+try:
+    foxjoy = (
+        not any(name in missing_imports for name in ("onnx", "onnxruntime", "onnx2torch"))
+        and md.version("onnx2torch") == "1.5.15"
+    )
+except Exception:
+    foxjoy = False
 print(json.dumps({
     "python_abi": f"cp{sys.version_info.major}{sys.version_info.minor}",
     "torch_stack": {"cpu": cpu_stack, "rocm": rocm_stack, "cuda": cuda_stack},
     "device_qualified": {"rocm": rocm_device, "cuda": cuda_device},
     "dependency_consistency": {
-        "ok": cuda_deps["ok"] if cuda_stack else base_deps["ok"],
-        "errors": (cuda_deps if cuda_stack else base_deps)["errors"],
+        "ok": cuda_deps_ok if cuda_stack else base_deps["ok"],
+        "errors": dep_errors,
     },
     "main": {"cpu": cpu, "rocm": gpu, "cuda": cuda},
     "viperx": {"cpu": cpu and viperx, "rocm": gpu and viperx, "cuda": cuda and viperx},
@@ -1133,14 +1166,14 @@ def detected_amd():
 STATE_NAME = "components.json"
 
 
-def load_state(base, cache, system, machine):
+def load_state(base, cache, system, machine, *, status_cache=None):
     path = base / "state" / STATE_NAME
     if path.is_symlink():
         raise ValueError("unsafe_setup_path")
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return migrate(cache, system, machine)
+        return migrate(cache, system, machine, status_cache=status_cache)
     if state.get("schema") != 1:
         raise ValueError("invalid_component_state")
     resolve(state["selected"], system, machine)
@@ -1626,7 +1659,8 @@ def main():
         if args.action == "verify-models":
             plan = make_plan(args.selected.split(",") if args.selected else [], args.models, system, machine)
             return 0 if plan["model_bytes"] == 0 else 2
-        state = load_state(args.base, args.models, system, machine)
+        asset_cache = {} if args.action in {"inspect", "plan"} else None
+        state = load_state(args.base, args.models, system, machine, status_cache=asset_cache)
         if args.action == "drum-status":
             if system != "Linux" or "drum_separation" not in state["selected"]:
                 return 2
@@ -1651,9 +1685,9 @@ def main():
         stage_emit({"event": "stage", "stage": "runtime_check"})
         probes = runtime_probes(args.base, system)
         stage_emit({"event": "stage", "stage": "model_check"})
-        plan = make_plan(desired, args.models, system, machine)
+        plan = make_plan(desired, args.models, system, machine, status_cache=asset_cache)
         available = [entry["id"] for entry in REGISTRY["components"] if supported(entry, system, machine)]
-        inventory = make_plan(available, args.models, system, machine)
+        inventory = make_plan(available, args.models, system, machine, status_cache=asset_cache)
         estimates = {}
         for cid in available:
             missing = [asset for asset in inventory["assets"].values()
@@ -1670,7 +1704,7 @@ def main():
         if requested_mode not in supported_backends:
             requested_mode = preferred_backend
         effective_backend = resolve_backend(requested_mode, system, hardware)
-        before_plan = make_plan(state["selected"], args.models, system, machine)
+        before_plan = make_plan(state["selected"], args.models, system, machine, status_cache=asset_cache)
         retired = removable(before_plan, plan, set(state.get("owned", [])))
         readiness_map = readiness(inventory, probes, args.base, hardware, cache=args.models, state=state)
         wc_summary = wheel_cache.inspect_wheelcache_summary(
