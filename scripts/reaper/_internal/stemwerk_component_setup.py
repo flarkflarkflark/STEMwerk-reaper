@@ -100,10 +100,54 @@ DRUMSEP_CPU_TORCH_PINS = {
     "torch": "2.12.0+cpu",
     "torchvision": "0.27.0+cpu",
 }
+DRUMSEP_ROCM_PROFILES = {
+    "rocm7.0": {
+        "torch": "2.10.0+rocm7.0",
+        "torchvision": "0.25.0+rocm7.0",
+        "torchaudio": "2.10.0+rocm7.0",
+        "hip_exact": "7.0.51831",
+        "hip_prefix": "7.0",
+        "index_url": "https://download.pytorch.org/whl/rocm7.0",
+        "policy": "rocm7_gfx1201_align_main_runtime",
+    },
+    "rocm6.4": {
+        "torch": "2.9.1+rocm6.4",
+        "torchvision": "0.24.1+rocm6.4",
+        "torchaudio": "2.9.1+rocm6.4",
+        "hip_exact": None,
+        "hip_prefix": "6.4",
+        "index_url": "https://download.pytorch.org/whl/rocm6.4",
+        "policy": "rocm6_4_default",
+    },
+}
 DRUMSEP_ROCM_TORCH_STACKS = (
-    ("2.10.0+rocm7.0", "0.25.0+rocm7.0", "2.10.0+rocm7.0", "7.0.51831"),
-    ("2.9.1+rocm6.4", "0.24.1+rocm6.4", "2.9.1+rocm6.4", None),
+    (
+        DRUMSEP_ROCM_PROFILES["rocm7.0"]["torch"],
+        DRUMSEP_ROCM_PROFILES["rocm7.0"]["torchvision"],
+        DRUMSEP_ROCM_PROFILES["rocm7.0"]["torchaudio"],
+        DRUMSEP_ROCM_PROFILES["rocm7.0"]["hip_exact"],
+    ),
+    (
+        DRUMSEP_ROCM_PROFILES["rocm6.4"]["torch"],
+        DRUMSEP_ROCM_PROFILES["rocm6.4"]["torchvision"],
+        DRUMSEP_ROCM_PROFILES["rocm6.4"]["torchaudio"],
+        DRUMSEP_ROCM_PROFILES["rocm6.4"]["hip_exact"],
+    ),
 )
+
+
+def _rocm_profile_matches(profile, t_ver, tv_ver, ta_ver, hip, cuda, *, allow_any_hip=False):
+    if cuda or not hip:
+        return False
+    if (t_ver, tv_ver, ta_ver) != (profile["torch"], profile["torchvision"], profile["torchaudio"]):
+        return False
+    if allow_any_hip:
+        return True
+    if profile["hip_exact"] is not None:
+        return hip == profile["hip_exact"]
+    if profile["hip_prefix"] is not None:
+        return str(hip).startswith(profile["hip_prefix"])
+    return True
 DRUMSEP_MDXC_PINS = {
     "audio-separator": "0.34.1",
     "numpy": "2.4.6",
@@ -578,6 +622,7 @@ def evaluate_drumsep_runtime_dependencies(
     *,
     source="cpu",
     backend=None,
+    rocm_profile=None,
     check_imports=True,
     check_metadata=True,
     check_torch=True,
@@ -638,15 +683,20 @@ def evaluate_drumsep_runtime_dependencies(
                 tv_ver = str(getattr(torchvision, "__version__", ""))
                 ta_ver = str(getattr(torchaudio, "__version__", ""))
                 hip = getattr(getattr(torch, "version", None), "hip", None)
-                valid_stack = any(
-                    (t_ver, tv_ver, ta_ver) == stack[:3]
-                    and bool(hip)
-                    and (stack[3] is None or hip == stack[3] or target_backend == "cpu")
-                    for stack in DRUMSEP_ROCM_TORCH_STACKS
-                )
-                if target_backend == "rocm":
-                    rx_stack = DRUMSEP_ROCM_TORCH_STACKS[0]
-                    valid_stack = (t_ver, tv_ver, ta_ver) == rx_stack[:3] and hip == rx_stack[3]
+                cuda = getattr(getattr(torch, "version", None), "cuda", None)
+                allow_any_hip = target_backend == "cpu"
+                if rocm_profile is not None:
+                    profile_spec = DRUMSEP_ROCM_PROFILES.get(rocm_profile)
+                    valid_stack = bool(profile_spec) and _rocm_profile_matches(
+                        profile_spec, t_ver, tv_ver, ta_ver, hip, cuda, allow_any_hip=allow_any_hip
+                    )
+                else:
+                    valid_stack = any(
+                        _rocm_profile_matches(
+                            profile_spec, t_ver, tv_ver, ta_ver, hip, cuda, allow_any_hip=allow_any_hip
+                        )
+                        for profile_spec in DRUMSEP_ROCM_PROFILES.values()
+                    )
                 if not valid_stack:
                     errors.append(f"torch_backend_mismatch:expected_rocm:{t_ver}")
                 for dist_name, loaded_ver in (("torch", t_ver), ("torchvision", tv_ver), ("torchaudio", ta_ver)):
@@ -1136,19 +1186,23 @@ spec = importlib.util.spec_from_file_location(
 )
 devices = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(devices)
-dep_report = evaluate_drumsep_runtime_dependencies(source=source, backend=source, check_torch=True)
+dep_report = evaluate_drumsep_runtime_dependencies(source=source, backend="cpu", check_torch=True)
 versions = dict(dep_report.get("installed_versions") or {})
 versions["torch"] = getattr(torch, "__version__", "")
 cpu = dep_report["ok"]
 gpu = False
 names = []
-if source == "rocm" and dep_report["ok"] and torch.__version__ == "2.10.0+rocm7.0" and torch.version.hip == "7.0.51831" and not devices.has_rocm_gfx_override():
-    try:
-        _, adapters, arches = devices.discover_hip_devices()
-        gpu = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
-        names = [adapter.name for adapter in adapters]
-    except ValueError:
-        pass
+if source == "rocm" and dep_report["ok"]:
+    rocm_dep_report = evaluate_drumsep_runtime_dependencies(
+        source="rocm", backend="rocm", rocm_profile="rocm7.0", check_torch=True
+    )
+    if rocm_dep_report["ok"] and not devices.has_rocm_gfx_override():
+        try:
+            _, adapters, arches = devices.discover_hip_devices()
+            gpu = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
+            names = [adapter.name for adapter in adapters]
+        except ValueError:
+            pass
 print(json.dumps({
     "drum": {"cpu": cpu, "rocm": gpu},
     "dependency_consistency": {"ok": dep_report["ok"], "errors": dep_report["errors"]},

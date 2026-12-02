@@ -1504,7 +1504,8 @@ run_drumsep_runtime_check() (
     "${SCRIPT_DIR}" "${_model_dir}" "${_backend}" "${_source}" "${COMPONENT_BACKEND}" \
     "${DRUMSEP_AUDIO_SEPARATOR_VERSION}" "${DRUMSEP_NUMPY_VERSION}" "${DRUMSEP_ONNXRUNTIME_VERSION}" \
     "${DRUMSEP_ONNX_VERSION}" "${DRUMSEP_ONNX2TORCH_VERSION}" "${DRUMSEP_NUMBA_VERSION}" \
-    "${DRUMSEP_TORCH_VERSION}" "${DRUMSEP_ROCM_TORCH_VERSION}" "${DRUMSEP_ROCM7_GFX1201_TORCH_VERSION}" <<'PYVERIFY'
+    "${DRUMSEP_TORCH_VERSION}" "${DRUMSEP_ROCM_TORCH_VERSION}" "${DRUMSEP_ROCM7_GFX1201_TORCH_VERSION}" \
+    "${DRUMSEP_ACTIVE_ROCM_STACK_POLICY:-}" <<'PYVERIFY'
 import importlib
 import importlib.metadata as metadata
 from pathlib import Path
@@ -1513,6 +1514,7 @@ import sys
 scripts, models, backend, source, modular = sys.argv[1:6]
 pins = dict(zip(("audio-separator", "numpy", "onnxruntime", "onnx", "onnx2torch", "numba"), sys.argv[6:12]))
 cpu_torch, legacy_rocm_torch, rx9070_torch = sys.argv[12:15]
+active_rocm_policy = sys.argv[15] if len(sys.argv) > 15 else ""
 label = "DRUMSEP_ROCM_VERIFY" if backend == "rocm" else "DRUMSEP_VERIFY"
 sys.path.insert(0, str(Path(scripts) / "_internal"))
 
@@ -1525,12 +1527,24 @@ try:
             raise ValueError(f"{distribution} expected {expected}, found {actual}")
     import torch
     from audio_separator.separator import Separator
-    from stemwerk_component_setup import evaluate_drumsep_runtime_dependencies
+    from stemwerk_component_setup import DRUMSEP_ROCM_PROFILES, evaluate_drumsep_runtime_dependencies
     from stemwerk_drumsep_process import (
         DirectDemixValidationError, _apply_separator_requested_device, load_verified_drumsep_model,
     )
 
-    dep_report = evaluate_drumsep_runtime_dependencies(source=source, backend=backend, check_torch=True)
+    if DRUMSEP_ROCM_PROFILES["rocm6.4"]["torch"] != legacy_rocm_torch or DRUMSEP_ROCM_PROFILES["rocm7.0"]["torch"] != rx9070_torch:
+        raise RuntimeError("drumsep_rocm_profile_contract_mismatch")
+    rocm_profile = None
+    if source == "rocm" and backend == "rocm":
+        if modular:
+            rocm_profile = "rocm7.0"
+        elif active_rocm_policy == DRUMSEP_ROCM_PROFILES["rocm7.0"]["policy"]:
+            rocm_profile = "rocm7.0"
+        elif active_rocm_policy == DRUMSEP_ROCM_PROFILES["rocm6.4"]["policy"]:
+            rocm_profile = "rocm6.4"
+    dep_report = evaluate_drumsep_runtime_dependencies(
+        source=source, backend=backend, rocm_profile=rocm_profile, check_torch=True
+    )
     if not dep_report["ok"]:
         raise RuntimeError("drumsep_dependency_consistency_failed:" + ";".join(dep_report["errors"]))
     version = str(torch.__version__)
