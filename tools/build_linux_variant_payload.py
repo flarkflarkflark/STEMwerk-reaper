@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -112,6 +113,49 @@ def write_manifest(path: Path, root: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def drumsep_backend_for(main_backend: str) -> str:
+    """Linux DrumSep runs on CPU for CPU and NVIDIA variants, on ROCm for AMD."""
+    return "rocm" if main_backend == "rocm" else "cpu"
+
+
+def wheelhouse_torch_slug(repo_root: Path, runtime: str, backend: str) -> str | None:
+    """The managed-cache bucket slug the bootstrap selects for this wheelhouse's torch.
+
+    None when the wheelhouse deliberately ships no torch family (the ROCm main
+    runtime selects its torch stack at install time).
+    """
+    sys.path.insert(0, str(repo_root / "tools"))
+    sys.path.insert(0, str(repo_root / "scripts" / "reaper" / "_internal"))
+    import build_linux_wheelhouse as wheelhouse
+    import stemwerk_wheel_cache as wheel_cache
+
+    spec = wheelhouse.SPECS[(runtime, backend)]
+    names = {wheelhouse.requirement_name(req) for req in spec.requirements}
+    if "torch" not in names:
+        return None
+    return wheel_cache.normalize_index_slug(spec.index_url or "https://pypi.org/simple", backend)
+
+
+def write_bundle_identity(path: Path, repo_root: Path, variant: str, spec: dict) -> None:
+    """Declare each wheelhouse's backend and torch bucket; covered by the payload manifest."""
+    houses = {
+        "wheels/main": {
+            "runtime": "main",
+            "backend": spec["backend"],
+            "torch_slug": wheelhouse_torch_slug(repo_root, "main", spec["backend"]),
+        },
+    }
+    if spec["include_drumsep"]:
+        drumsep_backend = drumsep_backend_for(spec["backend"])
+        houses["drumsep-wheels"] = {
+            "runtime": "drumsep",
+            "backend": drumsep_backend,
+            "torch_slug": wheelhouse_torch_slug(repo_root, "drumsep", drumsep_backend),
+        }
+    payload = {"schema": "stemwerk.linux_bundle_identity.v1", "variant": variant, "wheelhouses": houses}
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def build_wheelhouse(repo_root: Path, runtime: str, backend: str, output_dir: Path) -> None:
     cmd = [
         sys.executable,
@@ -145,8 +189,9 @@ def main() -> int:
 
     if spec["include_drumsep"]:
         copy_required_files(model_cache, output_dir / "drumsep-models", DRUMSEP_MODEL_FILES)
-        build_wheelhouse(repo_root, "drumsep", spec["backend"], output_dir / "drumsep-wheels")
+        build_wheelhouse(repo_root, "drumsep", drumsep_backend_for(spec["backend"]), output_dir / "drumsep-wheels")
 
+    write_bundle_identity(output_dir / "bundle-identity.json", repo_root, args.variant, spec)
     write_manifest(output_dir / "payload-manifest.txt", output_dir)
     print(f"Prepared Linux payload variant {args.variant} at {output_dir}")
     return 0
