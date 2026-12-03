@@ -322,9 +322,14 @@ prepare_drumsep_torch_wheelcache() {
 }
 
 offline_policy_active() {
-  case "$(printf '%s' "${STEMWERK_OFFLINE:-}" | tr '[:upper:]' '[:lower:]')" in
-    1|true|yes|on) return 0 ;;
-  esac
+  # The one offline policy for every Linux provisioning route, identical to
+  # the managed helper's is_offline_env(): STEMWERK_OFFLINE or HF_HUB_OFFLINE
+  # set to 1/true/yes/on, case-insensitive, surrounding whitespace ignored.
+  for _op_value in "${STEMWERK_OFFLINE:-}" "${HF_HUB_OFFLINE:-}"; do
+    case "$(printf '%s' "${_op_value}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')" in
+      1|true|yes|on) return 0 ;;
+    esac
+  done
   return 1
 }
 
@@ -339,7 +344,11 @@ isolated_pip() {
   _ip_cmd="$2"
   shift 2
   if offline_policy_active; then
-    log_step "offline_direct_pip_refused: ${_ip_cmd} requires the verified wheelcache under STEMWERK_OFFLINE"
+    log_step "offline_direct_pip_refused: ${_ip_cmd} requires the verified wheelcache under the offline policy"
+    return 1
+  fi
+  if [ "${STEMWERK_WHEELCACHE_PREFLIGHT:-}" = "1" ]; then
+    log_step "offline_preflight_unavailable: direct pip cannot be checked without installing"
     return 1
   fi
   PIP_CONFIG_FILE=/dev/null "${_ip_py}" -m pip "${_ip_cmd}" --isolated --disable-pip-version-check "$@"
@@ -391,6 +400,12 @@ pip_install_with_scope() {
     fi
     if [ -n "${STEMWERK_WHEELCACHE_CONSTRAINTS_SHA256:-}" ]; then
       set -- --constraints-sha256 "${STEMWERK_WHEELCACHE_CONSTRAINTS_SHA256}" "$@"
+    fi
+    # STEMWERK_WHEELCACHE_PREFLIGHT=1 resolves the complete closure from
+    # verified sources without installing, so callers can establish
+    # feasibility before they change an existing runtime.
+    if [ "${STEMWERK_WHEELCACHE_PREFLIGHT:-}" = "1" ]; then
+      set -- --prepare-only "$@"
     fi
     "${_py}" -B "${_wc_helper}" pip-install --python "${_py}" --cache-dir "${_wc_dir}" --backend "${BACKEND:-${COMPONENT_BACKEND:-}}" "$@"
     return $?
@@ -2463,45 +2478,36 @@ install_linux_torch_stack() {
   set -- "torch==${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}}" \
     "torchvision==${ACTIVE_TORCHVISION_VERSION:-${PINNED_TORCHVISION_VERSION}}" \
     "torchaudio==${ACTIVE_TORCHAUDIO_VERSION:-${PINNED_TORCHAUDIO_VERSION}}"
-  log_step "Uninstalling existing torch/vision/audio before ${_mode} torch install"
-  "${VENV_PY}" -m pip uninstall -y torch torchvision torchaudio >> "${LOG_FILE}" 2>&1 || true
+  # Choose the route before touching the existing stack. "managed" goes
+  # through the verified wheelcache; "direct" is the legacy explicit-index
+  # fallback, an online-only exception.
+  _route="managed"
   case "${_mode}" in
     cpu)
+      _route_index="https://download.pytorch.org/whl/cpu"
       log_step "Torch source index: https://download.pytorch.org/whl/cpu (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
-      if bundled_main_has_required_torch_stack; then
-        pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "$@" >> "${LOG_FILE}" 2>&1
-        _pip_rc=$?
-      else
+      if ! bundled_main_has_required_torch_stack; then
         log_step "Bundled main wheelhouse does not contain the requested torch stack; using CPU index fallback"
-        isolated_pip "${VENV_PY}" install --upgrade --force-reinstall --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "$@" >> "${LOG_FILE}" 2>&1
-        _pip_rc=$?
+        _route="direct"
       fi
       ;;
     rocm)
+      _route_index="${_index}"
       log_step "Torch source index: ${_index} (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
-      if bundled_main_has_required_torch_stack; then
-        pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir --index-url "${_index}" "$@" >> "${LOG_FILE}" 2>&1
-        _pip_rc=$?
-      else
+      if ! bundled_main_has_required_torch_stack; then
         log_step "Bundled main wheelhouse does not contain the requested torch stack; using ROCm index fallback"
-        isolated_pip "${VENV_PY}" install --upgrade --force-reinstall --no-cache-dir --index-url "${_index}" "$@" >> "${LOG_FILE}" 2>&1
-        _pip_rc=$?
+        _route="direct"
       fi
       ;;
     cuda)
       if [ "${COMPONENT_BACKEND}" = "cuda" ]; then
-        _index="${SELECTED_TORCH_INDEX}"
-        pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir --index-url "${_index}" "$@" >> "${LOG_FILE}" 2>&1
-        _pip_rc=$?
+        _route_index="${SELECTED_TORCH_INDEX}"
       else
-          log_step "Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
-        if bundled_main_has_required_torch_stack; then
-          pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir --index-url https://pypi.org/simple "$@" >> "${LOG_FILE}" 2>&1
-          _pip_rc=$?
-        else
-        log_step "Bundled main wheelhouse does not contain the requested torch stack; using default pip index fallback"
-          isolated_pip "${VENV_PY}" install --upgrade --force-reinstall --no-cache-dir --index-url https://pypi.org/simple "$@" >> "${LOG_FILE}" 2>&1
-          _pip_rc=$?
+        _route_index="https://pypi.org/simple"
+        log_step "Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
+        if ! bundled_main_has_required_torch_stack; then
+          log_step "Bundled main wheelhouse does not contain the requested torch stack; using default pip index fallback"
+          _route="direct"
         fi
       fi
       ;;
@@ -2509,6 +2515,35 @@ install_linux_torch_stack() {
       return 1
       ;;
   esac
+  # Offline, the existing stack is removed only once the complete replacement
+  # closure is known to resolve from verified local artifacts: the torch stack
+  # together with the runtime pins this function re-enforces afterwards.
+  if offline_policy_active; then
+    if [ "${_route}" = "direct" ]; then
+      log_step "offline_torch_replacement_refused: ${_mode} route=direct_index requires network; existing torch stack left unchanged"
+      set_status "deps_failed" "offline_torch_replacement_unavailable"
+      return 1
+    fi
+    _preflight_constraints=""
+    [ -n "${CONSTRAINTS_FILE:-}" ] && _preflight_constraints="${CONSTRAINTS_FILE}"
+    # shellcheck disable=SC2046 # pin specs are single words
+    if ! STEMWERK_WHEELCACHE_PREFLIGHT=1 pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir \
+        ${_preflight_constraints:+-c "${_preflight_constraints}"} --index-url "${_route_index}" "$@" $(runtime_python_pin_specs) >> "${LOG_FILE}" 2>&1; then
+      log_step "offline_torch_replacement_refused: ${_mode} replacement closure unavailable offline; existing torch stack left unchanged"
+      set_status "deps_failed" "offline_torch_replacement_unavailable"
+      return 1
+    fi
+    log_step "offline_torch_replacement_verified: ${_mode} closure resolves from verified local artifacts"
+  fi
+  log_step "Uninstalling existing torch/vision/audio before ${_mode} torch install"
+  "${VENV_PY}" -m pip uninstall -y torch torchvision torchaudio >> "${LOG_FILE}" 2>&1 || true
+  if [ "${_route}" = "managed" ]; then
+    pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir --index-url "${_route_index}" "$@" >> "${LOG_FILE}" 2>&1
+    _pip_rc=$?
+  else
+    isolated_pip "${VENV_PY}" install --upgrade --force-reinstall --no-cache-dir --index-url "${_route_index}" "$@" >> "${LOG_FILE}" 2>&1
+    _pip_rc=$?
+  fi
   if [ "${_pip_rc}" -ne 0 ]; then
     log_step "${_mode} torch pip install failed with exit code ${_pip_rc}"
     return 1
@@ -2620,6 +2655,12 @@ PY
   return 1
 }
 
+runtime_python_pin_specs() {
+  # One list for enforcement and for the offline replacement preflight.
+  printf '%s\n' "numpy==${PINNED_NUMPY_VERSION}" "llvmlite==${PINNED_LLVM_VERSION}" \
+    "numba==${PINNED_NUMBA_VERSION}" "librosa==0.11.0"
+}
+
 enforce_runtime_python_pins() {
   if [ -z "${VENV_PY}" ] || [ ! -x "${VENV_PY}" ]; then
     return 1
@@ -2644,11 +2685,8 @@ PYPINS
     return 0
   fi
   log_step "Enforcing runtime Python deps: numpy==${PINNED_NUMPY_VERSION} numba==${PINNED_NUMBA_VERSION} llvmlite==${PINNED_LLVM_VERSION} librosa==0.11.0"
-  set -- --upgrade --no-cache-dir \
-    "numpy==${PINNED_NUMPY_VERSION}" \
-    "llvmlite==${PINNED_LLVM_VERSION}" \
-    "numba==${PINNED_NUMBA_VERSION}" \
-    "librosa==0.11.0"
+  # shellcheck disable=SC2046 # pin specs are single words
+  set -- --upgrade --no-cache-dir $(runtime_python_pin_specs)
   if [ "${_pin_probe_rc}" -eq 2 ]; then
     # Matching metadata but broken imports is a repair, not normal enforcement.
     set -- --force-reinstall "$@"
@@ -2692,8 +2730,15 @@ log_stage "Bootstrap started"
 log_step "Requested mode: ${MODE}"
 log_step "Downloaded models are kept at: $(model_cache_dir)"
 if [ "${MODE}" = "rebuild-venv" ] && [ -d "${RUNTIME_BASE}/.venv" ]; then
-  log_step "Removing existing virtual environment: ${RUNTIME_BASE}/.venv"
-  rm -rf "${RUNTIME_BASE}/.venv"
+  # Offline, a rebuild cannot be checked for feasibility before deletion, so
+  # the existing runtime is kept and repaired in place through verified,
+  # preflighted replacements.
+  if offline_policy_active; then
+    log_step "offline_venv_rebuild_deferred: existing ${RUNTIME_BASE}/.venv kept; repairing in place under the offline policy"
+  else
+    log_step "Removing existing virtual environment: ${RUNTIME_BASE}/.venv"
+    rm -rf "${RUNTIME_BASE}/.venv"
+  fi
 fi
 log_step "Preparing runtime directories"
 log_step "Clearing GPU override env vars (HIP_VISIBLE_DEVICES/HSA_OVERRIDE_GFX_VERSION/ROCR_VISIBLE_DEVICES/CUDA_VISIBLE_DEVICES)"
@@ -3171,8 +3216,12 @@ else
   log_stage "Creating venv"
   log_step "Creating STEMwerk virtual environment..."
   if [ -x "${RUNTIME_BASE}/.venv/bin/python" ] && venv_torch_requires_rebuild "${RUNTIME_BASE}/.venv/bin/python"; then
-    log_step "Removing existing virtual environment: ${RUNTIME_BASE}/.venv"
-    rm -rf "${RUNTIME_BASE}/.venv"
+    if offline_policy_active; then
+      log_step "offline_venv_rebuild_deferred: existing ${RUNTIME_BASE}/.venv kept; torch replacement is preflighted in place"
+    else
+      log_step "Removing existing virtual environment: ${RUNTIME_BASE}/.venv"
+      rm -rf "${RUNTIME_BASE}/.venv"
+    fi
   fi
   if [ ! -x "${RUNTIME_BASE}/.venv/bin/python" ]; then
     if ! create_venv_with_selected_python; then

@@ -291,7 +291,8 @@ bundled_main_has_required_torch_stack || echo LOCAL_MISMATCH_REJECTED
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout
     assert "PUBLIC_OK" in out and "LOCAL_MISMATCH_REJECTED" in out
     torch_fn = shell_function("install_linux_torch_stack")
-    assert torch_fn.count("--index-url") >= 6 and '"${VENV_PY}" -m pip install' not in torch_fn
+    # DS-05: one invocation per route (offline preflight, managed, direct), each with the route's explicit index.
+    assert torch_fn.count('--index-url "${_route_index}"') == 3 and '"${VENV_PY}" -m pip install' not in torch_fn
 
 
 def test_no_direct_unisolated_pip_install_in_linux_bootstrap():

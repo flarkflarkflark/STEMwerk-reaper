@@ -200,7 +200,7 @@
   },
   "nvidia_provisioning_identity": {
     "STEMwerk_Bootstrap_Linux.sh": {
-      "current_sha256": "960735a1f03648c991f8cfded80deb081c3d411938ca857cabb54853aad43e59",
+      "current_sha256": "35ea6f2ae459399ab9b73b74ac93b3ab129c91d42bff00669028ea784b6fad56",
       "baseline_sha256": "15acceaf0421aa574029c0a055800e71806c87955719aa495349a453496a29ee",
       "reverse_line_edits": [
         [
@@ -225,527 +225,552 @@
         ],
         [
           276,
-          345,
+          354,
           ""
         ],
         [
-          351,
-          362,
+          360,
+          371,
           ""
         ],
         [
-          363,
-          365,
+          372,
+          374,
           ""
         ],
         [
-          366,
-          376,
+          375,
+          385,
           "    main) _dir=\"$(bundled_main_wheelhouse_dir || true)\" ;;\n    drumsep) _dir=\"$(bundled_drumsep_wheelhouse_dir || true)\" ;;\n"
         ],
         [
-          377,
-          381,
+          386,
+          390,
           ""
         ],
         [
-          385,
-          386,
+          394,
+          395,
           "      \"${_py}\" -B \"${_wc_helper}\" pip-install --python \"${_py}\" --cache-dir \"${_wc_dir}\" --backend \"${BACKEND:-${COMPONENT_BACKEND:-}}\" -- --find-links \"${_dir}\" \"$@\"\n      return $?\n"
         ],
         [
-          387,
-          395,
+          396,
+          410,
           "    \"${_py}\" -B \"${_wc_helper}\" pip-install --python \"${_py}\" --cache-dir \"${_wc_dir}\" --backend \"${BACKEND:-${COMPONENT_BACKEND:-}}\" -- \"$@\"\n"
         ],
         [
-          398,
-          399,
+          413,
+          414,
           "    \"${_py}\" -m pip install --no-index --find-links \"${_dir}\" \"$@\"\n"
         ],
         [
-          401,
-          402,
+          416,
+          417,
           "  \"${_py}\" -m pip install \"$@\"\n"
         ],
         [
-          607,
-          608,
+          622,
+          623,
           "  _probe=\"$(STEMWERK_BACKEND=\"${_backend}\" \"${_py}\" - <<'PY' 2>/dev/null || true\n"
         ],
         [
-          609,
-          610,
+          624,
+          625,
           ""
         ],
         [
-          613,
-          625,
+          628,
+          640,
           "for mod_name in (\"audio_separator\", \"onnxruntime\", \"stemwerk_core\", \"torchaudio\"):\n    try:\n        __import__(mod_name)\n    except Exception as exc:\n        errors.append(mod_name + \"_import_failed:\" + str(exc))\n"
         ],
         [
-          652,
-          660,
+          667,
+          675,
           "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
         ],
         [
-          833,
-          873,
+          848,
+          888,
           ""
         ],
         [
-          883,
-          891,
+          898,
+          906,
           ""
         ],
         [
-          917,
-          918,
+          932,
+          933,
           ""
         ],
         [
-          950,
-          958,
+          965,
+          973,
           ""
         ],
         [
-          1019,
-          1020,
+          1034,
+          1035,
           ""
         ],
         [
-          1054,
-          1055,
+          1069,
+          1070,
           ""
         ],
         [
-          1114,
-          1119,
+          1129,
+          1134,
           ""
         ],
         [
-          1186,
-          1189,
+          1201,
+          1204,
           "  \"${VENV_PY}\" -m pip install --no-deps \"${diffq_wheel}\" >> \"${LOG_FILE}\" 2>&1\n"
         ],
         [
-          1213,
-          1214,
+          1228,
+          1229,
           "    \"${VENV_PY}\" -m pip install -c \"${CONSTRAINTS_FILE}\" \"imageio-ffmpeg==${PINNED_IMAGEIO_FFMPEG_VERSION}\" >> \"${LOG_FILE}\" 2>&1 || return 1\n"
         ],
         [
-          1215,
-          1216,
+          1230,
+          1231,
           "    \"${VENV_PY}\" -m pip install \"imageio-ffmpeg==${PINNED_IMAGEIO_FFMPEG_VERSION}\" >> \"${LOG_FILE}\" 2>&1 || return 1\n"
         ],
         [
-          1239,
-          1250,
+          1254,
+          1265,
           "  _probe=\"$(\"${VENV_PY}\" - <<'PY' 2>/dev/null || true\nimport importlib\nerrors = []\ntry:\n    import audio_separator  # noqa: F401\nexcept Exception as exc:\n    errors.append(\"audio_separator:\" + str(exc))\nfor name in (\n"
         ],
         [
-          1267,
-          1274,
+          1282,
+          1289,
           "):\n    try:\n        importlib.import_module(name)\n    except Exception as exc:\n        errors.append(name + \":\" + str(exc))\nif errors:\n    print(\"missing|\" + \";\".join(errors))\nelse:\n"
         ],
         [
-          1275,
-          1277,
+          1290,
+          1292,
           ""
         ],
         [
-          1410,
-          1435,
+          1425,
+          1450,
           ""
         ],
         [
-          1588,
-          1593,
+          1603,
+          1608,
           "    \"${DRUMSEP_TORCH_VERSION}\" \"${DRUMSEP_ROCM_TORCH_VERSION}\" \"${DRUMSEP_ROCM7_GFX1201_TORCH_VERSION}\" <<'PYVERIFY'\n"
         ],
         [
-          1601,
-          1606,
-          ""
-        ],
-        [
-          1618,
+          1616,
           1621,
           ""
         ],
         [
-          1625,
-          1653,
+          1633,
+          1636,
           ""
         ],
         [
-          1665,
-          1667,
+          1640,
+          1668,
+          ""
+        ],
+        [
+          1680,
+          1682,
           "    elif modular:\n"
         ],
         [
-          1744,
-          1747,
+          1759,
+          1762,
           ""
         ],
         [
-          1762,
-          1848,
+          1777,
+          1863,
           "install_drumsep_mdxc_packages() {\n  _py=\"$1\"\n  # audio-separator also declares diffq for its Demucs model family. STEMwerk's\n  # managed Direct Kit model is MDX23C and never imports that compiled module.\n  if ! pip_install_with_scope drumsep \"${_py}\" --no-cache-dir --no-deps \\\n    \"audio-separator==${DRUMSEP_AUDIO_SEPARATOR_VERSION}\"; then\n"
         ],
         [
-          1850,
-          1917,
+          1865,
+          1932,
           "  pip_install_with_scope drumsep \"${_py}\" --no-cache-dir \\\n    \"numpy==${DRUMSEP_NUMPY_VERSION}\" \\\n    \"onnxruntime==${DRUMSEP_ONNXRUNTIME_VERSION}\" \\\n    \"onnx==${DRUMSEP_ONNX_VERSION}\" \\\n    \"onnx2torch==${DRUMSEP_ONNX2TORCH_VERSION}\" \\\n    \"onnx2torch-py313==${DRUMSEP_ONNX2TORCH_PY313_VERSION}\" \\\n    \"numba==${DRUMSEP_NUMBA_VERSION}\" \\\n    \"beartype==0.18.5\" \"einops==0.8.2\" \"julius==0.2.7\" \\\n    \"librosa==0.11.0\" \"ml_collections==1.1.0\" \"pydub==0.25.1\" \"pyyaml==6.0.3\" \\\n    \"requests==2.34.2\" \"resampy==0.4.3\" \"rotary-embedding-torch==0.6.5\" \\\n    \"samplerate==0.1.0\" \"scipy==1.17.1\" \"six==1.17.0\" \"tqdm==4.67.3\"\n"
         ],
         [
-          1936,
-          2079,
+          1951,
+          2094,
           ""
         ],
         [
-          2087,
-          2095,
+          2102,
+          2110,
           "  # Repair path: if runtime already exists and verifies, succeed without reinstall.\n"
         ],
         [
-          2097,
-          2099,
+          2112,
+          2114,
           "    if verify_drumsep_rocm_runtime; then\n"
         ],
         [
-          2101,
           2116,
+          2131,
           ""
         ],
         [
-          2129,
-          2129,
+          2144,
+          2144,
           "  select_drumsep_rocm_torch_stack\n"
         ],
         [
-          2147,
-          2152,
-          ""
-        ],
-        [
-          2156,
-          2157,
-          ""
-        ],
-        [
           2162,
-          2164,
+          2167,
+          ""
+        ],
+        [
+          2171,
+          2172,
+          ""
+        ],
+        [
+          2177,
+          2179,
           "  if ! install_drumsep_mdxc_packages \"${_py}\" >> \"${_log}\" 2>&1; then\n"
         ],
         [
-          2167,
-          2175,
-          ""
-        ],
-        [
-          2179,
-          2180,
-          ""
-        ],
-        [
           2182,
-          2183,
+          2190,
+          ""
+        ],
+        [
+          2194,
+          2195,
+          ""
+        ],
+        [
+          2197,
+          2198,
           "  if ! ensure_drumsep_assets \"${_py}\" \"$(model_cache_dir)\"; then\n    case \"${DRUMSEP_PREFETCH_DETAIL:-}\" in\n      asset_integrity_mismatch:*)\n        write_drumsep_rocm_state \"install_failed\" \"missing\" \"model_integrity_failed\"\n        ;;\n      *)\n        write_drumsep_rocm_state \"install_failed\" \"missing\" \"model_download_failed\"\n        ;;\n    esac\n    return 1\n  fi\n"
         ],
         [
-          2190,
-          2208,
+          2205,
+          2223,
           ""
         ],
         [
-          2212,
-          2213,
+          2227,
+          2228,
           ""
         ],
         [
-          2219,
-          2221,
+          2234,
+          2236,
           "    if verify_drumsep_runtime; then\n"
         ],
         [
-          2223,
-          2241,
+          2238,
+          2256,
           ""
         ],
         [
-          2265,
-          2267,
+          2280,
+          2282,
           "    if ! pip_install_with_scope drumsep \"${_drumsep_py}\" --no-cache-dir \\\n"
         ],
         [
-          2273,
-          2278,
+          2288,
+          2293,
           ""
         ],
         [
-          2281,
-          2282,
+          2296,
+          2297,
           ""
         ],
         [
-          2286,
-          2287,
+          2301,
+          2302,
           "    if ! \"${_drumsep_py}\" -m pip install --no-cache-dir --index-url \"${DRUMSEP_CPU_TORCH_INDEX_URL}\" \\\n"
         ],
         [
-          2293,
-          2295,
+          2308,
+          2310,
           "  if ! install_drumsep_mdxc_packages \"${_drumsep_py}\" >> \"${_drumsep_log}\" 2>&1; then\n"
         ],
         [
-          2298,
-          2306,
-          ""
-        ],
-        [
-          2310,
-          2311,
-          ""
-        ],
-        [
           2313,
-          2314,
+          2321,
+          ""
+        ],
+        [
+          2325,
+          2326,
+          ""
+        ],
+        [
+          2328,
+          2329,
           "  if ! ensure_drumsep_assets \"${_drumsep_py}\" \"$(model_cache_dir)\"; then\n    case \"${DRUMSEP_PREFETCH_DETAIL:-}\" in\n      asset_integrity_mismatch:*)\n        write_drumsep_state \"install_failed\" \"missing\" \"model_integrity_failed\"\n        ;;\n      *)\n        write_drumsep_state \"install_failed\" \"missing\" \"model_download_failed\"\n        ;;\n    esac\n    return 1\n  fi\n"
         ],
         [
-          2355,
-          2356,
+          2370,
+          2371,
           "  _probe=\"$(STEMWERK_BACKEND=\"${BACKEND:-}\" \"${_venv_py}\" - <<'PY' 2>/dev/null || true\n"
         ],
         [
-          2366,
-          2375,
+          2381,
+          2390,
           "    if backend == \"rocm\" and (major, minor) == (2, 10) and hip:\n"
         ],
         [
-          2396,
           2411,
+          2426,
           ""
-        ],
-        [
-          2414,
-          2417,
-          "  [ -f \"${_dir}/torch-${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}}-\"*.whl ] || return 1\n  [ -f \"${_dir}/torchvision-${ACTIVE_TORCHVISION_VERSION:-${PINNED_TORCHVISION_VERSION}}-\"*.whl ] || return 1\n  [ -f \"${_dir}/torchaudio-${ACTIVE_TORCHAUDIO_VERSION:-${PINNED_TORCHAUDIO_VERSION}}-\"*.whl ] || return 1\n"
         ],
         [
           2429,
-          2449,
+          2432,
+          "  [ -f \"${_dir}/torch-${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}}-\"*.whl ] || return 1\n  [ -f \"${_dir}/torchvision-${ACTIVE_TORCHVISION_VERSION:-${PINNED_TORCHVISION_VERSION}}-\"*.whl ] || return 1\n  [ -f \"${_dir}/torchaudio-${ACTIVE_TORCHAUDIO_VERSION:-${PINNED_TORCHAUDIO_VERSION}}-\"*.whl ] || return 1\n"
+        ],
+        [
+          2444,
+          2464,
           ""
         ],
         [
-          2454,
-          2458,
+          2469,
+          2473,
           ""
         ],
         [
-          2471,
-          2472,
-          "        pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n"
-        ],
-        [
-          2475,
-          2476,
-          "        \"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \"$@\" >> \"${LOG_FILE}\" 2>&1\n"
-        ],
-        [
-          2482,
-          2483,
-          "        pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n"
+          2480,
+          2484,
+          "  log_step \"Uninstalling existing torch/vision/audio before ${_mode} torch install\"\n  \"${VENV_PY}\" -m pip uninstall -y torch torchvision torchaudio >> \"${LOG_FILE}\" 2>&1 || true\n"
         ],
         [
           2486,
           2487,
-          "        \"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir --index-url \"${_index}\" \"$@\" >> \"${LOG_FILE}\" 2>&1\n"
+          ""
         ],
         [
+          2488,
+          2489,
+          "      if bundled_main_has_required_torch_stack; then\n        pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n        _pip_rc=$?\n      else\n"
+        ],
+        [
+          2490,
           2491,
+          "        \"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \"$@\" >> \"${LOG_FILE}\" 2>&1\n        _pip_rc=$?\n"
+        ],
+        [
           2494,
-          "      log_step \"Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})\"\n      if bundled_main_has_required_torch_stack; then\n        pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n"
+          2495,
+          ""
         ],
         [
           2496,
-          2501,
-          ""
+          2497,
+          "      if bundled_main_has_required_torch_stack; then\n        pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n        _pip_rc=$?\n      else\n"
+        ],
+        [
+          2498,
+          2499,
+          "        \"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir --index-url \"${_index}\" \"$@\" >> \"${LOG_FILE}\" 2>&1\n        _pip_rc=$?\n"
         ],
         [
           2502,
-          2505,
-          "        \"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n        _pip_rc=$?\n"
+          2504,
+          "      log_step \"Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})\"\n      if bundled_main_has_required_torch_stack; then\n        pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n        _pip_rc=$?\n"
         ],
         [
-          2544,
-          2548,
+          2505,
+          2511,
+          "        log_step \"Bundled main wheelhouse does not contain the requested torch stack; using default pip index fallback\"\n        \"${VENV_PY}\" -m pip install --upgrade --force-reinstall --no-cache-dir \"$@\" >> \"${LOG_FILE}\" 2>&1\n        _pip_rc=$?\n"
+        ],
+        [
+          2517,
+          2546,
+          ""
+        ],
+        [
+          2579,
+          2583,
           "if core(torch_ver) == expected_torch and core(torchaudio_ver) == expected_torchaudio:\n"
         ],
         [
-          2573,
-          2574,
+          2608,
+          2609,
           ""
         ],
         [
-          2586,
-          2587,
+          2621,
+          2622,
           "if core(torch_ver) != expected_torch:\n"
         ],
         [
-          2589,
-          2590,
+          2624,
+          2625,
           "if core(torchvision_ver) != expected_torchvision:\n"
         ],
         [
-          2592,
-          2593,
+          2627,
+          2628,
           "if core(torchaudio_ver) != expected_torchaudio:\n"
         ],
         [
-          2597,
-          2603,
+          2632,
+          2638,
           ""
         ],
         [
-          2626,
-          2645,
+          2657,
+          2663,
           ""
         ],
         [
-          2646,
-          2647,
-          "  pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \\\n"
-        ],
-        [
-          2650,
-          2659,
-          "    \"librosa==0.11.0\" >> \"${LOG_FILE}\" 2>&1\n"
-        ],
-        [
-          2665,
-          2678,
+          2667,
+          2686,
           ""
         ],
         [
-          2750,
-          2752,
+          2687,
+          2697,
+          "  pip_install_with_scope main \"${VENV_PY}\" --upgrade --force-reinstall --no-cache-dir \\\n    \"numpy==${PINNED_NUMPY_VERSION}\" \\\n    \"llvmlite==${PINNED_LLVM_VERSION}\" \\\n    \"numba==${PINNED_NUMBA_VERSION}\" \\\n    \"librosa==0.11.0\" >> \"${LOG_FILE}\" 2>&1\n"
+        ],
+        [
+          2703,
+          2716,
           ""
         ],
         [
-          2829,
-          2835,
+          2732,
+          2741,
+          "  log_step \"Removing existing virtual environment: ${RUNTIME_BASE}/.venv\"\n  rm -rf \"${RUNTIME_BASE}/.venv\"\n"
+        ],
+        [
+          2795,
+          2797,
           ""
         ],
         [
-          3144,
-          3149,
+          2874,
+          2880,
           ""
         ],
         [
-          3221,
-          3222,
+          3189,
+          3194,
+          ""
+        ],
+        [
+          3218,
+          3224,
+          "    log_step \"Removing existing virtual environment: ${RUNTIME_BASE}/.venv\"\n    rm -rf \"${RUNTIME_BASE}/.venv\"\n"
+        ],
+        [
+          3270,
+          3271,
           "      prepare_main_torch_wheelcache \"cuda\"\n"
         ],
         [
-          3223,
-          3229,
+          3272,
+          3278,
           "      STEMWERK_ACTIVE_MAIN_TORCH_CACHE=\"\"\n"
         ],
         [
-          3453,
-          3461,
+          3502,
+          3510,
           ""
         ],
         [
-          3463,
-          3464,
+          3512,
+          3513,
           "          if [ \"${COMPONENT_BACKEND}\" = \"rocm\" ]; then\n"
         ],
         [
-          3471,
-          3472,
+          3520,
+          3521,
           "        \"${VENV_PY}\" - <<'PY' 2>/dev/null\n"
         ],
         [
-          3473,
-          3474,
+          3522,
+          3523,
           ""
         ],
         [
-          3477,
-          3480,
+          3526,
+          3529,
           "        ver = str(getattr(m, \"__version__\", \"\")).split(\"+\", 1)[0]\n"
         ],
         [
-          3543,
-          3544,
+          3592,
+          3593,
           ""
         ],
         [
-          3574,
-          3579,
+          3623,
+          3628,
           "    if [ \"${audio_install_rc}\" -ne 0 ] && [ \"${PACKAGE}\" != \"audio-separator==0.23.0\" ]; then\n"
         ],
         [
-          3601,
-          3602,
+          3650,
+          3651,
           "    if [ \"${audio_install_rc}\" -ne 0 ] && [ \"${managed_diffq_required}\" -eq 0 ]; then\n"
         ],
         [
-          3614,
-          3615,
+          3663,
+          3664,
           "    if [ \"${audio_install_rc}\" -ne 0 ]; then\n"
         ],
         [
-          3648,
-          3703,
+          3697,
+          3752,
           ""
         ],
         [
-          3749,
-          3761,
+          3798,
+          3810,
           "      if ! \"${VENV_PY}\" -c \"import onnxruntime\" >/dev/null 2>&1; then\n"
         ],
         [
-          3819,
-          3820,
+          3868,
+          3869,
           "  RUNTIME_VERIFY_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
         ],
         [
-          3822,
-          3823,
+          3871,
+          3872,
           ""
         ],
         [
-          3825,
-          3831,
+          3874,
+          3880,
           ""
         ],
         [
-          3837,
-          3847,
+          3886,
+          3896,
           "try:\n    import numba  # noqa: F401\nexcept Exception as exc:\n    errors.append(\"numba_import_failed:\" + str(exc))\ntry:\n    import audio_separator  # noqa: F401\nexcept Exception as exc:\n    errors.append(\"audio_separator_import_failed:\" + str(exc))\nfor mod_name in (\n    \"beartype\",\n    \"diffq\",\n    \"einops\",\n    \"julius\",\n    \"librosa\",\n    \"llvmlite\",\n    \"ml_collections\",\n    \"onnx\",\n    \"onnx2torch\",\n    \"pydub\",\n    \"requests\",\n    \"resampy\",\n    \"rotary_embedding_torch\",\n    \"samplerate\",\n    \"scipy\",\n    \"six\",\n    \"tqdm\",\n    \"yaml\",\n):\n    try:\n        __import__(mod_name)\n    except Exception as exc:\n        errors.append(\"audio_separator_dep_import_failed:\" + mod_name + \":\" + str(exc))\nfor mod_name in (\"onnxruntime\", \"stemwerk_core\"):\n    try:\n        __import__(mod_name)\n    except Exception as exc:\n        errors.append(mod_name + \"_import_failed:\" + str(exc))\n"
         ],
         [
-          3873,
-          3881,
+          3922,
+          3930,
           "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
         ],
         [
-          3930,
-          3931,
+          3979,
+          3980,
           "  VENV_TORCH_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
         ],
         [
-          3960,
-          3967,
+          4009,
+          4016,
           "    ok = ((major, minor) < (2, 6)) or allow_rocm7_gfx1201\n"
         ],
         [
-          3976,
-          3977,
+          4025,
+          4026,
           "        ok = ok and cuda_avail and cuda_cnt > 0\n"
         ]
       ]
