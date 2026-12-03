@@ -1347,6 +1347,9 @@ def _copy_and_verify_wheel_into_stage(
     tmp_copy = stage_dir / f".copy-{src_whl.name}"
     final_copy = stage_dir / src_whl.name
     if final_copy.exists():
+        # A staged file is reused only when it is the same artifact.
+        if final_copy.is_symlink() or _sha256_file(final_copy) != expected_sha256:
+            return False, None, "staged_digest_conflict"
         return True, final_copy, "already_staged"
     try:
         src_fd = _open_regular_nofollow(src_whl)
@@ -1663,14 +1666,16 @@ def _validate_closure(
     expected_abi: str,
     expected_platform: str,
     target_env: dict,
+    conflicts: dict[str, str] | None = None,
 ) -> list[dict]:
     """Verify that every artifact pip selected is a staged, verified artifact.
 
     The selected closure is checked item by item: source must be a plain file
-    inside the private stage, never a direct reference; the bytes must hash to
-    the staged digest; reported identity must match the filename; and the
-    backend/dependency policy is re-applied with the extras pip actually
-    requested for that item.
+    inside the private stage, never a direct reference; it must not carry an
+    unresolved conflict from any intake route of this transaction; the bytes
+    must hash to the staged digest; reported identity must match the
+    filename; and the backend/dependency policy is re-applied with the extras
+    pip actually requested for that item.
     """
     if not isinstance(report, dict) or not isinstance(report.get("install"), list):
         raise ValueError("wheelcache_closure_invalid:report")
@@ -1690,6 +1695,8 @@ def _validate_closure(
         if url.scheme != "file" or url.netloc:
             raise ValueError(f"wheelcache_unverified_source:{name}")
         path = Path(unquote(url.path))
+        if conflicts and path.name in conflicts:
+            raise ValueError(f"wheelcache_artifact_conflict:{path.name}")
         if path.parent.resolve() != stage_root or path.name not in staged_wheels:
             raise ValueError(f"wheelcache_unverified_source:{name}")
         staged = staged_wheels[path.name]
@@ -2105,6 +2112,20 @@ def cache_and_install(
                     return ValueError("wheelcache_artifact_conflict:" + ",".join(sorted(conflicts)))
                 return ValueError(error)
 
+            def _late_intake_prior(name: str, sha256: str, origin: str) -> dict | None:
+                # Explicit wheels and local builds obey the same conflict set as
+                # every staged source: a conflicted name never becomes installable,
+                # and a second digest for a staged name is a new conflict.
+                if name in conflicts:
+                    raise ValueError(f"wheelcache_artifact_conflict:{name}")
+                prior = staged_wheels.get(name)
+                if prior is not None and prior["sha256"] != sha256:
+                    conflicts[name] = f"{prior['origin']}!={origin}"
+                    _purge_conflicts(staged_wheels, conflicts)
+                    print(f"wheelcache_artifact_conflict:{name}", file=sys.stderr)
+                    raise ValueError(f"wheelcache_artifact_conflict:{name}")
+                return prior
+
             # Explicit wheel paths and local projects become verified staged
             # artifacts; the resolver only ever sees name==version for them.
             resolved_specs: list[str] = []
@@ -2121,9 +2142,7 @@ def cache_and_install(
                     parsed = parse_wheel_filename(src.name)
                     if parsed is None:
                         raise ValueError(f"wheelcache_untrusted_artifact:{src.name}")
-                    prior = staged_wheels.get(src.name)
-                    if prior is not None and prior["sha256"] != record[0]:
-                        raise ValueError(f"wheelcache_artifact_conflict:{src.name}")
+                    prior = _late_intake_prior(src.name, record[0], f"external:{src.parent}")
                     if prior is None:
                         ok, staged_path, reason = _copy_and_verify_wheel_into_stage(
                             src, vstage, expected_abi=py_abi, expected_platform=plat,
@@ -2150,20 +2169,21 @@ def cache_and_install(
                     built = _build_local_project(python_exe, entry["path"], build_dir, vstage)
                     parsed = parse_wheel_filename(built.name)
                     digest = _sha256_file(built)
-                    ok, staged_path, reason = _copy_and_verify_wheel_into_stage(
-                        built, vstage, expected_abi=py_abi, expected_platform=plat,
-                        expected_slug=idx_slug, expected_sha256=digest,
-                        pinned_constraints=pinned_constraints, target_env=target_env,
-                        extras=entry["extras"], accounting=accounting,
-                    )
-                    if not ok or staged_path is None or parsed is None:
-                        raise ValueError(f"wheelcache_local_build_rejected:{built.name}:{reason}")
-                    staged_wheels[built.name] = {
-                        "path": staged_path, "source_path": built, "pkg": parsed[0],
-                        "version": parsed[1], "size": staged_path.stat().st_size, "sha256": digest,
-                        "from_cache": False, "slug": idx_slug, "origin": f"local:{entry['path']}",
-                        "metadata": accounting["metadata"][built.name],
-                    }
+                    if _late_intake_prior(built.name, digest, f"local:{entry['path']}") is None:
+                        ok, staged_path, reason = _copy_and_verify_wheel_into_stage(
+                            built, vstage, expected_abi=py_abi, expected_platform=plat,
+                            expected_slug=idx_slug, expected_sha256=digest,
+                            pinned_constraints=pinned_constraints, target_env=target_env,
+                            extras=entry["extras"], accounting=accounting,
+                        )
+                        if not ok or staged_path is None or parsed is None:
+                            raise ValueError(f"wheelcache_local_build_rejected:{built.name}:{reason}")
+                        staged_wheels[built.name] = {
+                            "path": staged_path, "source_path": built, "pkg": parsed[0],
+                            "version": parsed[1], "size": staged_path.stat().st_size, "sha256": digest,
+                            "from_cache": False, "slug": idx_slug, "origin": f"local:{entry['path']}",
+                            "metadata": accounting["metadata"][built.name],
+                        }
                 finally:
                     shutil.rmtree(build_dir, ignore_errors=True)
                 extras = f"[{','.join(entry['extras'])}]" if entry["extras"] else ""
@@ -2198,7 +2218,7 @@ def cache_and_install(
 
             closure = _validate_closure(
                 report, vstage, staged_wheels,
-                expected_abi=py_abi, expected_platform=plat, target_env=target_env,
+                expected_abi=py_abi, expected_platform=plat, target_env=target_env, conflicts=conflicts,
             )
             print(
                 f"wheelcache_staged_bytes={accounting.get('staged_bytes', 0)} "
