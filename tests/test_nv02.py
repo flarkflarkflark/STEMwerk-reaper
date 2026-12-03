@@ -44,8 +44,13 @@ pip_install_with_scope main {str(fake)!r} -c constraints audio-separator==0.23.0
 
 
 def _pip_emulator(commands, wheel_dir_factory):
-    """Minimal pip protocol: dry-run reports staged wheels, download builds wheels."""
+    """Minimal pip protocol: staged and online dry-run reports, hash-pinned download."""
+    import hashlib as _hashlib
     import json as _json
+    import tempfile as _tempfile
+    store = Path(_tempfile.mkdtemp(prefix='nv02-index-'))
+    values = ('--find-links', '--report', '-c', '--dest', '--index-url', '-r', '--only-binary', '--no-binary',
+              '--cache-dir', '--log')
 
     def run(cmd, **kwargs):
         commands.append(list(cmd))
@@ -55,21 +60,36 @@ def _pip_emulator(commands, wheel_dir_factory):
             return SimpleNamespace(returncode=1, stdout='', stderr='')
         sub = cmd[3]
         args = cmd[4:]
-        specs = [a for i, a in enumerate(args) if not a.startswith('-')
-                 and args[i - 1] not in ('--find-links', '--report', '-c', '--dest', '--index-url', '-r', '--only-binary', '--no-binary')]
+        specs = [a for i, a in enumerate(args) if not a.startswith('-') and args[i - 1] not in values]
         if sub == 'download':
-            wheel_dir_factory(Path(args[args.index('--dest') + 1]), specs)
+            dest = Path(args[args.index('--dest') + 1])
+            for line in Path(args[args.index('-r') + 1]).read_text().splitlines():
+                spec, _, digest = line.partition(' --hash=sha256:')
+                name, ver = spec.split('==')
+                hit = next(w for w in store.glob(name.replace('-', '_') + '-' + ver + '-*.whl')
+                           if _hashlib.sha256(w.read_bytes()).hexdigest() == digest.strip())
+                (dest / hit.name).write_bytes(hit.read_bytes())
             return SimpleNamespace(returncode=0, stdout='', stderr='')
         if sub == 'install' and '--dry-run' in args:
             stage = Path(args[args.index('--find-links') + 1])
+            online = '--no-index' not in args
             items = []
             for spec in specs:
                 name, ver = spec.split('==')
-                hits = sorted(stage.glob(name.replace('-', '_') + '-' + ver + '-*.whl'))
-                if not hits:
+                pattern = name.replace('-', '_') + '-' + ver + '-*.whl'
+                hits = sorted(stage.glob(pattern))
+                if hits:
+                    items.append({'download_info': {'url': hits[0].resolve().as_uri()}, 'is_direct': False,
+                                  'metadata': {'name': name, 'version': ver}})
+                    continue
+                if not online:
                     return SimpleNamespace(returncode=1, stdout='', stderr='ERROR: No matching distribution')
-                items.append({'download_info': {'url': hits[0].resolve().as_uri()}, 'is_direct': False,
-                              'metadata': {'name': name, 'version': ver}})
+                if not list(store.glob(pattern)):
+                    wheel_dir_factory(store, [spec])
+                hit = sorted(store.glob(pattern))[0]
+                items.append({'download_info': {'url': 'https://files.pythonhosted.org/packages/' + hit.name,
+                                                'archive_info': {'hashes': {'sha256': _hashlib.sha256(hit.read_bytes()).hexdigest()}}},
+                              'is_direct': False, 'metadata': {'name': name, 'version': ver}})
             Path(args[args.index('--report') + 1]).write_text(_json.dumps({'install': items}))
             return SimpleNamespace(returncode=0, stdout='', stderr='')
         return SimpleNamespace(returncode=0, stdout='', stderr='')
@@ -98,14 +118,19 @@ def test_download_and_install_resolve_exact_cuda_local_version(tmp_path, monkeyp
         force_reinstall=operation == 'repair')
     pip_cmds = [cmd for cmd in commands if cmd[1:3] == ['-m', 'pip']]
     downloads = [cmd for cmd in pip_cmds if cmd[3] == 'download']
-    assert len(downloads) == 1
-    dl = downloads[0]
+    online = [cmd for cmd in pip_cmds if cmd[3] == 'install' and '--dry-run' in cmd and '--no-index' not in cmd]
+    assert len(downloads) == 1 and len(online) == 1
+    dl, res = downloads[0], online[0]
+    # DS-04: resolution (with the staged constraints snapshot) is origin-checked,
+    # then exactly the resolved artifacts are downloaded hash-pinned.
     assert dl[4] == '--isolated' and dl[dl.index('--index-url') + 1] == 'https://pypi.org/simple'
-    assert dl[dl.index('-c') + 1].endswith('/.constraints.txt') and '.tmp-verified-' in dl[dl.index('-c') + 1]
+    assert '--require-hashes' in dl and '--no-deps' in dl
+    assert res[res.index('-c') + 1].endswith('/.constraints.txt') and '.tmp-verified-' in res[res.index('-c') + 1]
     for cmd in pip_cmds:
         assert cmd[4] == '--isolated'
         assert str(cuda) not in cmd and str(tmp_path / 'cp312-linux_x86_64/pypi') not in cmd
-        assert '.tmp-verified-' in ' '.join(cmd)
+        # The hash-pinned download reads only its validated list; all else reads the stage.
+        assert '.tmp-verified-' in ' '.join(cmd) or (cmd[3] == 'download' and '--require-hashes' in cmd)
         assert not any('/rocm' in arg or arg.endswith('/cpu') for arg in cmd)
     final = [cmd for cmd in pip_cmds if cmd[3] == 'install' and '--dry-run' not in cmd]
     assert len(final) == 1 and '--require-hashes' in final[0] and '--no-deps' in final[0]
@@ -198,7 +223,7 @@ def test_binary_flags_reach_download_and_install(tmp_path, monkeypatch, flags):
     args = ['pip-install', '--python', 'fake', '--cache-dir', str(tmp_path), '--', *flags, 'audio-separator==0.23.0']
     assert wheels.main(args) == 0
     pip_cmds = [cmd for cmd in commands if cmd[1:3] == ['-m', 'pip']]
-    resolution = [cmd for cmd in pip_cmds if cmd[3] == 'download' or '--dry-run' in cmd]
+    resolution = [cmd for cmd in pip_cmds if '--dry-run' in cmd]
     final = [cmd for cmd in pip_cmds if cmd[3] == 'install' and '--dry-run' not in cmd]
     assert resolution and len(final) == 1
     for cmd in resolution:

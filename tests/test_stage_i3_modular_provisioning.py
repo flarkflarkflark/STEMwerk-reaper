@@ -75,22 +75,28 @@ if args[:3] == ["-m", "pip", "download"]:
             idx_url = args[i + 1]; i += 2
         elif args[i] == "--find-links":
             find_links.append(Path(args[i + 1])); i += 2
-        elif args[i] in ("-c", "-r"):
+        elif args[i] == "-r":
+            for line in Path(args[i + 1]).read_text().splitlines():
+                spec, _, digest = line.partition(" --hash=sha256:")
+                specs.append((spec.strip(), digest.strip()))
+            i += 2
+        elif args[i] in ("-c", "--cache-dir", "--log"):
             i += 2
         elif args[i].startswith("-"):
             i += 1
         else:
-            specs.append(args[i]); i += 1
+            specs.append((args[i], None)); i += 1
     if FAIL_DL:
         (dest / "partial.whl").write_bytes(b"corrupt-partial")
         raise SystemExit(9)
     slug = "rocm7.0" if "rocm7.0" in idx_url else ("cpu" if idx_url.endswith("/cpu") else "pypi")
     bucket_dir = UPSTREAM / slug
     records = []
-    for spec in specs:
+    for spec, digest in specs:
         pkg, ver = spec.split("==", 1)
         dist = pkg.replace("-", "_")
-        matches = list(bucket_dir.glob(f"{{dist}}-{{ver}}-*.whl"))
+        matches = [m for m in bucket_dir.glob(f"{{dist}}-{{ver}}-*.whl")
+                   if digest is None or hashlib.sha256(m.read_bytes()).hexdigest() == digest]
         if not matches:
             raise SystemExit(3)
         for m in matches:
@@ -108,13 +114,16 @@ if args[:3] == ["-m", "pip", "install"]:
     specs = []
     hashes = {{}}
     report = None
+    idx_url = "pypi"
     i = 3
     while i < len(args):
         if args[i] == "--find-links":
             links.append(Path(args[i + 1])); i += 2
         elif args[i] == "--report":
             report = Path(args[i + 1]); i += 2
-        elif args[i] == "-c":
+        elif args[i] in ("-c", "--cache-dir", "--index-url", "--log"):
+            if args[i] == "--index-url":
+                idx_url = args[i + 1]
             i += 2
         elif args[i] == "-r":
             for line in Path(args[i + 1]).read_text().splitlines():
@@ -128,7 +137,27 @@ if args[:3] == ["-m", "pip", "install"]:
         else:
             specs.append(args[i]); i += 1
     if not no_index:
-        raise SystemExit(4)
+        # Online resolution (dry run with report): staged files first, then the index.
+        if not dry or report is None:
+            raise SystemExit(4)
+        slug = "rocm7.0" if "rocm7.0" in idx_url else ("cpu" if idx_url.endswith("/cpu") else "pypi")
+        host = "files.pythonhosted.org" if slug == "pypi" else "download.pytorch.org"
+        items = []
+        for spec in specs:
+            pkg, ver = spec.split("==", 1)
+            dist = pkg.replace("-", "_")
+            local = [c for fl in links for c in fl.glob(f"{{dist}}-{{ver}}-*.whl")]
+            remote = list((UPSTREAM / slug).glob(f"{{dist}}-{{ver}}-*.whl"))
+            if local:
+                info = {{"url": local[0].resolve().as_uri()}}
+            elif remote:
+                info = {{"url": f"https://{{host}}/packages/{{remote[0].name}}",
+                        "archive_info": {{"hashes": {{"sha256": hashlib.sha256(remote[0].read_bytes()).hexdigest()}}}}}}
+            else:
+                raise SystemExit(2)
+            items.append({{"download_info": info, "is_direct": False, "metadata": {{"name": pkg, "version": ver}}}})
+        report.write_text(json.dumps({{"install": items}}))
+        raise SystemExit(0)
     found = []
     for spec in specs:
         pkg, ver = spec.split("==", 1)
