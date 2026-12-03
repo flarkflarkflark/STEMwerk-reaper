@@ -139,7 +139,8 @@ def test_ds02a_untagged_wheel_with_nvidia_requires_dist_and_spoofed_metadata_rej
         py_tag="cp312", abi_tag="cp312", plat_tag="manylinux_2_28_x86_64",
         meta_version="2.15.0",
     )
-    with pytest.raises(ValueError, match="wheelcache_incompatible_backend_wheel"):
+    # DS-03: a dist-info/METADATA identity mismatch is malformed wheel metadata.
+    with pytest.raises(ValueError, match="wheelcache_incompatible_backend_wheel|downloaded_wheel_corrupt"):
         wc.promote_downloaded_wheels(stage, bucket, ABI, PLAT, "cpu")
     assert spoof_whl.exists() and list(bucket.iterdir()) == []
 
@@ -179,6 +180,8 @@ def test_ds02a_shell_prepare_and_constraints_fail_closed(tmp_path):
         "log", "log_step", "bundled_drumsep_wheelhouse_dir", "stemwerk_wheelcache_dir",
         "wheelcache_pip_available", "prepare_drumsep_torch_wheelcache",
         "write_drumsep_pip_constraints", "install_drumsep_mdxc_packages", "pip_install_with_scope",
+        "isolated_pip", "drumsep_rocm_profile_name", "clear_drumsep_constraints",
+        "drumsep_constraints_verified_specs",
     ))
     script = f"""set -u
 SCRIPT_DIR={str(tmp_path)!r}
@@ -209,7 +212,7 @@ fi
 """
     p = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
     assert p.returncode == 0, p.stdout + p.stderr
-    assert "drumsep_constraints_missing" in (tmp_path / "boot.log").read_text()
+    assert "drumsep_constraints_invalid: refusing unconstrained MDXC installation" in (tmp_path / "boot.log").read_text()
     # Only the failing --prepare-only call ran; no subsequent unconstrained pip download/install ran.
     assert len(calls.read_text().splitlines()) == 1
 
@@ -465,9 +468,11 @@ def test_ds02c_real_shell_repair_consumes_install_and_reinstall_without_wiping_h
     calls = tmp_path / "pip_calls"
     fake_state = tmp_path / "fake_state.json"
     fake_state.write_text(json.dumps({"repaired": False}))
+    from tests.ds03_support import clean_python
+    clean = clean_python(tmp_path)
     drum_py.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, sys\n"
+        "import json, os, subprocess, sys\n"
         f"STATE = {str(fake_state)!r}\n"
         f"CALLS = {str(calls)!r}\n"
         "args = sys.argv[1:]\n"
@@ -483,6 +488,8 @@ def test_ds02c_real_shell_repair_consumes_install_and_reinstall_without_wiping_h
         "    raise SystemExit(1)\n"
         "if len(args) >= 3 and args[:2] == ['-I', '-B']:\n"
         "    code = sys.stdin.read()\n"
+        "    if 'drumsep_constraints_text' in code or 'drumsep_mdxc_install_specs' in code:\n"
+        f"        raise SystemExit(subprocess.run([{str(clean)!r}, *args], input=code, text=True).returncode)\n"
         "    if 'verify_drumsep_cpu_torch_stack' in code or 'PYDRUMTORCH' in code or 'exp_t, exp_v' in code:\n"
         "        raise SystemExit(0)\n"
         "    if 'repair_targets_for_drumsep_dependencies' in code:\n"
@@ -498,7 +505,10 @@ def test_ds02c_real_shell_repair_consumes_install_and_reinstall_without_wiping_h
         "log", "log_stage", "log_step", "drumsep_log_file", "drumsep_runtime_python",
         "clear_drumsep_substep_state", "set_drumsep_substep_progress", "bundled_drumsep_wheelhouse_dir",
         "write_drumsep_pip_constraints", "install_drumsep_mdxc_packages", "verify_drumsep_package_integrity",
-        "verify_drumsep_cpu_torch_stack", "install_drumsep_runtime",
+        "verify_drumsep_cpu_torch_stack", "install_drumsep_runtime", "isolated_pip",
+        "drumsep_rocm_profile_name", "clear_drumsep_constraints", "drumsep_constraints_verified_specs",
+        "drumsep_existing_runtime_verdict", "drumsep_verdict_is_terminal",
+        "repair_drumsep_packages_preserving_torch", "drumsep_assets_or_fail",
     ))
     # Case 1: repair succeeds, consumes both reinstall|beartype and install|llvmlite, preserves torch sentinel
     script_ok = f"""set -u
@@ -620,7 +630,9 @@ def test_ds02e_production_pins_and_shell_contract_parity():
     assert m and m.group(1) == "0.65.1" == setup.DRUMSEP_MDXC_PINS["numba"]
     assert "0.68.1" not in shell_function("install_drumsep_mdxc_packages")
     assert "0.68.1" not in shell_function("write_drumsep_pip_constraints")
+    # DS-03E: qualification drives the production orchestrator and the
+    # unmodified bootstrap; it extracts no shell functions and lists no pins.
     qual_script = (ROOT / "tools/qualify_drumsep_resolver.py").read_text(encoding="utf-8")
-    assert "install_drumsep_mdxc_packages" in qual_script
-    assert "write_drumsep_pip_constraints" in qual_script
-    assert "prepare_drumsep_torch_wheelcache" in qual_script
+    assert 'setup.bootstrap(base, models, "drumsep-runtime", "cpu")' in qual_script
+    assert "shell_function" not in qual_script and "re.search" not in qual_script
+    assert "0.65.1" not in qual_script and "numba==" not in qual_script

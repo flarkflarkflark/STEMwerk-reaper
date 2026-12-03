@@ -45,7 +45,8 @@ def test_linux_cpu_drumsep_installs_cpu_torch_from_cpu_index():
     assert 'DRUMSEP_CPU_TORCH_INDEX_URL="https://download.pytorch.org/whl/cpu"' in script
     assert '"torch==${DRUMSEP_TORCH_VERSION}+cpu"' in install
     assert '"torchvision==${DRUMSEP_TORCHVISION_VERSION}+cpu"' in install
-    assert '"${_drumsep_py}" -m pip install --no-cache-dir --index-url "${DRUMSEP_CPU_TORCH_INDEX_URL}"' in install
+    # DS-03: the helper-unavailable branch is config/environment isolated.
+    assert 'isolated_pip "${_drumsep_py}" install --no-cache-dir --index-url "${DRUMSEP_CPU_TORCH_INDEX_URL}"' in install
 
 
 def test_linux_cpu_and_rocm_drumsep_use_compiler_free_mdxc_dependencies():

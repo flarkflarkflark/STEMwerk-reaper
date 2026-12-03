@@ -5,6 +5,8 @@ Hermetic: tiny synthetic wheels, no network, no real installs.
 import zipfile
 from pathlib import Path
 
+import os
+
 import pytest
 
 from tests.test_nv_cuda_setup import ROOT, BOOT, shell_function
@@ -18,9 +20,11 @@ ABI = "cp312"
 def make_wheel(directory: Path, name: str, version: str, tag: str = "py3-none-any") -> Path:
     path = directory / f"{name}-{version}-{tag}.whl"
     dist = f"{name}-{version}.dist-info"
+    py, abi, plats = tag.split("-")
+    tags = "".join(f"Tag: {p}-{a}-{pl}\n" for p in py.split(".") for a in abi.split(".") for pl in plats.split("."))
     with zipfile.ZipFile(path, "w") as zf:
-        zf.writestr(f"{dist}/WHEEL", "Wheel-Version: 1.0\n")
-        zf.writestr(f"{dist}/METADATA", f"Name: {name}\nVersion: {version}\n")
+        zf.writestr(f"{dist}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\n" + tags)
+        zf.writestr(f"{dist}/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
     return path
 
 
@@ -35,11 +39,16 @@ def dirs(tmp_path):
 # --- DS-01A: julius pin and sdist handling -------------------------------
 
 def test_julius_pin_is_wheel_available_version_in_linux_bootstrap():
+    # DS-03: the MDXC roots come from the authoritative Python contract; the
+    # shell no longer carries an independent copy of the dependency list.
+    from stemwerk_component_setup import DRUMSEP_MDXC_PINS, drumsep_mdxc_install_specs
+    assert DRUMSEP_MDXC_PINS["julius"] == "0.2.8"
+    assert "julius==0.2.8" in drumsep_mdxc_install_specs()
     text = BOOT.read_text()
-    assert "julius==0.2.8" in text
-    assert "julius==0.2.7" not in text
+    assert "julius==0.2.7" not in text and "julius==0.2.8" not in text
     body = shell_function("install_drumsep_mdxc_packages")
     assert "--only-binary=:all:" in body
+    assert "drumsep_constraints_verified_specs" in body
 
 
 def test_julius_wheel_promotes(dirs):
@@ -245,6 +254,9 @@ def test_inspection_summary_does_not_mutate_cache(tmp_path):
 # --- Behavioral coverage across wheelcache, shell, setup & UI ------------
 
 def test_local_source_project_targets_bypass_sdist_gate(tmp_path, monkeypatch):
+    # DS-03: local projects are built into a wheel under the isolated source
+    # policy, then installed through the verified closure. Editable installs
+    # would bypass the verified wheelhouse and are rejected before any pip run.
     import sys
     proj = tmp_path / "local_pkg"
     proj.mkdir()
@@ -254,13 +266,21 @@ def test_local_source_project_targets_bypass_sdist_gate(tmp_path, monkeypatch):
     def fake_run(cmd, **kw):
         if any("platform, sys" in str(part) for part in cmd):
             return type("Proc", (), {"returncode": 0, "stdout": "cp312|Linux|x86_64\n", "stderr": ""})()
-        seen.append(cmd)
+        seen.append((cmd, kw.get("env") or {}))
         return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(wheels.subprocess, "run", fake_run)
-    res = wheels.cache_and_install(sys.executable, root, ["-e", str(proj)], offline=True)
-    assert res["cache_hit"] is True and res["downloaded"] == []
-    assert seen and str(proj) in seen[0] and "--no-index" in seen[0]
+    with pytest.raises(ValueError, match="wheelcache_spec_invalid:-e"):
+        wheels.cache_and_install(sys.executable, root, ["-e", str(proj)], offline=True)
+    assert [cmd for cmd, _ in seen if "pip" in cmd] == []
+    with pytest.raises(ValueError, match="wheelcache_local_build_ambiguous"):
+        wheels.cache_and_install(sys.executable, root, [str(proj)], offline=True)
+    builds = [(cmd, env) for cmd, env in seen if cmd[1:4] == ["-m", "pip", "wheel"]]
+    assert len(builds) == 1
+    cmd, env = builds[0]
+    assert cmd[4] == "--isolated" and "--no-index" in cmd and cmd[-1] == str(proj)
+    assert ".tmp-verified-" in cmd[cmd.index("--find-links") + 1]
+    assert env.get("PIP_CONFIG_FILE") == os.devnull
 
 
 def test_offline_missing_cpu_wheel_fails_closed(tmp_path):
@@ -305,78 +325,96 @@ def test_corrupt_cached_wheel_with_valid_looking_meta_quarantined(tmp_path):
 
 
 def test_drumsep_shell_constraints_and_find_links_for_cpu_and_rocm(tmp_path):
-    import subprocess, sys
+    # DS-03: constraint files are generated from the authoritative contract with
+    # production constants, bound to a digest, and the selected torch-profile
+    # bucket is declared to the helper instead of being trusted as a raw link.
+    import hashlib
+    import subprocess
+    import sys
+    from tests.ds03_support import (
+        DRUMSEP_CONTRACT_FUNCTIONS, bootstrap_constants, clean_python, contract_delegating_python,
+    )
+    from stemwerk_component_setup import drumsep_constraints_text
     base = tmp_path / "base"
     base.mkdir()
     wc_dir = tmp_path / "wc"
     (wc_dir / "cp312-linux_x86_64/cpu").mkdir(parents=True)
     (wc_dir / "cp312-linux_x86_64/rocm7.0").mkdir(parents=True)
-    (tmp_path / "_internal").mkdir()
-    (tmp_path / "_internal/stemwerk_wheel_cache.py").touch()
     calls = tmp_path / "pip_calls"
-    fake_py = tmp_path / "fake_py"
-    fake_py.write_text(
-        f"#!{sys.executable}\n"
-        "import sys\n"
-        f"open({str(calls)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
-        "if '--prepare-only' in sys.argv:\n"
-        "    idx = sys.argv.index('--backend') + 1 if '--backend' in sys.argv else -1\n"
-        "    b = sys.argv[idx] if idx > 0 else 'cpu'\n"
-        f"    slug = 'rocm7.0' if b == 'rocm' else b\n"
+    prepare = (
+        "if '--prepare-only' in args:\n"
+        "    slug = 'rocm7.0' if 'rocm' in args else 'cpu'\n"
         f"    print({str(wc_dir / 'cp312-linux_x86_64')!r} + '/' + slug)\n"
-        "if 'importlib.metadata' in ' '.join(sys.argv):\n"
-        "    mode = __import__('os').environ.get('DRUMSEP_MODE', 'cpu')\n"
-        "    if mode == 'rocm':\n"
-        "        print('torch==2.10.0+rocm7.0\\ntorchvision==0.25.0+rocm7.0\\ntorchaudio==2.10.0+rocm7.0')\n"
-        "    else:\n"
-        "        print('torch==2.12.0+cpu\\ntorchvision==0.27.0+cpu')\n"
+        "    raise SystemExit(0)\n"
     )
-    fake_py.chmod(0o755)
+    fake_py = contract_delegating_python(tmp_path / "fake_py", clean_python(tmp_path), calls, prepare)
     fns = "\n".join(shell_function(n) for n in (
-        "bundled_drumsep_wheelhouse_dir", "stemwerk_wheelcache_dir", "wheelcache_pip_available",
-        "prepare_drumsep_torch_wheelcache", "pip_install_with_scope", "write_drumsep_pip_constraints",
+        *DRUMSEP_CONTRACT_FUNCTIONS, "bundled_drumsep_wheelhouse_dir", "stemwerk_wheelcache_dir",
+        "wheelcache_pip_available", "prepare_drumsep_torch_wheelcache", "pip_install_with_scope",
     ))
     script = f"""set -eu
-SCRIPT_DIR={str(tmp_path)!r}
+SCRIPT_DIR={str(ROOT / 'scripts/reaper')!r}
 BUNDLED_PAYLOAD_DIR={str(tmp_path / 'none')!r}
 RUNTIME_BASE={str(base)!r}
 STEMWERK_WHEEL_CACHE_DIR={str(wc_dir)!r}
-DRUMSEP_TORCH_VERSION="2.12.0"
-DRUMSEP_TORCHVISION_VERSION="0.27.0"
-DRUMSEP_ROCM_TORCH_VERSION="2.10.0+rocm7.0"
-DRUMSEP_ROCM_TORCHVISION_VERSION="0.25.0+rocm7.0"
-DRUMSEP_ROCM_TORCHAUDIO_VERSION="2.10.0+rocm7.0"
-DRUMSEP_ACTIVE_ROCM_TORCH_VERSION="2.10.0+rocm7.0"
-DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION="0.25.0+rocm7.0"
-DRUMSEP_ACTIVE_ROCM_TORCHAUDIO_VERSION="2.10.0+rocm7.0"
 LOG_FILE={str(tmp_path / 'boot.log')!r}
-DRUMSEP_CPU_TORCH_INDEX_URL="https://download.pytorch.org/whl/cpu"
-DRUMSEP_AUDIO_SEPARATOR_VERSION="0.34.1"
-DRUMSEP_NUMPY_VERSION="2.4.6"
-DRUMSEP_ONNXRUNTIME_VERSION="1.26.0"
-DRUMSEP_ONNX_VERSION="1.21.0"
-DRUMSEP_ONNX2TORCH_VERSION="1.5.15"
-DRUMSEP_ONNX2TORCH_PY313_VERSION="1.6.0"
-DRUMSEP_NUMBA_VERSION="0.68.1"
+{bootstrap_constants()}
+DRUMSEP_ACTIVE_ROCM_STACK_POLICY="rocm7_gfx1201_align_main_runtime"
+DRUMSEP_ACTIVE_ROCM_TORCH_VERSION="${{DRUMSEP_ROCM7_GFX1201_TORCH_VERSION}}"
+DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION="${{DRUMSEP_ROCM7_GFX1201_TORCHVISION_VERSION}}"
+DRUMSEP_ACTIVE_ROCM_TORCHAUDIO_VERSION="${{DRUMSEP_ROCM7_GFX1201_TORCHAUDIO_VERSION}}"
 {fns}
 prepare_drumsep_torch_wheelcache "cpu" {str(fake_py)!r} "${{DRUMSEP_CPU_TORCH_INDEX_URL}}"
 write_drumsep_pip_constraints {str(fake_py)!r} "cpu"
 cp "${{DRUMSEP_CONSTRAINTS_FILE}}" {str(tmp_path / 'cpu_constraints.txt')!r}
-pip_install_with_scope drumsep {str(fake_py)!r} -c "${{DRUMSEP_CONSTRAINTS_FILE}}" julius==0.2.8
-prepare_drumsep_torch_wheelcache "rocm" {str(fake_py)!r} "https://download.pytorch.org/whl/rocm7.0"
+printf '%s' "${{DRUMSEP_CONSTRAINTS_SHA256}}" > {str(tmp_path / 'cpu.sha')!r}
+install_drumsep_mdxc_packages {str(fake_py)!r}
+prepare_drumsep_torch_wheelcache "rocm" {str(fake_py)!r} "${{DRUMSEP_ROCM7_GFX1201_TORCH_INDEX_URL}}"
 write_drumsep_pip_constraints {str(fake_py)!r} "rocm"
 cp "${{DRUMSEP_CONSTRAINTS_FILE}}" {str(tmp_path / 'rocm_constraints.txt')!r}
 """
     subprocess.run(["bash", "-c", script], check=True)
     cpu_c = (tmp_path / "cpu_constraints.txt").read_text()
     rocm_c = (tmp_path / "rocm_constraints.txt").read_text()
-    assert "torch==2.12.0+cpu" in cpu_c and "torchvision==0.27.0+cpu" in cpu_c and "julius==0.2.8" in cpu_c
-    assert "torch==2.10.0+rocm7.0" in rocm_c and "+cpu" not in rocm_c and "julius==0.2.8" in rocm_c
-    pip_lines = calls.read_text().splitlines()
-    assert any("--find-links" in l and "/cpu" in l and "julius==0.2.8" in l for l in pip_lines)
-    # ROCm install path passes "rocm", never "cpu", to write_drumsep_pip_constraints
+    assert cpu_c == drumsep_constraints_text("cpu")
+    assert rocm_c == drumsep_constraints_text("rocm", "rocm7.0")
+    assert "+cpu" not in rocm_c and "julius==0.2.8" in rocm_c and "numba==0.65.1" in cpu_c
+    sha = (tmp_path / "cpu.sha").read_text()
+    assert sha == hashlib.sha256(cpu_c.encode()).hexdigest()
+    pip_lines = [l for l in calls.read_text().splitlines() if "stemwerk_wheel_cache.py pip-install" in l]
+    installs = [l for l in pip_lines if "--prepare-only" not in l]
+    assert len(installs) == 2
+    for line in installs:
+        assert f"--constraints-sha256 {sha}" in line and "--torch-bucket cpu" in line
+        assert "--find-links " + str(wc_dir / "cp312-linux_x86_64/cpu") in line
+    assert "julius==0.2.8" in installs[1] and "numba==0.65.1" in installs[1]
     rocm_fn = shell_function("install_drumsep_rocm_runtime")
     assert 'write_drumsep_pip_constraints "${_py}" "rocm"' in rocm_fn
+
+
+def test_drumsep_constraints_reject_drifted_shell_pins(tmp_path):
+    # A shell pin that differs from the authoritative contract publishes nothing.
+    import subprocess
+    from tests.ds03_support import (
+        DRUMSEP_CONTRACT_FUNCTIONS, bootstrap_constants, clean_python, contract_delegating_python,
+    )
+    base = tmp_path / "base"
+    base.mkdir()
+    fake_py = contract_delegating_python(tmp_path / "fake_py", clean_python(tmp_path), tmp_path / "calls")
+    fns = "\n".join(shell_function(n) for n in DRUMSEP_CONTRACT_FUNCTIONS)
+    script = f"""set -u
+SCRIPT_DIR={str(ROOT / 'scripts/reaper')!r}
+RUNTIME_BASE={str(base)!r}
+LOG_FILE={str(tmp_path / 'boot.log')!r}
+{bootstrap_constants()}
+DRUMSEP_NUMBA_VERSION=""
+{fns}
+if write_drumsep_pip_constraints {str(fake_py)!r} cpu; then echo PUBLISHED; exit 9; fi
+printf 'file=[%s] sha=[%s]\n' "${{DRUMSEP_CONSTRAINTS_FILE}}" "${{DRUMSEP_CONSTRAINTS_SHA256}}"
+"""
+    p = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert p.returncode == 0 and "file=[] sha=[]" in p.stdout, p.stdout + p.stderr
+    assert list((base / "state").glob("drumsep_pip_constraints*")) == []
 
 
 def test_targeted_drumsep_repair_preserves_cpu_torch_without_wiping_venv(tmp_path):

@@ -43,8 +43,43 @@ pip_install_with_scope main {str(fake)!r} -c constraints audio-separator==0.23.0
     assert 'if [ "${COMPONENT_BACKEND}" != "cuda" ]; then' in cuda
 
 
+def _pip_emulator(commands, wheel_dir_factory):
+    """Minimal pip protocol: dry-run reports staged wheels, download builds wheels."""
+    import json as _json
+
+    def run(cmd, **kwargs):
+        commands.append(list(cmd))
+        if '-c' in cmd and any('platform, sys' in str(part) for part in cmd):
+            return SimpleNamespace(returncode=0, stdout='cp312|Linux|x86_64\n', stderr='')
+        if cmd[1:3] != ['-m', 'pip']:
+            return SimpleNamespace(returncode=1, stdout='', stderr='')
+        sub = cmd[3]
+        args = cmd[4:]
+        specs = [a for i, a in enumerate(args) if not a.startswith('-')
+                 and args[i - 1] not in ('--find-links', '--report', '-c', '--dest', '--index-url', '-r', '--only-binary', '--no-binary')]
+        if sub == 'download':
+            wheel_dir_factory(Path(args[args.index('--dest') + 1]), specs)
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+        if sub == 'install' and '--dry-run' in args:
+            stage = Path(args[args.index('--find-links') + 1])
+            items = []
+            for spec in specs:
+                name, ver = spec.split('==')
+                hits = sorted(stage.glob(name.replace('-', '_') + '-' + ver + '-*.whl'))
+                if not hits:
+                    return SimpleNamespace(returncode=1, stdout='', stderr='ERROR: No matching distribution')
+                items.append({'download_info': {'url': hits[0].resolve().as_uri()}, 'is_direct': False,
+                              'metadata': {'name': name, 'version': ver}})
+            Path(args[args.index('--report') + 1]).write_text(_json.dumps({'install': items}))
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+    return run
+
+
 @pytest.mark.parametrize('operation', ['install', 'repair'])
 def test_download_and_install_resolve_exact_cuda_local_version(tmp_path, monkeypatch, operation):
+    # DS-03: the declared CUDA torch-profile bucket is staged, never passed raw;
+    # downloads use the staged constraints snapshot and an explicit index.
     from tests.test_stage_i3_modular_provisioning import _build_wheel
     stage = tmp_path / 'stage-cu128'
     _build_wheel(stage, 'torch', '2.10.0+cu128')
@@ -53,25 +88,31 @@ def test_download_and_install_resolve_exact_cuda_local_version(tmp_path, monkeyp
     constraints = tmp_path / 'constraints'; constraints.write_text('torch==2.10.0+cu128\n')
     monkeypatch.setattr(wheels, 'python_abi_info', lambda _: ('cp312', 'Linux', 'x86_64'))
     commands = []
-    staged_snapshots = []
-    def run(cmd, **kwargs):
-        commands.append(cmd)
-        if '--find-links' in cmd:
-            fl_dir = Path(cmd[cmd.index('--find-links') + 1])
-            staged_snapshots.append((cmd[3], sorted(p.name for p in fl_dir.glob('*.whl'))))
-        if 'download' in cmd:
-            assert str(constraints) in cmd
-            assert '--index-url' not in cmd
-        return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(wheels.subprocess, 'run', run)
+    def build(dest, specs):
+        for spec in specs:
+            name, ver = spec.split('==')
+            _build_wheel(dest, name, ver, 'py3', 'none', 'any')
+    monkeypatch.setattr(wheels.subprocess, 'run', _pip_emulator(commands, build))
     wheels.cache_and_install('fake-python', tmp_path, ['audio-separator==0.23.0'],
-        backend='cuda', find_links=[cuda], constraints=str(constraints))
-    assert any('download' in cmd for cmd in commands)
-    for cmd in commands:
+        backend='cuda', find_links=[cuda], constraints=str(constraints), torch_bucket='cu128',
+        force_reinstall=operation == 'repair')
+    pip_cmds = [cmd for cmd in commands if cmd[1:3] == ['-m', 'pip']]
+    downloads = [cmd for cmd in pip_cmds if cmd[3] == 'download']
+    assert len(downloads) == 1
+    dl = downloads[0]
+    assert dl[4] == '--isolated' and dl[dl.index('--index-url') + 1] == 'https://pypi.org/simple'
+    assert dl[dl.index('-c') + 1].endswith('/.constraints.txt') and '.tmp-verified-' in dl[dl.index('-c') + 1]
+    for cmd in pip_cmds:
+        assert cmd[4] == '--isolated'
         assert str(cuda) not in cmd and str(tmp_path / 'cp312-linux_x86_64/pypi') not in cmd
         assert '.tmp-verified-' in ' '.join(cmd)
         assert not any('/rocm' in arg or arg.endswith('/cpu') for arg in cmd)
-    assert staged_snapshots and all('torch-2.10.0+cu128-' in name for _, names in staged_snapshots for name in names)
+    final = [cmd for cmd in pip_cmds if cmd[3] == 'install' and '--dry-run' not in cmd]
+    assert len(final) == 1 and '--require-hashes' in final[0] and '--no-deps' in final[0]
+    assert ('--force-reinstall' in final[0]) == (operation == 'repair')
+    with pytest.raises(ValueError, match='wheelcache_sibling_unauthorized:cu128'):
+        wheels.cache_and_install('fake-python', tmp_path, ['audio-separator==0.23.0'],
+            backend='cuda', find_links=[cuda], constraints=str(constraints))
 
 
 def fake_cuda(monkeypatch, *, defect=None):
@@ -144,14 +185,26 @@ def test_strict_readiness_still_requires_full_components():
 @pytest.mark.parametrize('flags', [['--only-binary=diffq'], ['--only-binary', 'diffq'],
     ['--no-binary=some-package', '--prefer-binary']])
 def test_binary_flags_reach_download_and_install(tmp_path, monkeypatch, flags):
+    # DS-03: caller binary flags shape resolution (download and dry-run); the
+    # final install is the hash-pinned verified closure, wheels only.
+    from tests.test_stage_i3_modular_provisioning import _build_wheel
     monkeypatch.setattr(wheels, 'python_abi_info', lambda _: ('cp312', 'Linux', 'x86_64'))
     commands = []
-    monkeypatch.setattr(wheels.subprocess, 'run', lambda cmd, **kw: commands.append(cmd) or SimpleNamespace(returncode=0))
+    def build(dest, specs):
+        for spec in specs:
+            name, ver = spec.split('==')
+            _build_wheel(dest, name, ver, 'py3', 'none', 'any')
+    monkeypatch.setattr(wheels.subprocess, 'run', _pip_emulator(commands, build))
     args = ['pip-install', '--python', 'fake', '--cache-dir', str(tmp_path), '--', *flags, 'audio-separator==0.23.0']
     assert wheels.main(args) == 0
-    for cmd in commands:
+    pip_cmds = [cmd for cmd in commands if cmd[1:3] == ['-m', 'pip']]
+    resolution = [cmd for cmd in pip_cmds if cmd[3] == 'download' or '--dry-run' in cmd]
+    final = [cmd for cmd in pip_cmds if cmd[3] == 'install' and '--dry-run' not in cmd]
+    assert resolution and len(final) == 1
+    for cmd in resolution:
         assert all(flag in cmd for flag in flags)
-    assert {cmd[3] for cmd in commands} == {'download', 'install'}
+    assert '--require-hashes' in final[0] and '--only-binary=:all:' in final[0]
+    assert {cmd[3] for cmd in pip_cmds} == {'download', 'install'}
 
 
 @pytest.mark.parametrize('flag', ['--mystery', '--only-binary', '--index-url', '--find-links', '--constraint', '--only-binary='])

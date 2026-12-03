@@ -40,7 +40,7 @@ def _install_fake_pip_python(path: Path, upstream_index: Path, log_file: Path, *
                              abi: str = "cp312", fail_download: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     helper = path.with_name("_fake_pip_driver.py")
-    helper.write_text(f'''import json, os, runpy, shutil, sys, zipfile
+    helper.write_text(f'''import hashlib, json, os, runpy, shutil, sys, zipfile
 from pathlib import Path
 
 UPSTREAM = Path({str(upstream_index)!r})
@@ -75,6 +75,8 @@ if args[:3] == ["-m", "pip", "download"]:
             idx_url = args[i + 1]; i += 2
         elif args[i] == "--find-links":
             find_links.append(Path(args[i + 1])); i += 2
+        elif args[i] in ("-c", "-r"):
+            i += 2
         elif args[i].startswith("-"):
             i += 1
         else:
@@ -104,6 +106,7 @@ if args[:3] == ["-m", "pip", "install"]:
     no_index = "--no-index" in args
     links = []
     specs = []
+    hashes = {{}}
     report = None
     i = 3
     while i < len(args):
@@ -111,6 +114,13 @@ if args[:3] == ["-m", "pip", "install"]:
             links.append(Path(args[i + 1])); i += 2
         elif args[i] == "--report":
             report = Path(args[i + 1]); i += 2
+        elif args[i] == "-c":
+            i += 2
+        elif args[i] == "-r":
+            for line in Path(args[i + 1]).read_text().splitlines():
+                spec, _, digest = line.partition(" --hash=sha256:")
+                specs.append(spec.strip()); hashes[spec.strip()] = digest.strip()
+            i += 2
         elif args[i] in ("--dry-run", "--no-index", "--no-cache-dir", "--no-deps", "--upgrade", "--force-reinstall"):
             i += 1
         elif args[i].startswith("-"):
@@ -131,10 +141,13 @@ if args[:3] == ["-m", "pip", "install"]:
                 break
         if hit is None:
             raise SystemExit(2)
+        if spec in hashes and hashlib.sha256(hit.read_bytes()).hexdigest() != hashes[spec]:
+            raise SystemExit(7)
         found.append((pkg, ver, hit))
-    if report and not dry:
+    if report:
         report.write_text(json.dumps({{"install": [
-            {{"download_info": {{"url": whl.resolve().as_uri()}}}} for _, _, whl in found
+            {{"download_info": {{"url": whl.resolve().as_uri()}}, "is_direct": False,
+              "metadata": {{"name": pkg, "version": ver}}}} for pkg, ver, whl in found
         ]}}))
     if not dry:
         SITE.mkdir(parents=True, exist_ok=True)
@@ -343,7 +356,7 @@ def test_incremental_all_eight_combinations_and_shared_viperx_removal(chosen, tm
     monkeypatch.setattr(setup, "asset_status", fake_asset_status)
     monkeypatch.setattr(setup, "bootstrap", fake_bootstrap)
     monkeypatch.setattr(setup, "detected_amd", lambda: [])
-    monkeypatch.setattr(setup, "drum_identity", lambda b, c, src: f"id-{src}")
+    monkeypatch.setattr(setup, "drum_identity", lambda b, c, src: hashlib.sha256(f"id-{src}".encode()).hexdigest())
     monkeypatch.setattr(setup, "runtime_probes", lambda b, sys_name: {
         "main": {"cpu": (b / ".venv/bin/python").is_file(), "rocm": False},
         "viperx": {"cpu": (b / ".venv/bin/python").is_file(), "rocm": False},
@@ -417,7 +430,7 @@ def test_resource_specific_repair_and_corrupt_drum_venv_recovery(tmp_path, monke
     monkeypatch.setattr(setup, "asset_status", lambda path, entry: "ok" if path.is_file() and path.read_bytes() == asset_bytes.get(entry["file"]) else "missing")
     monkeypatch.setattr(setup, "bootstrap", fake_bs)
     monkeypatch.setattr(setup, "detected_amd", lambda: [{"device": "0x7550", "arch": "gfx1201", "simd_count": 112, "marketing_name": "AMD Radeon RX 9070", "rocm_qualified": True}])
-    monkeypatch.setattr(setup, "drum_identity", lambda b, c, src: f"id-{src}")
+    monkeypatch.setattr(setup, "drum_identity", lambda b, c, src: hashlib.sha256(f"id-{src}".encode()).hexdigest())
     monkeypatch.setattr(setup, "runtime_probes", lambda b, s: {
         "main": {"cpu": True, "rocm": True},
         "drum_sources": {"rocm": {"cpu": True, "rocm": (b / ".venv-drumsep-rocm/bin/python").is_file()}},
