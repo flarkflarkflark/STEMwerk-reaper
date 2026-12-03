@@ -268,12 +268,17 @@ def test_trusted_explicit_wheel_without_conflict_still_installs(tmp_path):
     assert (tmp_path / "target_env/site/audit_root").is_dir()
 
 
-def _local_project(tmp_path, monkeypatch, built_extra=None):
+def _local_project(tmp_path, monkeypatch, built_extra=None, identical_to=None):
     project = tmp_path / "proj"
     project.mkdir()
     (project / "pyproject.toml").write_text('[build-system]\nrequires = ["setuptools"]\n')
 
     def build(python_exe, proj, out_dir, vstage, **kwargs):
+        if identical_to is not None:
+            # Zip entries carry the build time, so identity is made exact, not timing-dependent.
+            out = out_dir / identical_to.name
+            out.write_bytes(identical_to.read_bytes())
+            return out
         return _make_wheel(out_dir, "audit-root", "1.0", extra_files=built_extra)
 
     monkeypatch.setattr(wc, "_build_local_project", build)
@@ -306,8 +311,8 @@ def test_local_build_of_a_conflicted_name_is_refused(tmp_path, monkeypatch):
 def test_identical_local_build_and_staged_copy_install_once(tmp_path, monkeypatch):
     py = _make_fake_pip_and_python_env(tmp_path)
     cache = tmp_path / "wc"
-    _promote(tmp_path, cache, "pypi", _make_wheel(tmp_path / "src", "audit-root", "1.0"))
-    project = _local_project(tmp_path, monkeypatch)
+    managed = _promote(tmp_path, cache, "pypi", _make_wheel(tmp_path / "src", "audit-root", "1.0"))
+    project = _local_project(tmp_path, monkeypatch, identical_to=managed)
     result = wc.cache_and_install(str(py), cache, [str(project)], offline=True)
     assert [i["source"] for i in result["closure"]] == ["bucket:pypi"]
     assert (tmp_path / "target_env/site/audit_root").is_dir()
