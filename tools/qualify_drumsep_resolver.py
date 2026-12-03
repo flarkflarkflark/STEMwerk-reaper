@@ -1,5 +1,20 @@
 #!/usr/bin/env python3
-"""Bounded production-equivalent DrumSep CPU resolver qualification harness (DS-02E)."""
+"""Complete production DrumSep CPU bootstrap qualification (DS-03E).
+
+Runs the production orchestrator ``stemwerk_component_setup.bootstrap(base,
+models, "drumsep-runtime", "cpu")``. That executes the unmodified Linux
+bootstrap with the production arguments and environment, from a fresh runtime
+base, through every package step: managed Python reuse, venv creation,
+pip/setuptools/wheel, CPU torch and torchvision, audio-separator, the MDXC
+dependency closure and the package integrity check. No dependency list is
+reconstructed here.
+
+Component (modular) provisioning never downloads models, so with an empty
+model directory the run ends at the model boundary with
+``model_download_failed``; model provisioning, Stage G loading and inference
+are later gates. The harness records the target inventory on success and on
+failure and exits non-zero when the observed outcome differs from --expect.
+"""
 from __future__ import annotations
 
 import argparse
@@ -7,251 +22,205 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
+
+ALLOWED_PIP_CHECK = "audio-separator 0.34.1 requires diffq, which is not installed."
+PACKAGE_BOUNDARY = "model_download_failed"
+
+_INVENTORY = r"""
+import importlib.metadata as md, json
+print(json.dumps(sorted({(d.metadata["Name"], d.version) for d in md.distributions()})))
+"""
+
+_RUNTIME_REPORT = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+report = {}
+try:
+    import torch, torchvision
+    report["torch"] = {"version": str(torch.__version__), "cuda": torch.version.cuda,
+                       "hip": getattr(torch.version, "hip", None), "torchvision": str(torchvision.__version__)}
+except Exception as exc:  # recorded, never raised
+    report["torch"] = {"error": f"{type(exc).__name__}: {exc}"}
+from stemwerk_component_setup import evaluate_drumsep_runtime_dependencies
+dep = evaluate_drumsep_runtime_dependencies(source="cpu", backend="cpu", check_torch=True)
+report["dependency_consistency"] = {k: dep[k] for k in ("ok", "errors", "missing_packages", "conflicting_packages")}
+print(json.dumps(report))
+"""
 
 
-def _extract_shell_prelude(boot_text: str) -> str:
-    """Extract production DrumSep constants and wheelcache/install shell functions."""
-    lines = []
-    for m in re.finditer(
-        r"^(?:DRUMSEP_\w+|PINNED_\w+|SCRIPT_DIR|BUNDLED_PAYLOAD_DIR)=.*$",
-        boot_text,
-        re.M,
-    ):
-        line = m.group(0)
-        if not line.startswith(("SCRIPT_DIR=", "BUNDLED_PAYLOAD_DIR=")):
-            lines.append(line)
-
-    fn_names = (
-        "log",
-        "log_step",
-        "bundled_drumsep_wheelhouse_dir",
-        "stemwerk_wheelcache_dir",
-        "wheelcache_pip_available",
-        "prepare_drumsep_torch_wheelcache",
-        "pip_install_with_scope",
-        "write_drumsep_pip_constraints",
-        "install_drumsep_mdxc_packages",
-        "verify_drumsep_package_integrity",
-    )
-    fn_bodies = []
-    for name in fn_names:
-        match = re.search(rf"^{name}\(\)\s*\{{.*?^\}}", boot_text, re.M | re.S)
-        if not match:
-            raise RuntimeError(f"Could not extract function {name} from STEMwerk_Bootstrap_Linux.sh")
-        fn_bodies.append(match.group(0))
-    return "\n".join(lines) + "\n" + "\n".join(fn_bodies) + "\n"
+def _run_json(python: Path, code: str, *args: str) -> object:
+    proc = subprocess.run([str(python), "-I", "-B", "-c", code, *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return {"error": (proc.stderr or proc.stdout).strip().splitlines()[-1:]}
+    return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-def _dir_size_bytes(path: Path) -> int:
-    if not path.exists():
-        return 0
+def _du(path: Path) -> int:
     total = 0
-    for p in path.rglob("*"):
-        if p.is_file() and not p.is_symlink():
-            total += p.stat().st_size
+    for entry in path.rglob("*") if path.exists() else ():
+        try:
+            if entry.is_file() and not entry.is_symlink():
+                total += entry.stat().st_size
+        except OSError:
+            pass
     return total
 
 
-def _bucket_inventory(bucket: Path) -> dict:
-    wheels = []
-    total_bytes = 0
-    if bucket.is_dir():
+def _cache_inventory(wc, root: Path) -> dict:
+    buckets = {}
+    for bucket in sorted(root.glob("*/*")) if root.is_dir() else ():
+        if not bucket.is_dir():
+            continue
+        abi_plat = bucket.parent.name
+        abi, _, plat = abi_plat.partition("-")
+        rows = []
         for whl in sorted(bucket.glob("*.whl")):
-            sz = whl.stat().st_size
-            total_bytes += sz
-            wheels.append({
-                "filename": whl.name,
-                "size_bytes": sz,
-                "sha256": hashlib.sha256(whl.read_bytes()).hexdigest(),
-                "has_meta": (bucket / (whl.name + ".meta.json")).is_file(),
+            parsed = wc.parse_wheel_filename(whl.name)
+            rows.append({
+                "file": whl.name,
+                "bytes": whl.stat().st_size,
+                "sha256": wc._sha256_file(whl),
+                "sidecar_verified": wc.verify_cached_wheel(whl, abi, plat, bucket.name, quarantine=False),
+                "accelerator": bool(parsed and (wc._is_accelerator_dependency(parsed[0])
+                                                or "+cu" in parsed[1] or "+rocm" in parsed[1])),
             })
-    return {
-        "path": str(bucket),
-        "wheel_count": len(wheels),
-        "total_bytes": total_bytes,
-        "wheels": wheels,
-    }
+        buckets[f"{abi_plat}/{bucket.name}"] = {
+            "wheels": rows, "count": len(rows), "bytes": sum(r["bytes"] for r in rows),
+        }
+    return buckets
 
 
-def _run_production_drumsep_install(
-    repo_root: Path,
-    base_dir: Path,
-    venv_dir: Path,
-    base_python: str,
-    cache_dir: Path,
-    *,
-    offline: bool,
-    log_path: Path,
-) -> dict:
-    (base_dir / "state").mkdir(parents=True, exist_ok=True)
-    (base_dir / "logs").mkdir(parents=True, exist_ok=True)
-    subprocess.run([base_python, "-m", "venv", str(venv_dir)], check=True)
-    venv_py = venv_dir / "bin/python"
-
-    boot_path = repo_root / "scripts/reaper/STEMwerk_Bootstrap_Linux.sh"
-    prelude = _extract_shell_prelude(boot_path.read_text(encoding="utf-8"))
-    arg_log = base_dir / "logs/wheelcache-invocations.jsonl"
-    arg_log.unlink(missing_ok=True)
-
-    # Wrap only to record exact argv passed to stemwerk_wheel_cache.py while executing it unchanged.
-    wrapper_body = f"""set -eu
-SCRIPT_DIR={str(repo_root / "scripts/reaper")!r}
-BUNDLED_PAYLOAD_DIR={str(base_dir / "_no_bundle")!r}
-RUNTIME_BASE={str(base_dir)!r}
-LOG_FILE={str(log_path)!r}
-_drumsep_log={str(log_path)!r}
-COMPONENT_BACKEND="cpu"
-BACKEND="cpu"
-STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
-DRUMSEP_CONSTRAINTS_FILE=""
-{prelude}
-_orig_pip_install_with_scope() {{ :; }}
-pip_install_with_scope_orig=$(declare -f pip_install_with_scope)
-eval "${{pip_install_with_scope_orig/pip_install_with_scope/pip_install_with_scope_real}}"
-pip_install_with_scope() {{
-  {str(venv_py)!r} -B -c 'import json, sys; open(sys.argv[1], "a").write(json.dumps(sys.argv[2:]) + "\\n")' {str(arg_log)!r} "$@"
-  pip_install_with_scope_real "$@"
-}}
-prepare_drumsep_torch_wheelcache "cpu" {str(venv_py)!r} "${{DRUMSEP_CPU_TORCH_INDEX_URL}}"
-pip_install_with_scope drumsep {str(venv_py)!r} --index-url "${{DRUMSEP_CPU_TORCH_INDEX_URL}}" \
-  "torch==${{DRUMSEP_TORCH_VERSION}}+cpu" "torchvision==${{DRUMSEP_TORCHVISION_VERSION}}+cpu"
-write_drumsep_pip_constraints {str(venv_py)!r} "cpu"
-install_drumsep_mdxc_packages {str(venv_py)!r}
-verify_drumsep_package_integrity {str(venv_py)!r}
-"""
-    env = {
-        **os.environ,
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "STEMWERK_WHEEL_CACHE_DIR": str(cache_dir),
-        "PIP_CONFIG_FILE": os.devnull,
-        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-    }
-    if offline:
-        env["STEMWERK_OFFLINE"] = "1"
-    else:
-        env.pop("STEMWERK_OFFLINE", None)
-        env.pop("HF_HUB_OFFLINE", None)
-
-    proc = subprocess.run(["/bin/bash", "-c", wrapper_body], env=env, capture_output=True, text=True)
-    dep_check = None
-    installed_pkgs = []
-    if proc.returncode == 0:
-        dep_proc = subprocess.run(
-            [
-                str(venv_py), "-I", "-B", "-c",
-                "import importlib.metadata as md, json, sys; "
-                "sys.path.insert(0, sys.argv[1]); "
-                "import stemwerk_component_setup as s; "
-                "rep = s.evaluate_drumsep_runtime_dependencies(source='cpu', backend='cpu', check_imports=True, check_metadata=True, check_torch=True); "
-                "pkgs = sorted((d.metadata['Name'], d.version) for d in md.distributions()); "
-                "print(json.dumps({'dep_report': rep, 'installed': pkgs}))",
-                str(repo_root / "scripts/reaper/_internal"),
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        parsed = json.loads(dep_proc.stdout.splitlines()[-1])
-        dep_check = parsed["dep_report"]
-        installed_pkgs = parsed["installed"]
-
-    invocations = []
-    if arg_log.is_file():
-        invocations = [json.loads(line) for line in arg_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-    constraints_file = base_dir / "state/drumsep_pip_constraints.txt"
-    return {
-        "returncode": proc.returncode,
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
-        "invocations": invocations,
-        "constraints": constraints_file.read_text(encoding="utf-8").splitlines() if constraints_file.is_file() else [],
-        "dep_report": dep_check,
-        "installed_packages": installed_pkgs,
-        "venv_bytes": _dir_size_bytes(venv_dir),
-    }
+def _read_env_file(path: Path) -> dict:
+    try:
+        return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line)
+    except OSError:
+        return {}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo-root", type=Path, required=True)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--base-python", required=True)
-    parser.add_argument("--mode", choices=("online", "offline", "incomplete"), required=True)
-    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--scripts", type=Path, required=True, help="scripts/reaper directory under test")
+    parser.add_argument("--base", type=Path, required=True, help="fresh runtime base (must not exist)")
+    parser.add_argument("--wheelcache", type=Path, required=True, help="STEMWERK_WHEEL_CACHE_DIR")
+    parser.add_argument("--managed-python", type=Path, required=True, help="managed Python tree to reuse")
+    parser.add_argument("--offline", action="store_true", help="set STEMWERK_OFFLINE=1")
+    parser.add_argument("--expect", default=f"boundary:{PACKAGE_BOUNDARY}",
+                        help="boundary:<reason> for a complete package phase, or failure:<reason>")
+    parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
-    work = args.work_dir.resolve()
-    cache_dir = work / "wheelcache"
-    if args.mode == "online":
-        base_dir = work / "online-base"
-        shutil.rmtree(base_dir, ignore_errors=True)
-        shutil.rmtree(cache_dir, ignore_errors=True)
-        res = _run_production_drumsep_install(
-            args.repo_root.resolve(),
-            base_dir,
-            base_dir / ".venv-drumsep",
-            args.base_python,
-            cache_dir,
-            offline=False,
-            log_path=base_dir / "logs/drumsep.log",
-        )
-    elif args.mode == "offline":
-        base_dir = work / "offline-base"
-        shutil.rmtree(base_dir, ignore_errors=True)
-        res = _run_production_drumsep_install(
-            args.repo_root.resolve(),
-            base_dir,
-            base_dir / ".venv-drumsep",
-            args.base_python,
-            cache_dir,
-            offline=True,
-            log_path=base_dir / "logs/drumsep.log",
-        )
-    else:
-        base_dir = work / "incomplete-base"
-        inc_cache = work / "incomplete-wheelcache"
-        shutil.rmtree(base_dir, ignore_errors=True)
-        shutil.rmtree(inc_cache, ignore_errors=True)
-        shutil.copytree(cache_dir, inc_cache)
-        pypi_dir = inc_cache / "cp312-linux_x86_64/pypi"
-        for victim in list(pypi_dir.glob("numba-*.whl*")):
-            victim.unlink()
-        res = _run_production_drumsep_install(
-            args.repo_root.resolve(),
-            base_dir,
-            base_dir / ".venv-drumsep",
-            args.base_python,
-            inc_cache,
-            offline=True,
-            log_path=base_dir / "logs/drumsep.log",
-        )
+    scripts = args.scripts.resolve()
+    internal = scripts / "_internal"
+    sys.path.insert(0, str(internal))
+    import stemwerk_component_setup as setup
+    import stemwerk_wheel_cache as wc
 
-    cpu_inv = _bucket_inventory(cache_dir / "cp312-linux_x86_64/cpu")
-    pypi_inv = _bucket_inventory(cache_dir / "cp312-linux_x86_64/pypi")
-    accelerator_hits = [
-        w["filename"]
-        for inv in (cpu_inv, pypi_inv)
-        for w in inv["wheels"]
-        if any(tok in w["filename"].lower() for tok in ("nvidia", "cuda", "triton", "+cu", "+rocm"))
-    ]
-    payload = {
-        "mode": args.mode,
-        "result": res,
-        "cache_summary": {
-            "cpu": cpu_inv,
-            "pypi": pypi_inv,
-            "retained_cache_bytes": _dir_size_bytes(cache_dir),
-            "accelerator_contamination": accelerator_hits,
+    base = args.base
+    if base.exists():
+        raise SystemExit(f"fixture exists: {base}")
+    models = base / "models"
+    models.mkdir(parents=True)
+    shutil.copytree(args.managed_python, base / "python", symlinks=True)
+    managed = base / "python/bin/python3.12"
+    audit_log = base.parent / f"{base.name}.wheelcache-audit.jsonl"
+    audit_log.unlink(missing_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="venv-mechanism-") as scratch:
+        subprocess.run([str(managed), "-I", "-m", "venv", str(Path(scratch) / "v")], check=True)
+        venv_mechanism = _run_json(Path(scratch) / "v/bin/python", _INVENTORY)
+    record = {
+        "schema": "stemwerk.ds03.complete_bootstrap_qualification.v1",
+        "entry_point": "stemwerk_component_setup.bootstrap(base, models, 'drumsep-runtime', 'cpu')",
+        "bootstrap_sha256": hashlib.sha256((scripts / "STEMwerk_Bootstrap_Linux.sh").read_bytes()).hexdigest(),
+        "helper_sha256": hashlib.sha256((internal / "stemwerk_wheel_cache.py").read_bytes()).hexdigest(),
+        "offline_policy": bool(args.offline),
+        "managed_python": {"source": str(args.managed_python),
+                           "sha256": hashlib.sha256(managed.resolve().read_bytes()).hexdigest()},
+        "starting_inventory": {
+            "managed_python_distributions": _run_json(managed, _INVENTORY),
+            "venv_creation_distributions": venv_mechanism,
+            "drumsep_venv_present": (base / ".venv-drumsep").exists(),
+            "wheelcache_present": args.wheelcache.exists(),
         },
     }
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    return 0
+
+    os.environ["STEMWERK_WHEEL_CACHE_DIR"] = str(args.wheelcache)
+    os.environ["STEMWERK_WHEELCACHE_AUDIT_LOG"] = str(audit_log)
+    if args.offline:
+        os.environ["STEMWERK_OFFLINE"] = "1"
+    else:
+        os.environ.pop("STEMWERK_OFFLINE", None)
+
+    started = time.monotonic()
+    error = None
+    try:
+        setup.bootstrap(base, models, "drumsep-runtime", "cpu")
+    except Exception as exc:  # the orchestrator reports failure by exception
+        error = {"type": type(exc).__name__, "reason": str(exc), "returncode": getattr(exc, "returncode", None)}
+    elapsed = time.monotonic() - started
+
+    drum_py = base / ".venv-drumsep/bin/python"
+    marker = setup.drum_marker(base, "cpu")
+    attempt = _read_env_file(base / "state/provisioning_attempt.env")
+    record["outcome"] = {
+        "orchestrator_error": error,
+        "marker": marker,
+        "provisioning_attempt": attempt,
+        "elapsed_seconds": round(elapsed, 1),
+    }
+    if drum_py.exists():
+        pip_check = subprocess.run([str(drum_py), "-I", "-B", "-m", "pip", "check"], capture_output=True, text=True)
+        record["target"] = {
+            "distributions": _run_json(drum_py, _INVENTORY),
+            "runtime": _run_json(drum_py, _RUNTIME_REPORT, str(internal)),
+            "pip_check": {"returncode": pip_check.returncode, "output": pip_check.stdout.strip()},
+        }
+    else:
+        record["target"] = {"distributions": [], "venv_present": False}
+    record["leftover_constraint_files"] = sorted(p.name for p in (base / "state").glob("drumsep_pip_constraints*"))
+    record["model_dir_entries"] = sorted(p.name for p in models.iterdir())
+    record["wheelcache"] = _cache_inventory(wc, args.wheelcache)
+    record["audit"] = [json.loads(line) for line in audit_log.read_text().splitlines()] if audit_log.exists() else []
+    record["downloaded_urls"] = sorted({u for a in record["audit"] for u in a.get("result", {}).get("download_urls", [])})
+    record["network_hosts"] = sorted({h for a in record["audit"] for h in a.get("result", {}).get("download_hosts", [])})
+    record["storage_bytes"] = {"venv": _du(base / ".venv-drumsep"), "wheelcache": _du(args.wheelcache)}
+
+    kind, _, expected_reason = args.expect.partition(":")
+    reason = marker.get("STATUS_REASON", "")
+    pins = {**setup.DRUMSEP_CPU_TORCH_PINS, **setup.DRUMSEP_MDXC_PINS}
+    target = record["target"]
+    distributions = target.get("distributions", []) if isinstance(target.get("distributions"), list) else []
+    installed = {wc._canonicalize_name(name): ver for name, ver in distributions}
+    if kind == "boundary":
+        runtime = target.get("runtime", {})
+        torch_id = runtime.get("torch", {}) if isinstance(runtime, dict) else {}
+        checks = {
+            "boundary_reason": reason == expected_reason,
+            "all_pins_exact": all(installed.get(wc._canonicalize_name(n)) == v for n, v in pins.items()),
+            "cpu_torch_identity": torch_id.get("version") == pins["torch"]
+            and not torch_id.get("cuda") and not torch_id.get("hip"),
+            "dependency_consistency": runtime.get("dependency_consistency", {}).get("ok") is True,
+            "pip_check": target.get("pip_check", {}).get("output") in ("", ALLOWED_PIP_CHECK),
+            "no_accelerator_artifacts": not any(
+                w["accelerator"] for b in record["wheelcache"].values() for w in b["wheels"]),
+            "cache_sidecars_verified": all(
+                w["sidecar_verified"] for b in record["wheelcache"].values() for w in b["wheels"]),
+            "no_model_bytes": record["model_dir_entries"] == [],
+            "no_leftover_constraints": record["leftover_constraint_files"] == [],
+            "receipt_records_failure_at_boundary": attempt.get("BOOTSTRAP_STATUS_REASON") == expected_reason,
+        }
+    else:
+        checks = {"failure_reason": reason == expected_reason}
+    record["checks"] = checks
+    record["qualified"] = all(checks.values())
+    args.out.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps({"qualified": record["qualified"], "reason": reason, "checks": checks}, sort_keys=True))
+    return 0 if record["qualified"] else 1
 
 
 if __name__ == "__main__":
