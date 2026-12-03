@@ -95,6 +95,7 @@ DRUM_FAILURES = {
     "drum_runtime_missing", "package_install_failed", "cpu_torch_install_failed",
     "rocm_torch_install_failed", "pip_upgrade_failed", "venv_create_failed",
     "wheelcache_sdist_unsupported", "wheelcache_offline_miss",
+    "rocm_profile_contract_mismatch",
 }
 DRUMSEP_CPU_TORCH_PINS = {
     "torch": "2.12.0+cpu",
@@ -107,6 +108,8 @@ DRUMSEP_ROCM_PROFILES = {
         "torchaudio": "2.10.0+rocm7.0",
         "hip_exact": "7.0.51831",
         "hip_prefix": "7.0",
+        "hip_series": (7, 0),
+        "device_policy": "rx9070_qualified",
         "index_url": "https://download.pytorch.org/whl/rocm7.0",
         "policy": "rocm7_gfx1201_align_main_runtime",
     },
@@ -116,6 +119,8 @@ DRUMSEP_ROCM_PROFILES = {
         "torchaudio": "2.9.1+rocm6.4",
         "hip_exact": None,
         "hip_prefix": "6.4",
+        "hip_series": (6, 4),
+        "device_policy": "amd_generic",
         "index_url": "https://download.pytorch.org/whl/rocm6.4",
         "policy": "rocm6_4_default",
     },
@@ -136,18 +141,38 @@ DRUMSEP_ROCM_TORCH_STACKS = (
 )
 
 
+def _hip_matches(profile, hip):
+    """HIP identity check: exact build when pinned, else exact major.minor series.
+
+    torch.version.hip is a build-time constant of the installed wheel, e.g.
+    "6.4.43484-123abc". The series form compares numeric components, so
+    "6.40.0" or "6.4" alone never satisfy the 6.4 series.
+    """
+    hip = str(hip or "").strip()
+    if profile["hip_exact"] is not None:
+        return hip == profile["hip_exact"]
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.]+)?", hip)
+    return bool(m) and (int(m.group(1)), int(m.group(2))) == tuple(profile["hip_series"])
+
+
 def _rocm_profile_matches(profile, t_ver, tv_ver, ta_ver, hip, cuda, *, allow_any_hip=False):
+    # allow_any_hip is retained for call compatibility only: the HIP identity
+    # is a property of the installed wheel and is checked for every route,
+    # including CPU-via-ROCm.
     if cuda or not hip:
         return False
     if (t_ver, tv_ver, ta_ver) != (profile["torch"], profile["torchvision"], profile["torchaudio"]):
         return False
-    if allow_any_hip:
-        return True
-    if profile["hip_exact"] is not None:
-        return hip == profile["hip_exact"]
-    if profile["hip_prefix"] is not None:
-        return str(hip).startswith(profile["hip_prefix"])
-    return True
+    return _hip_matches(profile, hip)
+
+
+def drumsep_rocm_profile_for_stack(t_ver, tv_ver, ta_ver, hip, cuda):
+    """Return the unique ROCm profile name the installed stack satisfies, else None."""
+    matches = [
+        name for name, profile in DRUMSEP_ROCM_PROFILES.items()
+        if _rocm_profile_matches(profile, t_ver, tv_ver, ta_ver, hip, cuda)
+    ]
+    return matches[0] if len(matches) == 1 else None
 DRUMSEP_MDXC_PINS = {
     "audio-separator": "0.34.1",
     "numpy": "2.4.6",
@@ -171,6 +196,27 @@ DRUMSEP_MDXC_PINS = {
     "six": "1.17.0",
     "tqdm": "4.67.3",
 }
+def drumsep_torch_pins(source, rocm_profile=None):
+    """Exact torch-family pins for one DrumSep runtime profile."""
+    if source == "cpu":
+        return dict(DRUMSEP_CPU_TORCH_PINS)
+    if source == "rocm" and rocm_profile in DRUMSEP_ROCM_PROFILES:
+        profile = DRUMSEP_ROCM_PROFILES[rocm_profile]
+        return {name: profile[name] for name in ("torch", "torchvision", "torchaudio")}
+    raise ValueError(f"drumsep_profile_unknown:{source}:{rocm_profile}")
+
+
+def drumsep_constraints_text(source, rocm_profile=None):
+    """The complete DrumSep constraint set; the only source for constraint files."""
+    pins = {**drumsep_torch_pins(source, rocm_profile), **DRUMSEP_MDXC_PINS}
+    return "".join(f"{name}=={version}\n" for name, version in pins.items())
+
+
+def drumsep_mdxc_install_specs():
+    """MDXC dependency roots installed after audio-separator, in a fixed order."""
+    return [f"{name}=={version}" for name, version in DRUMSEP_MDXC_PINS.items() if name != "audio-separator"]
+
+
 DRUMSEP_RUNTIME_IMPORTS = (
     "audio_separator",
     "audio_separator.separator",
@@ -684,7 +730,7 @@ def evaluate_drumsep_runtime_dependencies(
                 ta_ver = str(getattr(torchaudio, "__version__", ""))
                 hip = getattr(getattr(torch, "version", None), "hip", None)
                 cuda = getattr(getattr(torch, "version", None), "cuda", None)
-                allow_any_hip = target_backend == "cpu"
+                allow_any_hip = False
                 if rocm_profile is not None:
                     profile_spec = DRUMSEP_ROCM_PROFILES.get(rocm_profile)
                     valid_stack = bool(profile_spec) and _rocm_profile_matches(
@@ -890,9 +936,11 @@ def verified_drum_source(base, cache, state, backend):
     if receipt.get("status") != "ok":
         return None, receipt.get("reason") or "verify_failed"
     identity = receipt.get("identity")
+    # An unavailable identity (undeclared verifier source) never verifies,
+    # including against another unavailable identity.
+    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+        return None, "runtime_changed"
     if identity != drum_identity(base, cache, source):
-        if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
-            return None, "runtime_changed"
         # Stage H changed rendering, and Stage I changed provisioning. Neither
         # changed the Stage G backend verification or the pinned model loader.
         # Recompute the earlier receipt with today's *same* runtime and assets.
@@ -1662,6 +1710,8 @@ _UNRECOVERABLE_DRUM_VERIFY_REASONS = frozenset({
     "model_integrity_failed",
     "model_load_failed",
 })
+# Most severe first: an integrity failure outranks a load failure or a missing model.
+_DRUM_TERMINAL_PRECEDENCE = ("model_integrity_failed", "model_load_failed", "model_missing")
 
 
 def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
@@ -1678,18 +1728,20 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
         return
 
     emit({"event": "stage", "stage": "verify", "component": "drum_separation", "backend": backend})
+    failure_reasons = []
     for source in existing:
         identity = drum_identity(base, cache, source)
         verify_cpu = backend == "rocm" and not drum_python(base, "cpu").exists()
         try:
             cpu_reason = bootstrap(base, cache, "drumsep-verify-only", backend, drum_source=source,
                                    verify_cpu=verify_cpu)
-            if identity != drum_identity(base, cache, source):
+            if identity is None or identity != drum_identity(base, cache, source):
                 raise ValueError("runtime_changed")
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             reason = str(exc) if isinstance(exc, ValueError) else (
                 "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
             receipts[backend] = {"status": "failed", "source": source, "identity": identity, "reason": reason}
+            failure_reasons.append(reason)
         else:
             receipts[backend] = {"status": "ok", "source": source, "identity": identity}
             if verify_cpu:
@@ -1701,8 +1753,16 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
                           "backend": "cpu", "reason": cpu_reason})
             return
 
+    # A terminal verdict from any runtime source is terminal for the whole
+    # request: a later fallback source's repairable verdict must never turn a
+    # model-integrity failure into authorization for runtime repair.
+    terminal = [reason for reason in failure_reasons if reason in _UNRECOVERABLE_DRUM_VERIFY_REASONS]
+    if terminal:
+        reason = min(terminal, key=_DRUM_TERMINAL_PRECEDENCE.index)
+        receipts[backend] = {**receipts[backend], "reason": reason, "terminal": True}
+        raise ValueError(reason)
     last_reason = receipts[backend]["reason"]
-    if verify_only or last_reason in _UNRECOVERABLE_DRUM_VERIFY_REASONS:
+    if verify_only:
         raise ValueError(last_reason)
 
     emit({"event": "stage", "stage": "runtime_install", "component": "drum_separation", "backend": backend})
