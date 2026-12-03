@@ -253,7 +253,8 @@ def _item(url, sha="a" * 64, direct=False, name="x"):
 @pytest.mark.parametrize("item,error", [
     (_item("https://evil.example/x-1.0-py3-none-any.whl"), "wheelcache_unauthorized_origin"),
     (_item("http://files.pythonhosted.org/x-1.0-py3-none-any.whl"), "wheelcache_unauthorized_origin"),
-    (_item("https://files.pythonhosted.org/x-1.0-py3-none-any.whl", sha=None), "wheelcache_acquisition_unhashed"),
+    (_item("https://evil.example/x-1.0-py3-none-any.whl", sha=None), "wheelcache_unauthorized_origin"),
+    (_item("https://files.pythonhosted.org/x-1.0.tar.gz"), "wheelcache_unverified_source"),
     (_item("https://files.pythonhosted.org/x-1.0-py3-none-any.whl", direct=True), "wheelcache_direct_reference_rejected"),
     (_item("file:///elsewhere/x-1.0-py3-none-any.whl"), "wheelcache_unverified_source"),
 ])
@@ -272,7 +273,7 @@ def test_acquisition_downloads_exactly_the_validated_hashed_set(tmp_path, monkey
                                              arrive={"x-1.0-py3-none-any.whl": data})
     records = acquire()
     assert records == [{"name": "x", "version": "1.0", "url": url, "host": "files.pythonhosted.org",
-                        "sha256": sha, "file": "x-1.0-py3-none-any.whl"}]
+                        "sha256": sha, "hash_source": "index", "file": "x-1.0-py3-none-any.whl"}]
     download = commands[1]
     assert download[3] == "download" and "--require-hashes" in download and "--no-deps" in download
     commands, acquire = _acquire_with_report(tmp_path / "extra", [_item(url, sha)], monkeypatch,
@@ -281,9 +282,26 @@ def test_acquisition_downloads_exactly_the_validated_hashed_set(tmp_path, monkey
         acquire()
 
 
-def test_torch_index_may_serve_from_its_r2_mirror_only():
+def test_unpublished_hash_is_fetched_only_from_the_validated_url_and_recorded(tmp_path, monkeypatch):
+    data = b"setuptools bytes"
+    url = "https://download.pytorch.org/whl/setuptools-81.0.0-py3-none-any.whl"
+    item = _item(url, sha=None, name="setuptools")
+    item["metadata"]["version"] = "81.0.0"
+    commands, acquire = _acquire_with_report(tmp_path, [item], monkeypatch,
+                                             arrive={"setuptools-81.0.0-py3-none-any.whl": data})
+    commands.clear()
+    monkeypatch.setattr(wc, "_allowed_artifact_hosts", lambda index: {"download.pytorch.org"})
+    records = acquire()
+    assert records[0]["hash_source"] == "computed" and records[0]["sha256"] == hashlib.sha256(data).hexdigest()
+    download = commands[-1]
+    assert download[3] == "download" and "--no-index" in download and download[-1] == url
+    assert "--require-hashes" not in download
+
+
+def test_index_artifact_host_allowlists_are_explicit():
     assert wc._allowed_artifact_hosts("https://download.pytorch.org/whl/cpu") == {
-        "download.pytorch.org", "download-r2.pytorch.org"}
+        "download.pytorch.org", "download-r2.pytorch.org", "files.pythonhosted.org"}
+    assert wc._allowed_artifact_hosts("https://mirror.example/simple") == {"mirror.example"}
     assert wc._allowed_artifact_hosts("https://pypi.org/simple") == {"pypi.org", "files.pythonhosted.org"}
 
 

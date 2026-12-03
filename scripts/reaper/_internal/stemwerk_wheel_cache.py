@@ -1867,7 +1867,8 @@ def _build_local_project(
 # other host in a resolved closure is refused before a byte is downloaded.
 _INDEX_ARTIFACT_HOSTS = {
     "pypi.org": frozenset({"files.pythonhosted.org"}),
-    "download.pytorch.org": frozenset({"download.pytorch.org", "download-r2.pytorch.org"}),
+    # The PyTorch indexes also link some shared dependencies (e.g. fsspec) to PyPI's file host.
+    "download.pytorch.org": frozenset({"download.pytorch.org", "download-r2.pytorch.org", "files.pythonhosted.org"}),
 }
 
 
@@ -1890,10 +1891,14 @@ def _acquire_online(
 
     1. Resolve the complete closure (nested dependencies included) against the
        explicit index plus the verified stage, without installing.
-    2. Refuse any item that is a direct reference, is served from a host the
-       index is not allowed to use, or lacks an index-published SHA-256.
-    3. Download exactly those name==version artifacts with --require-hashes
-       and --no-deps, and check that nothing else arrived.
+    2. Refuse any item that is a direct reference or is served from a host
+       the index is not allowed to use.
+    3. Download exactly that set with --no-deps: artifacts with an
+       index-published SHA-256 by name==version under --require-hashes; an
+       artifact the index publishes no hash for (the PyTorch indexes omit
+       them for some non-torch files) only from its exact validated URL,
+       recording the digest computed on arrival (hash_source "computed").
+       Check that nothing else arrived.
     Returns one attribution record per acquired artifact.
     """
     scratch = dest.parent / f"{dest.name}.resolve"
@@ -1927,25 +1932,40 @@ def _acquire_online(
             if url.scheme != "https" or url.netloc not in allowed:
                 raise ValueError(f"wheelcache_unauthorized_origin:{name}:{url.scheme}://{url.netloc}")
             digest = ((info.get("archive_info") or {}).get("hashes") or {}).get("sha256")
-            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
-                raise ValueError(f"wheelcache_acquisition_unhashed:{name}")
-            wanted.append({"name": name, "version": version, "url": url.geturl(), "host": url.netloc,
-                           "sha256": digest, "file": Path(unquote(url.path)).name})
+            published = isinstance(digest, str) and bool(_SHA256_RE.fullmatch(digest))
+            if not Path(unquote(url.path)).name.endswith(".whl"):
+                raise ValueError(f"wheelcache_unverified_source:{name}")
+            wanted.append({"name": name, "version": version, "url": url._replace(fragment="").geturl(),
+                           "host": url.netloc, "sha256": digest if published else None,
+                           "hash_source": "index" if published else "computed",
+                           "file": Path(unquote(url.path)).name})
         if not wanted:
             return []
-        pinned = scratch / "acquire.txt"
-        pinned.write_text("".join(f"{w['name']}=={w['version']} --hash=sha256:{w['sha256']}\n" for w in wanted),
-                          encoding="utf-8")
-        cmd = _pip(python_exe, "download", "--no-deps", "--require-hashes", "--dest", str(dest),
-                   "--only-binary=:all:", "--index-url", index_url, "--cache-dir", str(scratch / "http"),
-                   "-r", str(pinned))
-        proc = _run_pip(cmd, cwd=scratch)
-        if proc.returncode != 0:
-            raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
-        expected = {w["file"]: w["sha256"] for w in wanted}
+        hashed = [w for w in wanted if w["hash_source"] == "index"]
+        unhashed = [w for w in wanted if w["hash_source"] == "computed"]
+        base = ["--no-deps", "--dest", str(dest), "--only-binary=:all:", "--cache-dir", str(scratch / "http")]
+        if hashed:
+            pinned = scratch / "acquire.txt"
+            pinned.write_text("".join(f"{w['name']}=={w['version']} --hash=sha256:{w['sha256']}\n" for w in hashed),
+                              encoding="utf-8")
+            proc = _run_pip(_pip(python_exe, "download", "--require-hashes", "--index-url", index_url, *base,
+                                 "-r", str(pinned)), cwd=scratch)
+            if proc.returncode != 0:
+                raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
+        if unhashed:
+            proc = _run_pip(_pip(python_exe, "download", "--no-index", *base, *[w["url"] for w in unhashed]),
+                            cwd=scratch)
+            if proc.returncode != 0:
+                raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
         arrived = {p.name for p in dest.iterdir()}
-        if arrived != set(expected) or any(_sha256_file(dest / n) != d for n, d in expected.items()):
+        if arrived != {w["file"] for w in wanted}:
             raise ValueError("wheelcache_acquisition_mismatch")
+        for w in wanted:
+            actual = _sha256_file(dest / w["file"])
+            if w["sha256"] is None:
+                w["sha256"] = actual
+            elif actual != w["sha256"]:
+                raise ValueError("wheelcache_acquisition_mismatch")
         return wanted
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
