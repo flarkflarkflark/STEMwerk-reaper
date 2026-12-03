@@ -54,6 +54,19 @@ OPTIONAL_MODEL_ID=""
 OPTIONAL_MODEL_CONSENT=""
 CORE_MODEL_PREFETCH_STATUS="missing"
 CORE_MODEL_PREFETCH_DETAIL=""
+# Resolver authorization state is owned by this script, never inherited: a
+# torch-profile bucket, active cache or constraint digest from the launching
+# environment must not authorize artifact sources before preparation sets it.
+STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
+STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE=""
+STEMWERK_MAIN_TORCH_PROFILE=""
+STEMWERK_DRUMSEP_TORCH_PROFILE=""
+STEMWERK_WHEELCACHE_CONSTRAINTS_SHA256=""
+DRUMSEP_CONSTRAINTS_FILE=""
+DRUMSEP_CONSTRAINTS_SHA256=""
+DRUMSEP_CONSTRAINTS_MODE=""
+DRUMSEP_CONSTRAINTS_PROFILE=""
+DRUMSEP_ACTIVE_ROCM_STACK_POLICY=""
 
 while [ $# -gt 0 ]; do
   case "$1" in

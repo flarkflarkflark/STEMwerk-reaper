@@ -582,3 +582,13 @@ def test_inspect_and_plan_inventory_remain_metadata_only(tmp_path):
         summary = wc.inspect_wheelcache_summary(cache, "Linux", "x86_64", "cpu", {})
     assert summary["buckets"]["pypi"]["wheel_count"] == 1
     assert sorted((p.relative_to(cache).as_posix(), p.stat().st_mtime_ns) for p in cache.rglob("*")) == before
+
+
+def test_resolver_authorization_state_is_never_inherited(tmp_path):
+    boot = BOOT.read_text()
+    head = boot[:boot.index("while [ $# -gt 0 ]")] if "while [ $# -gt 0 ]" in boot else boot[:boot.index("case \"$1\"")]
+    for name in ("STEMWERK_ACTIVE_MAIN_TORCH_CACHE", "STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE",
+                 "STEMWERK_MAIN_TORCH_PROFILE", "STEMWERK_DRUMSEP_TORCH_PROFILE",
+                 "STEMWERK_WHEELCACHE_CONSTRAINTS_SHA256", "DRUMSEP_CONSTRAINTS_SHA256",
+                 "DRUMSEP_ACTIVE_ROCM_STACK_POLICY"):
+        assert f'\n{name}=""\n' in head, name
