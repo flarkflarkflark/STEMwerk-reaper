@@ -74,7 +74,9 @@ def test_first_healthy_source_verifies_and_records_its_own_receipt(tmp_path):
 
     with patch.object(setup, "bootstrap", side_effect=boot), patch.object(setup, "drum_identity", return_value="9" * 64):
         setup.ensure_drum_runtime(tmp_path, tmp_path / "models", "cpu", receipts, lambda e: None, verify_only=True)
-    assert calls == ["cpu"] and receipts["cpu"]["status"] == "ok" and receipts["cpu"]["source"] == "cpu"
+    # DS-05: every existing source is verified; the preferred healthy source is recorded.
+    assert calls == ["cpu", "rocm"] and receipts["cpu"]["status"] == "ok" and receipts["cpu"]["source"] == "cpu"
+    assert receipts["cpu"]["sources"] == {"cpu": {"status": "ok"}, "rocm": {"status": "ok"}}
 
 
 def test_repairable_primary_with_healthy_fallback_still_verifies(tmp_path):

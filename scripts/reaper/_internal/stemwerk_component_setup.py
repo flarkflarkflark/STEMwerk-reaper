@@ -1728,14 +1728,16 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
         return
 
     emit({"event": "stage", "stage": "verify", "component": "drum_separation", "backend": backend})
-    # Every existing runtime source is verified and recorded. A terminal model
-    # verdict from any source decides the request: no later success or
-    # repairable verdict can turn it into readiness or authorize repair.
+    # Every existing runtime source is verified and recorded, as is the
+    # auxiliary CPU check of a ROCm runtime. A terminal model verdict from any
+    # of them decides the request: no other success or repairable verdict can
+    # turn it into readiness or authorize repair.
     per_source = {}
     failures = []
+    healthy = []
+    verify_cpu = backend == "rocm" and not drum_python(base, "cpu").exists()
     for source in existing:
         identity = drum_identity(base, cache, source)
-        verify_cpu = backend == "rocm" and not drum_python(base, "cpu").exists()
         try:
             cpu_reason = bootstrap(base, cache, "drumsep-verify-only", backend, drum_source=source,
                                    verify_cpu=verify_cpu)
@@ -1748,19 +1750,15 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
             failures.append({"status": "failed", "source": source, "identity": identity, "reason": reason})
             continue
         per_source[source] = {"status": "ok"}
-        if any(f["reason"] in _UNRECOVERABLE_DRUM_VERIFY_REASONS for f in failures):
-            continue
-        receipts[backend] = {"status": "ok", "source": source, "identity": identity, "sources": per_source}
-        if verify_cpu:
-            receipts["cpu"] = {"status": "ok" if cpu_reason == "ok" else "failed",
-                               "source": source, "identity": identity,
-                               "reason": None if cpu_reason == "ok" else cpu_reason}
-            if cpu_reason != "ok":
-                emit({"event": "backend_unverified", "component": "drum_separation",
-                      "backend": "cpu", "reason": cpu_reason})
-        return
+        healthy.append((source, identity, cpu_reason))
 
     terminal = [f for f in failures if f["reason"] in _UNRECOVERABLE_DRUM_VERIFY_REASONS]
+    if healthy and not terminal:
+        source, identity, cpu_reason = healthy[0]
+        receipts[backend] = {"status": "ok", "source": source, "identity": identity, "sources": per_source}
+        if verify_cpu:
+            _record_auxiliary_cpu(receipts, source, identity, cpu_reason, emit)
+        return
     if terminal:
         decisive = min(terminal, key=lambda f: _DRUM_TERMINAL_PRECEDENCE.index(f["reason"]))
         receipts[backend] = {**decisive, "terminal": True, "sources": per_source}
@@ -1790,20 +1788,26 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
     receipts[backend] = {"status": "ok", "source": backend, "identity": identity}
     if backend == "rocm" and not drum_python(base, "cpu").exists():
         try:
-            cpu_reason = bootstrap(
-                base, cache, "drumsep-verify-only", "cpu", drum_source="rocm", verify_cpu=False
-            )
-            receipts["cpu"] = {
-                "status": "ok" if cpu_reason == "ok" else "failed",
-                "source": "rocm",
-                "identity": identity,
-                "reason": None if cpu_reason == "ok" else cpu_reason,
-            }
+            # A CPU-backend verify of the ROCm source succeeds only on an "ok" verdict.
+            bootstrap(base, cache, "drumsep-verify-only", "cpu", drum_source="rocm", verify_cpu=False)
+            cpu_reason = "ok"
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             cpu_reason = str(exc) if isinstance(exc, ValueError) else (
                 "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
-            receipts["cpu"] = {"status": "failed", "source": "rocm", "identity": identity, "reason": cpu_reason}
-            emit({"event": "backend_unverified", "component": "drum_separation", "backend": "cpu", "reason": cpu_reason})
+        _record_auxiliary_cpu(receipts, "rocm", identity, cpu_reason, emit)
+
+
+def _record_auxiliary_cpu(receipts, source, identity, cpu_reason, emit):
+    # A repairable auxiliary CPU verdict leaves the ROCm component usable and
+    # is reported; a terminal one fails the whole component transaction.
+    if cpu_reason == "ok":
+        receipts["cpu"] = {"status": "ok", "source": source, "identity": identity, "reason": None}
+        return
+    receipts["cpu"] = {"status": "failed", "source": source, "identity": identity, "reason": cpu_reason}
+    if cpu_reason in _UNRECOVERABLE_DRUM_VERIFY_REASONS:
+        receipts["cpu"]["terminal"] = True
+        raise ValueError(cpu_reason)
+    emit({"event": "backend_unverified", "component": "drum_separation", "backend": "cpu", "reason": cpu_reason})
 
 
 def retire_assets(cache, names):
@@ -1887,6 +1891,8 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                         try:
                             ensure_drum_runtime(base, cache, "cpu", receipts, emit, verify_only=True)
                         except ValueError as exc:
+                            if str(exc) in _UNRECOVERABLE_DRUM_VERIFY_REASONS:
+                                raise
                             emit({"event": "backend_unverified", "component": cid, "backend": "cpu", "reason": str(exc)})
                 else:
                     if not verify_only:
