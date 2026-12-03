@@ -232,7 +232,7 @@ def _acquire_with_report(tmp_path, items, monkeypatch, arrive=None):
     dest.mkdir()
     commands = []
 
-    def fake(cmd, *, cwd, capture=False):
+    def fake(cmd, *, cwd, capture=False, guard=None):
         commands.append(cmd)
         if cmd[3] == "install":
             Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps({"install": items}))
@@ -274,8 +274,11 @@ def test_acquisition_downloads_exactly_the_validated_hashed_set(tmp_path, monkey
     commands, acquire = _acquire_with_report(tmp_path, [_item(url, sha)], monkeypatch,
                                              arrive={"x-1.0-py3-none-any.whl": data})
     records = acquire()
+    # DS-05: requested source, effective hosts, published checksum and computed digest are separate fields.
     assert records == [{"name": "x", "version": "1.0", "url": url, "host": "files.pythonhosted.org",
-                        "sha256": sha, "hash_source": "index", "file": "x-1.0-py3-none-any.whl"}]
+                        "file": "x-1.0-py3-none-any.whl", "hash_source": "index", "published_sha256": sha,
+                        "hash_authority": "pypi.org", "trust_on_first_use": False, "resolution_hosts": [],
+                        "effective_hosts": [], "computed_sha256": sha, "sha256": sha}]
     download = commands[1]
     assert download[3] == "download" and "--require-hashes" in download and "--no-deps" in download
     commands, acquire = _acquire_with_report(tmp_path / "extra", [_item(url, sha)], monkeypatch,
@@ -293,8 +296,11 @@ def test_unpublished_hash_is_fetched_only_from_the_validated_url_and_recorded(tm
                                              arrive={"setuptools-81.0.0-py3-none-any.whl": data})
     commands.clear()
     monkeypatch.setattr(wc, "_allowed_artifact_hosts", lambda index: {"download.pytorch.org"})
+    # DS-05: with no PyPI-published digest the artifact is explicitly trust-on-first-use.
+    monkeypatch.setattr(wc, "_pypi_published_sha256", lambda guard, name, filename: None)
     records = acquire()
     assert records[0]["hash_source"] == "computed" and records[0]["sha256"] == hashlib.sha256(data).hexdigest()
+    assert records[0]["trust_on_first_use"] is True and records[0]["published_sha256"] is None
     download = commands[-1]
     assert download[3] == "download" and "--no-index" in download and download[-1] == url
     assert "--require-hashes" not in download

@@ -1,21 +1,28 @@
 """Managed, ABI/platform/index-keyed shared wheel cache for STEMwerk environments."""
 import argparse
+import base64
 import contextlib
 import email.parser
 import email.policy
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import selectors
 import shutil
+import socket
+import socketserver
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 import zipfile
 
 try:
@@ -346,10 +353,20 @@ def _pip(python_exe: str, subcommand: str, *args: str) -> list[str]:
     return [str(python_exe), "-m", "pip", subcommand, "--isolated", "--disable-pip-version-check", *args]
 
 
-def _run_pip(command: list[str], *, cwd: Path, capture: bool = False) -> subprocess.CompletedProcess:
+_PROXY_ENV = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
+
+
+def _run_pip(command: list[str], *, cwd: Path, capture: bool = False,
+             guard: "_OriginGuard | None" = None) -> subprocess.CompletedProcess:
+    env = _isolated_pip_env()
+    if guard is not None:
+        # Every request pip makes is tunnelled through the origin guard; no
+        # environment proxy setting may route around it.
+        env = {k: v for k, v in env.items() if k.upper() not in _PROXY_ENV}
+        command = [*command[:6], f"--proxy={guard.url}", *command[6:]]
     if capture:
-        return subprocess.run(command, cwd=str(cwd), env=_isolated_pip_env(), capture_output=True, text=True)
-    return subprocess.run(command, cwd=str(cwd), env=_isolated_pip_env(), stdout=sys.stderr)
+        return subprocess.run(command, cwd=str(cwd), env=env, capture_output=True, text=True)
+    return subprocess.run(command, cwd=str(cwd), env=env, stdout=sys.stderr)
 
 
 def _fsync_dir(path: Path) -> None:
@@ -1884,6 +1901,164 @@ def _allowed_artifact_hosts(index_url: str) -> frozenset[str]:
     return frozenset({host}) | _INDEX_ARTIFACT_HOSTS.get(host, frozenset())
 
 
+class _OriginGuard:
+    """Loopback CONNECT proxy that admits only approved HTTPS origins.
+
+    pip is given this proxy for every online command, so the allowlist is
+    enforced on the effective destination of each connection: index pages,
+    metadata, artifacts and any redirect target alike. TLS still terminates
+    at the origin, so pip also certificate-verifies the admitted host. Each
+    tunnel request is recorded per phase; refused hosts never get a byte.
+    An environment HTTPS proxy, when configured, is used as the upstream hop.
+    """
+
+    def __init__(self, allowed: frozenset[str]):
+        self.allowed = frozenset(h.lower() for h in allowed)
+        self.events: list[dict] = []
+        self.phase = "unset"
+        self._lock = threading.Lock()
+        self._upstream = self._upstream_proxy()
+
+    @staticmethod
+    def _upstream_proxy() -> tuple[str, int, str | None] | None:
+        for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+            value = os.environ.get(key, "").strip()
+            if not value:
+                continue
+            parts = urlsplit(value if "://" in value else f"http://{value}")
+            if parts.scheme != "http" or not parts.hostname:
+                raise ValueError("wheelcache_proxy_unsupported")
+            auth = None
+            if parts.username is not None:
+                raw = f"{unquote(parts.username)}:{unquote(parts.password or '')}".encode()
+                auth = base64.b64encode(raw).decode("ascii")
+            return parts.hostname, parts.port or 80, auth
+        return None
+
+    def __enter__(self) -> "_OriginGuard":
+        guard = self
+
+        class _Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                guard._tunnel(self.request)
+
+        self._server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _Handler)
+        self._server.daemon_threads = True
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self._server.server_address[1]
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def hosts(self, phase: str, *, admitted: bool = True) -> list[str]:
+        with self._lock:
+            return sorted({e["host"] for e in self.events if e["phase"] == phase and e["admitted"] is admitted})
+
+    def _connect(self, host: str) -> socket.socket:
+        if self._upstream is None:
+            return socket.create_connection((host, 443), timeout=60)
+        proxy_host, proxy_port, auth = self._upstream
+        sock = socket.create_connection((proxy_host, proxy_port), timeout=60)
+        request = f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n"
+        if auth:
+            request += f"Proxy-Authorization: Basic {auth}\r\n"
+        sock.sendall((request + "\r\n").encode("ascii"))
+        reply = b""
+        while b"\r\n\r\n" not in reply and len(reply) < 65536:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            reply += chunk
+        status = reply.split(b"\r\n", 1)[0].split()
+        if len(status) < 2 or status[1] != b"200":
+            sock.close()
+            raise OSError("upstream proxy refused the tunnel")
+        return sock
+
+    def _tunnel(self, client: socket.socket) -> None:
+        client.settimeout(60)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = client.recv(4096)
+            if not chunk or len(head) > 65536:
+                return
+            head += chunk
+        line = head.split(b"\r\n", 1)[0].decode("latin-1")
+        parts = line.split()
+        target = parts[1] if len(parts) == 3 and parts[0] == "CONNECT" else ""
+        host, _, port = target.rpartition(":")
+        host = host.lower()
+        admitted = port == "443" and host in self.allowed
+        with self._lock:
+            self.events.append({"phase": self.phase, "host": host or line[:120],
+                                "port": port, "admitted": admitted})
+        if not admitted:
+            client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            return
+        try:
+            upstream = self._connect(host)
+        except OSError:
+            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            return
+        with upstream:
+            client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            rest = head.split(b"\r\n\r\n", 1)[1]
+            if rest:
+                upstream.sendall(rest)
+            with selectors.DefaultSelector() as sel:
+                sel.register(client, selectors.EVENT_READ, upstream)
+                sel.register(upstream, selectors.EVENT_READ, client)
+                while True:
+                    ready = sel.select(timeout=300)
+                    if not ready:
+                        return
+                    for key, _ in ready:
+                        try:
+                            data = key.fileobj.recv(65536)
+                        except OSError:
+                            return
+                        if not data:
+                            return
+                        key.data.sendall(data)
+
+
+_PYPI_HOST = "pypi.org"
+
+
+def _pypi_published_sha256(guard: _OriginGuard, name: str, filename: str) -> str | None:
+    """SHA-256 that PyPI publishes for this exact wheel, or None if PyPI has no such file.
+
+    PyPI is the upstream for the shared dependencies the PyTorch indexes
+    re-host without a hash. The lookup is a PEP 691 JSON page fetched through
+    the origin guard from pypi.org only, certificate-verified, with no
+    redirect followed.
+    """
+    port = urlsplit(guard.url).port
+    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=60, context=ssl.create_default_context())
+    conn.set_tunnel(_PYPI_HOST, 443)
+    try:
+        conn.request("GET", f"/simple/{quote(_canonicalize_name(name))}/",
+                     headers={"Accept": "application/vnd.pypi.simple.v1+json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"wheelcache_upstream_lookup_failed:{name}:{response.status}")
+        page = json.loads(response.read())
+    except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+        raise ValueError(f"wheelcache_upstream_lookup_failed:{name}") from exc
+    finally:
+        conn.close()
+    wanted = parse_wheel_filename(filename)
+    for entry in page.get("files", []) if isinstance(page, dict) else []:
+        if not isinstance(entry, dict) or parse_wheel_filename(str(entry.get("filename", ""))) != wanted:
+            continue
+        digest = (entry.get("hashes") or {}).get("sha256")
+        if isinstance(digest, str) and _SHA256_RE.fullmatch(digest):
+            return digest
+    return None
+
+
 def _acquire_online(
     python_exe: str,
     vstage: Path,
@@ -1893,88 +2068,142 @@ def _acquire_online(
     specs: list[str],
     *,
     no_deps: bool,
+    audit: list[dict] | None = None,
 ) -> list[dict]:
-    """Origin-enforced, hash-pinned acquisition of exactly the resolved closure.
+    """Origin-enforced, checksum-verified acquisition of exactly the resolved closure.
 
-    1. Resolve the complete closure (nested dependencies included) against the
-       explicit index plus the verified stage, without installing.
-    2. Refuse any item that is a direct reference or is served from a host
-       the index is not allowed to use.
-    3. Download exactly that set with --no-deps: artifacts with an
-       index-published SHA-256 by name==version under --require-hashes; an
-       artifact the index publishes no hash for (the PyTorch indexes omit
-       them for some non-torch files) only from its exact validated URL,
-       recording the digest computed on arrival (hash_source "computed").
-       Check that nothing else arrived.
-    Returns one attribution record per acquired artifact.
+    Every network request of every phase is tunnelled through an
+    _OriginGuard, so the allowlist binds the effective destination of each
+    connection, redirects included, not only the URLs pip reports. Any
+    refused connection attempt fails the acquisition.
+    1. Resolve the complete closure (nested dependencies included) against
+       the explicit index plus the verified stage, without installing.
+    2. Refuse any item that is a direct reference or is reported on a host
+       the index is not allowed to use, before a byte is downloaded.
+    3. Checksum authority: the SHA-256 the index publishes with the link.
+       Where the index publishes none (the PyTorch indexes omit it for some
+       re-hosted PyPI files), the SHA-256 PyPI publishes for the identical
+       wheel, looked up from pypi.org only. Only when neither exists is the
+       artifact accepted trust-on-first-use, and labeled so.
+    4. Download index-hashed artifacts by name==version under
+       --require-hashes, and every other artifact only from its exact
+       validated URL (under --require-hashes when PyPI publishes its digest).
+    5. Check that exactly the wanted set arrived and recompute every digest.
+    Each record keeps apart the requested source, the effective hosts
+    admitted while it was downloaded, the published checksum and its
+    authority, and the locally computed digest.
     """
     scratch = dest.parent / f"{dest.name}.resolve"
     scratch.mkdir(mode=0o700)
+    allowed = _allowed_artifact_hosts(index_url)
+    phases: dict[str, dict] = {}
+
+    def _close_phase(guard: _OriginGuard, phase: str) -> list[str]:
+        refused = guard.hosts(phase, admitted=False)
+        admitted = guard.hosts(phase)
+        phases[phase] = {"admitted": admitted, "refused": refused}
+        if refused:
+            raise ValueError(f"wheelcache_unauthorized_origin_attempt:{phase}:{','.join(refused)}")
+        return admitted
+
     try:
-        report_path = scratch / "report.json"
-        common = ["--only-binary=:all:", "--find-links", str(vstage), "--index-url", index_url,
-                  "--cache-dir", str(scratch / "http")]
-        cmd = _pip(python_exe, "install", "--dry-run", "--ignore-installed", "--report", str(report_path),
-                   *common, *resolution_flags, *specs)
-        proc = _run_pip(cmd, cwd=scratch, capture=True)
-        if proc.returncode != 0:
-            lines = [line for line in (proc.stderr or "").splitlines() if line.strip()]
-            print(f"wheelcache_online_resolution:{lines[-1].strip() if lines else proc.returncode}", file=sys.stderr)
-            raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        allowed = _allowed_artifact_hosts(index_url)
-        stage_root = vstage.resolve()
-        wanted: list[dict] = []
-        for item in report.get("install", []):
-            info = item.get("download_info") or {}
-            url = urlsplit(str(info.get("url", "")))
-            name = _canonicalize_name((item.get("metadata") or {}).get("name", ""))
-            version = str((item.get("metadata") or {}).get("version", ""))
-            if item.get("is_direct"):
-                raise ValueError(f"wheelcache_direct_reference_rejected:{name}")
-            if url.scheme == "file" and not url.netloc:
-                if Path(unquote(url.path)).parent.resolve() != stage_root:
+        with _OriginGuard(allowed) as guard:
+            report_path = scratch / "report.json"
+            common = ["--only-binary=:all:", "--find-links", str(vstage), "--index-url", index_url,
+                      "--cache-dir", str(scratch / "http")]
+            cmd = _pip(python_exe, "install", "--dry-run", "--ignore-installed", "--report", str(report_path),
+                       *common, *resolution_flags, *specs)
+            guard.phase = "resolution"
+            proc = _run_pip(cmd, cwd=scratch, capture=True, guard=guard)
+            resolution_hosts = _close_phase(guard, "resolution")
+            if proc.returncode != 0:
+                lines = [line for line in (proc.stderr or "").splitlines() if line.strip()]
+                print(f"wheelcache_online_resolution:{lines[-1].strip() if lines else proc.returncode}", file=sys.stderr)
+                raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            stage_root = vstage.resolve()
+            wanted: list[dict] = []
+            for item in report.get("install", []):
+                info = item.get("download_info") or {}
+                url = urlsplit(str(info.get("url", "")))
+                name = _canonicalize_name((item.get("metadata") or {}).get("name", ""))
+                version = str((item.get("metadata") or {}).get("version", ""))
+                if item.get("is_direct"):
+                    raise ValueError(f"wheelcache_direct_reference_rejected:{name}")
+                if url.scheme == "file" and not url.netloc:
+                    if Path(unquote(url.path)).parent.resolve() != stage_root:
+                        raise ValueError(f"wheelcache_unverified_source:{name}")
+                    continue
+                if url.scheme != "https" or url.netloc not in allowed:
+                    raise ValueError(f"wheelcache_unauthorized_origin:{name}:{url.scheme}://{url.netloc}")
+                digest = ((info.get("archive_info") or {}).get("hashes") or {}).get("sha256")
+                published = isinstance(digest, str) and bool(_SHA256_RE.fullmatch(digest))
+                if not Path(unquote(url.path)).name.endswith(".whl"):
                     raise ValueError(f"wheelcache_unverified_source:{name}")
-                continue
-            if url.scheme != "https" or url.netloc not in allowed:
-                raise ValueError(f"wheelcache_unauthorized_origin:{name}:{url.scheme}://{url.netloc}")
-            digest = ((info.get("archive_info") or {}).get("hashes") or {}).get("sha256")
-            published = isinstance(digest, str) and bool(_SHA256_RE.fullmatch(digest))
-            if not Path(unquote(url.path)).name.endswith(".whl"):
-                raise ValueError(f"wheelcache_unverified_source:{name}")
-            wanted.append({"name": name, "version": version, "url": url._replace(fragment="").geturl(),
-                           "host": url.netloc, "sha256": digest if published else None,
-                           "hash_source": "index" if published else "computed",
-                           "file": Path(unquote(url.path)).name})
-        if not wanted:
-            return []
-        hashed = [w for w in wanted if w["hash_source"] == "index"]
-        unhashed = [w for w in wanted if w["hash_source"] == "computed"]
-        base = ["--no-deps", "--dest", str(dest), "--only-binary=:all:", "--cache-dir", str(scratch / "http")]
-        if hashed:
-            pinned = scratch / "acquire.txt"
-            pinned.write_text("".join(f"{w['name']}=={w['version']} --hash=sha256:{w['sha256']}\n" for w in hashed),
-                              encoding="utf-8")
-            proc = _run_pip(_pip(python_exe, "download", "--require-hashes", "--index-url", index_url, *base,
-                                 "-r", str(pinned)), cwd=scratch)
-            if proc.returncode != 0:
-                raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
-        if unhashed:
-            proc = _run_pip(_pip(python_exe, "download", "--no-index", *base, *[w["url"] for w in unhashed]),
-                            cwd=scratch)
-            if proc.returncode != 0:
-                raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
+                wanted.append({"name": name, "version": version, "url": url._replace(fragment="").geturl(),
+                               "host": url.netloc, "file": Path(unquote(url.path)).name,
+                               "hash_source": "index" if published else "computed",
+                               "published_sha256": digest if published else None,
+                               "hash_authority": urlsplit(index_url).netloc if published else None,
+                               "trust_on_first_use": False, "resolution_hosts": resolution_hosts})
+            if not wanted:
+                return []
+            unhashed = [w for w in wanted if w["hash_source"] == "computed"]
+            if unhashed:
+                with _OriginGuard(frozenset({_PYPI_HOST})) as upstream:
+                    upstream.phase = "corroboration"
+                    try:
+                        for w in unhashed:
+                            pypi_digest = _pypi_published_sha256(upstream, w["name"], w["file"])
+                            if pypi_digest is None:
+                                w["trust_on_first_use"] = True
+                            else:
+                                w.update(hash_source="pypi", published_sha256=pypi_digest,
+                                         hash_authority=_PYPI_HOST)
+                    finally:
+                        _close_phase(upstream, "corroboration")
+            base = ["--no-deps", "--dest", str(dest), "--only-binary=:all:", "--cache-dir", str(scratch / "http")]
+            hashed = [w for w in wanted if w["hash_source"] == "index"]
+            if hashed:
+                pinned = scratch / "acquire.txt"
+                pinned.write_text("".join(f"{w['name']}=={w['version']} --hash=sha256:{w['published_sha256']}\n"
+                                          for w in hashed), encoding="utf-8")
+                guard.phase = "download:index"
+                proc = _run_pip(_pip(python_exe, "download", "--require-hashes", "--index-url", index_url, *base,
+                                     "-r", str(pinned)), cwd=scratch, guard=guard)
+                hosts = _close_phase(guard, "download:index")
+                if proc.returncode != 0:
+                    raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
+                for w in hashed:
+                    w["effective_hosts"] = hosts
+            for w in wanted:
+                if w["hash_source"] == "index":
+                    continue
+                phase = f"download:{w['file']}"
+                if w["published_sha256"]:
+                    pinned = scratch / f"acquire-{len(phases)}.txt"
+                    pinned.write_text(f"{w['url']} --hash=sha256:{w['published_sha256']}\n", encoding="utf-8")
+                    args = ["--require-hashes", "-r", str(pinned)]
+                else:
+                    args = [w["url"]]
+                guard.phase = phase
+                proc = _run_pip(_pip(python_exe, "download", "--no-index", *base, *args), cwd=scratch, guard=guard)
+                w["effective_hosts"] = _close_phase(guard, phase)
+                if proc.returncode != 0:
+                    raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
         arrived = {p.name for p in dest.iterdir()}
         if arrived != {w["file"] for w in wanted}:
             raise ValueError("wheelcache_acquisition_mismatch")
         for w in wanted:
-            actual = _sha256_file(dest / w["file"])
-            if w["sha256"] is None:
-                w["sha256"] = actual
-            elif actual != w["sha256"]:
+            w["computed_sha256"] = _sha256_file(dest / w["file"])
+            if w["published_sha256"] is not None and w["computed_sha256"] != w["published_sha256"]:
                 raise ValueError("wheelcache_acquisition_mismatch")
+            # The retained identity is always the digest of the bytes kept.
+            w["sha256"] = w["computed_sha256"]
         return wanted
     finally:
+        if audit is not None:
+            audit.append({"index_url": index_url, "allowed_hosts": sorted(allowed), "phases": phases})
         shutil.rmtree(scratch, ignore_errors=True)
 
 
@@ -2078,6 +2307,7 @@ def cache_and_install(
             accounting = staged["accounting"]
             corrupt_removed = staged["corrupt_removed"]
             acquired: list[dict] = []
+            origin_audit: list[dict] = []
             downloaded: list[str] = []
 
             def _acquire(acquire_specs: list[str], flags: list[str], *, deps_off: bool) -> None:
@@ -2085,7 +2315,7 @@ def cache_and_install(
                     tmp_path = Path(tmp)
                     records = _acquire_online(
                         python_exe, vstage, tmp_path, index_url or _DEFAULT_INDEX_URL, flags, acquire_specs,
-                        no_deps=deps_off,
+                        no_deps=deps_off, audit=origin_audit,
                     )
                     promoted = promote_downloaded_wheels(
                         tmp_path, bucket, py_abi, plat, idx_slug,
@@ -2239,6 +2469,8 @@ def cache_and_install(
                 "acquired": acquired,
                 "download_urls": sorted({a["url"] for a in acquired}),
                 "download_hosts": sorted({a["host"] for a in acquired}),
+                "effective_hosts": sorted({h for a in acquired for h in a.get("effective_hosts", [])}),
+                "origin_audit": origin_audit,
             }
             if prepare_only:
                 return result
