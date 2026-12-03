@@ -321,14 +321,27 @@ prepare_drumsep_torch_wheelcache() {
   return 0
 }
 
+offline_policy_active() {
+  case "$(printf '%s' "${STEMWERK_OFFLINE:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+  esac
+  return 1
+}
+
 isolated_pip() {
   # Direct pip without the managed wheelcache (helper unavailable or the
   # legacy explicit-index fallback). pip configuration files and PIP_*
   # variables are never artifact sources: PIP_CONFIG_FILE=/dev/null skips
   # every configuration file and --isolated ignores the environment.
+  # These routes are an explicit online-only exception without verified
+  # staging; under the offline policy they refuse instead of reaching a network.
   _ip_py="$1"
   _ip_cmd="$2"
   shift 2
+  if offline_policy_active; then
+    log_step "offline_direct_pip_refused: ${_ip_cmd} requires the verified wheelcache under STEMWERK_OFFLINE"
+    return 1
+  fi
   PIP_CONFIG_FILE=/dev/null "${_ip_py}" -m pip "${_ip_cmd}" --isolated --disable-pip-version-check "$@"
 }
 
@@ -1889,6 +1902,21 @@ install_drumsep_mdxc_packages() {
   return "${_mdxc_rc}"
 }
 
+record_drumsep_inventory() {
+  # Installed distribution inventory of a verified DrumSep runtime, kept with
+  # the attempt for support comparison (contract-valid transitive drift).
+  _ri_py="$1"
+  _ri_source="$2"
+  _ri_dir="${RUNTIME_BASE}/state/provisioning_attempts"
+  _ri_id="${STEMWERK_PROVISIONING_ATTEMPT_ID:-manual}"
+  mkdir -p "${_ri_dir}" >/dev/null 2>&1 || return 0
+  "${_ri_py}" -I -B - "${_ri_source}" > "${_ri_dir}/${_ri_id}.drumsep-${_ri_source}-inventory.json" 2>/dev/null <<'PYINVENTORY' || true
+import importlib.metadata as md, json, sys
+print(json.dumps({"source": sys.argv[1], "distributions": sorted(
+    {(d.metadata["Name"], d.version) for d in md.distributions()})}, indent=1))
+PYINVENTORY
+}
+
 verify_drumsep_package_integrity() {
   _py="$1"
   _allowed="audio-separator ${DRUMSEP_AUDIO_SEPARATOR_VERSION} requires diffq, which is not installed."
@@ -2005,6 +2033,7 @@ EOF
     "${_rp_writer}" "install_failed" "missing" "pip_check_failed"
     return 1
   fi
+  record_drumsep_inventory "${_rp_py}" "${_rp_source}"
   return 0
 }
 
@@ -2148,6 +2177,7 @@ install_drumsep_rocm_runtime() {
     write_drumsep_rocm_state "install_failed" "missing" "pip_check_failed"
     return 1
   fi
+  record_drumsep_inventory "${_py}" rocm
 
   set_progress "5" "${STEP_TOTAL}" "Verifying DrumSep ROCm runtime"
   drumsep_assets_or_fail "${_py}" write_drumsep_rocm_state || return 1
@@ -2278,6 +2308,7 @@ install_drumsep_runtime() {
     write_drumsep_state "install_failed" "missing" "pip_check_failed"
     return 1
   fi
+  record_drumsep_inventory "${_drumsep_py}" cpu
 
   set_drumsep_substep_progress "4" "${_drumsep_step_total}" "Verifying DrumSep runtime"
   drumsep_assets_or_fail "${_drumsep_py}" write_drumsep_state || return 1
@@ -2632,6 +2663,19 @@ if [ -z "${RUNTIME_BASE}" ]; then
   echo "Missing runtime base" >&2
   exit 1
 fi
+
+# Retain each provisioning attempt's resolved artifact set (names, versions,
+# digests, source buckets and acquisition origins) for replay and support.
+case "${STEMWERK_PROVISIONING_ATTEMPT_ID:-}" in
+  *[!0-9a-f]*|'') ;;
+  *)
+    if [ "${#STEMWERK_PROVISIONING_ATTEMPT_ID}" -eq 32 ] && [ -z "${STEMWERK_WHEELCACHE_AUDIT_LOG:-}" ]; then
+      mkdir -p "${RUNTIME_BASE}/state/provisioning_attempts" >/dev/null 2>&1 || true
+      STEMWERK_WHEELCACHE_AUDIT_LOG="${RUNTIME_BASE}/state/provisioning_attempts/${STEMWERK_PROVISIONING_ATTEMPT_ID}.wheelcache.jsonl"
+      export STEMWERK_WHEELCACHE_AUDIT_LOG
+    fi
+    ;;
+esac
 
 # Exit before bootstrap discovery, provision, or log truncation.
 if [ "${MODE}" = "drumsep-verify-only" ]; then
