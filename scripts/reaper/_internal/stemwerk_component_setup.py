@@ -1728,7 +1728,11 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
         return
 
     emit({"event": "stage", "stage": "verify", "component": "drum_separation", "backend": backend})
-    failure_reasons = []
+    # Every existing runtime source is verified and recorded. A terminal model
+    # verdict from any source decides the request: no later success or
+    # repairable verdict can turn it into readiness or authorize repair.
+    per_source = {}
+    failures = []
     for source in existing:
         identity = drum_identity(base, cache, source)
         verify_cpu = backend == "rocm" and not drum_python(base, "cpu").exists()
@@ -1740,27 +1744,28 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             reason = str(exc) if isinstance(exc, ValueError) else (
                 "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
-            receipts[backend] = {"status": "failed", "source": source, "identity": identity, "reason": reason}
-            failure_reasons.append(reason)
-        else:
-            receipts[backend] = {"status": "ok", "source": source, "identity": identity}
-            if verify_cpu:
-                receipts["cpu"] = {"status": "ok" if cpu_reason == "ok" else "failed",
-                                   "source": source, "identity": identity,
-                                   "reason": None if cpu_reason == "ok" else cpu_reason}
-                if cpu_reason != "ok":
-                    emit({"event": "backend_unverified", "component": "drum_separation",
-                          "backend": "cpu", "reason": cpu_reason})
-            return
+            per_source[source] = {"status": "failed", "reason": reason}
+            failures.append({"status": "failed", "source": source, "identity": identity, "reason": reason})
+            continue
+        per_source[source] = {"status": "ok"}
+        if any(f["reason"] in _UNRECOVERABLE_DRUM_VERIFY_REASONS for f in failures):
+            continue
+        receipts[backend] = {"status": "ok", "source": source, "identity": identity, "sources": per_source}
+        if verify_cpu:
+            receipts["cpu"] = {"status": "ok" if cpu_reason == "ok" else "failed",
+                               "source": source, "identity": identity,
+                               "reason": None if cpu_reason == "ok" else cpu_reason}
+            if cpu_reason != "ok":
+                emit({"event": "backend_unverified", "component": "drum_separation",
+                      "backend": "cpu", "reason": cpu_reason})
+        return
 
-    # A terminal verdict from any runtime source is terminal for the whole
-    # request: a later fallback source's repairable verdict must never turn a
-    # model-integrity failure into authorization for runtime repair.
-    terminal = [reason for reason in failure_reasons if reason in _UNRECOVERABLE_DRUM_VERIFY_REASONS]
+    terminal = [f for f in failures if f["reason"] in _UNRECOVERABLE_DRUM_VERIFY_REASONS]
     if terminal:
-        reason = min(terminal, key=_DRUM_TERMINAL_PRECEDENCE.index)
-        receipts[backend] = {**receipts[backend], "reason": reason, "terminal": True}
-        raise ValueError(reason)
+        decisive = min(terminal, key=lambda f: _DRUM_TERMINAL_PRECEDENCE.index(f["reason"]))
+        receipts[backend] = {**decisive, "terminal": True, "sources": per_source}
+        raise ValueError(decisive["reason"])
+    receipts[backend] = {**failures[-1], "sources": per_source}
     last_reason = receipts[backend]["reason"]
     if verify_only:
         raise ValueError(last_reason)
