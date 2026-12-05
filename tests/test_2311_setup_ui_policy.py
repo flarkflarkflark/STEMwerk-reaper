@@ -213,11 +213,11 @@ def test_i18n_no_longer_defines_the_removed_repair_recommended_key() -> None:
     for i18n_path in (ROOT / "i18n" / "languages.lua", ROOT / "scripts" / "reaper" / "i18n" / "languages.lua"):
         text = _read(i18n_path)
         assert "setup_update_detected_repair_recommended" not in text
-        assert len(re.findall(r"setup_update_detected_choose_action\s*=", text)) == 3, (
-            f"expected exactly 3 (EN/NL/DE) setup_update_detected_choose_action entries in {i18n_path}"
+        assert len(re.findall(r"setup_update_detected_choose_action\s*=", text)) == 4, (
+            f"expected exactly 4 (EN/NL/DE/ES) setup_update_detected_choose_action entries in {i18n_path}"
         )
-        assert len(re.findall(r"setup_update_detected_choose_action_windows\s*=", text)) == 3, (
-            f"expected exactly 3 (EN/NL/DE) setup_update_detected_choose_action_windows entries in {i18n_path}"
+        assert len(re.findall(r"setup_update_detected_choose_action_windows\s*=", text)) == 4, (
+            f"expected exactly 4 (EN/NL/DE/ES) setup_update_detected_choose_action_windows entries in {i18n_path}"
         )
 
 
@@ -230,12 +230,12 @@ def test_i18n_copies_of_new_drumsep_capability_keys_stay_in_sync() -> None:
         "setup_choice_drumsep_runtime_cuda_label",
         "setup_summary_drumkit_generic",
     ):
-        assert root_text.count(key) == 3, f"expected 3 (EN/NL/DE) occurrences of {key}"
+        assert root_text.count(key) == 4, f"expected 4 (EN/NL/DE/ES) occurrences of {key}"
 
 
 def test_i18n_current_check_result_keys_exist_in_en_nl_de_and_stay_in_sync() -> None:
     # Second review round, Finding 5: the in-memory "Current Check result"
-    # section's banner/title/status labels must exist in all three shipped
+    # section's banner/title/status labels must exist in all four shipped
     # languages, not just as an English fallback.
     root_text = _read(ROOT / "i18n" / "languages.lua")
     scripts_text = _read(ROOT / "scripts" / "reaper" / "i18n" / "languages.lua")
@@ -250,11 +250,12 @@ def test_i18n_current_check_result_keys_exist_in_en_nl_de_and_stay_in_sync() -> 
         "current_check_backend_label",
         "current_check_reason_label",
     ):
-        assert len(re.findall(re.escape(key) + r"\s*=", root_text)) == 3, f"expected 3 (EN/NL/DE) occurrences of {key}"
+        assert len(re.findall(re.escape(key) + r"\s*=", root_text)) == 4, f"expected 4 (EN/NL/DE/ES) occurrences of {key}"
     assert '"--- Resultaat huidige Check ---"' in root_text, "Dutch section title must be the actual translated text, not a copy of the English fallback"
     assert '"--- Ergebnis der aktuellen Check ---"' in root_text, "German section title must be the actual translated text, not a copy of the English fallback"
-    assert '"NIET BEWEZEN"' in root_text and '"NICHT NACHGEWIESEN"' in root_text, "the not-proven status label must be translated in NL/DE"
-    assert '"MISLUKT"' in root_text and '"FEHLGESCHLAGEN"' in root_text, "the failed status label must be translated in NL/DE"
+    assert '"--- Resultado de la comprobación actual ---"' in root_text, "Spanish section title must be the actual translated text, not a copy of the English fallback"
+    assert '"NIET BEWEZEN"' in root_text and '"NICHT NACHGEWIESEN"' in root_text and '"NO VERIFICADO"' in root_text, "the not-proven status label must be translated in NL/DE/ES"
+    assert '"MISLUKT"' in root_text and '"FEHLGESCHLAGEN"' in root_text and '"FALLIDO"' in root_text, "the failed status label must be translated in NL/DE/ES"
 
 
 @pytest.mark.skipif(shutil.which("lua") is None, reason="Lua interpreter required for headless render coverage")

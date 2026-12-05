@@ -6639,7 +6639,8 @@ def test_main_ui_exposes_direct_and_extract_drumkit_presets():
 
     assert 'local presetLabelDrumKit = trSafe("workflow_drumkit_short_label", "Direct Kit") .. " (Z)"' in main_script
     assert 'local presetLabelEdks    = trSafe("workflow_edks_short_label", "Kit Split") .. " (X)"' in main_script
-    assert 'local stemsHeader = ((dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT))' in main_script
+    assert 'local isDrumStemSection = (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT)' in main_script
+    assert 'local stemsHeader = isDrumStemSection' in main_script
     assert 'and trSafe("drum_stems_label", "Drum Stems:")' in main_script
     assert 'if drawPresetBtn(presetY, presetLabelDrumKit, {170, 150, 240}, _pa.drumkit) then selectDirectDrumKitWorkflow() end' in main_script
     assert 'if drawPresetBtn(presetY, presetLabelEdks, {150, 132, 228}, _pa.edks) then selectExtractDrumKitWorkflow() end' in main_script
@@ -6739,14 +6740,15 @@ def test_main_ui_exposes_direct_and_extract_drumkit_presets():
     assert 'drumkit_result_created_generic = "%d %s aangemaakt."' in langs
     assert 'drumkit_result_created_generic = "%d %s erstellt."' in langs
     assert 'model_label_quality = "Qualität"' in langs
-    assert 'local displayName = ((dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT))' in main_script
-    assert 'and stem.name' in main_script
+    assert 'local override = isDrumStemSection and drumStemEsLabels and drumStemEsLabels[stem.name]' in main_script
+    assert 'or (isDrumStemSection and stem.name or (T(k) or stem.name))' in main_script
     assert 'local tooltipKey = ((dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT))' in main_script
     assert 'and (drumStemTooltipKeys[stem.name] or "tooltip_stem_other")' in main_script
     assert 'trSafe("workflow_drumkit_label", "Direct Kit") .. "\\n" .. trSafe("tooltip_preset_drumkit", "For drum-only tracks or samples. Splits the drum signal directly into kit parts.")' in main_script
     assert 'trSafe("workflow_edks_label", "Kit Split") .. "\\n" .. trSafe("tooltip_preset_edks", "Quality mode for full mixes. Separates drums first, then splits them into kit parts.")' in main_script
     assert 'if model.id == "htdemucs"' in main_script
-    assert 'modelDisplayName = trSafe("model_label_expanded", "Expanded")' in main_script
+    assert 'and trSafe("model_label_expanded", "Expanded")' in main_script
+    assert 'or trSafe("model_label_6stem", "6-Stem")' in main_script
     assert 'if (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT or dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT) and model.id == "htdemucs_6s" then' in main_script
     assert 'descKey = "model_expanded_drumkit_desc"' in main_script
     assert "return drawToggleButton(col1X, py, colW, btnH, label, isActive == true, rawColor, presetsBtnFontSize)" in main_script
@@ -6856,7 +6858,8 @@ def test_single_track_footer_hides_normal_route_badge_and_shows_method_line():
     assert 'if isDrumKitWorkflowActive() then' in script
     assert 'local routeSummaryLeft, routeSummaryRight = buildProgressRouteSummary(deviceDetail)' in script
     assert 'local singleTrackMethodLabel = ""' in script
-    assert 'singleTrackMethodLabel = "CPU"' in script
+    assert 'local cpuMethodLabel = trSafeValue("footer_device_cpu_label", "CPU")' in script
+    assert 'singleTrackMethodLabel = cpuMethodLabel' in script
     assert 'singleTrackMethodLabel = "GPU"' in script
     assert 'leftParts[#leftParts + 1] = string.format(trSafeValue("result_method_line", "Method: %s"), singleTrackMethodLabel)' in script
     assert 'return trSafeValue("route_badge_normal", "Normal STEMwerk")' in script
@@ -6958,9 +6961,11 @@ def test_drumkit_expanded_model_stays_route_scoped_and_does_not_force_normal_ste
 
     assert "local function activateWorkflowStemSet(isDirectDKS)" in main_script
     assert "STEMS = isDirectDKS and DRUMKIT_STEMS or STANDARD_STEMS" in main_script
-    assert 'if dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT or dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT then' in main_script
-    assert 'modelDisplayName = trSafe("model_label_expanded", "Expanded")' in main_script
-    assert 'local stemsHeader = ((dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT))' in main_script
+    assert 'if (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT or dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT) and model.id == "htdemucs_6s" then' in main_script
+    assert 'and trSafe("model_label_expanded", "Expanded")' in main_script
+    assert 'or trSafe("model_label_6stem", "6-Stem")' in main_script
+    assert 'local isDrumStemSection = (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT)' in main_script
+    assert 'local stemsHeader = isDrumStemSection' in main_script
     assert 'and trSafe("drum_stems_label", "Drum Stems:")' in main_script
 
 
