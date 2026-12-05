@@ -198,6 +198,14 @@ function M.drawTooltip()
             other = "stem_other",
             guitar = "stem_guitar",
             piano = "stem_piano",
+            kick = "stem_kick",
+            snare = "stem_snare",
+            toms = "stem_toms",
+            ["hi-hat"] = "stem_hihat",
+            hihat = "stem_hihat",
+            hh = "stem_hihat",
+            ride = "stem_ride",
+            crash = "stem_crash",
         }
 
         local function stemDisplayName(stemOrName)
@@ -266,6 +274,9 @@ function M.drawTooltip()
         local footerLines = (type(buildFooterLines) == "function") and buildFooterLines() or nil
         if footerLines and footerLines.selLine and footerLines.selLine ~= "" then
             selectionText = tostring(footerLines.selLine):gsub("^[^:]+:%s*", "")
+        end
+        if selectionText == "" then
+            selectionText = T("no_selection") or T("select_audio") or "No selection"
         end
 
         local isTakesMode = not SETTINGS.createNewTracks

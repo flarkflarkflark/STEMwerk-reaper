@@ -2724,6 +2724,8 @@ local helpState = {
     wasMouseDown = false,
     wasRightMouseDown = false,
     startTime = 0,
+    scrollY = 0,
+    maxScrollY = 0,
     -- Art gallery sub-state
     currentArt = 1,
     -- Camera controls for art gallery
@@ -5597,9 +5599,9 @@ local function drawUtilityNativeHelpWindow()
                     addLine(l, "  <- ->   " .. tr("help_native_key_help_tabs", "Help tabs"))
                     addLine(l, "")
                     addHead(l, tr("help_native_presets", "Presets"))
-                    addLine(l, "  K / I   Karaoke / Instrumental")
-                    addLine(l, "  V D B   Vocals / Drums / Bass")
-                    addLine(l, "  F Q S   Fast / Quality / 6-Stem")
+                    addLine(l, "  K / I   " .. tr("karaoke", "Karaoke") .. " / " .. tr("instrumental", "Instrumental"))
+                    addLine(l, "  V D B   " .. tr("vocals", "Vocals") .. " / " .. tr("drums", "Drums") .. " / " .. tr("bass", "Bass"))
+                    addLine(l, "  F Q S   " .. tr("model_label_fast", "Fast") .. " / " .. tr("model_label_quality", "Quality") .. " / " .. tr("model_label_6stem", "6-Stem"))
                     addLine(l, "  1-4     " .. tr("help_native_key_toggle_stems", "Toggle stems (1-6 in 6-stem)"))
                     return l
                 end
@@ -5624,18 +5626,18 @@ local function drawUtilityNativeHelpWindow()
                 right = function()
                     local l = {}
                     addHead(l, tr("help_native_models", "Mode"))
-                    addLine(l, "  Fast        " .. tr("help_native_mode_fast_desc", "Quicker pass for fast turnaround"))
-                    addLine(l, "  Quality     " .. tr("help_native_mode_quality_desc", "Balanced detail for most work"))
-                    addLine(l, "  Expanded    " .. tr("help_native_mode_expanded_desc", "More detail where available"))
+                    addLine(l, "  " .. tr("model_label_fast", "Fast") .. "  " .. tr("help_native_mode_fast_desc", "Quicker pass for fast turnaround"))
+                    addLine(l, "  " .. tr("model_label_quality", "Quality") .. "  " .. tr("help_native_mode_quality_desc", "Balanced detail for most work"))
+                    addLine(l, "  " .. tr("model_label_expanded", "Expanded") .. "  " .. tr("help_native_mode_expanded_desc", "More detail where available"))
                     addLine(l, "")
                     addHead(l, tr("help_native_drum_routes", "Drum routes"))
-                    addLine(l, "  Direct Kit  " .. tr("help_native_direct_kit_desc", "Direct drum-kit split"))
-                    addLine(l, "  Kit Split   " .. tr("help_native_kit_split_desc", "Two-step drum workflow"))
+                    addLine(l, "  " .. tr("help_native_direct_kit_label", "Direct Kit") .. "  " .. tr("help_native_direct_kit_desc", "Direct drum-kit split"))
+                    addLine(l, "  " .. tr("help_native_kit_split_label", "Kit Split") .. "  " .. tr("help_native_kit_split_desc", "Two-step drum workflow"))
                     addLine(l, "")
                     addHead(l, tr("help_native_method", "Method"))
-                    addLine(l, "  Auto        " .. tr("help_native_method_auto_desc", "Picks the best safe method"))
-                    addLine(l, "  CPU         " .. tr("help_native_method_cpu_desc", "Broadly compatible"))
-                    addLine(l, "  GPU         " .. tr("help_native_method_gpu_desc", "Can be faster when supported"))
+                    addLine(l, "  " .. tr("device_auto_label", "Auto") .. "  " .. tr("help_native_method_auto_desc", "Picks the best safe method"))
+                    addLine(l, "  " .. tr("device_cpu_label", "CPU") .. "  " .. tr("help_native_method_cpu_desc", "Broadly compatible"))
+                    addLine(l, "  GPU  " .. tr("help_native_method_gpu_desc", "Can be faster when supported"))
                     addLine(l, "")
                     addHead(l, tr("help_native_output", "Output"))
                     addLine(l, "  " .. tr("new_tracks", "New tracks"))
@@ -5685,7 +5687,7 @@ local function drawUtilityNativeHelpWindow()
                     addLine(l, "")
                     addHead(l, tr("help_native_switching", "Switching"))
                     addLine(l, "  [UI]           " .. tr("help_native_switch_ui", "Native -> Visual"))
-                    addLine(l, "  FX right-click  " .. tr("help_native_switch_fx", "Visual -> Native"))
+                    addLine(l, "  " .. tr("help_native_switch_fx", "FX right-click  Visual -> Native"))
                     addLine(l, "")
                     addLine(l, "  " .. tr("help_native_choice_saved", "Choice is saved."))
                     return l
@@ -5752,14 +5754,37 @@ local function drawUtilityNativeHelpWindow()
     col(border, 0.5)
     gfx.line(0, topH, w, topH)
 
+    local helpTitle = tr("help_native_title", "STEMwerk Help")
+    local helpSubtitle = tr("help_native_subtitle", "Setup, stems and workflow")
+
+    local _themeSize = math.max(HS(18), math.floor(HS(22) * 1.0 + 0.5))
+    local _themeX = w - _themeSize - HS(10)
+    local rightLimit = _themeX - HS(8)
+
+    gfx.setfont(1, "Arial", HS(22), string.byte('b'))
+    local titleW = gfx.measurestr(helpTitle)
+    local titleH = gfx.texth
+    local titleX = pad
+    local titleY = 12
+
+    gfx.setfont(1, "Arial", HS(12))
+    local subtitleW = gfx.measurestr(helpSubtitle)
+    local subtitleH = gfx.texth
+    local subtitleX = titleX + titleW + 16
+    local subtitleY = titleY + math.max(0, math.floor((titleH - subtitleH) / 2))
+    if subtitleX + subtitleW > rightLimit then
+        subtitleX = titleX
+        subtitleY = titleY + titleH + 4
+    end
+
     gfx.setfont(1, "Arial", HS(22), string.byte('b'))
     col(text, 1)
-    gfx.x, gfx.y = pad, 12
-    gfx.drawstr(tr("help_native_title", "STEMwerk Help"))
+    gfx.x, gfx.y = titleX, titleY
+    gfx.drawstr(helpTitle)
     gfx.setfont(1, "Arial", HS(12))
     col(muted, 1)
-    gfx.x, gfx.y = pad + HS(185), HS(20)
-    gfx.drawstr(tr("help_native_subtitle", "Setup, stems and workflow"))
+    gfx.x, gfx.y = subtitleX, subtitleY
+    gfx.drawstr(helpSubtitle)
 
     local function smallBox(label, x, y, ww, hh)
         local hover = mx >= x and mx <= x + ww and my >= y and my <= y + hh
@@ -5814,7 +5839,10 @@ local function drawUtilityNativeHelpWindow()
         if hover and mouseDown and not helpState.wasMouseDown then clickedTab = i end
         tabX = tabX + tabW + 6
     end
-    if clickedTab then helpState.currentTab = clickedTab end
+    if clickedTab then
+        helpState.currentTab = clickedTab
+        helpState.scrollY = 0
+    end
 
     -- Keyboard hint: right-aligned in the tab row, readable but subtle
     gfx.setfont(1, "Arial", HS(12))
@@ -5828,7 +5856,10 @@ local function drawUtilityNativeHelpWindow()
     local contentX = pad
     local contentY = tabY + tabH + pad
     local contentW = w - pad * 2
-    local contentH = h - contentY - 44
+    local btnW, btnH = HS(108), HS(34)
+    local btnX, btnY = (w - btnW) / 2, h - HS(54)
+    local contentBottom = btnY - HS(10)
+    local contentH = math.max(HS(40), contentBottom - contentY)
     -- Content area: no separate fill — blends into canvas bg. Subtle top border only.
     col(border, 0.3)
     gfx.line(contentX, contentY, contentX + contentW, contentY)
@@ -5838,11 +5869,11 @@ local function drawUtilityNativeHelpWindow()
     local maxW = contentW - 42
 
     -- Single-column renderer (used when tab returns a plain line array)
-    local function drawSingleCol(lines, startY)
+    local function drawSingleCol(lines, startY, clipTop, clipBottom, measureOnly)
         local y = startY
         gfx.setfont(1, "Arial", HS(15))
         for _, rawLine in ipairs(lines) do
-            if y > contentY + contentH - 20 then break end
+            if (not measureOnly) and y > clipBottom then break end
             if rawLine == "" then
                 y = y + math.floor(lineH * 0.7)
             else
@@ -5853,23 +5884,26 @@ local function drawUtilityNativeHelpWindow()
                 local wrapW = maxW - (isInd and 16 or 0)
                 local wrapped = _wrapTextToWidth(tostring(dLine):gsub("^%s+", ""), wrapW)
                 for _, ln in ipairs(wrapped) do
-                    if y > contentY + contentH - 20 then break end
-                    col(isHead and activeBg or (isInd and muted or text), 1)
-                    gfx.x, gfx.y = drawX, y
-                    gfx.drawstr(ln)
+                    if (not measureOnly) and y > clipBottom then break end
+                    if (not measureOnly) and y + lineH >= clipTop then
+                        col(isHead and activeBg or (isInd and muted or text), 1)
+                        gfx.x, gfx.y = drawX, y
+                        gfx.drawstr(ln)
+                    end
                     y = y + lineH
                 end
                 y = y + 2
             end
         end
+        return y
     end
 
     -- Two-column renderer (used when tab returns {__columns=true, left=fn, right=fn})
-    local function drawOneCol(lines, startX, colW, startY)
+    local function drawOneCol(lines, startX, colW, startY, clipTop, clipBottom, measureOnly)
         local y = startY
         gfx.setfont(1, "Arial", HS(15))
         for _, rawLine in ipairs(lines) do
-            if y > contentY + contentH - 20 then break end
+            if (not measureOnly) and y > clipBottom then break end
             if rawLine == "" then
                 y = y + math.floor(lineH * 0.5)
             else
@@ -5880,29 +5914,61 @@ local function drawUtilityNativeHelpWindow()
                 local ww = colW - (isInd and 18 or 8)
                 local wrapped = _wrapTextToWidth(tostring(dLine):gsub("^%s+", ""), ww)
                 for _, ln in ipairs(wrapped) do
-                    if y > contentY + contentH - 20 then break end
-                    col(isHead and activeBg or (isInd and muted or text), 1)
-                    gfx.x, gfx.y = dx, y
-                    gfx.drawstr(ln)
+                    if (not measureOnly) and y > clipBottom then break end
+                    if (not measureOnly) and y + lineH >= clipTop then
+                        col(isHead and activeBg or (isInd and muted or text), 1)
+                        gfx.x, gfx.y = dx, y
+                        gfx.drawstr(ln)
+                    end
                     y = y + lineH
                 end
                 y = y + 1
             end
         end
+        return y
     end
 
     local tabContent = tab[2]()
+    local clipTop = contentY + HS(8)
+    local clipBottom = contentBottom - HS(8)
+    local viewH = clipBottom - clipTop
+    local totalContentH = viewH
+    local leftLines, rightLines, singleLines
+    if type(tabContent) == "table" and tabContent.__columns then
+        leftLines = tabContent.left and tabContent.left() or {}
+        rightLines = tabContent.right and tabContent.right() or {}
+        local colW = math.floor((contentW - pad) / 2)
+        local leftEnd = drawOneCol(leftLines, contentX + HS(6), colW - HS(10), clipTop, clipTop, 100000, true)
+        local rightEnd = drawOneCol(rightLines, contentX + colW + math.floor(pad * 0.5) + HS(6), colW - HS(10), clipTop, clipTop, 100000, true)
+        totalContentH = math.max(leftEnd, rightEnd) - clipTop + HS(12)
+    else
+        singleLines = type(tabContent) == "table" and tabContent or {}
+        local singleEnd = drawSingleCol(singleLines, clipTop, clipTop, 100000, true)
+        totalContentH = singleEnd - clipTop + HS(12)
+    end
+
+    helpState.maxScrollY = math.max(0, totalContentH - viewH)
+    helpState.scrollY = math.max(0, math.min(helpState.scrollY or 0, helpState.maxScrollY))
+    local mouseWheel = gfx.mouse_wheel
+    local mouseInContent = mx >= contentX and mx <= contentX + contentW and my >= contentY and my <= contentBottom
+    if helpState.maxScrollY > 0 and mouseInContent and mouseWheel ~= 0 then
+        helpState.scrollY = math.max(0, math.min(helpState.maxScrollY, helpState.scrollY - (mouseWheel / 120) * lineH * 3))
+        gfx.mouse_wheel = 0
+    end
+    local startY = clipTop - helpState.scrollY
+
+    if gfx.setcliprect then gfx.setcliprect(contentX, clipTop, contentW, viewH) end
     if type(tabContent) == "table" and tabContent.__columns then
         local colW = math.floor((contentW - pad) / 2)
         local divX = contentX + colW + math.floor(pad * 0.5)
         col(border, 0.35)
-        gfx.line(divX, contentY + HS(8), divX, contentY + contentH - HS(8))
-        local startY = contentY + HS(12)
-        drawOneCol(tabContent.left and tabContent.left() or {}, contentX + HS(6), colW - HS(10), startY)
-        drawOneCol(tabContent.right and tabContent.right() or {}, divX + HS(6), colW - HS(10), startY)
+        gfx.line(divX, clipTop, divX, clipBottom)
+        drawOneCol(leftLines, contentX + HS(6), colW - HS(10), startY, clipTop, clipBottom)
+        drawOneCol(rightLines, divX + HS(6), colW - HS(10), startY, clipTop, clipBottom)
     else
-        drawSingleCol(type(tabContent) == "table" and tabContent or {}, contentY + HS(14))
+        drawSingleCol(singleLines, startY, clipTop, clipBottom)
     end
+    if gfx.setcliprect then gfx.setcliprect(0, 0, w, h) end
 
     local btnW, btnH = HS(108), HS(34)
     local btnX, btnY = (w - btnW) / 2, h - HS(54)
@@ -5926,8 +5992,10 @@ local function drawUtilityNativeHelpWindow()
     if char == -1 or char == 27 then return "close" end
     if char == 1818584692 then          -- Left arrow: previous tab
         helpState.currentTab = math.max(1, helpState.currentTab - 1)
+        helpState.scrollY = 0
     elseif char == 1919379572 then      -- Right arrow: next tab
         helpState.currentTab = math.min(#tabs, helpState.currentTab + 1)
+        helpState.scrollY = 0
     end
 
     if _helpUC and _helpUC.tooltipText then
@@ -8130,12 +8198,13 @@ end
 -- Art Gallery window loop
 local function artGalleryLoop()
     -- Update window title based on current tab
+    local tab5Key = (type(isThemeUtilityMode) == "function" and isThemeUtilityMode()) and "help_ui_modes" or "help_gallery"
     local tabTitles = {
         "STEMwerk - " .. T("help_welcome"),
         "STEMwerk - " .. T("help_quickstart"),
         "STEMwerk - " .. T("help_stems"),
         "STEMwerk - " .. T("help_reaper"),
-        "STEMwerk - " .. T("help_gallery"),
+        "STEMwerk - " .. T(tab5Key),
         "STEMwerk - " .. T("help_about")
     }
     local currentTitle = tabTitles[helpState.currentTab] or "STEMwerk Help"
@@ -11192,10 +11261,31 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         return ""
     end
 
+    local function localizedDeviceKindLabel(dev)
+        local id = tostring(dev and dev.id or "")
+        if id == "auto" then
+            return trSafeValue("device_auto_label", (dev and dev.name) or "Auto")
+        elseif id == "cpu" then
+            return trSafeValue("device_cpu_label", (dev and dev.name) or "CPU")
+        end
+        return nil
+    end
+
+    local function localizedBackendTypeLabel(dev)
+        local raw = backendTypeLabel(dev)
+        if raw == "Auto" then
+            return trSafeValue("device_auto_label", raw)
+        elseif raw == "CPU" then
+            return trSafeValue("device_cpu_label", raw)
+        end
+        return raw
+    end
+
     local function buildDeviceUiLabel(dev)
         if not dev then return "" end
-        if dev.id == "auto" or dev.id == "cpu" then
-            return dev.name or dev.id
+        local kindLabel = localizedDeviceKindLabel(dev)
+        if kindLabel and kindLabel ~= "" then
+            return kindLabel
         end
         if OS == "Windows" and isGpuLikeDevice(dev) then
             local gpuCount = 0
@@ -11283,9 +11373,9 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
                 if (not directDksRoute) and OS == "macOS" and (ARCH == "arm64" or ARCH == "aarch64") then
                     return T("device_mps_label") or "Apple MPS"
                 end
-                return "Auto"
+                return trSafeValue("device_cpu_label", "CPU")
             end
-            return "Auto"
+            return trSafeValue("device_cpu_label", "CPU")
         end
         for _, d in ipairs(deviceList) do
             if d.id == selId then
@@ -11355,11 +11445,11 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
                     end
                 end
                 if bestDevice then
-                    local bestLabel = backendTypeLabel(bestDevice)
+                    local bestLabel = localizedBackendTypeLabel(bestDevice)
                     backend_label = (T("best_device_label") or "Best device") .. ": " .. bestLabel
                 end
             else
-                backend_label = backendTypeLabel(device)
+                backend_label = localizedBackendTypeLabel(device)
             end
 
             if backend_label and backend_label ~= "" then
@@ -11540,6 +11630,14 @@ local STEM_NAME_KEY_BY_ID = {
     other = "stem_other",
     guitar = "stem_guitar",
     piano = "stem_piano",
+    kick = "stem_kick",
+    snare = "stem_snare",
+    toms = "stem_toms",
+    ["hi-hat"] = "stem_hihat",
+    hihat = "stem_hihat",
+    hh = "stem_hihat",
+    ride = "stem_ride",
+    crash = "stem_crash",
 }
 
 getStemDisplayName = function(stemOrName)
@@ -12237,7 +12335,7 @@ buildFooterLines = function()
 
     if OS == "Windows" and GUI and GUI.windowsStartupMonitor and not hasAnySelection() then
         local promptTitle, promptMessage = HELPERS.getSelectionMonitorPrompt()
-        selLine = tostring(promptTitle or "Start")
+        selLine = tostring(promptTitle or (T("no_selection") or "No selection"))
         outLine = tostring(promptMessage or "Select audio in REAPER")
         locLine = T("select_audio_tooltip") or "Choose audio in REAPER, then start STEMwerk."
     end
@@ -12619,10 +12717,13 @@ function renderMainColumns(ctx)
     local mainHeaderFont = S(10)
 
     local gutter = S(10)
-    local presetsW = S(64)
+    -- Spanish labels ("Ajustes predefinidos:", "División del Kit (X)") need a
+    -- slightly wider first column so they are not clipped with "..".
+    local presetsW = (HELPERS.getUiLanguageCode() == "es") and S(112) or S(64)
     local stemsW = S(64)
     local modelColW = S(72)
-    local deviceColW = S(62)
+    -- "Automático" (Spanish Auto device button) is wider than "Auto".
+    local deviceColW = (HELPERS.getUiLanguageCode() == "es") and S(76) or S(62)
     local outputColW = S(78)
     local afterColW = S(80)
 
@@ -12801,9 +12902,13 @@ function renderMainColumns(ctx)
     end
 
     gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    local stemsHeader = ((dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT))
+    local isDrumStemSection = (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT)
+    local stemsHeader = isDrumStemSection
         and trSafe("drum_stems_label", "Drum Stems:")
-        or (is6Stem and T("stems_6") or "Stems:")
+        or (T("stems") or "Stems:")
+    if not isDrumStemSection then
+        stemsHeader = tostring(stemsHeader):gsub("^%l", string.upper)
+    end
     drawColumnHeader(stemsHeader, col2X, stemsW, mainHeaderFont, contentTop)
     setTooltip(col2X, contentTop, stemsW, S(16), T("tooltip_section_stems") or "Choose which stems to create.")
 
@@ -12825,12 +12930,21 @@ function renderMainColumns(ctx)
         ["Ride"] = "tooltip_stem_drumkit_ride",
         ["Crash"] = "tooltip_stem_drumkit_crash",
     }
+    local drumStemEsLabels = HELPERS.getUiLanguageCode() == "es" and {
+        ["Kick"] = { name = "Bombo", label = "Bombo (1)" },
+        ["Snare"] = { name = "Caja", label = "Caja (2)" },
+        ["Toms"] = { name = "Tom", label = "Tom (3)" },
+        ["Hi-Hat"] = { name = "Charles", label = "Charles (4)" },
+        ["Ride"] = { name = "Platillo", label = "Platillo (5)" },
+        ["Crash"] = { name = "Plato", label = "Plato (6)" },
+    } or nil
     local stemLabels = {}
     for _, st in ipairs(STEMS) do
         if not st.sixStemOnly or is6Stem then
+            local override = isDrumStemSection and drumStemEsLabels and drumStemEsLabels[st.name]
             local k = tostring(st.name or ""):lower()
-            local dn = T(k) or st.name
-            stemLabels[#stemLabels + 1] = tostring(dn) .. " (" .. st.key .. ")"
+            local dn = override and override.name or (T(k) or st.name)
+            stemLabels[#stemLabels + 1] = override and override.label or (tostring(dn) .. " (" .. st.key .. ")")
         end
     end
     local stemsBtnFontSize = _ubfs
@@ -12838,31 +12952,30 @@ function renderMainColumns(ctx)
     for i, stem in ipairs(STEMS) do
         if not stem.sixStemOnly or is6Stem then
             local k = tostring(stem.name or ""):lower()
-            local displayName = ((dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT))
-                and stem.name
-                or (T(k) or stem.name)
-            local label = tostring(displayName) .. " (" .. stem.key .. ")"
+            local override = isDrumStemSection and drumStemEsLabels and drumStemEsLabels[stem.name]
+            local displayName = override and override.name
+                or (isDrumStemSection and stem.name or (T(k) or stem.name))
+            local label = override and override.label or (tostring(displayName) .. " (" .. stem.key .. ")")
             local clicked
             if utilityMode then
-                clicked = drawRadio(col2X, stemY, stem.selected, label, nil, colW, nil, nil, stemsBtnFontSize)
+                clicked = drawRadio(col2X, stemY, stem.selected, label, nil, stemsW, nil, nil, stemsBtnFontSize)
             else
-                clicked = drawToggleButton(col2X, stemY, colW, btnH, label, stem.selected, stem.color, stemsBtnFontSize)
+                clicked = drawToggleButton(col2X, stemY, stemsW, btnH, label, stem.selected, stem.color, stemsBtnFontSize)
             end
             if clicked then toggleStemSelection(i) end
             local tooltipKey = ((dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT))
                 and (drumStemTooltipKeys[stem.name] or "tooltip_stem_other")
                 or (stemTooltipKeys[stem.name] or "tooltip_stem_other")
-            setTooltipWithShortcut(col2X, stemY, colW, btnH, trSafe(tooltipKey, displayName .. " [" .. stem.key .. "]"), stem.key, stem.color)
+            setTooltipWithShortcut(col2X, stemY, stemsW, btnH, trSafe(tooltipKey, displayName .. " [" .. stem.key .. "]"), stem.key, stem.color)
             stemY = stemY + S(22)
         end
     end
 
     gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    local drumModeActive = dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT or dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT
-    local modelHeaderKey = drumModeActive and "drum_mode" or "model"
-    local modelHeaderFallback = drumModeActive and "Mode:" or "Model:"
-    local modelHeaderTipKey = drumModeActive and "tooltip_section_drum_mode" or "tooltip_section_model"
-    local modelHeaderTipFallback = drumModeActive and "Choose drum-kit mode and detail level." or "Choose speed/quality and stem model."
+    local modelHeaderKey = "model"
+    local modelHeaderFallback = "Model:"
+    local modelHeaderTipKey = "tooltip_section_model"
+    local modelHeaderTipFallback = "Select the mode and group-track details."
     drawColumnHeader(T(modelHeaderKey) or modelHeaderFallback, col3X, modelColW, mainHeaderFont, contentTop)
     setTooltip(col3X, contentTop, modelColW, S(16), T(modelHeaderTipKey) or modelHeaderTipFallback)
     gfx.setfont(1, "Arial", S(13))
@@ -12870,7 +12983,11 @@ function renderMainColumns(ctx)
     local modelBoxW = modelColW
     local modelLabels = {}
     for i = 1, #MODELS do
-        modelLabels[#modelLabels + 1] = MODELS[i].name
+        local id = MODELS[i].id
+        local labelKey = id == "htdemucs" and "model_label_fast"
+            or id == "htdemucs_ft" and "model_label_quality"
+            or (isDrumStemSection and "model_label_expanded" or "model_label_6stem")
+        modelLabels[#modelLabels + 1] = trSafe(labelKey, MODELS[i].name)
     end
     modelLabels[#modelLabels + 1] = T("parallel")
     modelLabels[#modelLabels + 1] = T("sequential")
@@ -12891,14 +13008,14 @@ function renderMainColumns(ctx)
         local modelAvailable = isModelAvailableInCurrentMode(model.id)
         local modelColor = modelAvailable and nil or {120, 120, 120}
         local modelDisplayName = model.name
-        if dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT or dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT then
-            if model.id == "htdemucs" then
-                modelDisplayName = trSafe("model_label_fast", "Fast")
-            elseif model.id == "htdemucs_ft" then
-                modelDisplayName = trSafe("model_label_quality", "Quality")
-            elseif model.id == "htdemucs_6s" then
-                modelDisplayName = trSafe("model_label_expanded", "Expanded")
-            end
+        if model.id == "htdemucs" then
+            modelDisplayName = trSafe("model_label_fast", "Fast")
+        elseif model.id == "htdemucs_ft" then
+            modelDisplayName = trSafe("model_label_quality", "Quality")
+        elseif model.id == "htdemucs_6s" then
+            modelDisplayName = isDrumStemSection
+                and trSafe("model_label_expanded", "Expanded")
+                or trSafe("model_label_6stem", "6-Stem")
         end
         if utilityMode then
             local mk = modelShortcutKeys[model.id]
@@ -13003,7 +13120,7 @@ function renderMainColumns(ctx)
     gfx.setfont(1, "Arial", S(13))
 
     outY = outY + S(20)
-    if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "temp", "Temp", nil, outBoxW, nil, nil, outputBtnFontSize) then
+    if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "temp", HELPERS.getStemFileTempLabel(), nil, outBoxW, nil, nil, outputBtnFontSize) then
         SETTINGS.stemFileDestination = "temp"
     end
     setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesTempTooltip())
@@ -15334,7 +15451,7 @@ end
 function compactRuntimeKindLabel(kind)
     local lower = tostring(kind or ""):lower()
     if lower == "rocm" then return "ROCm" end
-    if lower == "cpu" then return "CPU" end
+    if lower == "cpu" then return trSafeValue("footer_device_cpu_label", "CPU") end
     if lower == "normal" then return trSafeValue("progress_runtime_normal", "normal runtime") end
     if lower == "drumsep" then return trSafeValue("progress_drumkit_engine", "drum kit") end
     return tostring(kind or "")
@@ -15841,7 +15958,7 @@ function buildDksFooterDeviceIntent(deviceDetail)
         or detail:find("directml", 1, true) ~= nil
 
     if req == "cpu" or runtimeSel == "cpu" and req ~= "auto" then
-        return "CPU"
+        return trSafeValue("footer_device_cpu_label", "CPU")
     end
     if req == "auto" then
         if gpuResolved or gpuRequested then
@@ -16910,8 +17027,9 @@ function drawProgressWindow()
     local singleTrackMethodLabel = ""
     if not isDrumKitWorkflowActive() then
         local footerMethod = sanitizeUserFacingMethodLabel(footerDeviceDetail)
-        if footerMethod == "CPU" then
-            singleTrackMethodLabel = "CPU"
+        local cpuMethodLabel = trSafeValue("footer_device_cpu_label", "CPU")
+        if footerMethod == "CPU" or footerMethod == cpuMethodLabel then
+            singleTrackMethodLabel = cpuMethodLabel
         elseif footerMethod ~= "" or tostring(footerDeviceDetail or "") ~= "" then
             singleTrackMethodLabel = "GPU"
         end
