@@ -26,6 +26,7 @@ local function trSupportBundleCollecting()
     local lang = getLanguageCode()
     if lang == "nl" then return "Supportbundel wordt verzameld…" end
     if lang == "de" then return "Support-Bundle wird gesammelt…" end
+    if lang == "es" then return "Recopilando paquete de soporte…" end
     return "Collecting support bundle…"
 end
 

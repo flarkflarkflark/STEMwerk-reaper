@@ -79,6 +79,9 @@ def test_intel_macos_drum_kit_setup_ui_headless() -> None:
         "PASS intel-default-layout-renders-complete-aligned-card-text-de",
         "PASS intel-default-layout-renders-localized-header-and-modes-de",
         "PASS intel-default-layout-has-nine-uniform-nonoverlapping-cards-de",
+        "PASS intel-default-layout-renders-complete-aligned-card-text-es",
+        "PASS intel-default-layout-renders-localized-header-and-modes-es",
+        "PASS intel-default-layout-has-nine-uniform-nonoverlapping-cards-es",
         "PASS intel-minimum-viewport-keeps-uniform-nonoverlapping-action-grid",
         "PASS intel-larger-viewport-keeps-uniform-nonoverlapping-action-grid",
         "PASS intel-minimum-viewport-at-160pct-keeps-action-grid-in-bounds",
@@ -93,6 +96,9 @@ def test_intel_macos_drum_kit_setup_ui_headless() -> None:
         "PASS intel-localized-layout-complete-valid-utf8-de-100%",
         "PASS intel-localized-layout-complete-valid-utf8-de-260%",
         "PASS intel-localized-layout-complete-valid-utf8-de-300%",
+        "PASS intel-localized-layout-complete-valid-utf8-es-100%",
+        "PASS intel-localized-layout-complete-valid-utf8-es-260%",
+        "PASS intel-localized-layout-complete-valid-utf8-es-300%",
         # 1) Intel macOS Setup actions: no actionable Drum Kit Split runtime.
         "PASS intel-macos-setup-actions-have-no-drumsep-runtime-choice",
         "PASS intel-macos-setup-actions-keep-unrelated-mutating-actions",
@@ -104,7 +110,7 @@ def test_intel_macos_drum_kit_setup_ui_headless() -> None:
         "PASS intel-macos-step-legend-has-no-unsupported-row",
         "PASS intel-macos-steps-1-through-4-are-unaffected",
         # 4) Direct Drum Kit setup dispatch on Intel macOS: clean, no mutation,
-        #    and the message reuses the existing localized keys in EN/NL/DE.
+        #    and the message reuses the existing localized keys in EN/NL/DE/ES.
         "PASS intel-macos-direct-dispatch-writes-no-state-file-en",
         "PASS intel-macos-direct-dispatch-shows-exactly-one-message-en",
         "PASS intel-macos-dispatch-title-is-in-the-title-slot-en",
@@ -120,6 +126,11 @@ def test_intel_macos_drum_kit_setup_ui_headless() -> None:
         "PASS intel-macos-dispatch-title-is-in-the-title-slot-de",
         "PASS intel-macos-dispatch-body-is-in-the-text-slot-de",
         "PASS intel-macos-dispatch-body-is-not-the-old-raw-custom-english-text-de",
+        "PASS intel-macos-direct-dispatch-writes-no-state-file-es",
+        "PASS intel-macos-direct-dispatch-shows-exactly-one-message-es",
+        "PASS intel-macos-dispatch-title-is-in-the-title-slot-es",
+        "PASS intel-macos-dispatch-body-is-in-the-text-slot-es",
+        "PASS intel-macos-dispatch-body-is-not-the-old-raw-custom-english-text-es",
         "PASS intel-macos-direct-dispatch-also-blocks-drumsep-rocm-runtime",
         "PASS intel-macos-rocm-dispatch-also-uses-the-localized-keys",
         # 5) Apple Silicon macOS: Drum Kit actions remain available.

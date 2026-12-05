@@ -58,6 +58,7 @@ function HELPERS.getUiLanguageCode()
     local lang = tostring((SETTINGS and SETTINGS.language) or "en"):lower()
     if lang:find("nl", 1, true) == 1 then return "nl" end
     if lang:find("de", 1, true) == 1 then return "de" end
+    if lang:find("es", 1, true) == 1 then return "es" end
     return "en"
 end
 
@@ -95,13 +96,13 @@ end
 function HELPERS.getColorModeButtonLabel()
     local mode = HELPERS.getColorMode()
     if mode == "no_track" then
-        return "Clr -T"
+        return "Ctrl -T"
     elseif mode == "no_media" then
-        return "Clr -M"
+        return "Ctrl -M"
     elseif mode == "off" then
-        return "Clr Off"
+        return "Ctrl+apagado"
     end
-    return "Clr T+M"
+    return "Ctrl T+M"
 end
 
 function HELPERS.getColorModeButtonColor()
@@ -132,6 +133,15 @@ function HELPERS.getColorModeTooltip()
             return "Track- und Item/Medien-Farbe aus. Klicken zum Wechseln."
         end
         return "Track- und Item/Medien-Farbe an. Klicken zum Wechseln."
+    elseif lang == "es" then
+        if mode == "no_track" then
+            return "Se desactivan los colores de las pistas. Los colores de los elementos y los medios permanecen activados. Haz clic para alternar entre ellos."
+        elseif mode == "no_media" then
+            return "Se desactivan los colores de los elementos y los medios. Los colores de las pistas permanecen activados. Haz clic para alternar entre ellos."
+        elseif mode == "off" then
+            return "Se desactivan los colores de las pistas, los elementos y los medios. Haz clic para alternar entre ellos."
+        end
+        return "Se activan los colores de las pistas, los elementos y los medios. Haz clic para alternar entre ellos."
     end
     if mode == "no_track" then
         return "Track colors off. Item/media colors stay on. Click to cycle."
@@ -183,7 +193,7 @@ function HELPERS.getStemFileDestinationLabel()
     elseif mode == "custom" then
         return HELPERS.getStemFileCustomLabel and HELPERS.getStemFileCustomLabel() or "Custom"
     end
-    return "Temp"
+    return HELPERS.getStemFileTempLabel and HELPERS.getStemFileTempLabel() or "Temp"
 end
 
 function HELPERS.getStemFilesHeaderLabel()
@@ -196,12 +206,20 @@ function HELPERS.getStemFilesHeaderLabel()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Opslag:" end
     if lang == "de" then return "Speicherort:" end
+    if lang == "es" then return "Almacenamiento:" end
     return "Storage:"
+end
+
+function HELPERS.getStemFileTempLabel()
+    local lang = HELPERS.getUiLanguageCode()
+    if lang == "es" then return "Temporal" end
+    return "Temp"
 end
 
 function HELPERS.getStemFileProjectLabel()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "de" then return "Projekt" end
+    if lang == "es" then return "Proyecto" end
     return "Project"
 end
 
@@ -209,6 +227,7 @@ function HELPERS.getStemFileCustomLabel()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Eigen" end
     if lang == "de" then return "Eigen" end
+    if lang == "es" then return "Personalizado" end
     return "Custom"
 end
 
@@ -216,6 +235,7 @@ function HELPERS.getSetCustomPathLabel()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Kies map" end
     if lang == "de" then return "Ordner" end
+    if lang == "es" then return "Seleccionar carpeta" end
     return "Set folder"
 end
 
@@ -223,6 +243,7 @@ function HELPERS.getCustomFolderPromptTitle()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "STEMwerk aangepaste stemmap" end
     if lang == "de" then return "STEMwerk Stem-Ordner" end
+    if lang == "es" then return "Carpeta personalizada de pistas de STEMwerk" end
     return "STEMwerk custom stem folder"
 end
 
@@ -230,6 +251,7 @@ function HELPERS.getCustomFolderPromptLabel()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Mappad:" end
     if lang == "de" then return "Ordnerpfad:" end
+    if lang == "es" then return "Ruta de la carpeta:" end
     return "Folder path:"
 end
 
@@ -237,6 +259,7 @@ function HELPERS.getStemFilesTempTooltip()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Bewaar de gemaakte stemfiles in de tijdelijke STEMwerk-map." end
     if lang == "de" then return "Speichert die erzeugten Stem-Dateien im temporären STEMwerk-Ordner." end
+    if lang == "es" then return "Guarda los archivos creados en STEMwerk en las carpetas temporales de esta aplicación." end
     return "Keep generated stem files in STEMwerk temp folders."
 end
 
@@ -244,6 +267,7 @@ function HELPERS.getStemFilesProjectTooltip()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Verplaats de gemaakte stemfiles eerst naar de huidige REAPER-projectmap en importeer ze daarna." end
     if lang == "de" then return "Verschiebt die erzeugten Stem-Dateien zuerst in den aktuellen REAPER-Projektordner und importiert sie dann." end
+    if lang == "es" then return "Mueve las pistas generadas a la ruta actual del proyecto de REAPER antes de importarlas." end
     return "Move generated stem files to the current REAPER project path before importing."
 end
 
@@ -251,6 +275,7 @@ function HELPERS.getStemFilesCustomTooltip()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Verplaats de gemaakte stemfiles eerst naar een eigen map en importeer ze daarna." end
     if lang == "de" then return "Verschiebt die erzeugten Stem-Dateien zuerst in einen eigenen Ordner und importiert sie dann." end
+    if lang == "es" then return "Mueve los archivos creados a una carpeta personalizada antes de importarlos." end
     return "Move generated stem files to a custom folder before importing."
 end
 
@@ -258,6 +283,7 @@ function HELPERS.getStemFilesCustomPathTooltip()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Vul de doelmap voor de definitieve stemfiles in." end
     if lang == "de" then return "Zielordner für die finalen Stem-Dateien eingeben." end
+    if lang == "es" then return "Introduce la carpeta de destino para las pistas finales." end
     return "Enter the destination folder for final stem files."
 end
 
@@ -265,6 +291,7 @@ function HELPERS.getStemFilesWarningTitle()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Stem files" end
     if lang == "de" then return "Stem-Dateien" end
+    if lang == "es" then return "Pistas separadas" end
     return "Stem files"
 end
 
@@ -272,6 +299,7 @@ function HELPERS.getStemFilesMissingCustomWarning()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Stel eerst een eigen stemmap in, of zet Stem files terug op Temp/Project." end
     if lang == "de" then return "Zuerst einen eigenen Stem-Ordner festlegen, oder Stem-Dateien auf Temp/Projekt zurücksetzen." end
+    if lang == "es" then return "Configura primero una carpeta personalizada de pistas, o vuelve a poner Pistas separadas en Temporal/Proyecto." end
     return "Set a custom stem folder first, or switch Stem files back to Temp/Project."
 end
 
@@ -279,6 +307,7 @@ function HELPERS.getStemFilesProjectUnavailableWarning()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Project is niet beschikbaar voor dit project. Sla het project eerst op, of gebruik Temp/Custom." end
     if lang == "de" then return "Projekt ist für dieses Projekt nicht verfügbar. Projekt zuerst speichern, oder Temp/Custom verwenden." end
+    if lang == "es" then return "La ubicación de proyecto no está disponible. Guarda el proyecto primero o usa Temporal/Personalizada." end
     return "Project is unavailable for this project. Save the project first, or use Temp/Custom."
 end
 
@@ -286,6 +315,7 @@ function HELPERS.getNoAudibleTargetsTitle()
     local lang = HELPERS.getUiLanguageCode()
     if lang == "nl" then return "Geen hoorbare doelwitten" end
     if lang == "de" then return "Keine hörbaren Ziele" end
+    if lang == "es" then return "No hay objetivos audibles" end
     return "No audible targets"
 end
 
@@ -296,6 +326,9 @@ function HELPERS.getNoAudibleTargetsMessage()
     end
     if lang == "de" then
         return "Innerhalb der aktuellen Auswahl gibt es Audio, aber alle passenden Tracks/Items sind stummgeschaltet oder wegen Solo nicht hörbar.\n\nRelevanten Track oder Item entstummen oder den Solo-Status anpassen und erneut versuchen."
+    end
+    if lang == "es" then
+        return "Hay audio dentro de la selección actual, pero todas las pistas/elementos correspondientes están silenciados o no son audibles por el modo de solo.\n\nActiva el audio de la pista o el elemento correspondiente, o ajusta el estado de solo, e inténtalo de nuevo."
     end
     return "There is audio inside the current selection, but all matching tracks/items are muted or not solo-audible.\n\nUnmute the relevant track or item, or adjust solo state, then try again."
 end
@@ -308,6 +341,7 @@ function HELPERS.isNoAudibleTargetsError(err)
     if s:find("geen hoorbare doelwitten", 1, true) then return true end
     if s:find("keine hörbaren ziele", 1, true) then return true end
     if s:find("keine hoerbaren ziele", 1, true) then return true end
+    if s:find("no hay objetivos audibles", 1, true) then return true end
     return false
 end
 
@@ -321,6 +355,9 @@ function HELPERS.getSelectionMonitorPrompt()
         if lang == "de" then
             return HELPERS.getNoAudibleTargetsTitle(), "Audio auswählen oder Tracks/Items in REAPER hörbar machen."
         end
+        if lang == "es" then
+            return HELPERS.getNoAudibleTargetsTitle(), "Selecciona audio o haz que las pistas/elementos sean audibles en REAPER."
+        end
         return HELPERS.getNoAudibleTargetsTitle(), "Select audio or make tracks/items audible in REAPER."
     end
     if lang == "nl" then
@@ -328,6 +365,9 @@ function HELPERS.getSelectionMonitorPrompt()
     end
     if lang == "de" then
         return "Start", "Audio in REAPER auswählen"
+    end
+    if lang == "es" then
+        return "Sin selección", "Seleccionar audio en REAPER"
     end
     return "Start", "Select audio in REAPER"
 end

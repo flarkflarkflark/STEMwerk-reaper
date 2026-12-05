@@ -453,13 +453,14 @@ record(
     table.concat(renderedText, " | ")
 )
 
--- --- 0b: Shared renderer polish -- EN/NL/DE, size and zoom contracts ------
+-- --- 0b: Shared renderer polish -- EN/NL/DE/ES, size and zoom contracts ---
 
-local EXPECTED_MODES_TITLE = { en = "Modes", nl = "Modi", de = "Modi" }
+local EXPECTED_MODES_TITLE = { en = "Modes", nl = "Modi", de = "Modi", es = "Modos" }
 local EXPECTED_EXISTING_SUBTITLE = {
     en = "Existing runtime found. Choose what to do:",
     nl = "Bestaande runtime gevonden. Kies wat je wilt doen:",
     de = "Vorhandene Runtime gefunden. Aktion auswählen:",
+    es = "Se encontró un entorno existente. Elige qué hacer:",
 }
 
 local function renderMenu(runtime, langCode, width, height, zoomSteps)
@@ -510,7 +511,7 @@ local function cardsEndBeforeFooter(cards, zoomText)
     return true
 end
 
-for _, langCode in ipairs({ "en", "nl", "de" }) do
+for _, langCode in ipairs({ "en", "nl", "de", "es" }) do
     local localizedChoices = renderMenu(freshIntelRuntime, langCode, 1260, 904, 0)
     local allCardTextVisible = true
     local rowTitleY = {}
@@ -602,7 +603,7 @@ record(
     "cards=" .. tostring(#compactZoomCards) .. " text=" .. table.concat(renderedText, " | ")
 )
 
-for _, langCode in ipairs({ "en", "nl", "de" }) do
+for _, langCode in ipairs({ "en", "nl", "de", "es" }) do
     for _, zoomCase in ipairs({
         { steps = 0, label = "100%" },
         { steps = 16, label = "260%" },
@@ -704,18 +705,20 @@ record("intel-macos-steps-1-through-4-are-unaffected", not forceNeutral[1] and n
 -- The guard message must reuse the existing drumsep_intel_mac_unsupported_title/
 -- _body keys (the same ones the main STEMwerk.lua GUI's showIntelMacDksPolicyBlock
 -- already uses for this identical policy) via setupText(), not a separate
--- raw English string -- and EN/NL/DE must all resolve through languages.lua,
+-- raw English string -- and EN/NL/DE/ES must all resolve through languages.lua,
 -- not a hand-written duplicate. These are the authoritative strings as
 -- committed in scripts/reaper/i18n/languages.lua.
 local EXPECTED_TITLE = {
     en = "Drum Kit Split unavailable on Intel Mac",
     nl = "Drum Kit Split niet beschikbaar op Intel Mac",
     de = "Drum Kit Split auf Intel Mac nicht verfügbar",
+    es = "Drum Kit Split no está disponible en Mac Intel",
 }
 local EXPECTED_BODY = {
     en = "Drum Kit Split is not enabled on Intel Mac in this release. Normal CPU stem separation is available. For Drum Kit Split, use Apple Silicon or a supported GPU/accelerated platform.",
     nl = "Drum Kit Split is in deze release niet ingeschakeld op Intel Mac. Normale CPU-stems zijn beschikbaar. Gebruik voor Drum Kit Split Apple Silicon of een ondersteund GPU/versneld platform.",
     de = "Drum Kit Split ist in dieser Version auf Intel Macs nicht aktiviert. Normale CPU-Stems sind verfügbar. Verwende für Drum Kit Split Apple Silicon oder eine unterstützte GPU-/beschleunigte Plattform.",
+    es = "Drum Kit Split no está habilitado en Mac Intel en esta versión. La separación normal de stems por CPU está disponible. Para Drum Kit Split, usa Apple Silicon o una plataforma con GPU acelerada compatible.",
 }
 -- The previous (pre-correction) raw custom English body this slice replaces.
 local OLD_RAW_CUSTOM_BODY = "Drum Kit Split is not available on Intel Mac in this release."
@@ -766,6 +769,7 @@ loadTargetWithPlatform("OSX64", "x86_64")
 testDispatchBlockedInLanguage("en")
 testDispatchBlockedInLanguage("nl")
 testDispatchBlockedInLanguage("de")
+testDispatchBlockedInLanguage("es")
 
 -- drumsep-rocm-runtime dispatch is also blocked (English, the default).
 -- SETTINGS is a plain global that survives across dofile() reloads within
