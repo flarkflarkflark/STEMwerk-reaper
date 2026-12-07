@@ -11433,7 +11433,7 @@ do
             local_source_required = true, local_source_invalid = true, insufficient_space = true,
             operation_in_progress = true, verification_failed = true, runtime_provision_failed = true,
             backend_unverified = true, probe_timeout = true, apply_timeout = true,
-            apply_interrupted = true, helper_failed = true, wheelcache_offline_miss = true,
+            apply_interrupted = true, helper_failed = true, wheelcache_offline_miss = true, model_download_offline = true,
         }
         local function reason(code)
             local raw = tostring(code or "")
@@ -11534,13 +11534,16 @@ do
         end
         local PROBE_TIMEOUT_S = 45
         local DEAD_QUIET_GRACE_S = 2.0
-        local function launch(action, selected, backend, source, verifyOnly)
+        local function launch(action, selected, backend, source, verifyOnly, planId)
             local cache = os.getenv("AUDIO_SEPARATOR_MODEL_DIR")
             if not cache or cache == "" then cache = getModelCacheDir() end
             local args = {tool, runtime.base, action, "--base", runtime.base, "--models", cache,
                 "--selected", selected, "--backend", backend or "auto", "--progress-events"}
             if action == "apply" then
+                if type(planId) ~= "string" or #planId ~= 64 or not planId:match("^[0-9a-f]+$") then return nil end
                 args[#args + 1] = "--consent"
+                args[#args + 1] = "--plan-id"
+                args[#args + 1] = planId
                 if verifyOnly then args[#args + 1] = "--verify-only" end
                 if source then
                     args[#args + 1] = "--local-source"

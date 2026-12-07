@@ -1101,37 +1101,55 @@ def import_local(model_id, missing, cache, source):
         provision._fsync_dir(str(cache))
 
 
-def verify_models(plan, cache, component, local_source, emit, owned):
+def verify_models(plan, cache, component, local_source, emit, owned, approved=None):
     """Use package-managed sources for Normal/Drum and explicit files for Plus."""
     for model_id, owners in plan["models"].items():
         if component not in owners:
             continue
         model = MODELS[model_id]
-        missing = [a for a in model["assets"] if asset_status(
-            cache / a["file"], {**a, "model": model_id}) != "ok"]
+        missing = []
+        for asset in model["assets"]:
+            name = asset["file"]
+            status = asset_status(cache / name, {**asset, "model": model_id})
+            if status != "ok":
+                if approved is not None and approved.get(name, {}).get("state") != status:
+                    raise ReplanRequired("models_changed", component)
+                missing.append(asset)
         if not missing:
             continue
-        emit({"event": "stage", "stage": "model_import" if model_id in LOCAL_ONLY else "model_download",
+        bundled = [] if model_id in LOCAL_ONLY else [
+            asset for asset in missing if asset_status(
+                bundled_models(model_id) / asset["file"], {**asset, "model": model_id}) == "ok"]
+        if approved is not None:
+            sources = {asset["file"]: "bundled" for asset in bundled}
+            fallback = "local" if model_id in LOCAL_ONLY else "download"
+            if any(approved[a["file"]]["source"] != sources.get(a["file"], fallback) for a in missing):
+                raise ReplanRequired("model_source_changed", component)
+        emit({"event": "stage", "stage": "model_import" if model_id in LOCAL_ONLY or len(bundled) == len(missing) else "model_download",
               "component": component, "model": model_id})
         emit({"event": "model", "component": component, "model": model_id})
         if model_id in LOCAL_ONLY:
             import_local(model_id, missing, cache, local_source)
         else:
-            bundle = bundled_models(model_id)
-            bundled = [asset for asset in missing if asset_status(
-                bundle / asset["file"], {**asset, "model": model_id}) == "ok"]
-            import_local(model_id, bundled, cache, bundle)
+            unbundled = {a["file"] for a in missing} - {a["file"] for a in bundled}
+            if unbundled and wheel_cache.is_offline_env():
+                raise ValueError("model_download_offline")
+            import_local(model_id, bundled, cache, bundled_models(model_id))
             owned.update(asset["file"] for asset in bundled)
             for asset in missing:
                 target = cache / asset["file"]
                 if target.is_symlink() or (target.exists() and not target.is_file()):
                     raise ValueError("unsafe_model_target")
-            if len(bundled) != len(missing):
+            if unbundled:
                 catalog = SimpleNamespace(**{**vars(CATALOG), "MODEL_CATALOG": MODELS})
                 outcome = provision.install_model(
                     model_id, model_id, catalog=catalog, models_dir=str(cache),
                     emit=lambda ev, cid=component: emit({**ev, "component": cid}) if isinstance(ev, dict) else None,
+                    approved_downloads={name: approved[name]["state"] for name in unbundled}
+                    if approved is not None else None,
                 )
+                if outcome["status"] == "declined_no_consent" and outcome.get("reason") == "models_changed":
+                    raise ReplanRequired("models_changed", component)
                 if outcome["status"] not in {"installed", "already_installed"}:
                     raise ValueError(outcome["status"])
         owned.update(a["file"] for a in missing)
@@ -1698,8 +1716,10 @@ def _bootstrap_process(base, cache, mode, backend, *, drum_source=None, verify_c
         return verdicts[1] if len(verdicts) == 2 else "verify_failed"
 
 
-def ensure_runtime(cid, base, cache, backend, probes, emit):
+def ensure_runtime(cid, base, cache, backend, probes, emit, *, permit=None):
     if cid == "normal_stems" and not probes.get("main", {}).get(backend):
+        if permit:
+            permit(cid, "component-main", backend, (base / ".venv/bin/python").is_file())
         emit({"event": "stage", "stage": "runtime_install", "component": cid, "backend": backend})
         emit({"event": "runtime", "component": cid, "backend": backend})
         bootstrap(base, cache, "component-main", backend)
@@ -1714,15 +1734,21 @@ _UNRECOVERABLE_DRUM_VERIFY_REASONS = frozenset({
 _DRUM_TERMINAL_PRECEDENCE = ("model_integrity_failed", "model_load_failed", "model_missing")
 
 
-def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
+def existing_drum_sources(base, backend):
     sources = ("cpu", "rocm") if backend == "cpu" else ("rocm",)
-    existing = [source for source in sources if drum_python(base, source).exists()]
+    return [source for source in sources if drum_python(base, source).is_file()]
+
+
+def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, permit=None):
+    existing = existing_drum_sources(base, backend)
+    mode = "drumsep-rocm-runtime" if backend == "rocm" else "drumsep-runtime"
     if not existing:
         if verify_only:
             raise ValueError("drum_runtime_missing")
+        if permit:
+            permit("drum_separation", mode, backend, False, "drum_runtime_missing")
         emit({"event": "stage", "stage": "runtime_install", "component": "drum_separation", "backend": backend})
         emit({"event": "runtime", "component": "drum_separation", "backend": backend})
-        mode = "drumsep-rocm-runtime" if backend == "rocm" else "drumsep-runtime"
         bootstrap(base, cache, mode, backend)
         receipts[backend] = {"status": "ok", "source": backend, "identity": drum_identity(base, cache, backend)}
         return
@@ -1768,9 +1794,10 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only):
     if verify_only:
         raise ValueError(last_reason)
 
+    if permit:
+        permit("drum_separation", mode, backend, True, last_reason)
     emit({"event": "stage", "stage": "runtime_install", "component": "drum_separation", "backend": backend})
     emit({"event": "runtime", "component": "drum_separation", "backend": backend})
-    mode = "drumsep-rocm-runtime" if backend == "rocm" else "drumsep-runtime"
     try:
         bootstrap(base, cache, mode, backend)
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
@@ -1818,35 +1845,86 @@ def retire_assets(cache, names):
         provision._fsync_dir(str(cache))
 
 
-def apply_selection(base, cache, plan, system, machine, backend, source, emit, *, verify_only=False, plan_only=False):
+class ReplanRequired(ValueError):
+    def __init__(self, cause, component=None, verification_reason=None):
+        super().__init__("replan_required")
+        self.details = {"cause": cause}
+        if component:
+            self.details["component"] = component
+        if verification_reason:
+            self.details["verification_reason"] = verification_reason
+
+
+def runtime_operation(mode, backend, exists):
+    return {"mode": mode, "backend": backend, "action": "repair" if exists else "install"}
+
+
+def planned_operations(base, plan, before, state, backend, probes, ready, *, verify_only):
+    operations = {"runtime": {}, "models": {}, "remove_components": [], "remove_assets": []}
+    if verify_only:
+        return operations
+    runtime = operations["runtime"]
+    if "normal_stems" in plan["components"] and not probes.get("main", {}).get(backend):
+        runtime["normal_stems"] = runtime_operation("component-main", backend, (base / ".venv/bin/python").is_file())
+    if "drum_separation" in plan["components"]:
+        target = component_backend("drum_separation", backend)
+        existing = existing_drum_sources(base, target)
+        verdict = ready["drum_separation"]
+        reason = verdict.get("runtime_details", {}).get(target)
+        if not existing or (verdict[target] in {"not_installed", "runtime_unverified", "backend_unverified"}
+                            and reason not in _UNRECOVERABLE_DRUM_VERIFY_REASONS):
+            mode = "drumsep-rocm-runtime" if target == "rocm" else "drumsep-runtime"
+            runtime["drum_separation"] = runtime_operation(mode, target, bool(existing))
+    operations["models"] = {
+        name: {key: asset[key] for key in ("source", "state", "size", "sha256")}
+        for name, asset in plan["assets"].items() if asset["state"] != "ok"
+    }
+    operations["remove_components"] = sorted(set(state["selected"]) - set(plan["components"]))
+    operations["remove_assets"] = sorted(removable(before, plan, set(state.get("owned", []))))
+    return operations
+
+
+def plan_identity(base, cache, system, machine, components, requested, effective, operations, *, verify_only):
+    # This is a digest of the displayed operation set, not a credential. The
+    # caller still confirms that plan explicitly. Estimates and free space may
+    # fluctuate without changing the operations that were authorized.
+    scope = ["component-plan-v1", str(base), str(cache), system, machine, components, requested, effective,
+             verify_only, wheel_cache.is_offline_env(), str(wheel_cache.cache_root(base)), operations]
+    return hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def apply_selection(base, cache, plan, system, machine, backend, source, emit, *,
+                    verify_only=False, plan_only=False, plan_id=None):
     verify_only = verify_only or plan_only
     if system != "Linux":
         raise ValueError("platform_provision_unavailable")
     if provision.processing_downloads_disabled(os.environ):
         raise ValueError("blocked_processing_context")
-    emit({"event": "stage", "stage": "hardware_detect"})
-    hardware = detected_amd() + detected_cuda()
-    requested_backend = backend
-    effective_backend = resolve_backend(backend, system, hardware)
-    if effective_backend == "cuda" and not any(is_cuda_qualified_adapter(row) for row in hardware):
-        raise ValueError("backend_unverified")
-    if effective_backend == "rocm" and not any(is_rocm_qualified_adapter(row) for row in hardware):
-        raise ValueError("backend_unverified")
     managed = (base, base / "state", base / "logs", base / "wheelcache", cache, base / STATE_NAME,
                base / "state" / STATE_NAME, base / ".venv", base / ".venv-drumsep",
                base / ".venv-drumsep-rocm", *(drum_marker_path(base, name) for name in DRUM_VENVS))
-    if any(path.is_symlink() for path in managed):
+    if base.is_symlink():
         raise ValueError("unsafe_setup_path")
     # Lock on the runtime directory itself; no lock file survives interruptions.
     import fcntl
     base.mkdir(parents=True, exist_ok=True)
-    (base / "state").mkdir(exist_ok=True)
-    directory = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    directory = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         try:
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("operation_in_progress") from exc
+        if any(path.is_symlink() for path in managed):
+            raise ValueError("unsafe_setup_path")
+        emit({"event": "stage", "stage": "hardware_detect"})
+        hardware = detected_amd() + detected_cuda()
+        requested_backend = backend
+        effective_backend = resolve_backend(backend, system, hardware)
+        if ((effective_backend == "cuda" and not any(is_cuda_qualified_adapter(row) for row in hardware))
+                or (effective_backend == "rocm" and not any(is_rocm_qualified_adapter(row) for row in hardware))):
+            if plan_id is not None:
+                raise ReplanRequired("backend_changed")
+            raise ValueError("backend_unverified")
         state = load_state(base, cache, system, machine)
         emit({"event": "stage", "stage": "resolve"})
         before = make_plan(state["selected"], cache, system, machine)
@@ -1856,10 +1934,45 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             raise ValueError("insufficient_space")
         emit({"event": "stage", "stage": "runtime_check", "backend": effective_backend})
         probes = runtime_probes(base, system)
+        current = readiness(plan, probes, base, hardware, cache=cache, state=state)
+        operations = planned_operations(base, plan, before, state, effective_backend, probes, current,
+                                        verify_only=verify_only)
+        if plan_id is not None and plan_id != plan_identity(
+            base, cache, system, machine, plan["components"], requested_backend, effective_backend,
+            operations, verify_only=verify_only,
+        ):
+            raise ReplanRequired("plan_changed")
         if plan_only:
-            current = readiness(plan, probes, base, hardware, cache=cache, state=state)
             if not can_verify_drum_only(plan, state, current, effective_backend):
                 raise ValueError("verify_plan_changed")
+
+        def permit_runtime(cid, mode, target, exists, reason=None):
+            if operations["runtime"].get(cid) != runtime_operation(mode, target, exists):
+                raise ReplanRequired("runtime_repair" if exists else "runtime_install", cid, reason)
+
+        (base / "state").mkdir(exist_ok=True)
+        preverified_drum = None
+        drum_precheck_error = None
+        if (plan_id is not None and not verify_only and "drum_separation" in plan["components"]
+                and "drum_separation" not in operations["runtime"] and current["drum_separation"]["models_ready"]):
+            # Resolve unplanned repair before any model publication or removal.
+            target = component_backend("drum_separation", effective_backend)
+            preverified_drum = dict(state.get("drum_verification", {}))
+            for key in (("cpu", "rocm") if target == "rocm" else ("cpu",)):
+                preverified_drum.pop(key, None)
+            try:
+                ensure_drum_runtime(base, cache, target, preverified_drum, emit,
+                                    verify_only=False, permit=permit_runtime)
+            except ReplanRequired as exc:
+                if reason := exc.details.get("verification_reason"):
+                    failures = dict(state.get("component_verification", {}))
+                    failures["drum_separation"] = {"status": "failed", "backend": target, "reason": reason}
+                    save_state(base, {**state, "component_verification": failures})
+                raise
+            except (ValueError, OSError) as exc:
+                # Publish a terminal verifier failure through the usual receipt
+                # path without rerunning the verifier.
+                drum_precheck_error = exc
         errors = {}
         # Keep previous intent until a component passes verification. New
         # successful components are published even when an optional one fails.
@@ -1884,9 +1997,15 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                         if cid in asset["owners"] and asset["state"] != "ok":
                             raise ValueError("model_missing" if asset["state"] == "missing" else "model_integrity_failed")
                 else:
-                    verify_models(plan, cache, cid, source, emit, owned)
+                    verify_models(plan, cache, cid, source, emit, owned, operations["models"])
                 if cid == "drum_separation":
-                    ensure_drum_runtime(base, cache, target_backend, receipts, emit, verify_only=verify_only)
+                    if preverified_drum is None:
+                        ensure_drum_runtime(base, cache, target_backend, receipts, emit,
+                                            verify_only=verify_only, permit=permit_runtime)
+                    else:
+                        receipts.update(preverified_drum)
+                        if drum_precheck_error:
+                            raise drum_precheck_error
                     if target_backend == "rocm" and "cpu" not in receipts:
                         try:
                             ensure_drum_runtime(base, cache, "cpu", receipts, emit, verify_only=True)
@@ -1896,7 +2015,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                             emit({"event": "backend_unverified", "component": cid, "backend": "cpu", "reason": str(exc)})
                 else:
                     if not verify_only:
-                        ensure_runtime(cid, base, cache, effective_backend, probes, emit)
+                        ensure_runtime(cid, base, cache, effective_backend, probes, emit, permit=permit_runtime)
                     emit({"event": "stage", "stage": "verify", "component": cid, "backend": target_backend})
                 if cid in {"normal_stems", "drum_separation"}:
                     probes = runtime_probes(base, system)
@@ -1920,6 +2039,13 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 selected.add(cid)
                 if verify_only and cid == "drum_separation":
                     state = {**state, "ambiguous": [name for name in state.get("ambiguous", []) if name != cid]}
+            except ReplanRequired:
+                # A guard denial is a transaction result, not a component failure
+                # that can be reconciled by continuing other mutations.
+                attempt.update(STATUS="failed", STATUS_REASON="replan_required", EXIT_CODE=2,
+                               FINISHED_UTC=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                write_provisioning_attempt(base, attempt)
+                raise
             except (ValueError, OSError) as exc:
                 errors[cid] = str(exc) if isinstance(exc, ValueError) else "io_error"
                 comp_ver = dict(state.get("component_verification", {}))
@@ -1964,6 +2090,9 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             selected.intersection_update(plan["components"])
             retired = removable(before, plan, owned)
             retired = {name for name in retired if asset_status(cache / name, before["assets"][name]) == "ok"}
+            if not (removed_cids.issubset(operations["remove_components"])
+                    and retired.issubset(operations["remove_assets"])):
+                raise ReplanRequired("removals_changed")
             comp_ver = dict(state.get("component_verification", {}))
             for removed_cid in removed_cids:
                 comp_ver.pop(removed_cid, None)
@@ -2004,12 +2133,15 @@ def can_verify_drum_only(plan, state, readiness_map, backend):
     )
 
 
-def compute_storage_estimate(base, plan, readiness_map, wc_summary, effective_backend, *, verify_only=False):
+def compute_storage_estimate(base, plan, readiness_map, wc_summary, effective_backend, *,
+                             verify_only=False, operations=None):
     main_state = readiness_map.get("normal_stems", {}).get(effective_backend)
     drum_state = readiness_map.get("drum_separation", {}).get(component_backend("drum_separation", effective_backend))
     main_needed = ("normal_stems" in plan["components"]) and main_state in {"not_installed", "runtime_unverified", "backend_unverified"}
     drum_needed = ("drum_separation" in plan["components"]) and drum_state in {"not_installed", "runtime_unverified", "backend_unverified"}
     runtime_needed = bool(main_needed or drum_needed) and not verify_only
+    if operations is not None:
+        runtime_needed = bool(operations["runtime"])
     wc_status = wc_summary.get("estimate_status")
     wc_integrity_verified = bool(wc_summary.get("integrity_verified", False))
     wc_bytes = None if wc_status == "unknown" else wc_summary["cached_bytes"]
@@ -2058,6 +2190,7 @@ def main():
     parser.add_argument("--backend", choices=("auto", "cpu", "rocm", "cuda"), default="auto")
     parser.add_argument("--local-source", type=Path)
     parser.add_argument("--consent", action="store_true")
+    parser.add_argument("--plan-id", help="plan_id from the confirmed Component Setup plan")
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--progress-events", action="store_true")
     args = parser.parse_args()
@@ -2074,25 +2207,19 @@ def main():
         if args.action == "verify-models":
             plan = make_plan(args.selected.split(",") if args.selected else [], args.models, system, machine)
             return 0 if plan["model_bytes"] == 0 else 2
-        asset_cache = {} if args.action in {"inspect", "plan"} else None
-        state = load_state(args.base, args.models, system, machine, status_cache=asset_cache)
-        if args.action == "drum-status":
-            if system != "Linux" or "drum_separation" not in state["selected"]:
-                return 2
-            ready = [backend for backend in ("cpu", "rocm")
-                     if verified_drum_source(args.base, args.models, state, backend)[0]]
-            print(" ".join(ready))
-            return 0
-        desired = state["selected"] if args.action == "inspect" else list(filter(None, args.selected.split(",")))
+        desired = list(filter(None, args.selected.split(",")))
         if args.action in {"apply", "recover-drum"}:
             recovery = args.action == "recover-drum"
             if not args.consent:
                 raise ValueError("declined_no_consent")
+            if not recovery and not re.fullmatch(r"[0-9a-f]{64}", args.plan_id or ""):
+                raise ReplanRequired("missing_plan_authorization")
             stage_emit({"event": "stage", "stage": "resolve"})
-            plan = make_plan(["drum_separation"] if recovery else desired, args.models, system, machine)
+            plan = resolve(["drum_separation"] if recovery else desired, system, machine)
             errors = apply_selection(args.base, args.models, plan, system, machine,
                                      args.backend, args.local_source, emit,
-                                     verify_only=recovery or args.verify_only, plan_only=args.verify_only)
+                                     verify_only=recovery or args.verify_only, plan_only=args.verify_only,
+                                     plan_id=args.plan_id if not recovery else None)
             details = {}
             if errors:
                 try:
@@ -2110,6 +2237,17 @@ def main():
                 payload["details"] = details
             emit(payload)
             return 2 if errors else 0
+        asset_cache = {} if args.action in {"inspect", "plan"} else None
+        state = load_state(args.base, args.models, system, machine, status_cache=asset_cache)
+        if args.action == "drum-status":
+            if system != "Linux" or "drum_separation" not in state["selected"]:
+                return 2
+            ready = [backend for backend in ("cpu", "rocm")
+                     if verified_drum_source(args.base, args.models, state, backend)[0]]
+            print(" ".join(ready))
+            return 0
+        if args.action == "inspect":
+            desired = state["selected"]
         stage_emit({"event": "stage", "stage": "hardware_detect"})
         hardware = detected_amd() + detected_cuda()
         stage_emit({"event": "stage", "stage": "runtime_check"})
@@ -2143,13 +2281,22 @@ def main():
         )
         verify_only = (system == "Linux"
                        and can_verify_drum_only(plan, state, readiness_map, effective_backend))
+        operations = approved_id = None
+        if system == "Linux":
+            operations = planned_operations(args.base, plan, before_plan, state, effective_backend, probes, readiness_map,
+                                            verify_only=verify_only)
+            approved_id = plan_identity(args.base, args.models, system, machine, plan["components"],
+                                        requested_mode, effective_backend, operations, verify_only=verify_only)
         storage_estimate = compute_storage_estimate(
-            args.base, plan, readiness_map, wc_summary, effective_backend, verify_only=verify_only
+            args.base, plan, readiness_map, wc_summary, effective_backend, verify_only=verify_only,
+            operations=operations,
         )
         emit({
             "event": "result",
             "ok": True,
             "plan": plan,
+            "plan_id": approved_id,
+            "operations": operations,
             "state": state,
             "available": available,
             "estimates": estimates,
@@ -2173,6 +2320,9 @@ def main():
             },
         })
         return 0
+    except ReplanRequired as exc:
+        emit({"event": "result", "ok": False, "reason": "replan_required", "replan": exc.details})
+        return 2
     except (ValueError, OSError, KeyError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) else "io_error"
         emit({"event": "result", "ok": False, "reason": reason})

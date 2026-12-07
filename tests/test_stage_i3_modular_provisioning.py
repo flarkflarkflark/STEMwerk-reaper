@@ -392,7 +392,7 @@ def test_incremental_all_eight_combinations_and_shared_viperx_removal(chosen, tm
         "foxjoy": {"cpu": (b / ".venv/bin/python").is_file(), "rocm": False},
         "drum_sources": {s: {"cpu": (b / d / "bin/python").is_file(), "rocm": False} for s, d in setup.DRUM_VENVS.items()},
     })
-    monkeypatch.setattr(setup.provision, "install_model", lambda mid, k, catalog, models_dir, emit=None: (
+    monkeypatch.setattr(setup.provision, "install_model", lambda mid, k, catalog, models_dir, emit=None, approved_downloads=None: (
         [(Path(models_dir) / a["file"]).write_bytes(asset_hashes[a["file"]][0]) for a in setup.MODELS[mid]["assets"]],
         {"status": "installed"},
     )[1])

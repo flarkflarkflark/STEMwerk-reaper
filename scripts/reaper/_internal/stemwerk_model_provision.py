@@ -449,6 +449,7 @@ def install_model(
     backoff=DEFAULT_BACKOFF,
     sleep: Callable[[float], None] = time.sleep,
     opener: Optional[urllib.request.OpenerDirector] = None,
+    approved_downloads: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Install one optional model. Never prompts, never raises for expected failures."""
     env = os.environ if env is None else env
@@ -485,6 +486,10 @@ def install_model(
         return _result(base, "already_installed", files=_public_rows(rows), quarantined=[])
 
     todo = [(asset, row) for asset, row in zip(model["assets"], rows) if row["state"] != "ok"]
+    if approved_downloads is not None and any(
+        approved_downloads.get(asset["file"]) != row["state"] for asset, row in todo
+    ):
+        return _result(base, "declined_no_consent", reason="models_changed", files=_public_rows(rows), quarantined=[])
     needed = sum(asset["size"] for asset, _ in todo)
     free = _free_bytes(directory)
     if free is not None and free < needed * SPACE_FACTOR:

@@ -498,9 +498,15 @@ function M.open(ctx)
     -- existing plan; selection and installation state stay separate).
     local function plannedActions()
         local list = {}
+        local operations = view and view.operations
         for _, id in ipairs(ids) do
             local verdict = model.componentVerdict(view, id, selected[id] and true or false, effectiveBackend())
-            if verdict.action and verdict.action ~= "keep" and verdict.action ~= "unsupported" then
+            local runtime = operations and operations.runtime and operations.runtime[id]
+            if operations and contains(operations.remove_components, id) then
+                list[#list + 1] = { id = id, action = "remove", class = verdict.class }
+            elseif selected[id] and runtime then
+                list[#list + 1] = { id = id, action = runtime.action, class = verdict.class, runtime = runtime }
+            elseif verdict.action and verdict.action ~= "keep" and verdict.action ~= "unsupported" then
                 list[#list + 1] = { id = id, action = verdict.action, class = verdict.class }
             elseif verdict.action == "keep" then
                 list[#list + 1] = { id = id, action = "keep", class = verdict.class }
@@ -509,6 +515,13 @@ function M.open(ctx)
             end
         end
         return list
+    end
+
+    local function plannedActionLabel(item)
+        if item.runtime then
+            return tr("components_act_runtime_" .. item.action) .. " · " .. backendDisplayName(item.runtime.backend)
+        end
+        return tr(model.ACTION_KEY[item.action])
     end
 
     local function hasChanges(actions)
@@ -656,6 +669,8 @@ function M.open(ctx)
                     retryable = true,
                 }
             end
+        elseif operation.replanRequired then
+            if not (result and result.ok) then lastOutcome.note = "components_reconcile_refresh_unavailable" end
         elseif result and result.ok then
             retainFailedReadiness(result)
             for _, id in ipairs(operation.components) do
@@ -673,8 +688,9 @@ function M.open(ctx)
         if result and not result.ok then logDetail(result.detail) end
     end
 
-    local function launch(action, clearOutcome, verifyOnly)
+    local function launch(action, clearOutcome, confirmed)
         if job then return end
+        local verifyOnly = confirmed and confirmed.verifyOnly
         if clearOutcome then lastOutcome = nil end
         activeProgress = { stage = "hardware_detect" }
         planCurrent = false
@@ -689,7 +705,8 @@ function M.open(ctx)
             model.logStartRun(activity, tr("components_activity_run") .. ": " .. action
                 .. " [" .. requested() .. "] · " .. backendDisplayName(effectiveBackend()))
         end
-        job = ctx.launch(action, requested(), verifyOnly and effectiveBackend() or backendMode, source, verifyOnly)
+        job = ctx.launch(action, requested(), backendMode, confirmed and confirmed.source, verifyOnly,
+            confirmed and confirmed.planId)
         if not job then
             activeProgress = nil
             if action == "plan" and applyOperation then
@@ -776,6 +793,11 @@ function M.open(ctx)
             if view then view.readiness = nil end
             if applyOperation.workerSucceeded then
                 lastOutcome = {kind = "info", key = "components_reconcile_pending"}
+                model.logPush(activity, "info", outcomeText(lastOutcome))
+            elseif result and result.reason == "replan_required" then
+                applyOperation.replanRequired = true
+                lastOutcome = {kind = "warning", key = "components_replan_required"}
+                viewMode, scroll = "plan", 0
                 model.logPush(activity, "info", outcomeText(lastOutcome))
             else
                 local errors = result and type(result.errors) == "table" and result.errors or nil
@@ -881,7 +903,7 @@ function M.open(ctx)
             if item.action == "repair" or item.action == "verify" then hasRepair = true end
             if item.action == "remove" then removals[#removals + 1] = componentName(item.id) end
             if item.action ~= "keep" and item.action ~= "unsupported" then
-                lines[#lines + 1] = { name = componentName(item.id), action = tr(model.ACTION_KEY[item.action]) }
+                lines[#lines + 1] = { name = componentName(item.id), action = plannedActionLabel(item) }
             end
         end
         local titleKey = "components_confirm_title_apply"
@@ -893,6 +915,7 @@ function M.open(ctx)
         if view.verify_only then titleKey = "components_confirm_title_verify" end
         confirmState = {
             verifyOnly = view.verify_only == true,
+            planId = view.plan_id,
             title = tr(titleKey),
             lines = lines,
             removals = removals,
@@ -912,17 +935,16 @@ function M.open(ctx)
 
     local function confirmStart()
         if not confirmState then return end
-        local platformInstall = confirmState.platformInstall
-        local verifyOnly = confirmState.verifyOnly
+        local confirmed = confirmState
         confirmState = nil
-        if platformInstall then
+        if confirmed.platformInstall then
             close()
             ctx.legacy()
             return
         end
         viewMode = "diagnostics"
         stickLog = true
-        launch("apply", true, verifyOnly)
+        launch("apply", true, confirmed)
     end
 
     local function registerTarget(id, x, y, w, h, action, rightAction, tooltip)
@@ -1331,7 +1353,7 @@ function M.open(ctx)
                 anyAction = true
                 local toneName = (item.action == "remove") and "caution" or "neutral"
                 if item.class == "models_invalid" or item.class == "verification_failed" then toneName = "bad" end
-                doc[#doc + 1] = { kv = true, label = componentName(item.id), value = tr(model.ACTION_KEY[item.action]),
+                doc[#doc + 1] = { kv = true, label = componentName(item.id), value = plannedActionLabel(item),
                     labelColor = fg, valueColor = tone(toneName), indent = 6 }
             end
         end
@@ -1701,7 +1723,8 @@ function M.open(ctx)
         -- Fixed bands: header on top; status + actions + footer at the bottom.
         local geometry = model.GEOMETRY
         local headerH = S(geometry.header)
-        local needsExpandedStatus = lastOutcome and (lastOutcome.kind == "error" or lastOutcome.retryable)
+        local needsExpandedStatus = lastOutcome and (lastOutcome.kind == "error" or lastOutcome.retryable
+            or lastOutcome.key == "components_replan_required")
         local statusH = S(job and geometry.statusActive
             or (needsExpandedStatus and geometry.statusError or geometry.status))
         local btnRowH = S(geometry.actions)
@@ -2126,7 +2149,7 @@ function M.open(ctx)
         local stCol = fg
         local lines = model.wrapText(statusText, textW, function(s) setFont(S(FONT.body), bold); return measure(s) end)
         local lineY = statusY + S(4)
-        local maxLines = (not job and (statusKind == "error" or (lastOutcome and lastOutcome.retryable))) and 2 or 1
+        local maxLines = (not job and needsExpandedStatus) and 2 or 1
         for i = 1, math.min(#lines, maxLines) do
             local ln = lines[i]
             if i == maxLines and #lines > maxLines then

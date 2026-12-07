@@ -176,9 +176,10 @@ def test_incremental_clean_provisioning_preserves_shared_resources_and_receipts(
             return "ok"
         else: pytest.fail("Unexpected provisioning path: " + mode)
     monkeypatch.setattr(setup, "bootstrap", bootstrap)
-    def models(plan, cache, cid, source, emit, owned):
+    def models(plan, cache, cid, source, emit, owned, approved):
         for name, a in plan["assets"].items():
             if cid in a["owners"] and not (cache / name).exists():
+                assert name in approved
                 transfers.append(name); (cache / name).write_bytes(b"fixture"); owned.add(name)
     monkeypatch.setattr(setup, "verify_models", models)
     selected = []

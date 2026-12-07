@@ -420,10 +420,12 @@ def test_ds02c_full_modular_repair_sequence_preserves_cpu_torch_and_normal_stems
         assert res["readiness"]["drum_separation"]["cpu"] == "runtime_unverified"
 
     # 2. apply through actual production main() -> reaches drumsep-runtime repair -> verifies -> ready
+    repair_plan_id = res["plan_id"]
     out_lines.clear()
     monkeypatch.setattr(sys, "argv", [
         "setup", "apply", "--base", str(base), "--models", str(models),
         "--selected", "normal_stems,drum_separation", "--backend", "cuda", "--consent",
+        "--plan-id", repair_plan_id,
     ])
     assert setup.main() == 0
     apply_res = json.loads(out_lines[-1])
@@ -450,6 +452,7 @@ def test_ds02c_full_modular_repair_sequence_preserves_cpu_torch_and_normal_stems
     monkeypatch.setattr(sys, "argv", [
         "setup", "apply", "--base", str(base), "--models", str(models),
         "--selected", "normal_stems,drum_separation", "--backend", "cuda", "--consent",
+        "--plan-id", post["plan_id"],
     ])
     assert setup.main() == 0
     assert bootstrap_calls == [("drumsep-verify-only", "cpu", "cpu")]

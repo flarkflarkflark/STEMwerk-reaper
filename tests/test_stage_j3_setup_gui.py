@@ -167,7 +167,7 @@ def test_mandatory_failure_is_recorded_before_stopping_optional_verification(tmp
     monkeypatch.setattr(setup, "detected_amd", lambda: [])
     monkeypatch.setattr(setup, "runtime_probes", lambda base, system: {})
 
-    def fail_normal(plan, cache, component, source, emit, owned):
+    def fail_normal(plan, cache, component, source, emit, owned, approved):
         assert component == "normal_stems"
         raise ValueError("verification_failed")
 

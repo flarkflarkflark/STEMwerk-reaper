@@ -4,6 +4,8 @@ local root, lang, theme, dark, output, scenario = table.unpack(arg)
 local cudaScenario = scenario == "apply_cuda" or scenario == "apply_cuda_partial"
 local partialScenario = scenario == "apply_partial" or scenario == "apply_cuda_partial"
 local provFailScenario = scenario == "apply_provisioning_failed"
+local replanScenario = scenario == "apply_replan"
+local firstPlanId, revisedPlanId = string.rep("a", 64), string.rep("b", 64)
 local retryPlanAttempts = 0
 local internal = root .. "/scripts/reaper/_internal/"
 local strings = dofile(root .. "/i18n/languages.lua")
@@ -232,6 +234,7 @@ local function makeView(selectedCsv, backendArg)
     end
     return {
         ok = true,
+        plan_id = firstPlanId,
         state = {
             selected = scenario == "installed_ready" and {"normal_stems", "vocals_hq"} or {"normal_stems"},
             ambiguous = {},
@@ -262,6 +265,13 @@ end
 local function refreshedView(selection, backend)
     local snapshot = makeView(selection, backend)
     if not applyFinished or scenario == "apply_contradiction" then return snapshot end
+    if replanScenario then
+        snapshot.plan_id = revisedPlanId
+        snapshot.runtime_present = true
+        snapshot.operations = {runtime = {normal_stems = {action = "repair", backend = snapshot.effective_backend}}}
+        snapshot.storage_estimate = {runtime_needed = true}
+        return snapshot
+    end
     local eff = snapshot.effective_backend
     snapshot.state = {selected = {}, ambiguous = {}, backend = eff, backend_mode = backend,
                       component_verification = {}}
@@ -371,8 +381,8 @@ componentModule.open({
     confirm = function() return true end,
     chooseSource = function() return "/tmp/mock-plus-models" end,
     onFrame = function(frame) observed = frame end,
-    launch = function(action, selection, backend)
-        dispatched[#dispatched + 1] = { action = action, selection = selection, backend = backend }
+    launch = function(action, selection, backend, source, verifyOnly, planId)
+        dispatched[#dispatched + 1] = { action = action, selection = selection, backend = backend, planId = planId }
         if action == "inspect" then
             -- Simulate multi-tick asynchronous probe (hardware -> runtime -> models -> done)
             pollQueue = {
@@ -383,11 +393,12 @@ componentModule.open({
             }
         elseif applyScenario and action == "apply" then
             applyFinished = true
-            local workerOk = (not partialScenario) and (not provFailScenario)
+            local workerOk = not (partialScenario or provFailScenario or replanScenario)
             local workerErrs = partialScenario and {drum_separation = "verification_failed"}
                 or (provFailScenario and {normal_stems = "runtime_provision_failed"} or {})
             pollQueue = {
-                { {ok = workerOk, errors = workerErrs, reason = provFailScenario and "runtime_provision_failed" or nil}, nil, true },
+                { {ok = workerOk, errors = workerErrs, reason = provFailScenario and "runtime_provision_failed"
+                    or (replanScenario and "replan_required" or nil)}, nil, true },
             }
         elseif applyScenario and action == "plan" then
             local result
@@ -467,12 +478,31 @@ if applyScenario then
     clickLabel(text("components_install_action"))
     clickLabel(text("components_confirm_go"))
     assert(observed.job == "plan", "worker result must launch reconciliation")
-    assert(allText():find(text((partialScenario or provFailScenario) and "components_apply_failed"
-        or "components_reconcile_pending"), 1, true), "worker completion needs a distinct status during refresh")
+    assert(observed.statusText:find(text(replanScenario and "components_replan_required"
+        or ((partialScenario or provFailScenario) and "components_apply_failed" or "components_reconcile_pending")),
+        1, true), "worker completion needs a distinct status during refresh")
     stepFrame()
     assert(observed.job == "plan")
     stepFrame()
-    if scenario == "apply_success" or (cudaScenario and not partialScenario) then
+    if replanScenario then
+        assert(observed.job == nil and observed.viewMode == "plan" and not observed.confirm)
+        assert(observed.statusKind == "warning" and observed.statusText == text("components_replan_required"))
+        assert(observed.actions[1].id == "normal_stems" and observed.actions[1].action == "repair"
+            and observed.actions[1].runtime, "the revised plan must show runtime repair")
+        local function applyCalls()
+            local calls = {}
+            for _, item in ipairs(dispatched) do
+                if item.action == "apply" then calls[#calls + 1] = item end
+            end
+            return calls
+        end
+        assert(#applyCalls() == 1 and applyCalls()[1].planId == firstPlanId)
+        clickLabel(text("components_apply"))
+        assert(observed.confirm and #applyCalls() == 1)
+        assert(allText():find(text("components_act_runtime_repair"), 1, true), "confirmation must name runtime repair")
+        clickLabel(text("components_confirm_go"))
+        assert(#applyCalls() == 2 and applyCalls()[2].planId == revisedPlanId)
+    elseif scenario == "apply_success" or (cudaScenario and not partialScenario) then
         assert(observed.statusKind == "ready" and observed.statusText == text("components_applied"))
         if cudaScenario then
             local actions = {}
