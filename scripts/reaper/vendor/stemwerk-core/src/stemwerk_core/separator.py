@@ -424,13 +424,15 @@ def _load_local_mdx_asset(separator: Any, requested_model_name: str, spec: Any, 
     if gpu_device is not None:
         class LocalGpuMDX(MDXSeparator):
             def load_model(self):
+                import onnx
                 import onnx2torch
                 import torch
 
                 # Keep the existing segment geometry and explicitly choose
                 # PyTorch even when ORT could accept a matching segment size.
                 with torch.device("cpu"):
-                    model = onnx2torch.convert(self.model_path)
+                    # Pass a ModelProto to avoid a shape-inference temp file beside the model.
+                    model = onnx2torch.convert(onnx.load(self.model_path))
                 self.model_run = model.to(gpu_device).eval()
 
         engine_class = LocalGpuMDX

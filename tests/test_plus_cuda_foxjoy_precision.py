@@ -121,6 +121,45 @@ def test_cuda_foxjoy_failure_or_cancellation_restores_the_policy_without_publish
     assert not core._SEPARATOR_CACHE
 
 
+@pytest.mark.parametrize("operation", ["deserialize", "convert", "place"])
+def test_cuda_foxjoy_model_load_failure_restores_precision_without_fallback(
+    hip_combined, hip, capsys, monkeypatch, operation,
+):
+    worker, refs = hip_combined
+    identity = _nvidia_run(worker, hip, monkeypatch)
+    cudnn, seen = _observe(worker, hip, monkeypatch)
+    attempts = []
+
+    def fail(*args):
+        attempts.append(cudnn.state())
+        raise RuntimeError(f"foxjoy_test_{operation}")
+
+    if operation == "deserialize":
+        monkeypatch.setattr(sys.modules["onnx"], "load", fail)
+    elif operation == "convert":
+        monkeypatch.setattr(sys.modules["onnx2torch"], "convert", fail)
+    else:
+        convert = sys.modules["onnx2torch"].convert
+
+        def fail_placement(model):
+            converted = convert(model)
+            monkeypatch.setattr(converted, "to", fail)
+            return converted
+
+        monkeypatch.setattr(sys.modules["onnx2torch"], "convert", fail_placement)
+
+    assert worker.run("cuda:1", "--expected-workflow-adapter", identity) == 1
+    run, _, _, results, log = evidence(worker, capsys)
+    assert attempts == [FP32]
+    assert cudnn.state() == DEFAULT
+    assert seen == [("viperx", DEFAULT), ("foxjoy_entry", FP32)]
+    assert "STEMWERK_ERROR_STAGE=stage2" in log
+    assert "STEMWERK_ERROR_CLASS=vocal_dereverb_stage2_failed" in log
+    assert f"foxjoy_test_{operation}" in log
+    assert "foxjoy" not in refs and not core._SEPARATOR_CACHE
+    assert not results and not (run / "outputs").exists()
+
+
 @pytest.mark.parametrize("problem", ["mixed_flags", "missing_backends", "setting_ignored"])
 def test_cuda_foxjoy_fails_closed_when_fp32_convolutions_cannot_be_pinned(
     hip_combined, hip, capsys, monkeypatch, problem,

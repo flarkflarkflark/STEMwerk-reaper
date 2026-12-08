@@ -1110,7 +1110,8 @@ def _real_runtime_available():
 
 
 @pytest.mark.skipif(not _real_runtime_available(), reason="real audio-separator 0.23.0/0.24.4 + onnx + onnx2torch + torch required")
-def test_real_audio_separator_loads_pinned_mdx_locally_with_network_blocked(monkeypatch, tmp_path):
+@pytest.mark.parametrize("route", ["cpu", "gpu-writable", "gpu-read-only", "gpu-corrupt"])
+def test_real_audio_separator_loads_pinned_mdx_locally_with_network_blocked(monkeypatch, tmp_path, route):
     """No fakes for audio-separator: real Separator + real MDXSeparator.__init__.
 
     A tiny synthetic ONNX file stands in for the model (its MD5 is injected into
@@ -1118,6 +1119,8 @@ def test_real_audio_separator_loads_pinned_mdx_locally_with_network_blocked(monk
     every network entry point forbidden. No audio is separated.
     """
     import onnx
+    import torch
+    from google.protobuf.message import DecodeError
     from onnx import TensorProto, helper
 
     models = tmp_path / "models"
@@ -1131,6 +1134,8 @@ def test_real_audio_separator_loads_pinned_mdx_locally_with_network_blocked(monk
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
     path = models / MODEL_FILE
     onnx.save(model, str(path))
+    if route == "gpu-corrupt":
+        path.write_bytes(b"\x80")  # Truncated protobuf varint.
     spec = real_catalog.local_mdx_spec("dereverb")
     spec["md5"] = real_catalog.model_md5(str(path))
 
@@ -1155,11 +1160,36 @@ def test_real_audio_separator_loads_pinned_mdx_locally_with_network_blocked(monk
     core._SEPARATOR_CACHE.clear()
 
     sep = core.StemSeparator(model=MODEL_FILE, device="cpu", local_mdx_models={MODEL_FILE: spec})
-    separator, created, _device, _dml = sep._get_separator(MODEL_FILE, "cpu", False)
+    # Exercise the LocalGpuMDX constructor and real conversion on CI without a GPU.
+    # CUDA placement itself is measured in the separate physical model-load rehearsal.
+    gpu_device = None if route == "cpu" else torch.device("cpu")
+    separator, created, _device, _dml = sep._get_separator(MODEL_FILE, "cpu", False, gpu_device=gpu_device)
     assert created
-    core._load_local_mdx_asset(separator, MODEL_FILE, spec)
+    if route == "gpu-corrupt":
+        with pytest.raises(DecodeError):
+            core._load_local_mdx_asset(separator, MODEL_FILE, spec, gpu_device=gpu_device)
+        assert separator.model_instance is None
+        return
+
+    if route == "gpu-read-only":
+        if os.name == "nt" or os.geteuid() == 0:
+            pytest.skip("directory permissions require an unprivileged POSIX user")
+        models.chmod(0o500)
+        try:
+            with pytest.raises(PermissionError):
+                (models / "write-probe").touch()
+            core._load_local_mdx_asset(separator, MODEL_FILE, spec, gpu_device=gpu_device)
+        finally:
+            models.chmod(0o700)
+    else:
+        core._load_local_mdx_asset(separator, MODEL_FILE, spec, gpu_device=gpu_device)
+    assert set(models.iterdir()) == {path}
     inst = separator.model_instance
-    assert type(inst).__name__ == "MDXSeparator"
+    if gpu_device is None:
+        assert type(inst).__name__ == "MDXSeparator"
+    else:
+        assert type(inst).__name__ == "LocalGpuMDX"
+        assert isinstance(inst.model_run, torch.fx.GraphModule) and not inst.model_run.training
     assert (inst.compensate, inst.dim_f, inst.dim_t, inst.n_fft) == (1.035, 3072, 512, 6144)
     assert inst.primary_stem_name == "Reverb" and inst.secondary_stem_name == "No Reverb"
     assert (inst.hop_length, inst.segment_size, inst.overlap, inst.batch_size, inst.enable_denoise) == (

@@ -305,12 +305,19 @@ def hip_combined(worker, hip, monkeypatch):
         def eval(self):
             return self
 
+    model_proto = object()
+
+    def load(path):
+        assert Path(path) == worker.foxjoy_asset
+        return model_proto
+
     def convert(model):
-        assert Path(model) == worker.foxjoy_asset
+        assert model is model_proto
         return Converted()
 
     monkeypatch.setattr(original_separator, "__init__", init_separator_with_device)
     monkeypatch.setattr(mdx, "__init__", init_mdx_with_model)
+    monkeypatch.setitem(sys.modules, "onnx", SimpleNamespace(load=load))
     monkeypatch.setitem(sys.modules, "onnx2torch", SimpleNamespace(convert=convert))
     worker.controls.expected_device = "cuda:1"
     load = core.load_local_roformer
