@@ -16227,11 +16227,17 @@ function activeProcessingRouteBadge()
 end
 
 function inferProgressStageIndex(stageText)
+    if UI_PROGRESS and type(UI_PROGRESS.inferDrumKitStageIndex) == "function" then
+        return UI_PROGRESS.inferDrumKitStageIndex(stageText)
+    end
     local lower = tostring(stageText or ""):lower()
-    if lower:find("stage 1", 1, true) or lower:find("extracting drums", 1, true) then
+    if lower:find("stage 1", 1, true)
+        or lower:find("extracting drums", 1, true)
+        or lower:find("demucs segments", 1, true)
+    then
         return 1
     end
-    if lower:find("stage 2", 1, true)
+    if (lower:find("stage 2", 1, true) and not lower:find("preparing kit split stage 2", 1, true))
         or lower:find("drumsep batches", 1, true)
         or lower:find("loading drum model", 1, true)
         or lower:find("queued for drumsep", 1, true)
@@ -16736,7 +16742,7 @@ end
 
 function buildDksFooterDeviceIntent(deviceDetail)
     local req = tostring(progressState._normalizedDeviceRequest or SETTINGS.device or "auto"):lower()
-    local dStage = inferProgressStageIndex(progressState.rawStage or progressState.stage)
+    local dStage = progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage)
     local runtimeSel = (dStage == 1 and progressState._stage1Runtime and progressState._stage1Runtime ~= "normal")
         and progressState._stage1Runtime
         or ((dStage == 2 and progressState._stage2Runtime and progressState._stage2Runtime ~= "drumsep")
@@ -16786,12 +16792,8 @@ end
 function buildProgressRouteSummary(deviceDetail)
     local helperLabel = activeDrumsepCpuFallbackLabel()
     if isExtractDrumKitWorkflowActive() then
-        local stageIdx = inferProgressStageIndex(progressState.stage)
-        local stageBadge = stageIdx == 1
-            and trSafeValue("progress_stage_label_1_of_2", "Stage 1/2")
-            or trSafeValue("progress_stage_label_2_of_2", "Stage 2/2")
         local routeSummary = trSafeValue("progress_dks_extract_route_summary", "Drums extract → Kit Split")
-        local routeLeft = activeProcessingRouteBadge() .. " · " .. stageBadge
+        local routeLeft = activeProcessingRouteBadge()
         local deviceIntent = buildDksFooterDeviceIntent(deviceDetail)
         if deviceIntent ~= "" then
             routeLeft = routeLeft .. " · " .. deviceIntent
@@ -16823,7 +16825,7 @@ function deriveResolvedRuntimeFooter(footerDeviceDetail)
     local rawDetail = tostring(footerDeviceDetail or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local activeStageIdx = progressState.plusRun
         and UI_PROGRESS.inferPlusStageIndex(progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent)
-        or inferProgressStageIndex(progressState.rawStage or progressState.stage)
+        or (progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage))
     local rawDeviceName = (activeStageIdx == 1 and progressState._stage1DeviceName)
         or (activeStageIdx == 2 and progressState._stage2DeviceName)
         or progressState._deviceName
@@ -16877,9 +16879,9 @@ function deriveMultiTrackRuntimeFooter(job)
     if not job then return "", "" end
     local stage
     if job.workflowSource == "dks_extract" then
-        stage = UI_PROGRESS.inferDrumKitStageIndex(job.stage)
+        stage = job.stageIndex or UI_PROGRESS.inferDrumKitStageIndex(job.rawStage or job.stage, job.counter)
     elseif job.workflowMode == "vocal_dereverb" then
-        stage = UI_PROGRESS.inferPlusStageIndex(job.workflowMode, job.stage, job.rawPercent)
+        stage = job.stageIndex or UI_PROGRESS.inferPlusStageIndex(job.workflowMode, job.rawStage or job.stage, job.rawPercent)
     end
     local backend, deviceName = job.runtimeSelected, job.deviceName
     if stage == 1 then
@@ -17339,7 +17341,7 @@ function drawProgressWindow()
         end
     elseif isDrumKitWorkflowActive() then
         if isExtractDrumKitWorkflowActive() then
-            local dStage = inferProgressStageIndex(progressState.rawStage or progressState.stage)
+            local dStage = progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage)
             modelText = (dStage == 2) and "DrumSep" or (runModel .. " → DrumSep")
         else
             modelText = "DrumSep"
@@ -17497,13 +17499,17 @@ function drawProgressWindow()
     gfx.setfont(1, "Arial", PS(14), string.byte('b'))
     local percentText = "…"
     if detPct ~= nil then
-        local multiStageIdx = (progressState.plusRun and UI_PROGRESS.inferPlusStageIndex(
-            progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent
-        )) or (isExtractDrumKitWorkflowActive() and inferProgressStageIndex(progressState.rawStage or progressState.stage) or nil)
-        if multiStageIdx then
-            percentText = string.format(trSafeValue("progress_stage_n_pct", "Stage %d: %d%%"), multiStageIdx, detPct)
+        if isExtractDrumKitWorkflowActive() then
+            percentText = string.format("%d%%", detPct)
         else
-            percentText = string.format(trSafeValue("progress_stage_pct", "Stage %d%%"), detPct)
+            local multiStageIdx = progressState.plusRun and UI_PROGRESS.inferPlusStageIndex(
+                progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent
+            ) or nil
+            if multiStageIdx then
+                percentText = string.format(trSafeValue("progress_stage_n_pct", "Stage %d: %d%%"), multiStageIdx, detPct)
+            else
+                percentText = string.format(trSafeValue("progress_stage_pct", "Stage %d%%"), detPct)
+            end
         end
     end
     local tw = gfx.measurestr(percentText)
@@ -17528,7 +17534,14 @@ function drawProgressWindow()
     footerDeviceDetail = deriveResolvedRuntimeFooter(footerDeviceDetail)
 
     -- Stage text inside the main progress bar, clamped strictly left of centered percentText.
-    local stageDisplay = UI_PROGRESS.normalizeProgressStage(progressState.stage or (T("starting") or "Starting..."))
+    local stageInput = progressState.plusRun and (progressState.stage or (T("starting") or "Starting..."))
+        or (progressState.rawStage or progressState.stage or (T("starting") or "Starting..."))
+    local stageDisplay = UI_PROGRESS.normalizeProgressStage(stageInput, {
+        workflowSource = progressState.workflowSource,
+        stageIndex = progressState.stageIndex,
+        rawStage = progressState.rawStage,
+        counter = progressState.counter,
+    })
     local baseStageText = tostring(stageDisplay or "")
         :gsub("%s*%([^%)]*%)", "")
         :gsub("%s*%[[^%]]*%]", "")
@@ -17932,7 +17945,7 @@ function drawProgressWindow()
     if not progressState.showTerminal then
         local activeStageIdx = progressState.plusRun
             and UI_PROGRESS.inferPlusStageIndex(progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent)
-            or (isExtractDrumKitWorkflowActive() and inferProgressStageIndex(progressState.rawStage or progressState.stage) or nil)
+            or (isExtractDrumKitWorkflowActive() and (progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage)) or nil)
         if UI_PROGRESS and type(UI_PROGRESS.formatProcessingHardwareSummary) == "function" then
             hwSummary, hwTooltip = UI_PROGRESS.formatProcessingHardwareSummary({
                 stageIdx = activeStageIdx,
@@ -18095,6 +18108,7 @@ WORKFLOW.configure({
     parseWorkCounter              = UI_PROGRESS.parseWorkCounter,
     counterPercent                = UI_PROGRESS.counterPercent,
     observeCounterEta             = UI_PROGRESS.observeCounterEta,
+    resolveStageIndex             = UI_PROGRESS.resolveStageIndex,
     GUI                           = GUI,
     T                             = T,
     showMessage                   = showMessage,
@@ -22820,9 +22834,9 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
     local runStartedUtcArg = (runCtx and runCtx.started_utc) or ""
     job.rawPercent = 0
     job.percent = 0
-    job.stage = isDrumKitWorkflowActive()
-        and trSafeValue("progress_stage_starting_drum_kit_runtime", "Preparing drum kit...")
-        or (T("progress_starting_backend") or "Starting backend...")
+    job.rawStage = nil
+    job.stageIndex = nil
+    job.stage = T("progress_starting_backend") or "Starting backend..."
     job.startTime = os.time()
     SW_TIMING.beginJob(job.index, { track = job.trackName, audio_dur = job.audioDuration,
         model = (job.plusRunOptions and job.plusRunOptions.model) or (SETTINGS and SETTINGS.model or ""),
@@ -23201,8 +23215,16 @@ _sep.updateAllJobsProgress = function()
                 if lastProgress then
                     job.rawPercent = lastProgress.percent
                     job.percent = _sep.normalizeJobProgress(job, lastProgress.percent, lastProgress.stage)
+                    job.rawStage = lastProgress.stage
                     job.stage = lastProgress.stage
                     job.counter = UI_PROGRESS.parseWorkCounter(lastProgress.stage)
+                    job.stageIndex = UI_PROGRESS.resolveStageIndex({
+                        workflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or ""),
+                        workflowMode = job.workflowMode,
+                        rawStage = lastProgress.stage,
+                        counter = job.counter,
+                        rawPercent = lastProgress.percent,
+                    })
                     job.counterPercent = UI_PROGRESS.counterPercent(job.counter)
                     job.counterEta = UI_PROGRESS.observeCounterEta(job, job.counter, uiNow())
                 end
@@ -23226,6 +23248,8 @@ _sep.updateAllJobsProgress = function()
                     job.done = true
                     job.percent = 100
                     job.workerFailed = job.plusRunOptions and (job.launchError ~= nil or plusExit ~= 0 or terminal ~= "DONE") or false
+                    job.rawStage = nil
+                    job.stageIndex = nil
                     job.stage = "Waiting for import"
                     writeTimingEvent(job, "done_seen", job.index)
                     SW_TIMING.mark(job.index, "output_detected")
@@ -23249,6 +23273,8 @@ _sep.updateAllJobsProgress = function()
             -- Job not yet started (sequential mode)
             job.rawPercent = 0
             job.percent = 0
+            job.rawStage = nil
+            job.stageIndex = nil
             job.stage = T("progress_queued") or "Queued"
         end
     end

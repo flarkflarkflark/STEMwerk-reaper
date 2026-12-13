@@ -140,8 +140,9 @@ noStageNumber(line)
 
 @pytest.mark.parametrize("language", TERMS)
 def test_main_window_footer_and_percentage_labels(language):
-    # The Kit Split footer badge for a known stage. The badge for an unknown stage is
-    # deliberately not asserted here.
+    # Patch 62: Single-Track Kit Split footer omits Stage 1/2 / 2/2 entirely (both
+    # when stage is known and when stage is unknown at startup), while stage-indexed
+    # percentage keys remain localized with the approved stage terminology.
     main = MAIN.read_text(encoding="utf-8")
     functions = _lua_function(main, "inferProgressStageIndex") + _lua_function(main, "buildProgressRouteSummary")
     _run(language, f"""
@@ -152,9 +153,11 @@ function activeDrumsepCpuFallbackLabel() return "" end
 function activeProcessingRouteBadge() return "Kit Split" end
 function buildDksFooterDeviceIntent() return "" end
 {functions}
+progressState.stage = "Starting backend..."
+eq((buildProgressRouteSummary("")), "Kit Split")
 for n, raw in ipairs({{ "Stage 1/2 - Extracting drums", "DrumSep batches 1/4" }}) do
     progressState.stage = raw
-    eq((buildProgressRouteSummary("")), "Kit Split · " .. TERM .. " " .. n .. "/2")
+    eq((buildProgressRouteSummary("")), "Kit Split")
     eq(string.format(T("progress_stage_n_pct"), n, 60), TERM .. " " .. n .. ": 60%")
 end
 eq(string.format(T("progress_stage_pct"), 60), TERM .. " 60%")

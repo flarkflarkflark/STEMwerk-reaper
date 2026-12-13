@@ -6819,7 +6819,7 @@ def test_drumkit_ui_strings_use_safe_translation_resolution():
     assert 'function buildProgressRouteSummary(deviceDetail)' in script
     assert 'function buildDksFooterDeviceIntent(deviceDetail)' in script
     assert 'function compactProgressDeviceToken(rawDevice, friendlyDetail)' in script
-    assert 'local routeLeft = activeProcessingRouteBadge() .. " · " .. stageBadge' in script
+    assert 'local routeLeft = activeProcessingRouteBadge()' in script
     assert 'routeLeft = routeLeft .. " · " .. deviceIntent' in script
     assert 'routeLeft = routeLeft .. " · " .. tostring(deviceDetail)' not in script
     assert 'directSummary = directSummary .. " · " .. deviceIntent' in script
@@ -7275,9 +7275,9 @@ def test_drumkit_progress_copy_uses_explicit_stage2_and_kit_split_wording():
     assert 'stage = stage:gsub("^[Ff]ase%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'stage = stage:gsub("^[Ss]tufe%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'local flat = lower:gsub("[%s%.:]+$", "")' in progress_render
-    assert 'if flat == "starting backend"' in progress_render
+    assert 'elseif flat == "starting backend" or flat == "checking drum kit backend" then' in progress_render
     assert 'or flat == "splitting drum kit"' in progress_render
-    assert 'elseif isExtractDrumKitProgress() and (stageIndex or flat == "starting backend") then' in progress_render
+    assert 'elseif isExtractDrumKitProgress() and stageIndex then' in progress_render
 
 
 def test_german_kit_split_stage_prefixes_are_consistent_and_not_duplicated():
@@ -7311,7 +7311,7 @@ def test_direct_kit_running_rows_strip_prefixed_stage2_copy_but_extract_keeps_it
     assert 'return progressUiLabel("progress_stage_preparing_direct_drum_kit", "Creating drum parts…")' in progress_render
     assert 'return progressUiLabel("progress_stage_splitting_drum_kit", "Stage 2/2: Creating drum parts…")' in progress_render
     extract_progress = main_script.split("if isExtractDrumKitWorkflowActive() then", 1)[1]
-    assert "inferProgressStageIndex(progressState.stage)" in extract_progress
+    assert "inferProgressStageIndex(progressState.rawStage or progressState.stage)" in extract_progress
     assert 'pctText = trSafeValue("progress_stage_label_2_of_2", "Stage 2/2")' not in main_script
 
 

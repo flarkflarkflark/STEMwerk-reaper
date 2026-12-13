@@ -414,6 +414,13 @@ function WORKFLOW.updateProgressFromFile()
         C.progressState.rawPercent = lastProgress.percent
         C.progressState.rawStage = lastProgress.stage
         C.progressState.counter = C.parseWorkCounter and C.parseWorkCounter(lastProgress.stage) or nil
+        C.progressState.stageIndex = C.resolveStageIndex and C.resolveStageIndex({
+            workflowSource = workflowSource,
+            workflowMode = plusRun and plusRun.workflowMode or C.progressState.workflowMode,
+            rawStage = lastProgress.stage,
+            counter = C.progressState.counter,
+            rawPercent = lastProgress.percent,
+        }) or nil
         if C.observeCounterEta then
             C.progressState.counterEta = C.observeCounterEta(
                 C.progressState, C.progressState.counter, uiNow())
@@ -514,6 +521,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
     launchState.percent = 0
     launchState.rawPercent = nil
     launchState.rawStage = nil
+    launchState.stageIndex = nil
     launchState.counter = nil
     launchState.counterEta = nil
     launchState.counterEtaId = nil

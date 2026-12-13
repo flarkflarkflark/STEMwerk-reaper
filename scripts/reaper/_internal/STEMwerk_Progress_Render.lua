@@ -55,13 +55,25 @@ local function stagePrefixLabel(stageIndex)
     return ""
 end
 
-local function inferDrumKitStageIndex(stageText)
+local function inferDrumKitStageIndex(stageText, counter, explicitStageIndex)
+    local explicit = tonumber(explicitStageIndex)
+    if explicit == 1 or explicit == 2 then
+        return explicit
+    end
+    if type(counter) == "table" then
+        if counter.key == "Demucs:segments" then return 1 end
+        if counter.key == "DrumSep:batches" then return 2 end
+    end
     local lower = tostring(stageText or ""):lower()
-    if lower:find("stage 1", 1, true) or lower:find("extracting drums", 1, true) then
+    if lower:find("stage 1", 1, true)
+        or lower:find("extracting drums", 1, true)
+        or lower:find("demucs segments", 1, true)
+    then
         return 1
     end
-    if lower:find("stage 2", 1, true)
+    if (lower:find("stage 2", 1, true) and not lower:find("preparing kit split stage 2", 1, true))
         or lower:find("drumsep batches", 1, true)
+        or lower:find("loading drum model", 1, true)
         or lower:find("queued for drumsep", 1, true)
         or lower:find("starting drum kit runtime", 1, true)
         or lower:find("splitting drum kit", 1, true)
@@ -136,6 +148,52 @@ local function inferPlusStageIndex(workflowMode, rawStage, rawPercent)
     return nil
 end
 
+local function resolveStageIndex(opts)
+    opts = opts or {}
+    local wfSource = tostring(opts.workflowSource or progressWorkflowSource() or "")
+    local wfMode = tostring(opts.workflowMode or "")
+    local explicit = tonumber(opts.stageIndex)
+    if wfMode == "vocal_dereverb" then
+        if explicit == 1 or explicit == 2 then return explicit end
+        local c = opts.counter
+        if type(c) == "table" then
+            if c.key == "ViperX:chunks" then return 1 end
+            if c.key == "FoxJoy:chunks" then return 2 end
+        end
+        return inferPlusStageIndex(wfMode, opts.rawStage or opts.stage, opts.rawPercent)
+    end
+    if wfSource == "dks_extract" then
+        if explicit == 1 or explicit == 2 then return explicit end
+        local raw = (opts.rawStage ~= nil and opts.rawStage ~= "") and opts.rawStage or opts.stage
+        return inferDrumKitStageIndex(raw, opts.counter, explicit)
+    end
+    return nil
+end
+
+local function stripStagePrefix(text)
+    local out = tostring(text or "")
+    for _, label in ipairs({
+        progressUiLabel("progress_stage_label_1_of_2", "Stage 1/2"),
+        progressUiLabel("progress_stage_label_2_of_2", "Stage 2/2"),
+        "Stage 1/2", "Stage 2/2",
+        "Fase 1/2", "Fase 2/2",
+        "Stufe 1/2", "Stufe 2/2",
+        "Stap 1/2", "Stap 2/2",
+        "Schritt 1/2", "Schritt 2/2",
+    }) do
+        if label ~= "" and out:find(label, 1, true) == 1 then
+            local rest = out:sub(#label + 1):gsub("^%s*[:%-%·—]+%s*", "")
+            if rest ~= "" then
+                return rest
+            end
+        end
+    end
+    out = out:gsub("^[Ss]tage%s+%d+/%d+%s*[:%-%·—]*%s*", "")
+    out = out:gsub("^[Ff]ase%s+%d+/%d+%s*[:%-%·—]*%s*", "")
+    out = out:gsub("^[Ss]tufe%s+%d+/%d+%s*[:%-%·—]*%s*", "")
+    return out
+end
+
 -- Stage K-R3.05 (presentation only): a display that shows a measured work counter
 -- keeps its explicit stage label alongside it. The label comes from the stage
 -- metadata of the same job the caller supplies (workflow source/mode plus that
@@ -144,18 +202,33 @@ end
 -- workflows return the text unchanged, and text that already carries the stage
 -- label is never labelled twice. Unknown stage metadata produces no label rather
 -- than a guess, and the counters, percentages and ETA logic are untouched.
-local function composeStageLabel(displayText, workflowSource, workflowMode, rawStage, rawPercent)
+local function composeStageLabelResolved(displayText, workflowSource, workflowMode, rawStage, rawPercent, stageIndex, counter)
     local text = tostring(displayText or "")
-    local prefix = ""
-    if workflowMode == "vocal_dereverb" then
-        prefix = stagePrefixLabel(inferPlusStageIndex(workflowMode, rawStage, tonumber(rawPercent) or 0))
-    elseif workflowSource == "dks_extract" then
-        prefix = stagePrefixLabel(inferDrumKitStageIndex(rawStage))
-    end
+    local idx = resolveStageIndex({
+        workflowSource = workflowSource,
+        workflowMode = workflowMode,
+        rawStage = rawStage,
+        rawPercent = rawPercent,
+        stageIndex = stageIndex,
+        counter = counter,
+    })
+    local prefix = stagePrefixLabel(idx)
     if prefix == "" then return text end
     if text == "" then return prefix end
     if text:find(prefix, 1, true) == 1 then return text end
     return prefix .. " · " .. text
+end
+
+local function composeStageLabel(displayText, workflowSource, workflowMode, rawStage, rawPercent)
+    return composeStageLabelResolved(
+        displayText,
+        workflowSource,
+        workflowMode,
+        rawStage,
+        rawPercent,
+        nil,
+        parseWorkCounter(rawStage)
+    )
 end
 
 local function composeMultiTrackQueueSummary(jobs, workflowSource, trFn)
@@ -174,12 +247,14 @@ local function composeMultiTrackQueueSummary(jobs, workflowSource, trFn)
     local text = string.format(fmt, finished, #(jobs or {}))
     if active == 1 and firstActive and firstActive.counter then
         text = text .. string.format(" · #%02d: ", tonumber(firstActive.index) or 1)
-            .. composeStageLabel(
+            .. composeStageLabelResolved(
                 workCounterText(firstActive.counter),
                 tostring(firstActive.workflowSource or workflowSource or ""),
                 firstActive.workflowMode,
-                firstActive.stage,
-                firstActive.rawPercent
+                firstActive.rawStage or firstActive.stage,
+                firstActive.rawPercent,
+                firstActive.stageIndex,
+                firstActive.counter
             )
     end
     return text
@@ -281,11 +356,11 @@ local function drumKitStageBaseLabel(stageIndex)
     return nil
 end
 
-local function decorateDrumKitStage(stageText, rawStage)
+local function decorateDrumKitStage(stageText, rawStage, explicitStageIndex, counter)
     if not isExtractDrumKitProgress() then
         return stageText
     end
-    local stageIndex = inferDrumKitStageIndex(rawStage or stageText)
+    local stageIndex = inferDrumKitStageIndex(rawStage or stageText, counter, explicitStageIndex)
     if not stageIndex then
         return stageText
     end
@@ -303,8 +378,11 @@ local function decorateDrumKitStage(stageText, rawStage)
     return prefix .. ": " .. normalized
 end
 
-local function normalizeProgressStage(stage)
+local function normalizeProgressStage(stage, stageOpts)
+    stageOpts = type(stageOpts) == "table" and stageOpts or nil
     local rawStage = tostring(stage or "")
+    local authRaw = (stageOpts and stageOpts.rawStage ~= nil and stageOpts.rawStage ~= "")
+        and tostring(stageOpts.rawStage) or rawStage
     stage = rawStage
     stage = stage:gsub("%s*%b[]", "")
     stage = stage:gsub("%s*%b()", "")
@@ -319,32 +397,28 @@ local function normalizeProgressStage(stage)
     end
     local lower = stage:lower()
     local flat = lower:gsub("[%s%.:]+$", "")
-    local stageIndex = inferDrumKitStageIndex(rawStage or stage)
-    local counter = parseWorkCounter(rawStage)
+    local counter = (stageOpts and stageOpts.counter) or parseWorkCounter(authRaw)
+    local stageIndex = isExtractDrumKitProgress() and inferDrumKitStageIndex(authRaw, counter, stageOpts and stageOpts.stageIndex) or nil
     if counter and counter.unit == "segments" then
         local label = drumKitStageBaseLabel(stageIndex)
             or progressUiLabel("progress_stage_processing", "Processing")
-        return decorateDrumKitStage(label, rawStage)
+        return decorateDrumKitStage(label, authRaw, stageIndex, counter)
     end
     if isDirectDrumKitProgress() and stage ~= "" then
-        if flat == "starting backend"
-            or flat == "starting drum kit runtime"
+        if flat == "starting drum kit runtime"
             or flat == "preparing direct drum kit"
             or flat == "splitting drum kit"
             or flat == "writing drum tracks"
             or flat == "drumsep stage2 separating kit stems"
         then
-            local directLabel = drumKitStageBaseLabel()
+            local directLabel = drumKitStageBaseLabel(nil)
             if directLabel and directLabel ~= "" then
                 stage = directLabel
                 lower = stage:lower()
                 flat = lower:gsub("[%s%.:]+$", "")
             end
         end
-    elseif isExtractDrumKitProgress() and (stageIndex or flat == "starting backend") then
-        if not stageIndex and flat == "starting backend" then
-            stageIndex = 1
-        end
+    elseif isExtractDrumKitProgress() and stageIndex then
         local extractLabel = drumKitStageBaseLabel(stageIndex)
         if extractLabel and extractLabel ~= "" then
             stage = extractLabel
@@ -364,8 +438,8 @@ local function normalizeProgressStage(stage)
             key = "progress_stage_loading_model"
         elseif flat == "loading ai model" then
             key = "progress_stage_loading_ai_model"
-        elseif flat == "starting backend" and (isDirectDrumKitProgress() or isExtractDrumKitProgress()) then
-            key = "progress_stage_starting_drum_kit_runtime"
+        elseif flat == "starting backend" or flat == "checking drum kit backend" then
+            key = "progress_starting_backend"
         elseif flat == "starting separation" then
             key = "progress_stage_starting_separation"
         elseif flat == "preparing direct drum kit" then
@@ -391,7 +465,7 @@ local function normalizeProgressStage(stage)
             stage = progressUiLabel(key, stage)
         end
     end
-    return decorateDrumKitStage(stage, rawStage)
+    return decorateDrumKitStage(stage, authRaw, stageIndex, counter)
 end
 
 local function localizeProgressStagePrefix(stageText)
@@ -405,7 +479,7 @@ local function localizeProgressStagePrefix(stageText)
         {"starting separation", progressUiLabel("progress_stage_starting_separation","Starting separation")},
         {"preparing direct drum kit", progressUiLabel("progress_stage_preparing_direct_drum_kit","Creating drum parts…")},
         {"stage 2 queued for drumsep", progressUiLabel("progress_stage_queued_drumsep","Queued for drum kit...")},
-        {"starting backend", progressUiLabel("progress_stage_starting_drum_kit_runtime","Preparing Kit Split stage 2...")},
+        {"starting backend", progressUiLabel("progress_starting_backend","Starting backend...")},
         {"starting drum kit runtime", progressUiLabel("progress_stage_starting_drum_kit_runtime","Preparing Kit Split stage 2...")},
         {"splitting drum kit", progressUiLabel("progress_stage_splitting_drum_kit","Stage 2/2: Creating drum parts…")},
         {"drumsep stage2 separating kit stems", progressUiLabel("progress_stage_splitting_drum_kit","Stage 2/2: Creating drum parts…")},
@@ -780,6 +854,9 @@ local function buildSingleActivityText(opts)
 
     local effectiveElapsed = (innerElapsed and innerElapsed ~= "") and innerElapsed or elapsed
     local phaseText = cleaned ~= "" and normalizeProgressStage(cleaned) or ""
+    if isExtractDrumKitProgress() and phaseText ~= "" then
+        phaseText = stripStagePrefix(phaseText)
+    end
     if phaseText == "" then
         phaseText = progressUiLabel("progress_stage_processing", "Processing")
     end
@@ -888,6 +965,8 @@ M.workCounterText             = workCounterText
 M.counterPercent              = counterPercent
 M.inferPlusStageIndex         = inferPlusStageIndex
 M.inferDrumKitStageIndex      = inferDrumKitStageIndex
+M.resolveStageIndex           = resolveStageIndex
+M.stripStagePrefix            = stripStagePrefix
 M.composeStageLabel           = composeStageLabel
 M.composeMultiTrackQueueSummary = composeMultiTrackQueueSummary
 M.observeCounterEta           = observeCounterEta
