@@ -6105,14 +6105,10 @@ local function drawUtilityNativeHelpWindow()
         helpState.currentTab = math.max(1, helpState.currentTab - 1)
     elseif char == 1919379572 then      -- Right arrow: next tab
         helpState.currentTab = math.min(#tabs, helpState.currentTab + 1)
-    elseif char == 30064 and maxNativeScroll > 0 then
-        helpState.nativeScroll = math.max(0, (helpState.nativeScroll or 0) - lineH * 2)
-    elseif char == 1685026670 and maxNativeScroll > 0 then
-        helpState.nativeScroll = math.min(maxNativeScroll, (helpState.nativeScroll or 0) + lineH * 2)
-    elseif char == 1885828464 and maxNativeScroll > 0 then
-        helpState.nativeScroll = math.max(0, (helpState.nativeScroll or 0) - math.max(lineH, math.floor(visibleContentH * 0.85)))
-    elseif char == 1885824110 and maxNativeScroll > 0 then
-        helpState.nativeScroll = math.min(maxNativeScroll, (helpState.nativeScroll or 0) + math.max(lineH, math.floor(visibleContentH * 0.85)))
+    elseif maxNativeScroll > 0 then
+        local keyScroll = UI_DRAW.keyboardScroll(char, helpState.nativeScroll or 0, maxNativeScroll,
+            lineH, math.max(lineH, math.floor(visibleContentH * 0.85)))
+        if keyScroll then helpState.nativeScroll = keyScroll end
     end
 
     if _helpUC and _helpUC.tooltipText then
@@ -9516,6 +9512,7 @@ function renderResultMessageBox(ctx)
 
     local visible = math.max(1, math.floor((msgBoxH - textTop * 2) / lineStep))
     local maxScroll = math.max(0, #wrapped - visible)
+    resultWindowState.msgMax, resultWindowState.msgVisible = maxScroll, visible
     local mx, my = tonumber(ctx.mx) or -1, tonumber(ctx.my) or -1
     local overBox = mx >= msgBoxX and mx <= msgBoxX + msgBoxW and my >= msgBoxY and my <= msgBoxY + msgBoxH
     local wheel = tonumber(gfx.mouse_wheel) or 0
@@ -20332,10 +20329,11 @@ function drawResultWindow()
     tooltipY = controlsCtx.tooltipY
 
     local char = gfx.getchar()
-    if char == 30064 or char == 1885828464 then
-        resultWindowState.messageScroll = (resultWindowState.messageScroll or 0) - 1
-    elseif char == 1685026670 or char == 1885824110 then
-        resultWindowState.messageScroll = (resultWindowState.messageScroll or 0) + 1
+    do
+        -- Up/Down one line, PageUp/PageDown one viewport, Home/End (renderResultMessageBox clamps again)
+        local keyScroll = UI_DRAW.keyboardScroll(char, resultWindowState.messageScroll or 0, resultWindowState.msgMax or 0,
+            1, math.max(1, (resultWindowState.msgVisible or 1) - 1))
+        if keyScroll then resultWindowState.messageScroll = keyScroll end
     end
     renderResultTitleArea({ w = w, PS = PS })
     renderResultMessageBox(controlsCtx)
@@ -23458,6 +23456,7 @@ function drawMultiTrackProgressWindow()
     local tooltipX, tooltipY = 0, 0
     local cancelClicked = false
     GUI.uiClickedThisFrame = false
+    multiTrackQueue._maxScroll, multiTrackQueue._visibleRows = 0, 1
 
     -- === PROCEDURAL ART AS FULL BACKGROUND LAYER ===
     -- Pure black/white background first
@@ -24162,18 +24161,11 @@ function drawMultiTrackProgressWindow()
             gfx.drawstr(msg)
         end
         local trackY = listAreaY
-        local defaultTrackSpacing = PS(30)
-        local minTrackSpacing = PS(22)
-        -- Stage K-R3.04: one compact, consistent row pitch. The pitch is the
-        -- compact default whenever the queue fits at it; it only tightens toward
-        -- the minimum when a row cannot fit, and never stretches to spread a
-        -- small queue across the whole list area. Surplus space stays below the
-        -- last row, between it and the info block. The existing scroll branch
-        -- keeps the minimum pitch for queues that overflow the list area.
-        local trackSpacing = defaultTrackSpacing
-        if numJobs > 0 then
-            trackSpacing = math.min(defaultTrackSpacing, math.max(minTrackSpacing, math.floor(listAreaH / numJobs)))
-        end
+        -- Stage K-R3.08: one readable row pitch derived from the real font metrics and UI scale (identity text,
+        -- progress bar and the right-aligned model label beneath it). It never tightens with queue size: small
+        -- queues keep the compact pitch without stretching; larger queues overflow naturally and every job
+        -- stays reachable through the scrollbar, wheel and keyboard.
+        local trackSpacing = UI_PROGRESS.readableRowPitch(PS)
 
         local visibleStart = 1
         local visibleEnd = numJobs
@@ -24183,9 +24175,9 @@ function drawMultiTrackProgressWindow()
         multiTrackQueue._scrollActive = false
         if (numJobs * trackSpacing) > listAreaH then
             scrollNeeded = true
-            trackSpacing = minTrackSpacing
             visibleRows = math.max(1, math.floor(listAreaH / trackSpacing))
             local maxScroll = math.max(0, numJobs - visibleRows)
+            multiTrackQueue._maxScroll, multiTrackQueue._visibleRows = maxScroll, visibleRows
             local listHover = mx >= displayX and mx <= displayX + displayW and my >= listAreaY and my <= listAreaY + listAreaH
             scrollTrackX = displayX + displayW - PS(5)
             scrollTrackY = listAreaY
@@ -24390,7 +24382,6 @@ function drawMultiTrackProgressWindow()
                     started = job.startTime ~= nil,
                     trFn = trSafeValue,
                 }),
-                hideLabel = (trackSpacing - tBarH) < PS(10),
                 hitRect = { x = tBarX, y = yPos, w = tBarW, h = tBarH },
                 xRight = tBarX + tBarW,
                 y = yPos + tBarH + PS(1),
@@ -24668,6 +24659,12 @@ function drawMultiTrackProgressWindow()
     if not utilityMode then
         UI_Window.handleArtAdvance(multiTrackQueue, mouseDown, char)
     end
+
+    -- Keyboard scrolling of the job list (Up/Down row, PageUp/PageDown viewport, Home/End). Only scrolling keys are
+    -- consumed; Escape/window-close still cancel and no key activates Cancel.
+    local keyScroll = UI_DRAW.keyboardScroll(char, multiTrackQueue.listScroll or 0, multiTrackQueue._maxScroll or 0,
+        1, math.max(1, (multiTrackQueue._visibleRows or 1) - 1))
+    if keyScroll then multiTrackQueue.listScroll = keyScroll end
 
     -- Check for cancel
     if char == -1 or char == 27 or cancelClicked then

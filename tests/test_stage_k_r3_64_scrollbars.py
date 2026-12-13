@@ -300,7 +300,11 @@ assert(multiTrackQueue.listScroll == 0)
 -- 2. Overflow queue (16 jobs) at 840x600: mousewheel down & up inside list area, clamped, ignored outside list area
 multiTrackQueue = { active = true, workflowMode = "drumkit", workflowSource = "dks_extract", jobs = makeJobs(16), globalStartTime = 9900, elapsedStartedAt = 90 }
 local items16 = renderMT(300, 250, 0, 0)
-assert(hasText(items16, "1-9/16"), "expected 1-9/16 visible range, got items")
+-- K-R3.08: the visible row count follows the readable row pitch (font metrics), not a fixed 9
+local VIS
+for _, it in ipairs(items16) do local n = it.s:match("^1%-(%d+)/16") if n then VIS = tonumber(n) end end
+assert(VIS and VIS >= 3 and VIS < 16, "expected a 1-N/16 visible range, got " .. tostring(VIS))
+local MAXS = 16 - VIS
 
 -- Mousewheel outside list area (footer y=580) must NOT scroll
 renderMT(300, 580, 0, -240)
@@ -309,7 +313,7 @@ assert(multiTrackQueue.listScroll == 0, "mousewheel outside list area scrolled u
 -- Mousewheel DOWN (-240 delta -> -480 cumulative) inside list area must scroll down 2 rows
 local itemsScrolled = renderMT(300, 250, 0, -480)
 assert(multiTrackQueue.listScroll == 2, "mousewheel down failed, listScroll=" .. tostring(multiTrackQueue.listScroll))
-assert(hasText(itemsScrolled, "3-11/16"), "visible range did not advance to 3-11/16")
+assert(hasText(itemsScrolled, string.format("3-%d/16", 2 + VIS)), "visible range did not advance")
 
 -- Mousewheel UP (+120 delta -> -360 cumulative) scrolls up 1 row
 renderMT(300, 250, 0, -360)
@@ -319,7 +323,7 @@ assert(multiTrackQueue.listScroll == 1, "mousewheel up failed, listScroll=" .. t
 renderMT(300, 250, 0, 1200)
 assert(multiTrackQueue.listScroll == 0, "top clamp failed")
 renderMT(300, 250, 0, -2400)
-assert(multiTrackQueue.listScroll == 7, "bottom clamp failed: " .. tostring(multiTrackQueue.listScroll))
+assert(multiTrackQueue.listScroll == MAXS, "bottom clamp failed: " .. tostring(multiTrackQueue.listScroll))
 
 -- 3. Progress update while scrolled must NOT jump viewport
 multiTrackQueue.listScroll = 4
@@ -344,7 +348,7 @@ renderMT(trackX + 1, thumbTopY + 5, 1, -2400)
 assert(multiTrackQueue.listScrollDragging == true, "thumb press did not engage dragging")
 -- Drag horizontally outside scrollbar down to bottom of track (y=460)
 local _, _, dragTips = renderMT(20, 460, 1, -2400)
-assert(multiTrackQueue.listScroll == 7, "thumb drag down failed: " .. tostring(multiTrackQueue.listScroll))
+assert(multiTrackQueue.listScroll == MAXS, "thumb drag down failed: " .. tostring(multiTrackQueue.listScroll))
 assert(#dragTips == 0, "stale tooltip shown during scrollbar drag")
 -- Drag back up to top (y=180)
 renderMT(20, 180, 1, -2400)

@@ -1951,6 +1951,21 @@ function M.open(ctx)
 
         local overPanel = mx >= pad and mx <= pad + contentW and my >= boxTop and my < midBot and my <= boxTop + boxH
         local prevPanelScroll = scroll
+        -- Keyboard scrolling: Up/Down line, PageUp/PageDown viewport, Home/End. It goes to the region under the
+        -- pointer (outer page when the pointer is on the page outside the panel, otherwise the inner panel when
+        -- it overflows, else the page). Never while the confirmation overlay or a lock owns input; only
+        -- scrolling keys are consumed (Tab/Enter/Space/Escape keep their meaning).
+        local keyRegion
+        if not confirmState and not locked then
+            local onPageOnly = my >= midTop and my <= midBot and not (overPanel and panelMax > 0)
+            if pageMax > 0 and onPageOnly then keyRegion = "page"
+            elseif panelMax > 0 then keyRegion = "panel"
+            elseif pageMax > 0 then keyRegion = "page" end
+        end
+        if keyRegion == "panel" then
+            local keyScroll = uiDraw.keyboardScroll(ch, scroll, panelMax, S(24), math.max(S(24), math.floor(visibleH * 0.85)))
+            if keyScroll then scroll = keyScroll end
+        end
         local panelGeom, panelActive
         scroll, panelGeom, panelActive = uiDraw.handleVerticalScrollbar({
             state = panelScrollState,
@@ -1988,6 +2003,10 @@ function M.open(ctx)
             if not utility then drawStemBorderBar(0, 0, w, S(3)) end
         end
         local trackH = math.max(1, midBot - midTop)
+        if keyRegion == "page" then
+            local keyScroll = uiDraw.keyboardScroll(ch, pageScroll, pageMax, S(24), math.max(S(24), math.floor(trackH * 0.85)))
+            if keyScroll then pageScroll = keyScroll end
+        end
         local overMid = my >= midTop and my <= midBot and not (overPanel and panelMax > 0) and not panelScrollState.dragging
         local pageGeom, pageActive
         pageScroll, pageGeom, pageActive = uiDraw.handleVerticalScrollbar({

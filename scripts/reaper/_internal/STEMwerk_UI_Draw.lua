@@ -1471,4 +1471,27 @@ function M.drawVerticalScrollbar(geom, trackCol, thumbCol, trackAlpha, thumbAlph
     gfx.rect(geom.x, geom.thumbY, geom.w, geom.thumbH, 1)
 end
 
+-- Shared keyboard scrolling for every scrollable area (Multi-Track list, Component Setup panels, Help,
+-- Result box, ...): Up/Down move one line/row, PageUp/PageDown one viewport, Home/End jump to the ends.
+-- Returns the new (clamped) scroll offset, or nil when `char` is not a scrolling key so callers never
+-- swallow keys meant for anything else (Enter, Escape, Tab, Space, text input ...).
+-- Offsets grow downward (0 = top). Callers pass the step sizes in the unit of their offset.
+function M.keyboardScroll(char, scroll, maxScroll, lineStep, pageStep)
+    local c = tonumber(char)
+    if not c or c <= 0 then return nil end
+    local maxS = math.max(0, tonumber(maxScroll) or 0)
+    local cur = tonumber(scroll) or 0
+    local line = math.max(1, tonumber(lineStep) or 1)
+    local page = math.max(1, tonumber(pageStep) or line)
+    local nextScroll
+    if c == 30064 then nextScroll = cur - line                -- Up
+    elseif c == 1685026670 then nextScroll = cur + line       -- Down
+    elseif c == 1885828464 then nextScroll = cur - page       -- Page Up
+    elseif c == 1885824110 then nextScroll = cur + page       -- Page Down
+    elseif c == 1752132965 then nextScroll = 0                -- Home
+    elseif c == 6647396 then nextScroll = maxS                -- End
+    else return nil end
+    return math.max(0, math.min(maxS, nextScroll))
+end
+
 return M

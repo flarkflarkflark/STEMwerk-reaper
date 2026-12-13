@@ -1012,8 +1012,6 @@ local function resolveActiveModelInfo(opts)
         counter = opts.counter,
     })
     local tr = type(opts.trFn) == "function" and opts.trFn or progressUiLabel
-    local isConfirmed = hasObs or hasCounter or (stageIdx == 1 or stageIdx == 2)
-        or (opts.done == true and opts.started ~= false)
 
     local label, full
     if wfMode == "vocal_dereverb" then
@@ -1034,7 +1032,6 @@ local function resolveActiveModelInfo(opts)
         else
             label = l1 .. " → " .. l2
             full = f1 .. " → " .. f2
-            isConfirmed = (opts.done == true and opts.started ~= false)
         end
     elseif wfMode == "vocals_hq" then
         local m1 = plusSpec and plusSpec.models and plusSpec.models[1] or { name = "ViperX 1297 BS-Roformer", shortName = "ViperX 1297", detail = "viperx" }
@@ -1063,7 +1060,6 @@ local function resolveActiveModelInfo(opts)
         else
             label = configured .. " → DrumSep"
             full = ((findNormalModelMeta(models, configured) and findNormalModelMeta(models, configured).desc) or configured) .. " → " .. dksModel
-            isConfirmed = (opts.done == true and opts.started ~= false)
         end
     elseif wfSource == "dks_direct" or wfMode == "drumkit" then
         label = "DrumSep"
@@ -1075,15 +1071,39 @@ local function resolveActiveModelInfo(opts)
         full = (meta and meta.desc) or id
     end
 
-    local statusPrefix = isConfirmed
-        and tr("progress_model_active", "Active model")
-        or tr("progress_model_configured", "Configured model")
+    -- Status wording follows only evidence the UI really has:
+    --   active     = the worker reported measured work progress (a work counter) for this job
+    --   loading    = the worker's own stage text says a model is loading
+    --   reported   = the worker printed a model identifier (an echo of the request, printed BEFORE
+    --                the model loads) -- never proof that the model loaded or is executing
+    --   configured = nothing from the worker yet (also the case after a startup failure / cancel)
+    -- A finished/failed/cancelled job without progress evidence is therefore never "active".
+    local stageLower = tostring(rawStage or ""):lower()
+    local loadingStage = stageLower:find("loading", 1, true) ~= nil and stageLower:find("model", 1, true) ~= nil
+    local state
+    if hasCounter then
+        state = "active"
+    elseif loadingStage then
+        state = "loading"
+    elseif hasObs then
+        state = "reported"
+    else
+        state = "configured"
+    end
+    local prefixKey = {
+        active = {"progress_model_active", "Active model"},
+        loading = {"progress_model_loading", "Loading model"},
+        reported = {"progress_model_reported", "Reported model"},
+        configured = {"progress_model_configured", "Configured model"},
+    }
+    local statusPrefix = tr(prefixKey[state][1], prefixKey[state][2])
     local tooltip = statusPrefix .. ": " .. full
     return {
         label = label,
         full = full,
         tooltip = tooltip,
-        confirmed = isConfirmed,
+        state = state,
+        confirmed = (state == "active"),
     }
 end
 
@@ -1098,7 +1118,11 @@ local function drawRightAlignedModelLabel(opts)
     local truncFn = opts.truncateFn or _deps.truncateUtf8ToWidth
         or (type(UI_DRAW) == "table" and UI_DRAW.truncateUtf8ToWidth)
     local x, y, textW, textH
-    if opts.hideLabel then
+    -- Genuinely narrow bars: when not even one glyph plus an ellipsis fits, the label is replaced by a
+    -- bar-wide hover target (the tooltip still names the model). Never depends on queue size.
+    gfx.setfont(1, "Arial", fontSize)
+    local labelUnreadable = maxW < gfx.measurestr("W…")
+    if opts.hideLabel or (labelUnreadable and type(opts.hitRect) == "table") then
         local hr = opts.hitRect
         if type(hr) == "table" then
             x, y, textW, textH = hr.x or 0, hr.y or 0, hr.w or 0, hr.h or 0
@@ -1132,6 +1156,19 @@ local function drawRightAlignedModelLabel(opts)
     return opts.tooltipText, opts.tooltipX, opts.tooltipY
 end
 
+-- Minimum readable Multi-Track row pitch, derived from the actual font metrics and UI scale (no job-count
+-- threshold): the tallest of the row-identity text and the progress bar, plus the right-aligned model label
+-- that sits beneath the bar, plus breathing room before the next row.
+local function readableRowPitch(PS)
+    gfx.setfont(1, "Arial", PS(10))
+    local nameH = gfx.texth
+    gfx.setfont(1, "Arial", PS(8))
+    local labelH = gfx.texth
+    local barH = PS(18)
+    return math.max(PS(30), math.max(barH, nameH) + PS(1) + labelH + PS(4)), barH, labelH
+end
+
+M.readableRowPitch            = readableRowPitch
 M.PROGRESS_BASE_W             = PROGRESS_BASE_W
 M.PROGRESS_BASE_H             = PROGRESS_BASE_H
 M.progressUiLabel             = progressUiLabel

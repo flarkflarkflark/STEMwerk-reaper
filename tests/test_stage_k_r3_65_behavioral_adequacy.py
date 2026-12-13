@@ -189,24 +189,32 @@ local function info(o)
     o.observedModel, o.started = obs, true
     return R(o)
 end
--- the pre-flight model_id line (present from startup) must not leak DrumSep into stage 1
+-- the pre-flight model_id line (present from startup) must not leak DrumSep into stage 1.
+-- K-R3.08 status model: a worker-printed identifier is only "reported" (it is printed BEFORE the model loads);
+-- "active" requires measured work progress (a counter) for the stage.
 local s1 = info{ stageIndex = 1, rawStage = "Stage 1/2 - Extracting drums: Demucs segments 3/5" }
-assert(s1.label == "htdemucs_ft" and s1.confirmed, "K65:stage1-shows-stage1-model got " .. tostring(s1.label))
+assert(s1.label == "htdemucs_ft" and s1.state == "reported", "K65:stage1-shows-stage1-model got " .. tostring(s1.label) .. "/" .. tostring(s1.state))
+local s1c = info{ stageIndex = 1, rawStage = "Stage 1/2 - Extracting drums: Demucs segments 3/5", counter = UI_PROGRESS.parseWorkCounter("Demucs segments 3/5 pass 1/1 (pass-local)") }
+assert(s1c.label == "htdemucs_ft" and s1c.state == "active", "K65:stage1-with-counter-is-active")
 local s2 = info{ stageIndex = 2, rawStage = "DrumSep batches 12/59" }
-assert(s2.label == "DrumSep" and s2.full == "MDX23C-DrumSep-aufr33-jarredou.ckpt" and s2.confirmed, "K65:stage2-shows-drumsep-model")
+assert(s2.label == "DrumSep" and s2.full == "MDX23C-DrumSep-aufr33-jarredou.ckpt" and s2.state == "reported", "K65:stage2-shows-drumsep-model")
+local s2c = info{ stageIndex = 2, rawStage = "DrumSep batches 12/59", counter = UI_PROGRESS.parseWorkCounter("DrumSep batches 12/59") }
+assert(s2c.label == "DrumSep" and s2c.state == "active", "K65:stage2-with-counter-is-active")
+local s2l = info{ stageIndex = 2, rawStage = "Loading drum model..." }
+assert(s2l.state == "loading" and s2l.tooltip:find("Loading model", 1, true), "K65:stage2-loading-is-loading-not-active")
 local st = info{ rawStage = "Starting backend..." }
-assert(st.label:find("→", 1, true) and not st.confirmed, "K65:startup-is-configured-not-active")
-assert(st.tooltip:find("Configured model", 1, true), "K65:startup-tooltip-says-configured")
+assert(st.label:find("→", 1, true) and st.state ~= "active", "K65:startup-is-configured-not-active")
+assert(not st.tooltip:find("Active model", 1, true), "K65:startup-tooltip-never-says-active")
 local done = info{ done = true, rawStage = "Complete" }
-assert(done.confirmed and done.label:find("htdemucs_ft", 1, true), "K65:done-is-confirmed")
-local queued = info{ started = false, observedModel = nil }
-assert(not queued.confirmed, "K65:queued-not-started-is-configured")
+assert(done.label:find("htdemucs_ft", 1, true), "K65:done-label")
+local queued = R{ workflowMode = "drumkit", workflowSource = "dks_extract", configuredModel = "htdemucs_ft", requestedStage2Model = DKS_WORKFLOW.DIRECT_DKS_MODEL, started = false, trFn = trSafeValue }
+assert(queued.state == "configured", "K65:queued-not-started-is-configured")
 
 -- Normal workflow: the observed model line wins over the configured model
 local n = R{ workflowMode = "stems", workflowSource = "normal", configuredModel = "htdemucs", observedModel = "htdemucs_ft", started = true, rawStage = "Separating", trFn = trSafeValue }
-assert(n.label == "htdemucs_ft" and n.confirmed, "K65:normal-observed-wins")
+assert(n.label == "htdemucs_ft" and n.state == "reported", "K65:normal-observed-wins")
 local n0 = R{ workflowMode = "stems", workflowSource = "normal", configuredModel = "htdemucs", started = true, rawStage = "Starting backend...", trFn = trSafeValue }
-assert(n0.label == "htdemucs" and not n0.confirmed, "K65:normal-without-model-line-is-configured")
+assert(n0.label == "htdemucs" and n0.state == "configured", "K65:normal-without-model-line-is-configured")
 
 -- Vocals HQ / Vocal De-Reverb workers emit no model_id/model_name: identity derives from workflow/stage only
 for _, wf in ipairs({ "vocals_hq", "vocal_dereverb" }) do
@@ -218,7 +226,7 @@ local v2 = R{ workflowMode = "vocal_dereverb", workflowSource = "normal", starte
 assert(v1.label:find("ViperX", 1, true) and not v1.label:find("FoxJoy", 1, true), "K65:vdr-stage1-viperx")
 assert(v2.label:find("FoxJoy", 1, true) and not v2.label:find("ViperX", 1, true), "K65:vdr-stage2-foxjoy")
 local hq = R{ workflowMode = "vocals_hq", workflowSource = "normal", started = true, rawStage = "Starting backend...", trFn = trSafeValue }
-assert(hq.label:find("ViperX", 1, true) and not hq.confirmed, "K65:vocals-hq-configured-until-done")
+assert(hq.label:find("ViperX", 1, true) and hq.state == "configured", "K65:vocals-hq-configured-until-progress")
 """.replace("@@SPLIT@@", _fx("kit_split_cpu_via_rocm.log"))
     _run(_build_render_harness(body))
 
@@ -245,7 +253,7 @@ end
 assert(#labels == 2, "K65:two-labels-visible got " .. #labels)
 table.sort(labels, function(a, b) return a.y < b.y end)
 local _, tips1 = renderMulti(labels[1].x + labels[1].w / 2, labels[1].y + 3)
-assert(#tips1 == 1 and tips1[1]:find("Active model: htdemucs - Fastest", 1, true), "K65:job1-tooltip-is-its-own-model got " .. tostring(tips1[1]))
+assert(#tips1 == 1 and tips1[1]:find("Reported model: htdemucs - Fastest", 1, true), "K65:job1-tooltip-is-its-own-model got " .. tostring(tips1[1]))
 local _, tips2 = renderMulti(labels[2].x + labels[2].w / 2, labels[2].y + 3)
 assert(#tips2 == 1 and tips2[1]:find("MDX23C-DrumSep-aufr33-jarredou.ckpt", 1, true) and not tips2[1]:find("htdemucs", 1, true), "K65:job2-tooltip-is-its-own-model got " .. tostring(tips2[1]))
 """.replace("@@NORMAL@@", _fx("normal_stems_cpu.log")).replace("@@DIRECT@@", _fx("direct_kit_gpu_rocm.log"))
@@ -264,7 +272,7 @@ local w = gfx.measurestr("htdemucs")
 local left = 400 - w
 -- inside the label rectangle: tooltip
 local tip = draw{ mx = left + 2, my = 103 }
-assert(tip and tip:find("Active model", 1, true), "K65:hit-inside-label")
+assert(tip and tip:find("Reported model", 1, true), "K65:hit-inside-label")
 -- same row but LEFT of the label (e.g. over the progress bar start / counters): no tooltip
 assert(draw{ mx = left - 6, my = 103 } == nil, "K65:hit-left-of-label-no-tooltip")
 -- right of the label and above/below: no tooltip
@@ -282,7 +290,7 @@ assert(passthru == "other", "K65:existing-tooltip-preserved")
 -- hidden label: whole hit rectangle (the progress bar) owns the tooltip, nothing is drawn
 local hr = { x = 120, y = 90, w = 280, h = 14 }
 local t1 = draw{ hideLabel = true, hitRect = hr, mx = 130, my = 95 }
-assert(t1 and t1:find("Active model", 1, true), "K65:hidden-label-bar-hover-shows-tooltip")
+assert(t1 and t1:find("Reported model", 1, true), "K65:hidden-label-bar-hover-shows-tooltip")
 assert(#drawnItems == 0, "K65:hidden-label-not-drawn")
 assert(draw{ hideLabel = true, hitRect = hr, mx = 130, my = 120 } == nil, "K65:hidden-label-outside-bar-no-tooltip")
 -- hidden label with a pointer that WOULD hit the (undrawn) label rectangle but is outside the bar
@@ -457,12 +465,14 @@ function generateNewArt() artRegens = artRegens + 1 end
 local items = setup(16, 840, 600)
 local thumb = findThumb(drawnRects, 840)
 assert(thumb, "K65:scroll-thumb-present")
-local rowY = 0
-for _, it in ipairs(items) do if it.s:find("01", 1, true) and it.x < 100 then rowY = it.y + 4; break end end
-assert(rowY > 0, "K65:row1-located")
--- hover the first progress bar: its model tooltip is shown (existing behaviour)
-local _, _, tips = renderMT(300, rowY, 0, 0)
-assert(#tips == 1 and (tips[1]:find("Configured model", 1, true) or tips[1]:find("Active model", 1, true)), "K65:bar-hover-shows-model-tooltip")
+-- K-R3.08: the model label is visible beneath every bar; hovering the label shows the model tooltip
+local lab
+for _, it in ipairs(items) do if it.s == "htdemucs_ft" then lab = it; break end end
+assert(lab, "K65:row1-model-label-visible")
+local rowY = math.floor(lab.y + lab.h / 2)
+local labX = math.floor(lab.x + lab.w / 2)
+local _, _, tips = renderMT(labX, rowY, 0, 0)
+assert(#tips == 1 and tips[1]:find(" model: ", 1, true), "K65:bar-hover-shows-model-tooltip got " .. tostring(tips[1]))
 -- POSITIVE CONTROL: a click on the plain background still regenerates the art on release
 renderMT(10, 10, 0, 0)
 renderMT(10, 10, 1, 0)
@@ -473,10 +483,10 @@ local tx, ty = math.floor(thumb.x + thumb.w / 2), math.floor(thumb.y + 4)
 renderMT(tx, ty, 0, 0)
 renderMT(tx, ty, 1, 0)
 assert(multiTrackQueue.listScrollDragging == true, "K65:thumb-press-engages-drag")
-local _, _, dragTips = renderMT(300, rowY, 1, 0)
+local _, _, dragTips = renderMT(labX, rowY, 1, 0)
 assert(#dragTips == 0, "K65:no-stale-tooltip-while-dragging got " .. tostring(dragTips[1]))
-renderMT(300, rowY, 1, 0)
-local _, _, relTips = renderMT(300, rowY, 0, 0)
+renderMT(labX, rowY, 1, 0)
+local _, _, relTips = renderMT(labX, rowY, 0, 0)
 assert(multiTrackQueue.listScrollDragging == false, "K65:release-ends-drag")
 assert(#relTips == 1, "K65:tooltip-returns-after-release")
 assert(artRegens == 1, "K65:scroll-press-not-forwarded-to-art-advance (art regenerated by scrollbar interaction: " .. artRegens .. ")")

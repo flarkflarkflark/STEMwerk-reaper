@@ -5324,6 +5324,19 @@ function adjustLinuxLogScroll(delta, totalLines, visibleLines, target)
     setLinuxLogScrollManual((target.logScroll or 0) + delta, totalLines, visibleLines, target)
 end
 
+-- Keyboard line/page steps are deliberate: after one, a view that left the exact bottom must stop live-follow
+-- (setLinuxLogScrollManual's "within 2 lines of the bottom" tolerance is meant for the wheel and would silently snap a
+-- 1-line Up back to the tail). Keeps the same anchor behaviour as a manual scroll away from the tail.
+function leaveLinuxLiveFollowAfterKey(totalLines, visibleLines, target)
+    target = target or LINUX_SETUP
+    if not target or not target.followTail or (target.logScroll or 0) <= 0 then return end
+    target.followTail = false
+    if target.lastDisplayLines and #target.lastDisplayLines == totalLines then
+        local firstVisible = math.max(1, totalLines - visibleLines - target.logScroll + 1)
+        target.logAnchor = captureLinuxLogAnchor(target.lastDisplayLines, firstVisible)
+    end
+end
+
 drawLinuxScrollbar = function(rect, totalLines, visibleLines)
     if not rect then return end
     local x, y, w, h = rect.x, rect.y, rect.w, rect.h
@@ -6351,15 +6364,21 @@ function linuxSetupTick()
     elseif key == 48 then
         resetLinuxSetupFontScale()
     elseif key == 30064 then
-        adjustLinuxLogScroll(5, LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        -- Up: one line further back in the buffer
+        adjustLinuxLogScroll(1, LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        leaveLinuxLiveFollowAfterKey(LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
     elseif key == 1685026670 then
-        adjustLinuxLogScroll(-5, LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        -- Down: one line back toward the bottom
+        adjustLinuxLogScroll(-1, LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        leaveLinuxLiveFollowAfterKey(LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
     elseif key == 1885828464 then
         -- Page Up: a full page (visibleLogLines) further back in the buffer.
         adjustLinuxLogScroll(LINUX_SETUP and (LINUX_SETUP.visibleLogLines or 5) or 5, LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        leaveLinuxLiveFollowAfterKey(LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
     elseif key == 1885824110 then
         -- Page Down: a full page back toward the bottom.
         adjustLinuxLogScroll(-(LINUX_SETUP and (LINUX_SETUP.visibleLogLines or 5) or 5), LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        leaveLinuxLiveFollowAfterKey(LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
     elseif key == 1752132965 then
         -- Home: jump to the oldest (top) end of the buffer.
         if LINUX_SETUP then
@@ -8337,7 +8356,7 @@ function O.poll(m)
             local ok, err = pcall(function()
                 if task.kind == "measure" then
                     -- Deadline takes precedence over even a late, valid record.
-                    if O.now() >= task.deadline then O.finishMeasure(task, nil, true)
+                    if O.now() >= task.deadline then O.finishMeasure(task)
                     else
                         local text = task.dir and O.read(task.dir .. "/result")
                         if text ~= nil then O.finishMeasure(task, text, false) end
