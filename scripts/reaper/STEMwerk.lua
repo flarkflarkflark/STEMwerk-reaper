@@ -1107,6 +1107,17 @@ local function sanitizeFriendlyName(name)
     return lbl
 end
 
+-- Stage K-R3.01: STEMwerk's single entry point for a compact hardware display
+-- name. The formatter itself lives in DEVICE_RUNTIME (shared with the device
+-- probe), so every display site resolves the same way; the guarded lookup keeps a
+-- display path usable when a function is exercised on its own without the module.
+function hardwareDisplayLabel(name)
+    if type(DEVICE_RUNTIME) == "table" and type(DEVICE_RUNTIME.formatHardwareDisplayName) == "function" then
+        return DEVICE_RUNTIME.formatHardwareDisplayName(name)
+    end
+    return tostring(name or "")
+end
+
 function normalizeUserFacingDeviceLabel(name)
     local raw = tostring(name or "")
     raw = raw:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
@@ -1114,6 +1125,11 @@ function normalizeUserFacingDeviceLabel(name)
     local friendly = sanitizeFriendlyName(raw)
     friendly = tostring(friendly or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
     if friendly ~= "" then
+        -- Guarded inline because harnesses run this resolver on its own.
+        local sharedFormatter = type(DEVICE_RUNTIME) == "table" and DEVICE_RUNTIME.formatHardwareDisplayName
+        if type(sharedFormatter) == "function" then
+            return sharedFormatter(friendly)
+        end
         return friendly
     end
     return raw
@@ -9666,6 +9682,12 @@ function resolveResultDeviceName(data)
             return ""
         end
     end
+    -- Report the compact display name, never the raw identifier. Guarded inline
+    -- because harnesses run this resolver on its own.
+    local sharedFormatter = type(DEVICE_RUNTIME) == "table" and DEVICE_RUNTIME.formatHardwareDisplayName
+    if type(sharedFormatter) == "function" then
+        return sharedFormatter(name)
+    end
     return name
 end
 
@@ -11551,9 +11573,9 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
     local function windowsExplicitGpuLabel(dev, gpuCount)
         if not dev then return "" end
         local backend = deviceBackendPrefix(dev)
-        local base = sanitizeFriendlyName(dev.fullName or dev.name or dev.id) or ""
+        local base = hardwareDisplayLabel(sanitizeFriendlyName(dev.fullName or dev.name or dev.id)) or ""
         if base == "" or isPlaceholderName(base) then
-            base = sanitizeFriendlyName(dev.name or dev.id) or ""
+            base = hardwareDisplayLabel(sanitizeFriendlyName(dev.name or dev.id)) or ""
         end
         local idx = tonumber(tostring(dev.id or ""):match(":(%d+)$")) or 0
         local suffix = gpuCount > 1 and (" " .. tostring(idx)) or ""
@@ -11583,7 +11605,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
     local function buildDeviceUiLabel(dev)
         if not dev then return "" end
         if dev.id == "auto" or dev.id == "cpu" then
-            return dev.name or dev.id
+            return hardwareDisplayLabel(dev.name or dev.id)
         end
         if OS == "Windows" and isGpuLikeDevice(dev) then
             local gpuCount = 0
@@ -11597,9 +11619,9 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
                 return explicit
             end
         end
-        local base = sanitizeFriendlyName(dev.fullName or dev.name or dev.id) or ""
+        local base = hardwareDisplayLabel(sanitizeFriendlyName(dev.fullName or dev.name or dev.id)) or ""
         if base == "" or isPlaceholderName(base) then
-            base = sanitizeFriendlyName(dev.name or dev.id) or ""
+            base = hardwareDisplayLabel(sanitizeFriendlyName(dev.name or dev.id)) or ""
         end
         if base == "" or isPlaceholderName(base) then
             local idx = tonumber(tostring(dev.id):match(":(%d+)$")) or 0
@@ -16216,7 +16238,7 @@ function compactProgressDeviceToken(rawDevice, friendlyDetail)
     if lower == "mps" then return trSafeValue("device_mps_label", "Apple MPS") end
     if lower == "normal" then return trSafeValue("progress_runtime_normal", "normal runtime") end
     if lower == "drumsep" then return trSafeValue("progress_drumkit_engine", "Drum Kit") end
-    local friendly = tostring(friendlyDetail or "")
+    local friendly = hardwareDisplayLabel(friendlyDetail or "")
     if friendly ~= "" and not friendly:lower():match("^cuda:%d+") then
         return friendly
     end
@@ -16824,6 +16846,7 @@ function deriveMultiTrackRuntimeFooter(job)
         cpuLabel = trSafeValue("footer_device_cpu_label", "CPU"),
         sanitizeMethodFn = sanitizeUserFacingMethodLabel,
         resolveDeviceFn = resolveResultDeviceName,
+        formatHardwareNameFn = hardwareDisplayLabel,
     })
 end
 
@@ -17879,6 +17902,7 @@ function drawProgressWindow()
                 footerDeviceDetail = deviceDetail,
                 sanitizeMethodFn = sanitizeUserFacingMethodLabel,
                 resolveDeviceFn = resolveResultDeviceName,
+                formatHardwareNameFn = hardwareDisplayLabel,
                 cpuLabel = trSafeValue("footer_device_cpu_label", "CPU"),
             })
             or deviceDetail

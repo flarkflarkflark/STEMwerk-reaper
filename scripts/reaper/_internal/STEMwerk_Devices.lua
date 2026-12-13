@@ -116,6 +116,68 @@ local function isAmdGpuName(name)
     return n:find("amd", 1, true) or n:find("radeon", 1, true) or n:find("gfx", 1, true)
 end
 
+-- The single shared display-name formatter for hardware labels (Stage K-R3.01).
+-- Presentation only: canonical device identifiers, the fullName/marketing_name
+-- values used by tooltips, logs and Support Bundles, and every detection,
+-- qualification and scheduling decision stay untouched here. Labels in the
+-- device picker, Progress window, Complete window and Component Setup all go
+-- through this one function, so a name reads the same everywhere.
+--
+-- Recognized vendor families keep the model name and lose marketing noise:
+--   "CPU · AMD Ryzen 7 7840HS w/ Radeon 780M Graphics" -> "CPU · AMD Ryzen 7 7840HS"
+--   "Intel(R) Core(TM) Ultra 7 255H with Intel Graphics" -> "Intel Core Ultra 7 255H"
+--   "NVIDIA GeForce RTX 4070 Laptop GPU" -> unchanged (model already readable)
+--   "Apple M3 Pro" -> unchanged
+-- A processor head only loses a trailing integrated-graphics clause. A name
+-- from an unrecognized family is returned exactly as it was passed in, so an
+-- unusual or future hardware name is never rewritten.
+function DEVICE_RUNTIME.formatHardwareDisplayName(name)
+    if not name then return "" end
+    local raw = tostring(name)
+    if raw == "" then return raw end
+
+    -- A display label can carry the runtime kind or backend before the hardware
+    -- part ("CPU · ...", "AMD ROCm · ..."). Only the hardware part is formatted.
+    local separatorAt = raw:find(" · ", 1, true)
+    local prefix = separatorAt and raw:sub(1, separatorAt - 1) or ""
+    local hardware = separatorAt and raw:sub(separatorAt + 3) or raw
+    if hardware == "" then return raw end
+
+    local cleaned = hardware:gsub("%c", " ")
+    cleaned = cleaned:gsub("%(%s*[Tt][Mm]%s*%)", "")
+    cleaned = cleaned:gsub("%(%s*[Rr]%s*%)", "")
+    cleaned = cleaned:gsub("%s+", " ")
+    cleaned = cleaned:gsub("^%s+", ""):gsub("%s+$", "")
+    local lower = cleaned:lower()
+
+    local isProcessorHead = lower:find("ryzen", 1, true) or lower:find("athlon", 1, true)
+        or lower:match("^intel%s+core") or lower:match("^intel%s+ultra")
+        or lower:match("^apple%s+m%d") or lower:match("^m%d")
+        or lower:match("^nvidia%s+grace") or lower:match("^nvidia%s+tegra")
+    local isKnownVendorName = isProcessorHead
+        or lower:find("amd", 1, true) or lower:find("intel", 1, true)
+        or lower:find("nvidia", 1, true) or lower:find("apple", 1, true)
+        or lower:find("radeon", 1, true) or lower:find("geforce", 1, true)
+        or lower:match("%f[%a]rtx%s*%d") or lower:match("%f[%a]gtx%s*%d")
+    if not isKnownVendorName then return raw end
+
+    if isProcessorHead then
+        local head, clause = cleaned:match("^(.-)%s+[Ww]%s*/%s*(.-)$")
+        if not head then
+            head, clause = cleaned:match("^(.-)%s+[Ww]ith%s+(.-)$")
+        end
+        if head and head ~= "" then
+            local clauseLower = tostring(clause or ""):lower()
+            if clauseLower:find("graphics", 1, true) or clauseLower:find("radeon", 1, true) then
+                cleaned = head
+            end
+        end
+    end
+
+    if prefix == "" then return cleaned end
+    return prefix .. " · " .. cleaned
+end
+
 local function rocmShortName(base)
     if not base or base == "" then return base end
     local b = tostring(base)
@@ -167,9 +229,9 @@ end
 local function buildRuntimeGpuUiLabel(dev, gpuCount)
     if not dev then return "" end
     local backend = deviceBackendPrefix(dev)
-    local base = sanitizeFriendlyName(dev.fullName or dev.name or dev.id) or ""
+    local base = DEVICE_RUNTIME.formatHardwareDisplayName(sanitizeFriendlyName(dev.fullName or dev.name or dev.id)) or ""
     if base == "" or isPlaceholderGpuName(base) then
-        base = sanitizeFriendlyName(dev.name or dev.id) or ""
+        base = DEVICE_RUNTIME.formatHardwareDisplayName(sanitizeFriendlyName(dev.name or dev.id)) or ""
     end
     local idx = tonumber(tostring(dev.id or ""):match(":(%d+)$")) or 0
     local suffix = gpuCount > 1 and (" " .. tostring(idx)) or ""
@@ -565,7 +627,7 @@ function DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, now, opt
         if isGpuLikeDevice(d) then
             d.uiName = buildRuntimeGpuUiLabel(d, gpuOptionCount)
         else
-            d.uiName = d.name
+            d.uiName = DEVICE_RUNTIME.formatHardwareDisplayName(d.name)
         end
         if d.id == "auto" then
             d.descKey = "device_auto_desc"
@@ -1260,7 +1322,7 @@ if env.get('directml_possible'):
         if isGpuLikeDevice(d) then
             d.uiName = buildRuntimeGpuUiLabel(d, gpuOptionCount)
         else
-            d.uiName = d.name
+            d.uiName = DEVICE_RUNTIME.formatHardwareDisplayName(d.name)
         end
         if d.id == "auto" then
             d.descKey = "device_auto_desc"

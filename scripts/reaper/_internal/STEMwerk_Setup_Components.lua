@@ -272,9 +272,18 @@ local function buildSurfacePrimitives(S)
     }
 end
 
+-- Stage K-R3.01: display labels go through the one shared hardware display-name
+-- formatter. Guarded so this module also works when it is exercised on its own.
+local function hardwareDisplayLabel(name)
+    if type(DEVICE_RUNTIME) == "table" and type(DEVICE_RUNTIME.formatHardwareDisplayName) == "function" then
+        return DEVICE_RUNTIME.formatHardwareDisplayName(name)
+    end
+    return tostring(name or "")
+end
+
 local function deviceDisplayName(device)
     if device.label and device.label ~= "" then
-        return tostring(device.label)
+        return hardwareDisplayLabel(tostring(device.label))
     end
     local id = tostring(device.device or ""):lower()
     if id == "0x7550" then
@@ -283,12 +292,12 @@ local function deviceDisplayName(device)
         if simd == 128 then return "RX 9070 XT" end
         if simd == 96 then return "RX 9070 GRE" end
         if device.family and device.family ~= "" then
-            return "AMD " .. tostring(device.family)
+            return hardwareDisplayLabel("AMD " .. tostring(device.family))
         end
-        return "AMD 0x7550"
+        return hardwareDisplayLabel("AMD 0x7550")
     end
-    if id == "0x15bf" then return "Radeon 780M" end
-    return "AMD " .. tostring(device.device or "")
+    if id == "0x15bf" then return hardwareDisplayLabel("Radeon 780M") end
+    return hardwareDisplayLabel("AMD " .. tostring(device.device or ""))
 end
 
 local function deviceTooltip(device, tr)

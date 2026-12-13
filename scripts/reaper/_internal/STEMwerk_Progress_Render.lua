@@ -651,6 +651,12 @@ local function formatProcessingHardwareSummary(opts)
 
     local sanitizeFn = type(opts.sanitizeMethodFn) == "function" and opts.sanitizeMethodFn or function(v) return tostring(v or "") end
     local resolveDevFn = type(opts.resolveDeviceFn) == "function" and opts.resolveDeviceFn or function(d) return tostring((d and d.deviceName) or "") end
+    -- Stage K-R3.01: the device part of the summary is a display label, so it is
+    -- formatted by the one shared hardware display-name formatter. Guarded so the
+    -- render stays usable when it is exercised on its own without the module.
+    local hardwareNameFn = type(opts.formatHardwareNameFn) == "function" and opts.formatHardwareNameFn
+        or (type(DEVICE_RUNTIME) == "table" and type(DEVICE_RUNTIME.formatHardwareDisplayName) == "function"
+            and DEVICE_RUNTIME.formatHardwareDisplayName or function(v) return tostring(v or "") end)
 
     local confirmedBackend = ""
     if activeRt ~= "" then
@@ -668,7 +674,7 @@ local function formatProcessingHardwareSummary(opts)
     end
 
     if confirmedBackend == cpuLabel then
-        local cpuDev = resolveDevFn({ deviceName = opts.cpuDeviceName })
+        local cpuDev = hardwareNameFn(resolveDevFn({ deviceName = opts.cpuDeviceName }))
         local fallback = tostring(opts.drumsepCpuFallback or ""):gsub("^%s+", ""):gsub("%s+$", "")
         if cpuDev ~= "" then
             return cpuLabel .. " · " .. cpuDev
@@ -678,7 +684,7 @@ local function formatProcessingHardwareSummary(opts)
         return cpuLabel
     end
 
-    local resolvedDev = resolveDevFn({ deviceName = activeDevRaw })
+    local resolvedDev = hardwareNameFn(resolveDevFn({ deviceName = activeDevRaw }))
     if resolvedDev ~= "" then
         return confirmedBackend .. " · " .. resolvedDev
     end

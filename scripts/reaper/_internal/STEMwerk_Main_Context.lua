@@ -276,10 +276,19 @@ function M.plusModelTooltip(detail, translate)
     return table.concat(out, "\n")
 end
 
+-- Stage K-R3.01: display labels go through the one shared hardware display-name
+-- formatter. Guarded so this module also works when it is exercised on its own.
+local function hardwareDisplayLabel(name)
+    if type(DEVICE_RUNTIME) == "table" and type(DEVICE_RUNTIME.formatHardwareDisplayName) == "function" then
+        return DEVICE_RUNTIME.formatHardwareDisplayName(name)
+    end
+    return tostring(name or "")
+end
+
 -- Shortened adapter name for an Auto label: "AMD Radeon RX 9070" -> "RX 9070".
 local GPU_SUFFIXES = { XT = true, XTX = true, GRE = true, Ti = true, SUPER = true, Super = true }
 function M.shortGpuName(name)
-    local n = tostring(name or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local n = hardwareDisplayLabel(name):gsub("^%s+", ""):gsub("%s+$", "")
     for _, family in ipairs({ "RX", "RTX", "GTX" }) do
         local s, e, digits = n:find(family .. "%s*(%d+)")
         if s then
