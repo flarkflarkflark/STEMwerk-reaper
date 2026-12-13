@@ -5869,6 +5869,8 @@ local function drawUtilityNativeHelpWindow()
         end },
     }
     if helpState.currentTab < 1 or helpState.currentTab > #tabs then helpState.currentTab = 1 end
+    helpState.nativeScrollDrag = helpState.nativeScrollDrag or { dragging = false, dragOffset = 0 }
+    if helpState.nativeLastWheel == nil then helpState.nativeLastWheel = gfx.mouse_wheel or 0 end
 
     col(bg, 1)
     gfx.rect(0, 0, w, h, 1)
@@ -5943,6 +5945,11 @@ local function drawUtilityNativeHelpWindow()
         tabX = tabX + tabW + 6
     end
     if clickedTab then helpState.currentTab = clickedTab end
+    if helpState.nativeLastTab ~= helpState.currentTab then
+        helpState.nativeLastTab = helpState.currentTab
+        helpState.nativeScroll = 0
+        if helpState.nativeScrollDrag then helpState.nativeScrollDrag.dragging = false end
+    end
 
     -- Keyboard hint: right-aligned in the tab row, readable but subtle
     gfx.setfont(1, "Arial", HS(12))
@@ -5965,12 +5972,11 @@ local function drawUtilityNativeHelpWindow()
     local lineH = HS(21)
     local maxW = contentW - 42
 
-    -- Single-column renderer (used when tab returns a plain line array)
-    local function drawSingleCol(lines, startY)
+    -- Single-column renderer (used when tab returns a plain line array; dryRun=true measures total height)
+    local function drawSingleCol(lines, startY, dryRun)
         local y = startY
         gfx.setfont(1, "Arial", HS(15))
         for _, rawLine in ipairs(lines) do
-            if y > contentY + contentH - 20 then break end
             if rawLine == "" then
                 y = y + math.floor(lineH * 0.7)
             else
@@ -5981,23 +5987,24 @@ local function drawUtilityNativeHelpWindow()
                 local wrapW = maxW - (isInd and 16 or 0)
                 local wrapped = _wrapTextToWidth(tostring(dLine):gsub("^%s+", ""), wrapW)
                 for _, ln in ipairs(wrapped) do
-                    if y > contentY + contentH - 20 then break end
-                    col(isHead and activeBg or (isInd and muted or text), 1)
-                    gfx.x, gfx.y = drawX, y
-                    gfx.drawstr(ln)
+                    if (not dryRun) and y >= contentY and (y + lineH) <= (contentY + contentH - 4) then
+                        col(isHead and activeBg or (isInd and muted or text), 1)
+                        gfx.x, gfx.y = drawX, y
+                        gfx.drawstr(ln)
+                    end
                     y = y + lineH
                 end
                 y = y + 2
             end
         end
+        return y - startY
     end
 
-    -- Two-column renderer (used when tab returns {__columns=true, left=fn, right=fn})
-    local function drawOneCol(lines, startX, colW, startY)
+    -- Two-column renderer (used when tab returns {__columns=true, left=fn, right=fn}; dryRun=true measures height)
+    local function drawOneCol(lines, startX, colW, startY, dryRun)
         local y = startY
         gfx.setfont(1, "Arial", HS(15))
         for _, rawLine in ipairs(lines) do
-            if y > contentY + contentH - 20 then break end
             if rawLine == "" then
                 y = y + math.floor(lineH * 0.5)
             else
@@ -6008,28 +6015,70 @@ local function drawUtilityNativeHelpWindow()
                 local ww = colW - (isInd and 18 or 8)
                 local wrapped = _wrapTextToWidth(tostring(dLine):gsub("^%s+", ""), ww)
                 for _, ln in ipairs(wrapped) do
-                    if y > contentY + contentH - 20 then break end
-                    col(isHead and activeBg or (isInd and muted or text), 1)
-                    gfx.x, gfx.y = dx, y
-                    gfx.drawstr(ln)
+                    if (not dryRun) and y >= contentY and (y + lineH) <= (contentY + contentH - 4) then
+                        col(isHead and activeBg or (isInd and muted or text), 1)
+                        gfx.x, gfx.y = dx, y
+                        gfx.drawstr(ln)
+                    end
                     y = y + lineH
                 end
                 y = y + 1
             end
         end
+        return y - startY
     end
 
     local tabContent = tab[2]()
-    if type(tabContent) == "table" and tabContent.__columns then
-        local colW = math.floor((contentW - pad) / 2)
+    local isCols = (type(tabContent) == "table" and tabContent.__columns)
+    local colW = isCols and math.floor((contentW - pad) / 2) or 0
+    local topOff = isCols and HS(12) or HS(14)
+    local totalContentH = 0
+    local leftLines = isCols and (tabContent.left and tabContent.left() or {}) or nil
+    local rightLines = isCols and (tabContent.right and tabContent.right() or {}) or nil
+    if isCols then
+        totalContentH = math.max(
+            drawOneCol(leftLines, contentX + HS(6), colW - HS(10), 0, true),
+            drawOneCol(rightLines, contentX + colW + math.floor(pad * 0.5) + HS(6), colW - HS(10), 0, true)
+        )
+    else
+        totalContentH = drawSingleCol(type(tabContent) == "table" and tabContent or {}, 0, true)
+    end
+    local visibleContentH = math.max(lineH, contentH - topOff - 4)
+    local maxNativeScroll = math.max(0, totalContentH - visibleContentH)
+    local curWheel = gfx.mouse_wheel or 0
+    local wheelDiff = curWheel - (helpState.nativeLastWheel or curWheel)
+    helpState.nativeLastWheel = curWheel
+    local overContent = mx >= contentX and mx <= contentX + contentW and my >= contentY and my <= contentY + contentH
+    local nativeGeom
+    helpState.nativeScroll, nativeGeom = UI_DRAW.handleVerticalScrollbar({
+        state = helpState.nativeScrollDrag,
+        scroll = helpState.nativeScroll or 0,
+        maxScroll = maxNativeScroll,
+        pageStep = math.max(lineH, math.floor(visibleContentH * 0.85)),
+        wheelHover = overContent,
+        wheelDelta = (wheelDiff ~= 0) and ((wheelDiff > 0 and -1 or 1) * lineH * 2) or 0,
+        track = { x = contentX + contentW - HS(8), y = contentY + HS(4), w = HS(5), h = math.max(1, contentH - HS(8)) },
+        hitPadX = HS(6),
+        thumbMinH = HS(18),
+        contentRatio = visibleContentH / math.max(1, totalContentH),
+        mx = mx,
+        my = my,
+        mouseDown = mouseDown,
+        wasMouseDown = helpState.wasMouseDown,
+    })
+
+    if isCols then
         local divX = contentX + colW + math.floor(pad * 0.5)
         col(border, 0.35)
         gfx.line(divX, contentY + HS(8), divX, contentY + contentH - HS(8))
-        local startY = contentY + HS(12)
-        drawOneCol(tabContent.left and tabContent.left() or {}, contentX + HS(6), colW - HS(10), startY)
-        drawOneCol(tabContent.right and tabContent.right() or {}, divX + HS(6), colW - HS(10), startY)
+        local startY = contentY + topOff - (helpState.nativeScroll or 0)
+        drawOneCol(leftLines, contentX + HS(6), colW - HS(10), startY, false)
+        drawOneCol(rightLines, divX + HS(6), colW - HS(10), startY, false)
     else
-        drawSingleCol(type(tabContent) == "table" and tabContent or {}, contentY + HS(14))
+        drawSingleCol(type(tabContent) == "table" and tabContent or {}, contentY + topOff - (helpState.nativeScroll or 0), false)
+    end
+    if nativeGeom then
+        UI_DRAW.drawVerticalScrollbar(nativeGeom, border, activeBg, 0.35, 0.90)
     end
 
     local btnW, btnH = HS(108), HS(34)
@@ -6056,6 +6105,14 @@ local function drawUtilityNativeHelpWindow()
         helpState.currentTab = math.max(1, helpState.currentTab - 1)
     elseif char == 1919379572 then      -- Right arrow: next tab
         helpState.currentTab = math.min(#tabs, helpState.currentTab + 1)
+    elseif char == 30064 and maxNativeScroll > 0 then
+        helpState.nativeScroll = math.max(0, (helpState.nativeScroll or 0) - lineH * 2)
+    elseif char == 1685026670 and maxNativeScroll > 0 then
+        helpState.nativeScroll = math.min(maxNativeScroll, (helpState.nativeScroll or 0) + lineH * 2)
+    elseif char == 1885828464 and maxNativeScroll > 0 then
+        helpState.nativeScroll = math.max(0, (helpState.nativeScroll or 0) - math.max(lineH, math.floor(visibleContentH * 0.85)))
+    elseif char == 1885824110 and maxNativeScroll > 0 then
+        helpState.nativeScroll = math.min(maxNativeScroll, (helpState.nativeScroll or 0) + math.max(lineH, math.floor(visibleContentH * 0.85)))
     end
 
     if _helpUC and _helpUC.tooltipText then
@@ -6104,7 +6161,6 @@ local function drawArtGallery()
     local mx, my = gfx.mouse_x, gfx.mouse_y
     local mouseDown = gfx.mouse_cap & 1 == 1
     local rightMouseDown = gfx.mouse_cap & 2 == 2
-    local rightMouseDown = gfx.mouse_cap & 2 == 2
     local middleMouseDown = gfx.mouse_cap & 64 == 64  -- Middle mouse button
     local time = os.clock() - artGalleryState.startTime
 
@@ -6115,6 +6171,9 @@ local function drawArtGallery()
 
     -- === MOUSE WHEEL ZOOM ===
     local mouseWheel = gfx.mouse_wheel
+    if artGalleryState.lastMouseWheel == nil then
+        artGalleryState.lastMouseWheel = mouseWheel
+    end
     if mouseWheel ~= artGalleryState.lastMouseWheel then
         local delta = (mouseWheel - artGalleryState.lastMouseWheel) / 120
 
@@ -6156,8 +6215,6 @@ local function drawArtGallery()
     end
 
     -- Mouse handling depends on tab
-    local rightMouseDown = gfx.mouse_cap & 2 == 2
-
     if helpState.currentTab == 5 then
         -- === GALLERY TAB MOUSE CONTROLS ===
         -- Left-click drag = pan
@@ -9459,14 +9516,35 @@ function renderResultMessageBox(ctx)
 
     local visible = math.max(1, math.floor((msgBoxH - textTop * 2) / lineStep))
     local maxScroll = math.max(0, #wrapped - visible)
+    local mx, my = tonumber(ctx.mx) or -1, tonumber(ctx.my) or -1
+    local overBox = mx >= msgBoxX and mx <= msgBoxX + msgBoxW and my >= msgBoxY and my <= msgBoxY + msgBoxH
     local wheel = tonumber(gfx.mouse_wheel) or 0
-    if wheel ~= 0 then
-        resultWindowState.messageScroll = (resultWindowState.messageScroll or 0) - wheel / 120
+    local wheelDelta = 0
+    if overBox and maxScroll > 0 and wheel ~= 0 then
+        wheelDelta = -wheel / 120
         gfx.mouse_wheel = 0
     end
-    local scroll = math.max(0, math.min(maxScroll, math.floor(resultWindowState.messageScroll or 0)))
+    resultWindowState.msgScrollDrag = resultWindowState.msgScrollDrag or { dragging = false, dragOffset = 0 }
+    local scroll, sbGeom, sbActive = UI_DRAW.handleVerticalScrollbar({
+        state = resultWindowState.msgScrollDrag,
+        scroll = resultWindowState.messageScroll or 0,
+        maxScroll = maxScroll,
+        pageStep = math.max(1, visible - 1),
+        wheelHover = overBox,
+        wheelDelta = wheelDelta,
+        track = { x = msgBoxX + msgBoxW - PS(6), y = msgBoxY + PS(4), w = PS(3), h = math.max(1, msgBoxH - PS(8)) },
+        hitPadX = PS(6),
+        thumbMinH = PS(8),
+        contentRatio = visible / math.max(1, #wrapped),
+        mx = mx,
+        my = my,
+        mouseDown = ctx.mouseDown == true,
+        wasMouseDown = resultWindowState.msgBoxWasDown == true,
+    })
+    resultWindowState.msgBoxWasDown = (ctx.mouseDown == true)
     resultWindowState.messageScroll = scroll
-    local allowTooltip = not (SETTINGS and SETTINGS.tooltips == false)
+    if sbActive and GUI then GUI.uiClickedThisFrame = true end
+    local allowTooltip = not (SETTINGS and SETTINGS.tooltips == false) and not (resultWindowState.msgScrollDrag.dragging == true)
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
     for i = 1, math.min(#wrapped, visible) do
         local line = wrapped[i + scroll]
@@ -9485,10 +9563,11 @@ function renderResultMessageBox(ctx)
             end
         end
     end
-    if maxScroll > 0 then
-        local barHeight = math.max(PS(8), msgBoxH * visible / #wrapped)
-        gfx.rect(msgBoxX + msgBoxW - PS(5), msgBoxY + (msgBoxH - barHeight) * scroll / maxScroll,
-            PS(3), barHeight, 1)
+    if sbGeom then
+        UI_DRAW.drawVerticalScrollbar(sbGeom, THEME.border, THEME.accent, 0.35, 0.90)
+    end
+    if resultWindowState.msgScrollDrag.dragging then
+        ctx.tooltipText = nil
     end
 end
 
@@ -20329,7 +20408,8 @@ function drawResultWindow()
 
     resultWindowState.wasMouseDown = mouseDown
     resultWindowState.wasRightMouseDown = (gfx.mouse_cap & 2 == 2)
-    if not (type(isThemeUtilityMode) == "function" and isThemeUtilityMode()) then
+    if not (type(isThemeUtilityMode) == "function" and isThemeUtilityMode())
+        and not (resultWindowState.msgScrollDrag and resultWindowState.msgScrollDrag.dragging) then
         UI_Window.handleArtAdvance(resultWindowState, mouseDown, char)
     end
 
@@ -20426,6 +20506,8 @@ function showResultWindow(selectedStems, message)
         resultWindowState.message = message
     end
     resultWindowState.wasMouseDown = (gfx.mouse_cap & 1) == 1
+    resultWindowState.msgBoxWasDown = resultWindowState.wasMouseDown
+    resultWindowState.msgScrollDrag = { dragging = false, dragOffset = 0 }
     resultWindowState.focus = 1
     resultWindowState.messageScroll = 0
 
@@ -24098,6 +24180,7 @@ function drawMultiTrackProgressWindow()
         local scrollNeeded = false
         local visibleRows = numJobs
         local scrollTrackX, scrollTrackY, scrollTrackH, thumbY, thumbH
+        multiTrackQueue._scrollActive = false
         if (numJobs * trackSpacing) > listAreaH then
             scrollNeeded = true
             trackSpacing = minTrackSpacing
@@ -24112,14 +24195,18 @@ function drawMultiTrackProgressWindow()
             thumbY = scrollTrackY + math.floor(thumbTravel * ((multiTrackQueue.listScroll or 0) / math.max(1, maxScroll)))
             local scrollHover = mx >= scrollTrackX - PS(6) and mx <= scrollTrackX + PS(8) and my >= scrollTrackY and my <= scrollTrackY + scrollTrackH
 
-            local wheelDelta = (tonumber(mouseWheel) or 0) - (tonumber(multiTrackQueue.lastMouseWheel) or 0)
-            if (listHover or scrollHover) and wheelDelta ~= 0 then
+            if multiTrackQueue.lastMouseWheel == nil then
+                multiTrackQueue.lastMouseWheel = tonumber((_G["gfx"] and _G["gfx"]["mouse_wheel"]) or mouseWheel) or 0
+            end
+            local wheelDelta = (tonumber((_G["gfx"] and _G["gfx"]["mouse_wheel"]) or mouseWheel) or 0) - (tonumber(multiTrackQueue.lastMouseWheel) or 0)
+            if (listHover or scrollHover) and wheelDelta ~= 0 and not multiTrackQueue.listScrollDragging then
                 local step = math.max(1, math.floor(math.abs(wheelDelta) / 120))
                 local delta = (wheelDelta > 0) and -step or step
                 multiTrackQueue.listScroll = math.max(0, math.min(maxScroll, (multiTrackQueue.listScroll or 0) + delta))
             end
 
             if scrollHover and mouseDown and not multiTrackQueue.wasMouseDown then
+                multiTrackQueue._scrollActive = true
                 if my >= thumbY and my <= thumbY + thumbH then
                     multiTrackQueue.listScrollDragging = true
                     multiTrackQueue.listScrollDragOffset = my - thumbY
@@ -24131,11 +24218,13 @@ function drawMultiTrackProgressWindow()
                     else
                         multiTrackQueue.listScroll = math.min(maxScroll, (multiTrackQueue.listScroll or 0) + page)
                     end
+                    thumbY = scrollTrackY + math.floor(thumbTravel * ((multiTrackQueue.listScroll or 0) / math.max(1, maxScroll)))
                 end
             end
 
             if multiTrackQueue.listScrollDragging then
                 if mouseDown then
+                    multiTrackQueue._scrollActive = true
                     local thumbTravelNow = math.max(0, scrollTrackH - thumbH)
                     local rel = my - scrollTrackY - (multiTrackQueue.listScrollDragOffset or 0)
                     local thumbPos = math.max(0, math.min(thumbTravelNow, rel))
@@ -24157,6 +24246,7 @@ function drawMultiTrackProgressWindow()
         end
 
         gfx.setfont(1, "Arial", PS(10))
+        if multiTrackQueue._scrollActive then GUI.uiClickedThisFrame = true end
         for i = visibleStart, visibleEnd do
             local job = multiTrackQueue.jobs[i]
             local rowIdx = i - visibleStart
@@ -24283,37 +24373,37 @@ function drawMultiTrackProgressWindow()
             gfx.y = yPos + PS(2)
             gfx.drawstr(rowDetPct ~= nil and string.format("%d%%", rowDetPct) or "…")
 
-            -- Active model label beneath each job's progress bar, right-aligned (compact row spacing preserved)
-            if (trackSpacing - tBarH) >= PS(10) then
-                tooltipText, tooltipX, tooltipY = UI_PROGRESS.drawRightAlignedModelLabel({
-                    info = UI_PROGRESS.resolveActiveModelInfo({
-                        workflowMode = job.workflowMode or (job.plusRunOptions and job.plusRunOptions.workflowMode) or multiTrackQueue.workflowMode,
-                        workflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or ""),
-                        configuredModel = (job.plusRunOptions and job.plusRunOptions.model) or job.model or effectiveRunModel(),
-                        requestedStage2Model = job.requestedStage2Model or multiTrackQueue.requestedStage2Model,
-                        stageIndex = job.stageIndex,
-                        rawStage = job.rawStage,
-                        stage = job.stage,
-                        counter = job.counter,
-                        rawPercent = job.rawPercent or job.percent,
-                        observedModel = job.observedModel,
-                        done = job.done == true,
-                        started = job.startTime ~= nil,
-                        trFn = trSafeValue,
-                    }),
-                    xRight = tBarX + tBarW,
-                    y = yPos + tBarH + PS(1),
-                    maxW = tBarW,
-                    fontSize = PS(8),
-                    mx = mx,
-                    my = my,
-                    tooltipText = tooltipText,
-                    tooltipX = tooltipX,
-                    tooltipY = tooltipY,
-                    tooltipPad = PS(10),
-                    tooltipPadY = PS(15),
-                })
-            end
+            -- Active model label beneath each job's progress bar, right-aligned (or bar hover when compressed)
+            tooltipText, tooltipX, tooltipY = UI_PROGRESS.drawRightAlignedModelLabel({
+                info = UI_PROGRESS.resolveActiveModelInfo({
+                    workflowMode = job.workflowMode or (job.plusRunOptions and job.plusRunOptions.workflowMode) or multiTrackQueue.workflowMode,
+                    workflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or ""),
+                    configuredModel = (job.plusRunOptions and job.plusRunOptions.model) or job.model or effectiveRunModel(),
+                    requestedStage2Model = job.requestedStage2Model or multiTrackQueue.requestedStage2Model,
+                    stageIndex = job.stageIndex,
+                    rawStage = job.rawStage,
+                    stage = job.stage,
+                    counter = job.counter,
+                    rawPercent = job.rawPercent or job.percent,
+                    observedModel = job.observedModel,
+                    done = job.done == true,
+                    started = job.startTime ~= nil,
+                    trFn = trSafeValue,
+                }),
+                hideLabel = (trackSpacing - tBarH) < PS(10),
+                hitRect = { x = tBarX, y = yPos, w = tBarW, h = tBarH },
+                xRight = tBarX + tBarW,
+                y = yPos + tBarH + PS(1),
+                maxW = tBarW,
+                fontSize = PS(8),
+                mx = mx,
+                my = my,
+                tooltipText = tooltipText,
+                tooltipX = tooltipX,
+                tooltipY = tooltipY,
+                tooltipPad = PS(10),
+                tooltipPadY = PS(15),
+            })
         end
 
         if scrollNeeded then
@@ -24526,7 +24616,7 @@ function drawMultiTrackProgressWindow()
     gfx.x = cancelBtnX + (cancelBtnW - cancelTextW) / 2
     gfx.y = cancelBtnY + math.floor((cancelBtnH - gfx.texth) / 2)
     gfx.drawstr(cancelBtnText)
-    if cancelHover then
+    if cancelHover and not multiTrackQueue.listScrollDragging and not multiTrackQueue._scrollActive then
         GUI.uiClickedThisFrame = true
         tooltipText = progressUiLabel("progress_cancel_tooltip", progressUiLabel("tooltip_cancel_processing", "Cancel separation"))
         tooltipX, tooltipY = mx + PS(10), my + PS(15)
@@ -24557,6 +24647,7 @@ function drawMultiTrackProgressWindow()
     end
 
     -- === DRAW TOOLTIP (on top of everything, with STEM colors) ===
+    if multiTrackQueue.listScrollDragging or multiTrackQueue._scrollActive then tooltipText = nil end
     if tooltipText then
         gfx.setfont(1, "Arial", PS(11))
         local padding = PS(8)
@@ -24568,7 +24659,7 @@ function drawMultiTrackProgressWindow()
     -- Track mouse state for next frame
     multiTrackQueue.wasMouseDown = mouseDown
     multiTrackQueue.wasRightMouseDown = rightMouseDown
-    multiTrackQueue.lastMouseWheel = tonumber(mouseWheel) or 0
+    multiTrackQueue.lastMouseWheel = tonumber(gfx.mouse_wheel) or 0
 
     gfx.update()
 
@@ -24705,7 +24796,9 @@ _sep.showMultiTrackProgressWindow = function()
     GUI.snapshotMainGeometry()
     local winW, winH, winX, winY = GUI.applyLiveGeometry(840, 600)
     multiTrackQueue.listScroll = 0
-    multiTrackQueue.lastMouseWheel = 0
+    multiTrackQueue.listScrollDragging = false
+    multiTrackQueue.listScrollDragOffset = 0
+    multiTrackQueue.lastMouseWheel = gfx.mouse_wheel or 0
     multiTrackQueue.nextFrameAt = 0
     multiTrackQueue.nextPollAt = 0
     multiTrackQueue.windowTitle = getMultiTrackWindowTitle()

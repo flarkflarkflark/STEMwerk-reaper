@@ -6223,12 +6223,64 @@ function linuxSetupTick()
     end
 
     gfx.update()
-    if LINUX_SETUP and LINUX_SETUP.finalized and LINUX_SETUP.buttons then
-        local cap = gfx.mouse_cap
-        local last = LINUX_SETUP.lastMouseCap or 0
-        local clicked = (cap & 1) == 1 and (last & 1) == 0
-        LINUX_SETUP.lastMouseCap = cap
-        if clicked then
+    local prevCap = (LINUX_SETUP and LINUX_SETUP.lastMouseCap) or 0
+    local curCap = gfx.mouse_cap or 0
+    local mouseDownNow = (curCap & 1) == 1
+    local wasMouseDown = (prevCap & 1) == 1
+    local mouseClicked = mouseDownNow and not wasMouseDown
+    if LINUX_SETUP then
+        LINUX_SETUP.lastMouseCap = curCap
+    end
+
+    local function updateLinuxLogScrollbar()
+        if not (LINUX_SETUP and LINUX_SETUP.scrollbarRect) then return false end
+        local mx, my = tonumber(gfx.mouse_x), tonumber(gfx.mouse_y)
+        if not (mx and my) then
+            LINUX_SETUP.logScrollDrag = nil
+            return false
+        end
+        local rect = LINUX_SETUP.scrollbarRect
+        local total = LINUX_SETUP.totalLogLines or 0
+        local visible = LINUX_SETUP.visibleLogLines or 1
+        local maxScroll = math.max(0, total - visible)
+        if maxScroll <= 0 then
+            LINUX_SETUP.logScrollDrag = nil
+            return false
+        end
+        local thumbH = math.max(20, math.floor((visible / math.max(1, total)) * rect.h))
+        local travel = math.max(1, rect.h - thumbH)
+        local curScroll = clamp(LINUX_SETUP.logScroll or 0, 0, maxScroll)
+        local thumbY = rect.y + math.floor((1 - (curScroll / math.max(1, maxScroll))) * travel)
+        local overTrack = isMouseIn(rect.x - 4, rect.y, rect.w + 8, rect.h)
+        local handled = false
+        if mouseClicked and overTrack then
+            handled = true
+            if my >= thumbY and my <= thumbY + thumbH then
+                LINUX_SETUP.logScrollDrag = { dragging = true, offset = my - thumbY }
+            else
+                local step = math.max(1, visible - 1)
+                local dir = (my < (thumbY + thumbH / 2)) and 1 or -1
+                setLinuxLogScrollManual(curScroll + dir * step, total, visible)
+            end
+        end
+        if LINUX_SETUP.logScrollDrag and LINUX_SETUP.logScrollDrag.dragging then
+            if mouseDownNow then
+                handled = true
+                local rel = my - rect.y - (LINUX_SETUP.logScrollDrag.offset or 0)
+                local pos = clamp(rel, 0, travel)
+                local ratio = pos / travel
+                setLinuxLogScrollManual(math.floor((1 - ratio) * maxScroll + 0.5), total, visible)
+            else
+                LINUX_SETUP.logScrollDrag = nil
+            end
+        end
+        return handled
+    end
+
+    local scrollbarHandled = updateLinuxLogScrollbar()
+
+    if LINUX_SETUP and LINUX_SETUP.finalized and LINUX_SETUP.buttons and not scrollbarHandled then
+        if mouseClicked then
             for _, b in ipairs(LINUX_SETUP.buttons) do
                 if isMouseIn(b.x, b.y, b.w, b.h) then
                     if b.action == "copy_summary" then
@@ -6288,37 +6340,6 @@ function linuxSetupTick()
                     end
                     break
                 end
-            end
-        end
-    end
-    if LINUX_SETUP and not LINUX_SETUP.finalized then
-        local cap = gfx.mouse_cap
-        local last = LINUX_SETUP.lastMouseCap or 0
-        local clicked = (cap & 1) == 1 and (last & 1) == 0
-        LINUX_SETUP.lastMouseCap = cap
-        if clicked and LINUX_SETUP.scrollbarRect and isMouseIn(LINUX_SETUP.scrollbarRect.x, LINUX_SETUP.scrollbarRect.y, LINUX_SETUP.scrollbarRect.w, LINUX_SETUP.scrollbarRect.h) then
-            local rect = LINUX_SETUP.scrollbarRect
-            local total = LINUX_SETUP.totalLogLines or 0
-            local visible = LINUX_SETUP.visibleLogLines or 1
-            if total > visible then
-                local ratio = clamp((gfx.mouse_y - rect.y) / math.max(1, rect.h), 0, 1)
-                local maxScroll = math.max(0, total - visible)
-                setLinuxLogScrollManual(math.floor((1 - ratio) * maxScroll + 0.5), total, visible)
-            end
-        end
-    end
-    if LINUX_SETUP and LINUX_SETUP.finalized then
-        local cap = gfx.mouse_cap
-        local last = LINUX_SETUP.lastMouseCap or 0
-        local clicked = (cap & 1) == 1 and (last & 1) == 0
-        if clicked and LINUX_SETUP.scrollbarRect and isMouseIn(LINUX_SETUP.scrollbarRect.x, LINUX_SETUP.scrollbarRect.y, LINUX_SETUP.scrollbarRect.w, LINUX_SETUP.scrollbarRect.h) then
-            local rect = LINUX_SETUP.scrollbarRect
-            local total = LINUX_SETUP.totalLogLines or 0
-            local visible = LINUX_SETUP.visibleLogLines or 1
-            if total > visible then
-                local ratio = clamp((gfx.mouse_y - rect.y) / math.max(1, rect.h), 0, 1)
-                local maxScroll = math.max(0, total - visible)
-                setLinuxLogScrollManual(math.floor((1 - ratio) * maxScroll + 0.5), total, visible)
             end
         end
     end

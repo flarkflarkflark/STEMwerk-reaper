@@ -1097,19 +1097,29 @@ local function drawRightAlignedModelLabel(opts)
     local maxW = math.max(1, tonumber(opts.maxW) or 100)
     local truncFn = opts.truncateFn or _deps.truncateUtf8ToWidth
         or (type(UI_DRAW) == "table" and UI_DRAW.truncateUtf8ToWidth)
-    gfx.setfont(1, "Arial", fontSize)
-    local label = type(truncFn) == "function"
-        and truncFn(info.label, maxW, "…", gfx.measurestr)
-        or info.label
-    local textW = gfx.measurestr(label)
-    local textH = gfx.texth
-    local x = (tonumber(opts.xRight) or 0) - textW
-    local y = tonumber(opts.y) or 0
-    local c = opts.color or (type(THEME) == "table" and (THEME.textDim or THEME.text)) or {0.7, 0.7, 0.7}
-    gfx.set(c[1] or 0.7, c[2] or 0.7, c[3] or 0.7, opts.alpha or 0.92)
-    gfx.x = x
-    gfx.y = y
-    gfx.drawstr(label)
+    local x, y, textW, textH
+    if opts.hideLabel then
+        local hr = opts.hitRect
+        if type(hr) == "table" then
+            x, y, textW, textH = hr.x or 0, hr.y or 0, hr.w or 0, hr.h or 0
+        else
+            return opts.tooltipText, opts.tooltipX, opts.tooltipY
+        end
+    else
+        gfx.setfont(1, "Arial", fontSize)
+        local label = type(truncFn) == "function"
+            and truncFn(info.label, maxW, "…", gfx.measurestr)
+            or info.label
+        textW = gfx.measurestr(label)
+        textH = gfx.texth
+        x = (tonumber(opts.xRight) or 0) - textW
+        y = tonumber(opts.y) or 0
+        local c = opts.color or (type(THEME) == "table" and (THEME.textDim or THEME.text)) or {0.7, 0.7, 0.7}
+        gfx.set(c[1] or 0.7, c[2] or 0.7, c[3] or 0.7, opts.alpha or 0.92)
+        gfx.x = x
+        gfx.y = y
+        gfx.drawstr(label)
+    end
     local mx, my = tonumber(opts.mx) or -1, tonumber(opts.my) or -1
     local allowTooltip = (opts.allowTooltip ~= false) and not (type(SETTINGS) == "table" and SETTINGS.tooltips == false)
     if allowTooltip and info.tooltip and info.tooltip ~= ""

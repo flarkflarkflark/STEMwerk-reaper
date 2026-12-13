@@ -1358,4 +1358,117 @@ function M.drawButton(x, y, w, h, label, isDefault, color, fontSizeOverride)
     return clicked
 end
 
+-- Shared vertical scrollbar state machine and renderer.
+-- Handles mousewheel (when wheelHover is true), thumb drag (even when pointer
+-- drifts horizontally outside the track, releasing cleanly anywhere), track
+-- page clicks, resize/shrink clamping, and optional reversed (bottom-up) range.
+function M.handleVerticalScrollbar(opts)
+    opts = opts or {}
+    local state = opts.state
+    if type(state) ~= "table" then
+        state = {}
+    end
+    local maxScroll = math.max(0, tonumber(opts.maxScroll) or 0)
+    local track = opts.track or {}
+    local tx = tonumber(track.x) or 0
+    local ty = tonumber(track.y) or 0
+    local tw = math.max(1, tonumber(track.w) or 4)
+    local th = math.max(1, tonumber(track.h) or 1)
+    if maxScroll <= 0 or th <= 4 then
+        state.dragging = false
+        state.dragOffset = 0
+        return 0, nil, false
+    end
+
+    local scroll = math.max(0, math.min(maxScroll, tonumber(opts.scroll) or 0))
+    local ratioVal = math.max(0.01, math.min(1.0, tonumber(opts.contentRatio) or 0.5))
+    local thumbMinH = math.max(8, tonumber(opts.thumbMinH) or 18)
+    local thumbH = math.max(thumbMinH, math.min(th, math.floor(th * ratioVal + 0.5)))
+    local travel = math.max(0, th - thumbH)
+    local reversed = opts.reversed == true
+
+    local function thumbYFor(val)
+        local frac = (maxScroll > 0) and (val / maxScroll) or 0
+        if reversed then frac = 1 - frac end
+        return ty + math.floor(travel * frac + 0.5)
+    end
+
+    local thumbY = thumbYFor(scroll)
+    local mx = tonumber(opts.mx) or -1
+    local my = tonumber(opts.my) or -1
+    local hitPadX = math.max(0, tonumber(opts.hitPadX) or 6)
+    local overTrack = mx >= (tx - hitPadX) and mx <= (tx + tw + hitPadX) and my >= ty and my <= (ty + th)
+    local mouseDown = opts.mouseDown == true
+    local wasDown = opts.wasMouseDown == true
+    local locked = opts.locked == true
+    local active = false
+
+    if not locked then
+        local wheelDelta = tonumber(opts.wheelDelta) or 0
+        if opts.wheelHover and wheelDelta ~= 0 and not state.dragging then
+            local nextScroll = scroll + wheelDelta
+            if opts.round ~= false then nextScroll = math.floor(nextScroll + 0.5) end
+            scroll = math.max(0, math.min(maxScroll, nextScroll))
+            thumbY = thumbYFor(scroll)
+        end
+
+        if mouseDown and not wasDown and overTrack then
+            active = true
+            if my >= thumbY and my <= (thumbY + thumbH) then
+                state.dragging = true
+                state.dragOffset = my - thumbY
+            else
+                local pageStep = math.max(1, tonumber(opts.pageStep) or 1)
+                local thumbCenter = thumbY + (thumbH * 0.5)
+                local dir = (my < thumbCenter) and -1 or 1
+                if reversed then dir = -dir end
+                scroll = math.max(0, math.min(maxScroll, scroll + dir * pageStep))
+                thumbY = thumbYFor(scroll)
+            end
+        end
+
+        if state.dragging then
+            if mouseDown then
+                active = true
+                local rel = my - ty - (tonumber(state.dragOffset) or 0)
+                local thumbPos = math.max(0, math.min(travel, rel))
+                local dragFrac = (travel > 0) and (thumbPos / travel) or 0
+                if reversed then dragFrac = 1 - dragFrac end
+                local nextScroll = maxScroll * dragFrac
+                if opts.round ~= false then nextScroll = math.floor(nextScroll + 0.5) end
+                scroll = math.max(0, math.min(maxScroll, nextScroll))
+                thumbY = thumbYFor(scroll)
+            else
+                state.dragging = false
+                state.dragOffset = 0
+            end
+        end
+    else
+        state.dragging = false
+        state.dragOffset = 0
+    end
+
+    local geom = {
+        x = tx,
+        y = ty,
+        w = tw,
+        h = th,
+        thumbY = thumbY,
+        thumbH = thumbH,
+        hovered = overTrack,
+        dragging = state.dragging == true,
+    }
+    return scroll, geom, active
+end
+
+function M.drawVerticalScrollbar(geom, trackCol, thumbCol, trackAlpha, thumbAlpha)
+    if type(geom) ~= "table" then return end
+    local tc = trackCol or { 0.4, 0.4, 0.4 }
+    local ac = thumbCol or { 0.35, 0.65, 0.95 }
+    gfx.set(tc[1] or 0.4, tc[2] or 0.4, tc[3] or 0.4, trackAlpha or 0.40)
+    gfx.rect(geom.x, geom.y, geom.w, geom.h, 1)
+    gfx.set(ac[1] or 0.35, ac[2] or 0.65, ac[3] or 0.95, geom.dragging and 1.0 or (thumbAlpha or 0.90))
+    gfx.rect(geom.x, geom.thumbY, geom.w, geom.thumbH, 1)
+end
+
 return M
