@@ -6695,8 +6695,8 @@ def test_main_ui_exposes_direct_and_extract_drumkit_presets():
     assert 'delete_original = "Original löschen"' in langs
     assert 'tooltip_close = "STEMwerk schließen (ESC)"' in langs
     assert 'progress_stage_splitting_drum_kit = "Stage 2/2: Creating drum parts…"' in langs
-    assert 'progress_stage_splitting_drum_kit = "Stap 2/2: Drumpartijen maken…"' in langs
-    assert 'progress_stage_splitting_drum_kit = "Schritt 2/2: Drum-Parts werden erstellt…"' in langs
+    assert 'progress_stage_splitting_drum_kit = "Fase 2/2: Drumpartijen maken…"' in langs
+    assert 'progress_stage_splitting_drum_kit = "Stufe 2/2: Drum-Parts werden erstellt…"' in langs
     assert 'progress_stage_preparing_direct_drum_kit = "Creating drum parts…"' in langs
     assert 'progress_stage_preparing_direct_drum_kit = "Drumpartijen maken…"' in langs
     assert 'progress_stage_preparing_direct_drum_kit = "Drum-Parts werden erstellt…"' in langs
@@ -6707,19 +6707,19 @@ def test_main_ui_exposes_direct_and_extract_drumkit_presets():
     assert 'progress_stage_queued_drumsep = "In wachtrij voor drumkit..."' in langs
     assert 'progress_stage_queued_drumsep = "In Warteschlange für Drumkit..."' in langs
     assert 'progress_stage_starting_drum_kit_runtime = "Preparing Kit Split stage 2..."' in langs
-    assert 'progress_stage_starting_drum_kit_runtime = "Kit Split stap 2 voorbereiden..."' in langs
+    assert 'progress_stage_starting_drum_kit_runtime = "Kit Split fase 2 voorbereiden..."' in langs
     assert 'progress_stage_starting_drum_kit_runtime = "Kit Split Stufe 2 vorbereiten..."' in langs
     assert 'mt_parallel_cap = "Parallel cap %d"' in langs
     assert 'mt_parallel_cap = "Parallel limiet %d"' in langs
     assert 'mt_parallel_cap = "Parallel-Limit %d"' in langs
     assert 'progress_stage_label_1_of_2 = "Stage 1/2"' in langs
     assert 'progress_stage_label_2_of_2 = "Stage 2/2"' in langs
-    assert 'progress_stage_label_1_of_2 = "Stap 1/2"' in langs
-    assert 'progress_stage_label_2_of_2 = "Stap 2/2"' in langs
-    assert 'progress_stage_label_1_of_2 = "Schritt 1/2"' in langs
-    assert 'progress_stage_label_2_of_2 = "Schritt 2/2"' in langs
+    assert 'progress_stage_label_1_of_2 = "Fase 1/2"' in langs
+    assert 'progress_stage_label_2_of_2 = "Fase 2/2"' in langs
+    assert 'progress_stage_label_1_of_2 = "Stufe 1/2"' in langs
+    assert 'progress_stage_label_2_of_2 = "Stufe 2/2"' in langs
     assert 'progress_stage2_serialized_caption = "Stage 2 serialized for stability"' in langs
-    assert 'progress_stage2_serialized_caption = "Stap 2 serieel voor stabiliteit"' in langs
+    assert 'progress_stage2_serialized_caption = "Fase 2 serieel voor stabiliteit"' in langs
     assert 'progress_stage2_serialized_caption = "Stufe 2 seriell für Stabilität"' in langs
     assert 'progress_dks_extract_route_summary = "Drums extract → Kit Split"' in langs
     assert 'progress_dks_extract_route_summary = "Drums extraheren → Kit Split"' in langs
@@ -6826,7 +6826,7 @@ def test_drumkit_ui_strings_use_safe_translation_resolution():
     assert 'function buildProgressRouteSummary(deviceDetail)' in script
     assert 'function buildDksFooterDeviceIntent(deviceDetail)' in script
     assert 'function compactProgressDeviceToken(rawDevice, friendlyDetail)' in script
-    assert 'local routeLeft = activeProcessingRouteBadge() .. " · " .. stageBadge' in script
+    assert 'local routeLeft = activeProcessingRouteBadge()' in script
     assert 'routeLeft = routeLeft .. " · " .. deviceIntent' in script
     assert 'routeLeft = routeLeft .. " · " .. tostring(deviceDetail)' not in script
     assert 'directSummary = directSummary .. " · " .. deviceIntent' in script
@@ -7213,6 +7213,8 @@ def test_drumkit_prestart_loading_copy_is_localized_without_stage_or_debug_text(
     assert 'progress_stage_loading_drum_model = "Stage 2/2' not in langs
     assert 'progress_stage_loading_drum_model = "Stap 2/2' not in langs
     assert 'progress_stage_loading_drum_model = "Schritt 2/2' not in langs
+    assert 'progress_stage_loading_drum_model = "Fase 2/2' not in langs
+    assert 'progress_stage_loading_drum_model = "Stufe 2/2' not in langs
     assert "Stage 2 serialized for stability" not in script
 
 
@@ -7253,15 +7255,19 @@ def test_drumkit_progress_copy_uses_explicit_stage2_and_kit_split_wording():
     assert 'progress_stage_starting_drum_kit_runtime = "Preparing Kit Split stage 2..."' in langs
     assert 'progress_stage_splitting_drum_kit = "Stage 2/2: Creating drum parts…"' in langs
     assert 'progress_dks_extract_route_summary = "Drums extract → Kit Split"' in langs
-    assert 'progress_stage_starting_drum_kit_runtime = "Kit Split stap 2 voorbereiden..."' in langs
-    assert 'progress_stage_splitting_drum_kit = "Stap 2/2: Drumpartijen maken…"' in langs
+    assert 'progress_stage_starting_drum_kit_runtime = "Kit Split fase 2 voorbereiden..."' in langs
+    assert 'progress_stage_splitting_drum_kit = "Fase 2/2: Drumpartijen maken…"' in langs
     assert 'progress_dks_extract_route_summary = "Drums extraheren → Kit Split"' in langs
     assert 'progress_stage_starting_drum_kit_runtime = "Kit Split Stufe 2 vorbereiten..."' in langs
-    assert 'progress_stage_splitting_drum_kit = "Schritt 2/2: Drum-Parts werden erstellt…"' in langs
-    assert 'progress_stage_label_1_of_2 = "Schritt 1/2"' in langs
-    assert 'progress_stage_label_2_of_2 = "Schritt 2/2"' in langs
-    assert 'progress_stage_label_1_of_2 = "Stufe 1/2"' not in langs
-    assert 'progress_stage_label_2_of_2 = "Stufe 2/2"' not in langs
+    assert 'progress_stage_splitting_drum_kit = "Stufe 2/2: Drum-Parts werden erstellt…"' in langs
+    assert 'progress_stage_label_1_of_2 = "Fase 1/2"' in langs
+    assert 'progress_stage_label_2_of_2 = "Fase 2/2"' in langs
+    assert 'progress_stage_label_1_of_2 = "Stufe 1/2"' in langs
+    assert 'progress_stage_label_2_of_2 = "Stufe 2/2"' in langs
+    assert 'progress_stage_label_1_of_2 = "Stap 1/2"' not in langs
+    assert 'progress_stage_label_2_of_2 = "Stap 2/2"' not in langs
+    assert 'progress_stage_label_1_of_2 = "Schritt 1/2"' not in langs
+    assert 'progress_stage_label_2_of_2 = "Schritt 2/2"' not in langs
     assert 'progress_stage_extracting_drums = "Isolating drums…"' in langs
     assert 'progress_stage_extracting_drums = "Drums isoleren…"' in langs
     assert 'progress_stage_extracting_drums = "Drums werden isoliert…"' in langs
@@ -7273,25 +7279,29 @@ def test_drumkit_progress_copy_uses_explicit_stage2_and_kit_split_wording():
     assert 'stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'stage = stage:gsub("^[Ss]tap%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'stage = stage:gsub("^[Ss]chritt%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ff]ase%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tufe%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'local flat = lower:gsub("[%s%.:]+$", "")' in progress_render
-    assert 'if flat == "starting backend"' in progress_render
+    assert 'elseif flat == "starting backend" or flat == "checking drum kit backend" then' in progress_render
     assert 'or flat == "splitting drum kit"' in progress_render
-    assert 'elseif isExtractDrumKitProgress() and (stageIndex or flat == "starting backend") then' in progress_render
+    assert 'elseif isExtractDrumKitProgress() and stageIndex then' in progress_render
 
 
 def test_german_kit_split_stage_prefixes_are_consistent_and_not_duplicated():
     langs = Path("scripts/reaper/i18n/languages.lua").read_text(encoding="utf-8")
 
-    stage1_prefix = 'progress_stage_label_1_of_2 = "Schritt 1/2"'
-    stage2_prefix = 'progress_stage_label_2_of_2 = "Schritt 2/2"'
-    stage2_copy = 'progress_stage_splitting_drum_kit = "Schritt 2/2: Drum-Parts werden erstellt…"'
+    stage1_prefix = 'progress_stage_label_1_of_2 = "Stufe 1/2"'
+    stage2_prefix = 'progress_stage_label_2_of_2 = "Stufe 2/2"'
+    stage2_copy = 'progress_stage_splitting_drum_kit = "Stufe 2/2: Drum-Parts werden erstellt…"'
     assert stage1_prefix in langs
     assert stage2_prefix in langs
     assert stage2_copy in langs
-    assert 'progress_stage_label_1_of_2 = "Stufe 1/2"' not in langs
-    assert 'progress_stage_label_2_of_2 = "Stufe 2/2"' not in langs
-    assert "Stufe 1/2: Schritt 1/2" not in langs
-    assert "Stufe 2/2: Schritt 2/2" not in langs
+    assert 'progress_stage_label_1_of_2 = "Schritt 1/2"' not in langs
+    assert 'progress_stage_label_2_of_2 = "Schritt 2/2"' not in langs
+    for outer in ("Stufe", "Schritt"):
+        for inner in ("Stufe", "Schritt"):
+            for number in (1, 2):
+                assert f"{outer} {number}/2: {inner} {number}/2" not in langs
 
 
 def test_direct_kit_running_rows_strip_prefixed_stage2_copy_but_extract_keeps_it():
@@ -7301,12 +7311,14 @@ def test_direct_kit_running_rows_strip_prefixed_stage2_copy_but_extract_keeps_it
     assert 'stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'stage = stage:gsub("^[Ss]tap%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'stage = stage:gsub("^[Ss]chritt%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ff]ase%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tufe%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'if isDirectDrumKitProgress() and stage ~= "" then' in progress_render
     assert 'or flat == "splitting drum kit"' in progress_render
     assert 'return progressUiLabel("progress_stage_preparing_direct_drum_kit", "Creating drum parts…")' in progress_render
     assert 'return progressUiLabel("progress_stage_splitting_drum_kit", "Stage 2/2: Creating drum parts…")' in progress_render
     extract_progress = main_script.split("if isExtractDrumKitWorkflowActive() then", 1)[1]
-    assert "inferProgressStageIndex(progressState.stage)" in extract_progress
+    assert "inferProgressStageIndex(progressState.rawStage or progressState.stage)" in extract_progress
     assert 'pctText = trSafeValue("progress_stage_label_2_of_2", "Stage 2/2")' not in main_script
 
 

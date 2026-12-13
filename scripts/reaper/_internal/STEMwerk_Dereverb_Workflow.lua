@@ -183,15 +183,11 @@ end
 function M.plusActivityText(run, stage, percent, elapsed, translate)
     if not run then return nil end
     stage = tostring(stage or "")
-    local lower = stage:lower()
-    local foxjoy = run.workflowMode == "vocal_dereverb"
-        and (lower:find("foxjoy", 1, true) ~= nil or lower:find("stage 2", 1, true) ~= nil or (tonumber(percent) or 0) >= 50)
-    local chunks = stage:match(foxjoy and "FoxJoy chunks (%d+/%d+)$" or "ViperX chunks (%d+/%d+)$")
+    local chunks = stage:match("FoxJoy chunks (%d+/%d+)$") or stage:match("ViperX chunks (%d+/%d+)$")
     if chunks then
         return string.format(translate("plus_progress_chunks"), chunks) .. " · " .. elapsed
     end
-    local active = foxjoy and "processing FoxJoy audio" or "separating vocals and instrumental on "
-    if stage:find(active, 1, true) then
+    if stage:find("processing FoxJoy audio", 1, true) or stage:find("separating vocals and instrumental on ", 1, true) then
         return translate("plus_progress_audio_active") .. " · " .. elapsed
     end
 end
@@ -205,7 +201,7 @@ function M.plusProgressLabel(mode, percent, translate, rawStage)
         if lower:find("stage 1", 1, true) or lower:find("viperx", 1, true) or lower:find("vocals hq", 1, true) then
             return translate("plus_progress_stage1")
         end
-        return translate((tonumber(percent) or 0) >= 50 and "plus_progress_stage2" or "plus_progress_stage1")
+        return translate("progress_stage_processing") or "Processing"
     end
     return translate("workflow_vocals_hq_label")
 end

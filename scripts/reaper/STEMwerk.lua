@@ -1107,6 +1107,17 @@ local function sanitizeFriendlyName(name)
     return lbl
 end
 
+-- Stage K-R3.01: STEMwerk's single entry point for a compact hardware display
+-- name. The formatter itself lives in DEVICE_RUNTIME (shared with the device
+-- probe), so every display site resolves the same way; the guarded lookup keeps a
+-- display path usable when a function is exercised on its own without the module.
+function hardwareDisplayLabel(name)
+    if type(DEVICE_RUNTIME) == "table" and type(DEVICE_RUNTIME.formatHardwareDisplayName) == "function" then
+        return DEVICE_RUNTIME.formatHardwareDisplayName(name)
+    end
+    return tostring(name or "")
+end
+
 function normalizeUserFacingDeviceLabel(name)
     local raw = tostring(name or "")
     raw = raw:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
@@ -1114,6 +1125,11 @@ function normalizeUserFacingDeviceLabel(name)
     local friendly = sanitizeFriendlyName(raw)
     friendly = tostring(friendly or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
     if friendly ~= "" then
+        -- Guarded inline because harnesses run this resolver on its own.
+        local sharedFormatter = type(DEVICE_RUNTIME) == "table" and DEVICE_RUNTIME.formatHardwareDisplayName
+        if type(sharedFormatter) == "function" then
+            return sharedFormatter(friendly)
+        end
         return friendly
     end
     return raw
@@ -5853,6 +5869,8 @@ local function drawUtilityNativeHelpWindow()
         end },
     }
     if helpState.currentTab < 1 or helpState.currentTab > #tabs then helpState.currentTab = 1 end
+    helpState.nativeScrollDrag = helpState.nativeScrollDrag or { dragging = false, dragOffset = 0 }
+    if helpState.nativeLastWheel == nil then helpState.nativeLastWheel = gfx.mouse_wheel or 0 end
 
     col(bg, 1)
     gfx.rect(0, 0, w, h, 1)
@@ -5927,6 +5945,11 @@ local function drawUtilityNativeHelpWindow()
         tabX = tabX + tabW + 6
     end
     if clickedTab then helpState.currentTab = clickedTab end
+    if helpState.nativeLastTab ~= helpState.currentTab then
+        helpState.nativeLastTab = helpState.currentTab
+        helpState.nativeScroll = 0
+        if helpState.nativeScrollDrag then helpState.nativeScrollDrag.dragging = false end
+    end
 
     -- Keyboard hint: right-aligned in the tab row, readable but subtle
     gfx.setfont(1, "Arial", HS(12))
@@ -5949,12 +5972,11 @@ local function drawUtilityNativeHelpWindow()
     local lineH = HS(21)
     local maxW = contentW - 42
 
-    -- Single-column renderer (used when tab returns a plain line array)
-    local function drawSingleCol(lines, startY)
+    -- Single-column renderer (used when tab returns a plain line array; dryRun=true measures total height)
+    local function drawSingleCol(lines, startY, dryRun)
         local y = startY
         gfx.setfont(1, "Arial", HS(15))
         for _, rawLine in ipairs(lines) do
-            if y > contentY + contentH - 20 then break end
             if rawLine == "" then
                 y = y + math.floor(lineH * 0.7)
             else
@@ -5965,23 +5987,24 @@ local function drawUtilityNativeHelpWindow()
                 local wrapW = maxW - (isInd and 16 or 0)
                 local wrapped = _wrapTextToWidth(tostring(dLine):gsub("^%s+", ""), wrapW)
                 for _, ln in ipairs(wrapped) do
-                    if y > contentY + contentH - 20 then break end
-                    col(isHead and activeBg or (isInd and muted or text), 1)
-                    gfx.x, gfx.y = drawX, y
-                    gfx.drawstr(ln)
+                    if (not dryRun) and y >= contentY and (y + lineH) <= (contentY + contentH - 4) then
+                        col(isHead and activeBg or (isInd and muted or text), 1)
+                        gfx.x, gfx.y = drawX, y
+                        gfx.drawstr(ln)
+                    end
                     y = y + lineH
                 end
                 y = y + 2
             end
         end
+        return y - startY
     end
 
-    -- Two-column renderer (used when tab returns {__columns=true, left=fn, right=fn})
-    local function drawOneCol(lines, startX, colW, startY)
+    -- Two-column renderer (used when tab returns {__columns=true, left=fn, right=fn}; dryRun=true measures height)
+    local function drawOneCol(lines, startX, colW, startY, dryRun)
         local y = startY
         gfx.setfont(1, "Arial", HS(15))
         for _, rawLine in ipairs(lines) do
-            if y > contentY + contentH - 20 then break end
             if rawLine == "" then
                 y = y + math.floor(lineH * 0.5)
             else
@@ -5992,28 +6015,70 @@ local function drawUtilityNativeHelpWindow()
                 local ww = colW - (isInd and 18 or 8)
                 local wrapped = _wrapTextToWidth(tostring(dLine):gsub("^%s+", ""), ww)
                 for _, ln in ipairs(wrapped) do
-                    if y > contentY + contentH - 20 then break end
-                    col(isHead and activeBg or (isInd and muted or text), 1)
-                    gfx.x, gfx.y = dx, y
-                    gfx.drawstr(ln)
+                    if (not dryRun) and y >= contentY and (y + lineH) <= (contentY + contentH - 4) then
+                        col(isHead and activeBg or (isInd and muted or text), 1)
+                        gfx.x, gfx.y = dx, y
+                        gfx.drawstr(ln)
+                    end
                     y = y + lineH
                 end
                 y = y + 1
             end
         end
+        return y - startY
     end
 
     local tabContent = tab[2]()
-    if type(tabContent) == "table" and tabContent.__columns then
-        local colW = math.floor((contentW - pad) / 2)
+    local isCols = (type(tabContent) == "table" and tabContent.__columns)
+    local colW = isCols and math.floor((contentW - pad) / 2) or 0
+    local topOff = isCols and HS(12) or HS(14)
+    local totalContentH = 0
+    local leftLines = isCols and (tabContent.left and tabContent.left() or {}) or nil
+    local rightLines = isCols and (tabContent.right and tabContent.right() or {}) or nil
+    if isCols then
+        totalContentH = math.max(
+            drawOneCol(leftLines, contentX + HS(6), colW - HS(10), 0, true),
+            drawOneCol(rightLines, contentX + colW + math.floor(pad * 0.5) + HS(6), colW - HS(10), 0, true)
+        )
+    else
+        totalContentH = drawSingleCol(type(tabContent) == "table" and tabContent or {}, 0, true)
+    end
+    local visibleContentH = math.max(lineH, contentH - topOff - 4)
+    local maxNativeScroll = math.max(0, totalContentH - visibleContentH)
+    local curWheel = gfx.mouse_wheel or 0
+    local wheelDiff = curWheel - (helpState.nativeLastWheel or curWheel)
+    helpState.nativeLastWheel = curWheel
+    local overContent = mx >= contentX and mx <= contentX + contentW and my >= contentY and my <= contentY + contentH
+    local nativeGeom
+    helpState.nativeScroll, nativeGeom = UI_DRAW.handleVerticalScrollbar({
+        state = helpState.nativeScrollDrag,
+        scroll = helpState.nativeScroll or 0,
+        maxScroll = maxNativeScroll,
+        pageStep = math.max(lineH, math.floor(visibleContentH * 0.85)),
+        wheelHover = overContent,
+        wheelDelta = (wheelDiff ~= 0) and ((wheelDiff > 0 and -1 or 1) * lineH * 2) or 0,
+        track = { x = contentX + contentW - HS(8), y = contentY + HS(4), w = HS(5), h = math.max(1, contentH - HS(8)) },
+        hitPadX = HS(6),
+        thumbMinH = HS(18),
+        contentRatio = visibleContentH / math.max(1, totalContentH),
+        mx = mx,
+        my = my,
+        mouseDown = mouseDown,
+        wasMouseDown = helpState.wasMouseDown,
+    })
+
+    if isCols then
         local divX = contentX + colW + math.floor(pad * 0.5)
         col(border, 0.35)
         gfx.line(divX, contentY + HS(8), divX, contentY + contentH - HS(8))
-        local startY = contentY + HS(12)
-        drawOneCol(tabContent.left and tabContent.left() or {}, contentX + HS(6), colW - HS(10), startY)
-        drawOneCol(tabContent.right and tabContent.right() or {}, divX + HS(6), colW - HS(10), startY)
+        local startY = contentY + topOff - (helpState.nativeScroll or 0)
+        drawOneCol(leftLines, contentX + HS(6), colW - HS(10), startY, false)
+        drawOneCol(rightLines, divX + HS(6), colW - HS(10), startY, false)
     else
-        drawSingleCol(type(tabContent) == "table" and tabContent or {}, contentY + HS(14))
+        drawSingleCol(type(tabContent) == "table" and tabContent or {}, contentY + topOff - (helpState.nativeScroll or 0), false)
+    end
+    if nativeGeom then
+        UI_DRAW.drawVerticalScrollbar(nativeGeom, border, activeBg, 0.35, 0.90)
     end
 
     local btnW, btnH = HS(108), HS(34)
@@ -6040,6 +6105,10 @@ local function drawUtilityNativeHelpWindow()
         helpState.currentTab = math.max(1, helpState.currentTab - 1)
     elseif char == 1919379572 then      -- Right arrow: next tab
         helpState.currentTab = math.min(#tabs, helpState.currentTab + 1)
+    elseif maxNativeScroll > 0 then
+        local keyScroll = UI_DRAW.keyboardScroll(char, helpState.nativeScroll or 0, maxNativeScroll,
+            lineH, math.max(lineH, math.floor(visibleContentH * 0.85)))
+        if keyScroll then helpState.nativeScroll = keyScroll end
     end
 
     if _helpUC and _helpUC.tooltipText then
@@ -6088,7 +6157,6 @@ local function drawArtGallery()
     local mx, my = gfx.mouse_x, gfx.mouse_y
     local mouseDown = gfx.mouse_cap & 1 == 1
     local rightMouseDown = gfx.mouse_cap & 2 == 2
-    local rightMouseDown = gfx.mouse_cap & 2 == 2
     local middleMouseDown = gfx.mouse_cap & 64 == 64  -- Middle mouse button
     local time = os.clock() - artGalleryState.startTime
 
@@ -6099,6 +6167,9 @@ local function drawArtGallery()
 
     -- === MOUSE WHEEL ZOOM ===
     local mouseWheel = gfx.mouse_wheel
+    if artGalleryState.lastMouseWheel == nil then
+        artGalleryState.lastMouseWheel = mouseWheel
+    end
     if mouseWheel ~= artGalleryState.lastMouseWheel then
         local delta = (mouseWheel - artGalleryState.lastMouseWheel) / 120
 
@@ -6140,8 +6211,6 @@ local function drawArtGallery()
     end
 
     -- Mouse handling depends on tab
-    local rightMouseDown = gfx.mouse_cap & 2 == 2
-
     if helpState.currentTab == 5 then
         -- === GALLERY TAB MOUSE CONTROLS ===
         -- Left-click drag = pan
@@ -9410,7 +9479,7 @@ function renderResultMessageBox(ctx)
     local resultTokens = (UI_TOKENS and UI_TOKENS.result) or {}
     local padding = resultTokens.padding or {}
     local fonts = resultTokens.fonts or {}
-    local msgLines = buildResultMessageLines()
+    local msgLines, msgLineTips = buildResultMessageLines()
     local textTop = PS(padding.messageTextTop or 8)
     local msgBoxY = PS(padding.messageBoxTop or 170)
     local minBoxH = PS(padding.messageBoxHeight or 70)
@@ -9419,14 +9488,17 @@ function renderResultMessageBox(ctx)
     local msgBoxW = w - msgBoxX * 2
     local fitW = math.max(1, msgBoxW - PS(18))
     local fontSize = PS(fonts.message or 11)
-    local wrapped, lineStep
+    local wrapped, wrappedTips, lineStep
     repeat
         gfx.setfont(1, "Arial", fontSize)
         lineStep = gfx.texth + PS(1)
         wrapped = {}
-        for _, rawLine in ipairs(msgLines) do
+        wrappedTips = {}
+        for idx, rawLine in ipairs(msgLines) do
+            local tip = msgLineTips and msgLineTips[idx] or nil
             for _, line in ipairs(_wrapTextToWidth(rawLine, fitW, true)) do
                 wrapped[#wrapped + 1] = line
+                wrappedTips[#wrapped] = tip
             end
         end
         if #wrapped * lineStep + textTop * 2 <= maxBoxH or fontSize <= math.max(11, PS(9)) then break end
@@ -9440,24 +9512,59 @@ function renderResultMessageBox(ctx)
 
     local visible = math.max(1, math.floor((msgBoxH - textTop * 2) / lineStep))
     local maxScroll = math.max(0, #wrapped - visible)
+    resultWindowState.msgMax, resultWindowState.msgVisible = maxScroll, visible
+    local mx, my = tonumber(ctx.mx) or -1, tonumber(ctx.my) or -1
+    local overBox = mx >= msgBoxX and mx <= msgBoxX + msgBoxW and my >= msgBoxY and my <= msgBoxY + msgBoxH
     local wheel = tonumber(gfx.mouse_wheel) or 0
-    if wheel ~= 0 then
-        resultWindowState.messageScroll = (resultWindowState.messageScroll or 0) - wheel / 120
+    local wheelDelta = 0
+    if overBox and maxScroll > 0 and wheel ~= 0 then
+        wheelDelta = -wheel / 120
         gfx.mouse_wheel = 0
     end
-    local scroll = math.max(0, math.min(maxScroll, math.floor(resultWindowState.messageScroll or 0)))
+    resultWindowState.msgScrollDrag = resultWindowState.msgScrollDrag or { dragging = false, dragOffset = 0 }
+    local scroll, sbGeom, sbActive = UI_DRAW.handleVerticalScrollbar({
+        state = resultWindowState.msgScrollDrag,
+        scroll = resultWindowState.messageScroll or 0,
+        maxScroll = maxScroll,
+        pageStep = math.max(1, visible - 1),
+        wheelHover = overBox,
+        wheelDelta = wheelDelta,
+        track = { x = msgBoxX + msgBoxW - PS(6), y = msgBoxY + PS(4), w = PS(3), h = math.max(1, msgBoxH - PS(8)) },
+        hitPadX = PS(6),
+        thumbMinH = PS(8),
+        contentRatio = visible / math.max(1, #wrapped),
+        mx = mx,
+        my = my,
+        mouseDown = ctx.mouseDown == true,
+        wasMouseDown = resultWindowState.msgBoxWasDown == true,
+    })
+    resultWindowState.msgBoxWasDown = (ctx.mouseDown == true)
     resultWindowState.messageScroll = scroll
+    if sbActive and GUI then GUI.uiClickedThisFrame = true end
+    local allowTooltip = not (SETTINGS and SETTINGS.tooltips == false) and not (resultWindowState.msgScrollDrag.dragging == true)
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
     for i = 1, math.min(#wrapped, visible) do
         local line = wrapped[i + scroll]
-        gfx.x = (w - gfx.measurestr(line)) / 2
-        gfx.y = msgBoxY + textTop + (i - 1) * lineStep
+        local lw = gfx.measurestr(line)
+        local lx = (w - lw) / 2
+        local ly = msgBoxY + textTop + (i - 1) * lineStep
+        gfx.x = lx
+        gfx.y = ly
         gfx.drawstr(line)
+        local lineTip = wrappedTips[i + scroll]
+        if allowTooltip and lineTip and lineTip ~= "" and ctx.mx and ctx.my then
+            if ctx.mx >= lx and ctx.mx <= lx + lw and ctx.my >= ly and ctx.my < ly + lineStep then
+                ctx.tooltipText = lineTip
+                ctx.tooltipX = ctx.mx + PS(10)
+                ctx.tooltipY = ctx.my + PS(15)
+            end
+        end
     end
-    if maxScroll > 0 then
-        local barHeight = math.max(PS(8), msgBoxH * visible / #wrapped)
-        gfx.rect(msgBoxX + msgBoxW - PS(5), msgBoxY + (msgBoxH - barHeight) * scroll / maxScroll,
-            PS(3), barHeight, 1)
+    if sbGeom then
+        UI_DRAW.drawVerticalScrollbar(sbGeom, THEME.border, THEME.accent, 0.35, 0.90)
+    end
+    if resultWindowState.msgScrollDrag.dragging then
+        ctx.tooltipText = nil
     end
 end
 
@@ -9658,15 +9765,23 @@ end
 
 function resolveResultDeviceName(data)
     local name = tostring((data and data.deviceName) or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    if name == "" then return "" end
+    if name == "" then return "", "" end
     local lower = name:lower()
-    if lower == "auto" or lower == "cpu" or lower == "gpu" or lower == "directml" then return "" end
+    if lower == "auto" or lower == "cpu" or lower == "gpu" or lower == "directml" then return "", "" end
     for _, prefix in ipairs({ "cuda", "directml", "privateuseone", "gpu" }) do
         if lower:match("^" .. prefix .. "%s*:?%s*%d*$") or lower:match("^" .. prefix .. "%s+gpu%s*%d*$") then
-            return ""
+            return "", ""
         end
     end
-    return name
+    -- Report the compact display name, never the raw identifier. Guarded inline
+    -- because harnesses run this resolver on its own.
+    local sharedFormatter = type(DEVICE_RUNTIME) == "table" and DEVICE_RUNTIME.formatHardwareDisplayName
+    if type(sharedFormatter) == "function" then
+        local formatted = tostring(sharedFormatter(name) or "")
+        if formatted == "" then return "", "" end
+        return formatted, name
+    end
+    return name, name
 end
 
 -- Method says CPU vs GPU; Backend names the implementation that ran it
@@ -9687,12 +9802,13 @@ function resolveResultReportingTriple(data)
             end
         end
         table.sort(labels)
-        if #labels == 0 then return "", "", "" end
-        if cpu and not gpu then return cpuLabel, "", "" end
+        if #labels == 0 then return "", "", "", "" end
+        if cpu and not gpu then return cpuLabel, "", "", "" end
         local method = cpu and trSafeValue("result_method_mixed_gpu_cpu", "Mixed (GPU + CPU)")
             or (#labels > 1 and trSafeValue("result_method_mixed_gpu", "Mixed (GPU)") or gpuLabel)
         local backendLabel = table.concat(labels, " + ")
-        return method, backendLabel ~= gpuLabel and backendLabel or "", resolveResultDeviceName(data)
+        local dev, fullDev = resolveResultDeviceName(data)
+        return method, backendLabel ~= gpuLabel and backendLabel or "", dev or "", fullDev or ""
     end
     local stage2StatusLower = tostring((data and data.stage2Status) or ""):lower()
     if stage2StatusLower ~= "skipped_digital_silence" then
@@ -9712,29 +9828,40 @@ function resolveResultReportingTriple(data)
             local combinedBackend = s1Backend .. " + " .. s2Backend
             local function stageDev(devRaw, bLabel)
                 if bLabel == cpuLabel then
-                    local cpuDev = resolveResultDeviceName({ deviceName = data and data.cpuDeviceName })
-                    return cpuDev ~= "" and cpuDev or cpuLabel
+                    local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data and data.cpuDeviceName })
+                    if cpuDev ~= "" then return cpuDev, fullCpuDev or "" end
+                    return cpuLabel, ""
                 end
-                local d = resolveResultDeviceName({ deviceName = devRaw })
-                if d ~= "" then return d end
-                return resolveResultDeviceName(data)
+                local d, fd = resolveResultDeviceName({ deviceName = devRaw })
+                if d ~= "" then return d, fd or "" end
+                local fallbackDev, fallbackFull = resolveResultDeviceName(data)
+                return fallbackDev or "", fallbackFull or ""
             end
-            local s1Dev = stageDev(data and data.stage1DeviceName, s1Backend)
-            local s2Dev = stageDev(data and data.stage2DeviceName, s2Backend)
+            local s1Dev, fullS1Dev = stageDev(data and data.stage1DeviceName, s1Backend)
+            local s2Dev, fullS2Dev = stageDev(data and data.stage2DeviceName, s2Backend)
+            s1Dev, fullS1Dev = s1Dev or "", fullS1Dev or ""
+            s2Dev, fullS2Dev = s2Dev or "", fullS2Dev or ""
             local combinedDevice = ""
             if s1Dev ~= "" and s2Dev ~= "" and s1Dev ~= s2Dev then
                 combinedDevice = s1Dev .. " + " .. s2Dev
             else
                 combinedDevice = (s1Dev ~= "" and s1Dev) or s2Dev
             end
-            return mixedMethod, combinedBackend, combinedDevice
+            local combinedFull = ""
+            if fullS1Dev ~= "" and fullS2Dev ~= "" and fullS1Dev ~= fullS2Dev then
+                combinedFull = fullS1Dev .. " + " .. fullS2Dev
+            else
+                combinedFull = (fullS1Dev ~= "" and fullS1Dev) or fullS2Dev
+            end
+            return mixedMethod, combinedBackend, combinedDevice, combinedFull
         end
     end
     local label = resolveResultMethodLabel(data)
-    if label == "" then return "", "", "" end
+    if label == "" then return "", "", "", "" end
     if label == cpuLabel then return cpuLabel, "", "" end
     local backendLabel = (label ~= gpuLabel) and label or ""
-    return gpuLabel, backendLabel, resolveResultDeviceName(data)
+    local dev, fullDev = resolveResultDeviceName(data)
+    return gpuLabel, backendLabel, dev or "", fullDev or ""
 end
 
 function resolveSingleTrackMethodLabel(data)
@@ -9757,7 +9884,7 @@ end
 -- line, plus the optional follow-up line carrying Backend and Device.
 -- Global, not local: this chunk sits at Lua's 200-local ceiling.
 function resultMethodReportingText(data)
-    local method, backend, device = resolveResultReportingTriple(data)
+    local method, backend, device, fullDevice = resolveResultReportingTriple(data)
     local suffix = ""
     if method ~= "" then
         suffix = " | " .. string.format(trSafeValue("result_method_line", "Method: %s"), method)
@@ -9770,7 +9897,7 @@ function resultMethodReportingText(data)
         local deviceText = string.format(trSafeValue("result_device_line", "Device: %s"), device)
         detail = (detail ~= "") and (detail .. " | " .. deviceText) or deviceText
     end
-    return suffix, detail
+    return suffix, detail, fullDevice or ""
 end
 
 -- failedJobIndices is a raw comma-joined list of job NUMBERS ("2", "1,2").
@@ -9816,13 +9943,14 @@ function buildResultMessageLines()
                 table.insert(msgLines, line)
             end
         end
-        return msgLines
+        return msgLines, {}
     end
 
     data = attachResultRuntimeMetadata(data)
 
     -- Dynamic (retranslatable) message
     local lines = {}
+    local lineTips = {}
     local timeStr = string.format("%d:%02d", math.floor((data.totalTimeSec or 0) / 60), (data.totalTimeSec or 0) % 60)
     local function buildInlineActionText(action)
         if type(action) ~= "table" or not action.key then return "" end
@@ -9844,33 +9972,33 @@ function buildResultMessageLines()
 
     local function formatStageEntry(runtimeRaw, devNameRaw, stageStatus)
         if tostring(stageStatus or ""):lower() == "skipped_digital_silence" then
-            return trSafeValue("result_stage2_skipped_silence", "Skipped (digital silence)")
+            return trSafeValue("result_stage2_skipped_silence", "Skipped (digital silence)"), ""
         end
         local rt = tostring(runtimeRaw or ""):gsub("^%s+", ""):gsub("%s+$", "")
         local rtLower = rt:lower()
-        if rtLower == "" or rtLower == "normal" or rtLower == "drumsep" then return "" end
+        if rtLower == "" or rtLower == "normal" or rtLower == "drumsep" then return "", "" end
         local backend = sanitizeUserFacingMethodLabel(rt)
         if backend == "" then backend = rt end
         local cpuLabel = trSafeValue("footer_device_cpu_label", "CPU")
         if backend == cpuLabel then
-            local cpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
+            local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
             if cpuDev ~= "" then
-                return string.format("%s (%s)", backend, cpuDev)
+                return string.format("%s (%s)", backend, cpuDev), fullCpuDev or ""
             end
-            return backend
+            return backend, ""
         end
-        local dev = resolveResultDeviceName({ deviceName = devNameRaw })
+        local dev, fullDev = resolveResultDeviceName({ deviceName = devNameRaw })
         if dev ~= "" then
-            return string.format("%s (%s)", backend, dev)
+            return string.format("%s (%s)", backend, dev), fullDev or ""
         end
-        return backend
+        return backend, ""
     end
 
     local function appendWorkflowUniformLines(targetLines)
         local tripleMethod, tripleBackend = resolveResultReportingTriple(data)
         local cpuLabel = trSafeValue("footer_device_cpu_label", "CPU")
         if tripleMethod == cpuLabel and tripleBackend == "" then
-            local cpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
+            local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
             if cpuDev == "" then
                 cpuDev = trSafeValue("result_device_generic_cpu", "Generic CPU")
             end
@@ -9878,6 +10006,9 @@ function buildResultMessageLines()
                 .. " | "
                 .. string.format(trSafeValue("result_device_line", "Device: %s"), cpuDev)
             table.insert(targetLines, cpuDetail)
+            if fullCpuDev and fullCpuDev ~= "" then
+                lineTips[#targetLines] = fullCpuDev
+            end
         end
 
         local wfLabel = tostring(data.workflowLabel or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -9923,10 +10054,16 @@ function buildResultMessageLines()
             table.insert(targetLines, table.concat(countParts, " | "))
         end
 
-        local s1Text = formatStageEntry(data.stage1Runtime, data.stage1DeviceName, nil)
-        local s2Text = formatStageEntry(data.stage2Runtime, data.stage2DeviceName, data.stage2Status)
+        local s1Text, fullS1 = formatStageEntry(data.stage1Runtime, data.stage1DeviceName, nil)
+        local s2Text, fullS2 = formatStageEntry(data.stage2Runtime, data.stage2DeviceName, data.stage2Status)
         if s1Text ~= "" and s2Text ~= "" and s1Text ~= s2Text then
             table.insert(targetLines, string.format(trSafeValue("result_stages_line", "Stage 1: %s | Stage 2: %s"), s1Text, s2Text))
+            local stageTip = (fullS1 and fullS1 ~= "" and fullS2 and fullS2 ~= "" and fullS1 ~= fullS2)
+                and (fullS1 .. " | " .. fullS2)
+                or ((fullS1 and fullS1 ~= "" and fullS1) or fullS2)
+            if stageTip and stageTip ~= "" then
+                lineTips[#targetLines] = stageTip
+            end
         end
     end
 
@@ -9952,7 +10089,7 @@ function buildResultMessageLines()
             for _, note in ipairs(data.fidelityNotes or {}) do
                 table.insert(lines, note)
             end
-            return lines
+            return lines, lineTips
         end
         local stemWord = drumKitCopy
             and trPlural(stemsCreated, "drumkit_result_track_one", "drumkit_result_track_many", "drum track", "drum tracks")
@@ -9976,12 +10113,15 @@ function buildResultMessageLines()
         local speedStr = string.format("%.2fx", data.realtimeFactor or 0)
         local runtimeMode, _, runtimeReason = getRuntimeModeLabel(data)
         local line2 = string.format(T("result_stats") or "Time: %s | Speed: %s realtime | Mode: %s", timeStr, speedStr, runtimeMode)
-        local methodSuffix, methodDetail = resultMethodReportingText(data)
+        local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)
         line2 = line2 .. methodSuffix
         table.insert(lines, line1)
         table.insert(lines, line2)
         if methodDetail ~= "" then
             table.insert(lines, methodDetail)
+            if methodDeviceTip and methodDeviceTip ~= "" then
+                lineTips[#lines] = methodDeviceTip
+            end
         end
         appendWorkflowUniformLines(lines)
         if runtimeReason ~= "" then
@@ -10023,12 +10163,15 @@ function buildResultMessageLines()
                 table.insert(lines, failedLine)
             end
         end
-        local methodSuffix, methodDetail = resultMethodReportingText(data)
+        local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)
         line2 = line2 .. methodSuffix
         table.insert(lines, line1)
         table.insert(lines, line2)
         if methodDetail ~= "" then
             table.insert(lines, methodDetail)
+            if methodDeviceTip and methodDeviceTip ~= "" then
+                lineTips[#lines] = methodDeviceTip
+            end
         end
         appendWorkflowUniformLines(lines)
         if runtimeReason ~= "" then
@@ -10114,7 +10257,7 @@ function buildResultMessageLines()
             table.insert(lines, T(actionKey) or "")
         end
         local speed = tonumber(data.realtimeFactor or 0) or 0
-        local methodSuffix, methodDetail = resultMethodReportingText(data)
+        local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)
         if speed > 0 then
             local speedStr = string.format("%.2fx", speed)
             local line2 = string.format(T("result_time_speed_line") or "Time: %s | Speed: %s realtime", timeStr, speedStr)
@@ -10125,6 +10268,9 @@ function buildResultMessageLines()
         end
         if methodDetail ~= "" then
             table.insert(lines, methodDetail)
+            if methodDeviceTip and methodDeviceTip ~= "" then
+                lineTips[#lines] = methodDeviceTip
+            end
         end
         appendWorkflowUniformLines(lines)
         for _, note in ipairs(data.fidelityNotes or {}) do
@@ -10143,7 +10289,7 @@ function buildResultMessageLines()
         end
     end
 
-    return lines
+    return lines, lineTips
 end
 
 drawGlossyPill = function(x, y, w, h, baseR, baseG, baseB, baseA)
@@ -11551,9 +11697,9 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
     local function windowsExplicitGpuLabel(dev, gpuCount)
         if not dev then return "" end
         local backend = deviceBackendPrefix(dev)
-        local base = sanitizeFriendlyName(dev.fullName or dev.name or dev.id) or ""
+        local base = hardwareDisplayLabel(sanitizeFriendlyName(dev.fullName or dev.name or dev.id)) or ""
         if base == "" or isPlaceholderName(base) then
-            base = sanitizeFriendlyName(dev.name or dev.id) or ""
+            base = hardwareDisplayLabel(sanitizeFriendlyName(dev.name or dev.id)) or ""
         end
         local idx = tonumber(tostring(dev.id or ""):match(":(%d+)$")) or 0
         local suffix = gpuCount > 1 and (" " .. tostring(idx)) or ""
@@ -11583,7 +11729,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
     local function buildDeviceUiLabel(dev)
         if not dev then return "" end
         if dev.id == "auto" or dev.id == "cpu" then
-            return dev.name or dev.id
+            return hardwareDisplayLabel(dev.name or dev.id)
         end
         if OS == "Windows" and isGpuLikeDevice(dev) then
             local gpuCount = 0
@@ -11597,9 +11743,9 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
                 return explicit
             end
         end
-        local base = sanitizeFriendlyName(dev.fullName or dev.name or dev.id) or ""
+        local base = hardwareDisplayLabel(sanitizeFriendlyName(dev.fullName or dev.name or dev.id)) or ""
         if base == "" or isPlaceholderName(base) then
-            base = sanitizeFriendlyName(dev.name or dev.id) or ""
+            base = hardwareDisplayLabel(sanitizeFriendlyName(dev.name or dev.id)) or ""
         end
         if base == "" or isPlaceholderName(base) then
             local idx = tonumber(tostring(dev.id):match(":(%d+)$")) or 0
@@ -16028,6 +16174,14 @@ function parseRuntimeMetadataFromLogFile(logFile, maxLines)
         if drumsepSchedulerUsesCpuFallback then
             info.drumsepSchedulerUsesCpuFallback = drumsepSchedulerUsesCpuFallback
         end
+        local logModelId = line:match("^model_id=([^\r\n]+)")
+        if logModelId and logModelId ~= "" then
+            info.modelId = logModelId
+        end
+        local logModelName = line:match("^model_name=([^\r\n]+)")
+        if logModelName and logModelName ~= "" then
+            info.modelName = logModelName
+        end
         if lineCap > 0 and n >= lineCap then break end
     end
     f:close()
@@ -16114,6 +16268,7 @@ function refreshProgressRuntimeMetadataFromLogFile(force)
     progressState._drumsepSchedulerBackend = info.drumsepSchedulerBackend or progressState._drumsepSchedulerBackend
     progressState._drumsepSchedulerPolicy = info.drumsepSchedulerPolicy or progressState._drumsepSchedulerPolicy
     progressState._drumsepSchedulerUsesCpuFallback = info.drumsepSchedulerUsesCpuFallback or progressState._drumsepSchedulerUsesCpuFallback
+    progressState._observedModel = info.modelId or info.modelName or progressState._observedModel
     return true
 end
 
@@ -16157,11 +16312,17 @@ function activeProcessingRouteBadge()
 end
 
 function inferProgressStageIndex(stageText)
+    if UI_PROGRESS and type(UI_PROGRESS.inferDrumKitStageIndex) == "function" then
+        return UI_PROGRESS.inferDrumKitStageIndex(stageText)
+    end
     local lower = tostring(stageText or ""):lower()
-    if lower:find("stage 1", 1, true) or lower:find("extracting drums", 1, true) then
+    if lower:find("stage 1", 1, true)
+        or lower:find("extracting drums", 1, true)
+        or lower:find("demucs segments", 1, true)
+    then
         return 1
     end
-    if lower:find("stage 2", 1, true)
+    if (lower:find("stage 2", 1, true) and not lower:find("preparing kit split stage 2", 1, true))
         or lower:find("drumsep batches", 1, true)
         or lower:find("loading drum model", 1, true)
         or lower:find("queued for drumsep", 1, true)
@@ -16216,7 +16377,7 @@ function compactProgressDeviceToken(rawDevice, friendlyDetail)
     if lower == "mps" then return trSafeValue("device_mps_label", "Apple MPS") end
     if lower == "normal" then return trSafeValue("progress_runtime_normal", "normal runtime") end
     if lower == "drumsep" then return trSafeValue("progress_drumkit_engine", "Drum Kit") end
-    local friendly = tostring(friendlyDetail or "")
+    local friendly = hardwareDisplayLabel(friendlyDetail or "")
     if friendly ~= "" and not friendly:lower():match("^cuda:%d+") then
         return friendly
     end
@@ -16666,7 +16827,7 @@ end
 
 function buildDksFooterDeviceIntent(deviceDetail)
     local req = tostring(progressState._normalizedDeviceRequest or SETTINGS.device or "auto"):lower()
-    local dStage = inferProgressStageIndex(progressState.rawStage or progressState.stage)
+    local dStage = progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage)
     local runtimeSel = (dStage == 1 and progressState._stage1Runtime and progressState._stage1Runtime ~= "normal")
         and progressState._stage1Runtime
         or ((dStage == 2 and progressState._stage2Runtime and progressState._stage2Runtime ~= "drumsep")
@@ -16716,12 +16877,8 @@ end
 function buildProgressRouteSummary(deviceDetail)
     local helperLabel = activeDrumsepCpuFallbackLabel()
     if isExtractDrumKitWorkflowActive() then
-        local stageIdx = inferProgressStageIndex(progressState.stage)
-        local stageBadge = stageIdx == 1
-            and trSafeValue("progress_stage_label_1_of_2", "Stage 1/2")
-            or trSafeValue("progress_stage_label_2_of_2", "Stage 2/2")
         local routeSummary = trSafeValue("progress_dks_extract_route_summary", "Drums extract → Kit Split")
-        local routeLeft = activeProcessingRouteBadge() .. " · " .. stageBadge
+        local routeLeft = activeProcessingRouteBadge()
         local deviceIntent = buildDksFooterDeviceIntent(deviceDetail)
         if deviceIntent ~= "" then
             routeLeft = routeLeft .. " · " .. deviceIntent
@@ -16753,7 +16910,7 @@ function deriveResolvedRuntimeFooter(footerDeviceDetail)
     local rawDetail = tostring(footerDeviceDetail or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local activeStageIdx = progressState.plusRun
         and UI_PROGRESS.inferPlusStageIndex(progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent)
-        or inferProgressStageIndex(progressState.rawStage or progressState.stage)
+        or (progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage))
     local rawDeviceName = (activeStageIdx == 1 and progressState._stage1DeviceName)
         or (activeStageIdx == 2 and progressState._stage2DeviceName)
         or progressState._deviceName
@@ -16804,12 +16961,12 @@ function deriveResolvedRuntimeFooter(footerDeviceDetail)
 end
 
 function deriveMultiTrackRuntimeFooter(job)
-    if not job then return "" end
+    if not job then return "", "" end
     local stage
     if job.workflowSource == "dks_extract" then
-        stage = UI_PROGRESS.inferDrumKitStageIndex(job.stage)
+        stage = job.stageIndex or UI_PROGRESS.inferDrumKitStageIndex(job.rawStage or job.stage, job.counter)
     elseif job.workflowMode == "vocal_dereverb" then
-        stage = UI_PROGRESS.inferPlusStageIndex(job.workflowMode, job.stage, job.rawPercent)
+        stage = job.stageIndex or UI_PROGRESS.inferPlusStageIndex(job.workflowMode, job.rawStage or job.stage, job.rawPercent)
     end
     local backend, deviceName = job.runtimeSelected, job.deviceName
     if stage == 1 then
@@ -16824,6 +16981,7 @@ function deriveMultiTrackRuntimeFooter(job)
         cpuLabel = trSafeValue("footer_device_cpu_label", "CPU"),
         sanitizeMethodFn = sanitizeUserFacingMethodLabel,
         resolveDeviceFn = resolveResultDeviceName,
+        formatHardwareNameFn = hardwareDisplayLabel,
     })
 end
 
@@ -16839,6 +16997,11 @@ UI_PROGRESS.configure({
     progressState               = progressState,
     getProcessingWindowTitle    = getProcessingWindowTitle,
     warnMissingJsWindowStyleApi = warnMissingJsWindowStyleApi,
+    models                      = MODELS,
+    dksModel                    = DKS_WORKFLOW.DIRECT_DKS_MODEL,
+    plusSpecFn                  = DEREVERB_WORKFLOW.plusSpec,
+    plusModelDetails            = MAIN_CONTEXT.PLUS_MODEL_DETAILS,
+    truncateUtf8ToWidth         = UI_DRAW.truncateUtf8ToWidth,
 })
 
 function getProcessingWindowGeometry()
@@ -17006,6 +17169,7 @@ function updateMultiTrackJobRuntimeMetadata(job, finished)
     job.stage2Runtime = twoStage and executionBackendToken(info.stage2Runtime) or nil
     job.stage2DeviceName = twoStage and info.stage2DeviceName or nil
     job.stage2Status = twoStage and info.stage2Status or nil
+    job.observedModel = info.modelId or info.modelName or job.observedModel
 end
 
 function applyMultiTrackResultRuntime(data, queue)
@@ -17256,37 +17420,6 @@ function drawProgressWindow()
     local barW = w - (barX * 2)
     local barH = PS(24)
 
-    -- Model badge (right-aligned cleanly on title row below top-right controls)
-    local modelText = runModel
-    if progressState.plusRun then
-        local pm = progressState.plusRun.workflowMode
-        if pm == "vocal_dereverb" then
-            local pStage = UI_PROGRESS.inferPlusStageIndex(pm, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent)
-            modelText = (pStage == 2) and "FoxJoy De-Reverb" or "ViperX RoFormer"
-        else
-            modelText = "ViperX RoFormer"
-        end
-    elseif isDrumKitWorkflowActive() then
-        if isExtractDrumKitWorkflowActive() then
-            local dStage = inferProgressStageIndex(progressState.rawStage or progressState.stage)
-            modelText = (dStage == 2) and "DrumSep" or (runModel .. " → DrumSep")
-        else
-            modelText = "DrumSep"
-        end
-    end
-    gfx.setfont(1, "Arial", PS(11))
-    local modelW = gfx.measurestr(modelText) + PS(16)
-    local badgeX = barX + barW - modelW
-    local badgeY = PS(30)
-    local badgeH = PS(18)
-    local badgeRadius = getThemeRadius(PS, 8, math.floor(badgeH / 2))
-    local badgeBorderWeight = getThemeBorderWeight(PS, 1)
-    drawThemeSurfaceBox(badgeX, badgeY, modelW, badgeH, THEME.inputBg, THEME.border, 1, 1, badgeRadius, badgeBorderWeight, 0.55, "process")
-    UI_DRAW.setContrastingText(THEME.inputBg[1], THEME.inputBg[2], THEME.inputBg[3])
-    gfx.x = badgeX + PS(8)
-    gfx.y = badgeY + PS(2)
-    gfx.drawstr(modelText)
-
     -- Title / branding
     gfx.setfont(1, "Arial", PS(18), string.byte('b'))
     local titleX = PS(25)
@@ -17426,11 +17559,10 @@ function drawProgressWindow()
     gfx.setfont(1, "Arial", PS(14), string.byte('b'))
     local percentText = "…"
     if detPct ~= nil then
-        local multiStageIdx = (progressState.plusRun and UI_PROGRESS.inferPlusStageIndex(
-            progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent
-        )) or (isExtractDrumKitWorkflowActive() and inferProgressStageIndex(progressState.rawStage or progressState.stage) or nil)
-        if multiStageIdx then
-            percentText = string.format(trSafeValue("progress_stage_n_pct", "Stage %d: %d%%"), multiStageIdx, detPct)
+        if isExtractDrumKitWorkflowActive()
+            or (progressState.plusRun and progressState.plusRun.workflowMode == "vocal_dereverb")
+        then
+            percentText = string.format("%d%%", detPct)
         else
             percentText = string.format(trSafeValue("progress_stage_pct", "Stage %d%%"), detPct)
         end
@@ -17457,7 +17589,14 @@ function drawProgressWindow()
     footerDeviceDetail = deriveResolvedRuntimeFooter(footerDeviceDetail)
 
     -- Stage text inside the main progress bar, clamped strictly left of centered percentText.
-    local stageDisplay = UI_PROGRESS.normalizeProgressStage(progressState.stage or (T("starting") or "Starting..."))
+    local stageInput = progressState.plusRun and (progressState.stage or (T("starting") or "Starting..."))
+        or (progressState.rawStage or progressState.stage or (T("starting") or "Starting..."))
+    local stageDisplay = UI_PROGRESS.normalizeProgressStage(stageInput, {
+        workflowSource = progressState.workflowSource,
+        stageIndex = progressState.stageIndex,
+        rawStage = progressState.rawStage,
+        counter = progressState.counter,
+    })
     local baseStageText = tostring(stageDisplay or "")
         :gsub("%s*%([^%)]*%)", "")
         :gsub("%s*%[[^%]]*%]", "")
@@ -17480,11 +17619,41 @@ function drawProgressWindow()
         drawProgressText(fittedStageText, barX + PS(10), barY + PS(4), 0.95)
     end
 
+    -- Active model label beneath the progress bar, right-aligned (F-1/model identity)
+    tooltipText, tooltipX, tooltipY = UI_PROGRESS.drawRightAlignedModelLabel({
+        info = UI_PROGRESS.resolveActiveModelInfo({
+            workflowMode = progressState.plusRun and progressState.plusRun.workflowMode or progressState.workflowMode,
+            workflowSource = progressState.workflowSource,
+            configuredModel = runModel,
+            requestedStage2Model = DKS_WORKFLOW.DIRECT_DKS_MODEL,
+            stageIndex = progressState.stageIndex,
+            rawStage = progressState.rawStage,
+            stage = progressState.stage,
+            counter = progressState.counter,
+            rawPercent = progressState.rawPercent or progressState.percent,
+            observedModel = progressState._observedModel,
+            done = progressState.running == false,
+            started = true,
+            trFn = trSafeValue,
+        }),
+        xRight = barX + barW,
+        y = barY + barH + PS(3),
+        maxW = barW,
+        fontSize = PS(10),
+        mx = mx,
+        my = my,
+        tooltipText = tooltipText,
+        tooltipX = tooltipX,
+        tooltipY = tooltipY,
+        tooltipPad = PS(10),
+        tooltipPadY = PS(15),
+    })
+
     -- === NERD TERMINAL TOGGLE BUTTON ===
     local nerdBtnW = PS(22)
     local nerdBtnH = PS(18)
     local nerdBtnX = PS(25)
-    local nerdBtnY = math.min(barY + barH + PS(8), h - PS(85))
+    local nerdBtnY = math.max(barY + barH + PS(18), math.min(barY + barH + PS(20), h - PS(85)))
     local nerdHover = mx >= nerdBtnX and mx <= nerdBtnX + nerdBtnW and my >= nerdBtnY and my <= nerdBtnY + nerdBtnH
 
     -- Draw nerd button (terminal icon: >_)
@@ -17723,7 +17892,7 @@ function drawProgressWindow()
                 if lineY < displayY + displayH - PS(5) then
                     local line = progressState.terminalLines[i] or ""
                     -- Truncate long lines
-                    if #line > 80 then line = line:sub(1, 77) .. ".." end
+                    line = UI_DRAW.truncateUtf8Chars(line, 80, "..")
 
                     -- Color based on content
                     if line:match("error") or line:match("Error") or line:match("ERROR") then
@@ -17801,12 +17970,9 @@ function drawProgressWindow()
         local footerModel = effectiveRunModel()
         if isDrumKitWorkflowActive() then
             if isExtractDrumKitWorkflowActive() then
-                local mLabel = (footerModel == "htdemucs_ft")
-                    and (T("model_label_quality") or "Quality")
-                    or ((footerModel == "htdemucs_6s") and trSafeValue("main_kit_six_stem", "6-Stem") or trSafeValue("model_label_fast", "Fast"))
-                modelDisplay = trSafeValue("workflow_edks_label", "Kit Split") .. " (" .. mLabel .. " + DrumSep)"
+                modelDisplay = trSafeValue("workflow_edks_label", "Kit Split")
             else
-                modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit") .. " (DrumSep)"
+                modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit")
             end
         else
             modelDisplay = (footerModel == "htdemucs_ft")
@@ -17857,13 +18023,13 @@ function drawProgressWindow()
         local speedFmt = trSafeValue("mt_footer_est_speed_line", "Est. speed %.2fx realtime")
         summaryLeft = string.format(speedFmt, realtimeFactor)
     end
-    local summaryRight = nil
+    local summaryRight, hwSummary, hwTooltip = nil, nil, nil
     if not progressState.showTerminal then
         local activeStageIdx = progressState.plusRun
             and UI_PROGRESS.inferPlusStageIndex(progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent)
-            or (isExtractDrumKitWorkflowActive() and inferProgressStageIndex(progressState.rawStage or progressState.stage) or nil)
-        local hwSummary = (UI_PROGRESS and type(UI_PROGRESS.formatProcessingHardwareSummary) == "function")
-            and UI_PROGRESS.formatProcessingHardwareSummary({
+            or (isExtractDrumKitWorkflowActive() and (progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage)) or nil)
+        if UI_PROGRESS and type(UI_PROGRESS.formatProcessingHardwareSummary) == "function" then
+            hwSummary, hwTooltip = UI_PROGRESS.formatProcessingHardwareSummary({
                 stageIdx = activeStageIdx,
                 runtimeSelected = progressState._runtimeSelected,
                 backendRuntime = progressState._backendRuntime,
@@ -17879,9 +18045,12 @@ function drawProgressWindow()
                 footerDeviceDetail = deviceDetail,
                 sanitizeMethodFn = sanitizeUserFacingMethodLabel,
                 resolveDeviceFn = resolveResultDeviceName,
+                formatHardwareNameFn = hardwareDisplayLabel,
                 cpuLabel = trSafeValue("footer_device_cpu_label", "CPU"),
             })
-            or deviceDetail
+        else
+            hwSummary = deviceDetail
+        end
         summaryRight = hwSummary
         if isDrumKitWorkflowActive() then
             local routeSummaryLeft, routeSummaryRight = buildProgressRouteSummary(deviceDetail)
@@ -17893,18 +18062,6 @@ function drawProgressWindow()
             elseif routeSummaryRight and routeSummaryRight ~= "" then
                 summaryRight = routeSummaryRight
             end
-        elseif (not summaryLeft or summaryLeft == "") then
-            if progressState.plusRun and activeStageIdx then
-                local stBadge = activeStageIdx == 1
-                    and trSafeValue("progress_stage_label_1_of_2", "Stage 1/2")
-                    or trSafeValue("progress_stage_label_2_of_2", "Stage 2/2")
-                local stPart = activeStageIdx == 1
-                    and trSafeValue("workflow_vocals_hq_label", "Vocals HQ")
-                    or trSafeValue("plus_stage_dereverb_short", "De-Reverb")
-                summaryLeft = stBadge .. " · " .. stPart
-            else
-                summaryLeft = modelDisplay
-            end
         end
     end
 
@@ -17914,7 +18071,10 @@ function drawProgressWindow()
     local gap = PS(12)
     gfx.setfont(1, "Arial", statusFontSize)
     local context = UI_DRAW.measureFooterRow(table.concat(leftParts, " | "), table.concat(rightParts, " | "), availableW, gap)
-    local execution = UI_DRAW.measureFooterRow(summaryLeft, summaryRight, availableW, gap)
+    local summaryRightArg = (hwTooltip and hwTooltip ~= "" and summaryRight == hwSummary and summaryRight and summaryRight ~= "")
+        and { { text = summaryRight, tip = hwTooltip } }
+        or summaryRight
+    local execution = UI_DRAW.measureFooterRow(summaryLeft, summaryRightArg, availableW, gap)
     local rowGap = execution.height > 0 and PS(3) or 0
     local statusBlockH = context.height + execution.height + rowGap + statusBlockPadY * 2
     local statusBlockY = h - statusBlockH
@@ -17925,7 +18085,7 @@ function drawProgressWindow()
 
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
     UI_DRAW.drawFooterRow(context, statusPadX, statusBlockY + statusBlockPadY, availableW)
-    UI_DRAW.drawFooterRow(execution, statusPadX, statusBlockY + statusBlockPadY + context.height + rowGap, availableW)
+    tooltipText, tooltipX, tooltipY = UI_DRAW.drawFooterRow(execution, statusPadX, statusBlockY + statusBlockPadY + context.height + rowGap, availableW, tooltipText, tooltipX, tooltipY)
 
     -- Explicit cancel button in processing window (same behavior as ESC / window close).
     local cancelBtnH = PS(28)
@@ -18028,6 +18188,7 @@ WORKFLOW.configure({
     parseWorkCounter              = UI_PROGRESS.parseWorkCounter,
     counterPercent                = UI_PROGRESS.counterPercent,
     observeCounterEta             = UI_PROGRESS.observeCounterEta,
+    resolveStageIndex             = UI_PROGRESS.resolveStageIndex,
     GUI                           = GUI,
     T                             = T,
     showMessage                   = showMessage,
@@ -20168,13 +20329,17 @@ function drawResultWindow()
     tooltipY = controlsCtx.tooltipY
 
     local char = gfx.getchar()
-    if char == 30064 or char == 1885828464 then
-        resultWindowState.messageScroll = (resultWindowState.messageScroll or 0) - 1
-    elseif char == 1685026670 or char == 1885824110 then
-        resultWindowState.messageScroll = (resultWindowState.messageScroll or 0) + 1
+    do
+        -- Up/Down one line, PageUp/PageDown one viewport, Home/End (renderResultMessageBox clamps again)
+        local keyScroll = UI_DRAW.keyboardScroll(char, resultWindowState.messageScroll or 0, resultWindowState.msgMax or 0,
+            1, math.max(1, (resultWindowState.msgVisible or 1) - 1))
+        if keyScroll then resultWindowState.messageScroll = keyScroll end
     end
     renderResultTitleArea({ w = w, PS = PS })
-    renderResultMessageBox({ w = w, h = h, PS = PS })
+    renderResultMessageBox(controlsCtx)
+    tooltipText = controlsCtx.tooltipText
+    tooltipX = controlsCtx.tooltipX
+    tooltipY = controlsCtx.tooltipY
 
     local buttons = {
         { label = T("complete_back_to_main"), action = "back", fill = THEME.buttonPrimary },
@@ -20241,7 +20406,8 @@ function drawResultWindow()
 
     resultWindowState.wasMouseDown = mouseDown
     resultWindowState.wasRightMouseDown = (gfx.mouse_cap & 2 == 2)
-    if not (type(isThemeUtilityMode) == "function" and isThemeUtilityMode()) then
+    if not (type(isThemeUtilityMode) == "function" and isThemeUtilityMode())
+        and not (resultWindowState.msgScrollDrag and resultWindowState.msgScrollDrag.dragging) then
         UI_Window.handleArtAdvance(resultWindowState, mouseDown, char)
     end
 
@@ -20338,6 +20504,8 @@ function showResultWindow(selectedStems, message)
         resultWindowState.message = message
     end
     resultWindowState.wasMouseDown = (gfx.mouse_cap & 1) == 1
+    resultWindowState.msgBoxWasDown = resultWindowState.wasMouseDown
+    resultWindowState.msgScrollDrag = { dragging = false, dragOffset = 0 }
     resultWindowState.focus = 1
     resultWindowState.messageScroll = 0
 
@@ -22750,9 +22918,10 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
     local runStartedUtcArg = (runCtx and runCtx.started_utc) or ""
     job.rawPercent = 0
     job.percent = 0
-    job.stage = isDrumKitWorkflowActive()
-        and trSafeValue("progress_stage_starting_drum_kit_runtime", "Preparing drum kit...")
-        or (T("progress_starting_backend") or "Starting backend...")
+    job.rawStage = nil
+    job.stageIndex = nil
+    job.observedModel = nil
+    job.stage = T("progress_starting_backend") or "Starting backend..."
     job.startTime = os.time()
     SW_TIMING.beginJob(job.index, { track = job.trackName, audio_dur = job.audioDuration,
         model = (job.plusRunOptions and job.plusRunOptions.model) or (SETTINGS and SETTINGS.model or ""),
@@ -23131,8 +23300,16 @@ _sep.updateAllJobsProgress = function()
                 if lastProgress then
                     job.rawPercent = lastProgress.percent
                     job.percent = _sep.normalizeJobProgress(job, lastProgress.percent, lastProgress.stage)
+                    job.rawStage = lastProgress.stage
                     job.stage = lastProgress.stage
                     job.counter = UI_PROGRESS.parseWorkCounter(lastProgress.stage)
+                    job.stageIndex = UI_PROGRESS.resolveStageIndex({
+                        workflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or ""),
+                        workflowMode = job.workflowMode,
+                        rawStage = lastProgress.stage,
+                        counter = job.counter,
+                        rawPercent = lastProgress.percent,
+                    })
                     job.counterPercent = UI_PROGRESS.counterPercent(job.counter)
                     job.counterEta = UI_PROGRESS.observeCounterEta(job, job.counter, uiNow())
                 end
@@ -23156,6 +23333,8 @@ _sep.updateAllJobsProgress = function()
                     job.done = true
                     job.percent = 100
                     job.workerFailed = job.plusRunOptions and (job.launchError ~= nil or plusExit ~= 0 or terminal ~= "DONE") or false
+                    job.rawStage = nil
+                    job.stageIndex = nil
                     job.stage = "Waiting for import"
                     writeTimingEvent(job, "done_seen", job.index)
                     SW_TIMING.mark(job.index, "output_detected")
@@ -23179,6 +23358,8 @@ _sep.updateAllJobsProgress = function()
             -- Job not yet started (sequential mode)
             job.rawPercent = 0
             job.percent = 0
+            job.rawStage = nil
+            job.stageIndex = nil
             job.stage = T("progress_queued") or "Queued"
         end
     end
@@ -23275,6 +23456,7 @@ function drawMultiTrackProgressWindow()
     local tooltipX, tooltipY = 0, 0
     local cancelClicked = false
     GUI.uiClickedThisFrame = false
+    multiTrackQueue._maxScroll, multiTrackQueue._visibleRows = 0, 1
 
     -- === PROCEDURAL ART AS FULL BACKGROUND LAYER ===
     -- Pure black/white background first
@@ -23631,18 +23813,8 @@ function drawMultiTrackProgressWindow()
     gfx.y = nerdBtnY + PS(3)
     gfx.drawstr(">_")
 
-    local finishedSourceJobs = 0
-    local currentSourceJob = nil
-    for _, job in ipairs(multiTrackQueue.jobs or {}) do
-        if job.done then finishedSourceJobs = finishedSourceJobs + 1
-        elseif job.startTime and not currentSourceJob then currentSourceJob = job end
-    end
-    local sourceJobText = string.format(
-        trSafeValue("progress_source_jobs", "%d/%d source jobs finished"),
-        finishedSourceJobs, #(multiTrackQueue.jobs or {}))
-    if currentSourceJob and currentSourceJob.counter then
-        sourceJobText = sourceJobText .. " · " .. UI_PROGRESS.workCounterText(currentSourceJob.counter)
-    end
+    local sourceJobText = UI_PROGRESS.composeMultiTrackQueueSummary(
+        multiTrackQueue.jobs, multiTrackQueue.workflowSource, trSafeValue)
     gfx.setfont(1, "Arial", PS(10))
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
     gfx.x = nerdBtnX + nerdBtnW + PS(8)
@@ -23698,10 +23870,180 @@ function drawMultiTrackProgressWindow()
 
     -- Individual track progress (only when not in terminal view)
     local numJobs = #multiTrackQueue.jobs
+    -- Stage K-R3.09: the footer/status block is measured BEFORE the job list so the list viewport can be derived from
+    -- the space that really remains above the Cancel button (header, controls, info and footer are reserved first).
+    do
+    local globalElapsed = multiTrackQueue.isPlusRun and math.floor(uiNow() - multiTrackQueue.elapsedStartedAt)
+        or os.time() - (multiTrackQueue.globalStartTime or os.time())
+    local completedJobs, totalAudioDur, completedAudioDur = 0, 0, 0
+    for _, job in ipairs(multiTrackQueue.jobs) do
+        totalAudioDur = totalAudioDur + (job.audioDuration or 0)
+        if job.done then
+            completedJobs = completedJobs + 1
+            if not job.workerFailed then completedAudioDur = completedAudioDur + (job.audioDuration or 0) end
+        end
+    end
+    local realtimeFactor = globalElapsed > 0 and completedAudioDur / globalElapsed or 0
+    local eta = estimateQueueEta(multiTrackQueue.jobs)
+
+    -- Keep the UI minimal in terminal view (like the single-track Processing window).
+    local summaryLine1, summaryLine2 = nil, nil
+    if not terminalViewActive then
+        local function trSafeProgress(key, fallback)
+            local v = T(key)
+            if not v or v == "" or v == key or v == key:gsub("_", " ") then
+                return fallback
+            end
+            return v
+        end
+
+        -- Count expected stems
+        local selectedStemCount = 0
+        local countSet = (multiTrackQueue.isDrumKitWorkflow or isDrumKitWorkflowActive()) and DRUMKIT_STEMS or STEMS
+        local mtIs6Stem = isEffectiveRun6Stem()
+        for _, stem in ipairs(countSet) do
+            if stem.selected and (not stem.sixStemOnly or mtIs6Stem) then
+                selectedStemCount = selectedStemCount + 1
+            end
+        end
+        local expectedStems = multiTrackQueue.expectedStemCount
+        if not expectedStems or expectedStems <= 0 then
+            expectedStems = numJobs * selectedStemCount
+        end
+
+        local processedItemTotal = anyPerItem and ((multiTrackQueue.detectedItemCount or 0) > 0 and multiTrackQueue.detectedItemCount or numJobs) or numJobs
+        local itemUnit = (processedItemTotal == 1) and (T("footer_item") or "item") or (T("footer_items") or "items")
+        local trackUnit = (numJobs == 1) and (T("footer_track") or "track") or (T("footer_tracks") or "tracks")
+        local stemUnit = (expectedStems == 1) and (T("stem") or "stem") or (T("stems") or "stems")
+
+        local activeJobs = 0
+        local waitingJobs = 0
+        for _, job in ipairs(multiTrackQueue.jobs or {}) do
+            if job.done then
+                -- completedJobs already tracked elsewhere
+            elseif job.startTime then
+                activeJobs = activeJobs + 1
+            else
+                waitingJobs = waitingJobs + 1
+            end
+        end
+
+        local summaryDoneCount = anyPerItem and processedItemTotal or numJobs
+        local summaryUnit = anyPerItem and itemUnit or trackUnit
+        local tpl = trSafeProgress("mt_footer_summary_concurrency", "%d/%d %s | Active %d | Waiting %d | Audio %.1fs/%.1fs | %d %s")
+        summaryLine1 = string.format(
+            tpl,
+            completedJobs,
+            summaryDoneCount,
+            summaryUnit,
+            activeJobs,
+            waitingJobs,
+            completedAudioDur,
+            totalAudioDur,
+            expectedStems,
+            stemUnit
+        )
+
+        if realtimeFactor > 0 then
+            local speedFmt = trSafeProgress("mt_footer_est_speed_line", "Est. speed %.2fx realtime")
+            summaryLine2 = string.format(speedFmt, realtimeFactor)
+        else
+            summaryLine2 = T("mt_speed_calc") or "Speed calculating.."
+        end
+        if eta > 0 then
+            local etaMins = math.floor(eta / 60)
+            local etaSecs = math.floor(eta % 60)
+            summaryLine2 = summaryLine2 .. string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
+        end
+    end
+
+    -- (Terminal rendering moved into the shared display area above, so it works in both Seq and Par)
+
+    local totalMins = math.floor(globalElapsed / 60)
+    local totalSecs = math.floor(globalElapsed % 60)
+    local mtTime = T("mt_time") or "Time"
+    local mtCancel = T("mt_cancel") or "ESC=cancel"
+    local cancelBtnText = progressUiLabel("progress_cancel_button", T("cancel") or "Cancel")
+    -- Stage K-R3.02: Queue ETA shows once per footer. In the normal view the single
+    -- copy lives in the bottom-right execution row next to the estimated speed
+    -- (summaryLine2 above), so the left time segment stays plain here. In terminal
+    -- view the estimated-speed row is suppressed, so this gated copy remains the
+    -- footer's only ETA placement for that mode. Localization and the suppression
+    -- gate (eta > 0, backed by estimateQueueEta's reliability gate) are unchanged.
+    local etaText = ""
+    if terminalViewActive and eta and eta > 0 then
+        local etaMins = math.floor(eta / 60)
+        local etaSecs = math.floor(eta % 60)
+        etaText = string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
+    end
+
+    local runModel = effectiveRunModel()
+    local modelDisplay
+    if plusRun then
+        modelDisplay = T(DEREVERB_WORKFLOW.plusSpec(plusRun.workflowMode).labelKey)
+    elseif isDrumKitWorkflowActive() then
+        if isExtractDrumKitWorkflowActive() then
+            modelDisplay = trSafeValue("workflow_edks_label", "Kit Split")
+        else
+            modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit")
+        end
+    else
+        modelDisplay = (runModel == "htdemucs_ft")
+            and (T("model_label_quality") or "Quality")
+            or ((runModel == "htdemucs_6s") and (T("model_label_6stem") or "6-Stem") or (T("model_label_fast") or "Fast"))
+    end
+    local modeDisplay = multiTrackQueue.sequentialMode and (T("sequential") or "Sequential") or (T("parallel") or "Parallel")
+    if (not multiTrackQueue.sequentialMode) and multiTrackQueue.parallelJobLimit then
+        local capLabel = T("mt_parallel_cap") or "Parallel cap %d"
+        modeDisplay = string.format(capLabel, multiTrackQueue.parallelJobLimit)
+    end
+    local leftParts = {
+        string.format("%s: %d:%02d%s", mtTime, totalMins, totalSecs, etaText),
+        modelDisplay,
+        modeDisplay,
+    }
+    local hardware, hardwareTooltip = deriveMultiTrackRuntimeFooter(activeJob)
+    if hardware ~= "" then
+        leftParts[#leftParts + 1] = (hardwareTooltip and hardwareTooltip ~= "")
+            and { text = hardware, tip = hardwareTooltip }
+            or hardware
+    end
+    local rightParts = {}
+    if activeJob then
+        local jobElapsed = os.time() - (activeJob.startTime or os.time())
+        local jobMins = math.floor(jobElapsed / 60)
+        local jobSecs = jobElapsed % 60
+        local currentLabel = activeJob.trackName or "?"
+        if activeJob.perItem and activeJob.sourceTrackName and activeJob.sourceItemDisplayName then
+            currentLabel = activeJob.sourceTrackName .. " - " .. activeJob.sourceItemDisplayName
+        end
+        local audioDurStr = activeJob.audioDuration and string.format("%.1fs", activeJob.audioDuration) or "?"
+        rightParts[#rightParts + 1] = string.format("%s (%s, %d:%02d)", currentLabel, audioDurStr, jobMins, jobSecs)
+    end
+    rightParts[#rightParts + 1] = mtCancel
+    local rightText = table.concat(rightParts, " | ")
+
+    local statusFontSize = math.max(12, PS(11))
+    local statusPadX, statusBlockPadY = PS(10), PS(8)
+    local availableW = math.max(1, w - statusPadX * 2)
+    local gap = PS(12)
+    gfx.setfont(1, "Arial", statusFontSize)
+    local context = UI_DRAW.measureFooterRow(leftParts, rightText, availableW, gap)
+    local execution = UI_DRAW.measureFooterRow(summaryLine1, summaryLine2, availableW, gap)
+    local rowGap = execution.height > 0 and PS(3) or 0
+    local statusBlockH = context.height + execution.height + rowGap + statusBlockPadY * 2
+    local statusBlockY = h - statusBlockH
+    multiTrackQueue._ft = { availableW = availableW, cancelBtnText = cancelBtnText, context = context, execution = execution,
+        rowGap = rowGap, statusBlockH = statusBlockH, statusBlockPadY = statusBlockPadY, statusBlockY = statusBlockY, statusPadX = statusPadX }
+    end
+    multiTrackQueue._ft.rowLabelH = select(3, UI_PROGRESS.readableRowPitch(PS))
     local infoBlockReserve = terminalViewActive and 0 or PS(34)
     local listGap = terminalViewActive and PS(8) or PS(4)
     local listAreaY = displayY
-    local listAreaH = terminalViewActive and displayH or math.max(PS(78), displayH - infoBlockReserve - listGap)
+    -- The viewport never extends below the Cancel button (top = statusBlockY - button height - gap); at least one bar
+    -- height is kept so an extremely small window still shows a clipped first row instead of nothing.
+    local listAreaH = terminalViewActive and displayH or math.max(PS(18), math.min(displayH - infoBlockReserve - listGap,
+        multiTrackQueue._ft.statusBlockY - PS(28) - PS(10) - PS(4) - listAreaY))
     local infoY = listAreaY + listAreaH + listGap
 
     if terminalViewActive then
@@ -23923,7 +24265,7 @@ function drawMultiTrackProgressWindow()
         for i = startLine, #(multiTrackQueue.terminalLines or {}) do
             if lineY < displayY + displayH - PS(5) then
                 local line = multiTrackQueue.terminalLines[i] or ""
-                if #line > 100 then line = line:sub(1, 97) .. ".." end
+                line = UI_DRAW.truncateUtf8Chars(line, 100, "..")
                 -- Per-track tint (line prefixes are like: [3] ...). Headers use the same track tint.
                 local lineTrackIdx = tonumber(line:match("^%[(%d+)%]"))
                 local lineAccent = (lineTrackIdx and jobBarColor(lineTrackIdx)) or nil
@@ -23989,23 +24331,23 @@ function drawMultiTrackProgressWindow()
             gfx.drawstr(msg)
         end
         local trackY = listAreaY
-        local defaultTrackSpacing = PS(30)
-        local minTrackSpacing = PS(22)
-        local trackSpacing = defaultTrackSpacing
-        if numJobs > 0 then
-            trackSpacing = math.max(minTrackSpacing, math.floor(listAreaH / numJobs))
-        end
+        -- Stage K-R3.08: one readable row pitch derived from the real font metrics and UI scale (identity text,
+        -- progress bar and the right-aligned model label beneath it). It never tightens with queue size: small
+        -- queues keep the compact pitch without stretching; larger queues overflow naturally and every job
+        -- stays reachable through the scrollbar, wheel and keyboard.
+        local trackSpacing = UI_PROGRESS.readableRowPitch(PS)
 
         local visibleStart = 1
         local visibleEnd = numJobs
         local scrollNeeded = false
         local visibleRows = numJobs
         local scrollTrackX, scrollTrackY, scrollTrackH, thumbY, thumbH
-        if (numJobs * trackSpacing) > listAreaH then
+        multiTrackQueue._scrollActive = false
+        if (numJobs * trackSpacing) > listAreaH and numJobs > math.max(1, math.floor(listAreaH / trackSpacing)) then
             scrollNeeded = true
-            trackSpacing = minTrackSpacing
             visibleRows = math.max(1, math.floor(listAreaH / trackSpacing))
             local maxScroll = math.max(0, numJobs - visibleRows)
+            multiTrackQueue._maxScroll, multiTrackQueue._visibleRows = maxScroll, visibleRows
             local listHover = mx >= displayX and mx <= displayX + displayW and my >= listAreaY and my <= listAreaY + listAreaH
             scrollTrackX = displayX + displayW - PS(5)
             scrollTrackY = listAreaY
@@ -24015,14 +24357,18 @@ function drawMultiTrackProgressWindow()
             thumbY = scrollTrackY + math.floor(thumbTravel * ((multiTrackQueue.listScroll or 0) / math.max(1, maxScroll)))
             local scrollHover = mx >= scrollTrackX - PS(6) and mx <= scrollTrackX + PS(8) and my >= scrollTrackY and my <= scrollTrackY + scrollTrackH
 
-            local wheelDelta = (tonumber(mouseWheel) or 0) - (tonumber(multiTrackQueue.lastMouseWheel) or 0)
-            if (listHover or scrollHover) and wheelDelta ~= 0 then
+            if multiTrackQueue.lastMouseWheel == nil then
+                multiTrackQueue.lastMouseWheel = tonumber((_G["gfx"] and _G["gfx"]["mouse_wheel"]) or mouseWheel) or 0
+            end
+            local wheelDelta = (tonumber((_G["gfx"] and _G["gfx"]["mouse_wheel"]) or mouseWheel) or 0) - (tonumber(multiTrackQueue.lastMouseWheel) or 0)
+            if (listHover or scrollHover) and wheelDelta ~= 0 and not multiTrackQueue.listScrollDragging then
                 local step = math.max(1, math.floor(math.abs(wheelDelta) / 120))
                 local delta = (wheelDelta > 0) and -step or step
                 multiTrackQueue.listScroll = math.max(0, math.min(maxScroll, (multiTrackQueue.listScroll or 0) + delta))
             end
 
             if scrollHover and mouseDown and not multiTrackQueue.wasMouseDown then
+                multiTrackQueue._scrollActive = true
                 if my >= thumbY and my <= thumbY + thumbH then
                     multiTrackQueue.listScrollDragging = true
                     multiTrackQueue.listScrollDragOffset = my - thumbY
@@ -24034,11 +24380,13 @@ function drawMultiTrackProgressWindow()
                     else
                         multiTrackQueue.listScroll = math.min(maxScroll, (multiTrackQueue.listScroll or 0) + page)
                     end
+                    thumbY = scrollTrackY + math.floor(thumbTravel * ((multiTrackQueue.listScroll or 0) / math.max(1, maxScroll)))
                 end
             end
 
             if multiTrackQueue.listScrollDragging then
                 if mouseDown then
+                    multiTrackQueue._scrollActive = true
                     local thumbTravelNow = math.max(0, scrollTrackH - thumbH)
                     local rel = my - scrollTrackY - (multiTrackQueue.listScrollDragOffset or 0)
                     local thumbPos = math.max(0, math.min(thumbTravelNow, rel))
@@ -24060,21 +24408,28 @@ function drawMultiTrackProgressWindow()
         end
 
         gfx.setfont(1, "Arial", PS(10))
+        if multiTrackQueue._scrollActive then GUI.uiClickedThisFrame = true end
         for i = visibleStart, visibleEnd do
             local job = multiTrackQueue.jobs[i]
             local rowIdx = i - visibleStart
             local yPos = trackY + rowIdx * trackSpacing
+            local tBarX = barX + PS(120)
 
-            -- Track name
+            -- Track name: row identity label (stable job number + actual selected
+            -- audio duration) so duplicate names stay distinguishable. Only the
+            -- name segment shortens to fit the label area; whenever it does, the
+            -- full label is kept as the row tooltip.
             gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
             gfx.x = barX
             gfx.y = yPos
-            local displayName = job.trackName
-            if #displayName > 20 then displayName = displayName:sub(1, 17) .. ".." end
+            local displayName, rowLabelTooltip = UI_PROGRESS.formatProgressJobLabel(job, tBarX - barX)
             gfx.drawstr(displayName)
+            if rowLabelTooltip and mx >= barX and mx <= tBarX and my >= yPos and my <= yPos + trackSpacing then
+                tooltipText = rowLabelTooltip
+                tooltipX, tooltipY = mx + PS(10), my + PS(15)
+            end
 
             -- Track progress bar
-            local tBarX = barX + PS(120)
             local tBarW = barW - PS(150)
             local tBarH = math.max(PS(14), math.min(PS(18), trackSpacing - PS(6)))
 
@@ -24152,6 +24507,9 @@ function drawMultiTrackProgressWindow()
                     if work then stageText = stageText .. " · " .. work end
                 elseif hasProgressActivity then
                     stageText = UI_PROGRESS.workCounterText(job.counter) or normalizeProgressStage(job.stage)
+                    if job.counter then
+                        stageText = UI_PROGRESS.composeStageLabel(stageText, workflowSource, job.workflowMode, job.stage, job.rawPercent)
+                    end
                 elseif isActiveDrumKitPrestart then
                     stageText = T("progress_stage_loading_drum_model") or "Loading drum model..."
                 else
@@ -24176,6 +24534,40 @@ function drawMultiTrackProgressWindow()
             gfx.x = tBarX + tBarW + PS(8)
             gfx.y = yPos + PS(2)
             gfx.drawstr(rowDetPct ~= nil and string.format("%d%%", rowDetPct) or "…")
+
+            -- Active model label beneath each job's progress bar, right-aligned (or bar hover when compressed)
+            tooltipText, tooltipX, tooltipY = UI_PROGRESS.drawRightAlignedModelLabel({
+                info = UI_PROGRESS.resolveActiveModelInfo({
+                    workflowMode = job.workflowMode or (job.plusRunOptions and job.plusRunOptions.workflowMode) or multiTrackQueue.workflowMode,
+                    workflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or ""),
+                    configuredModel = (job.plusRunOptions and job.plusRunOptions.model) or job.model or effectiveRunModel(),
+                    requestedStage2Model = job.requestedStage2Model or multiTrackQueue.requestedStage2Model,
+                    stageIndex = job.stageIndex,
+                    rawStage = job.rawStage,
+                    stage = job.stage,
+                    counter = job.counter,
+                    rawPercent = job.rawPercent or job.percent,
+                    observedModel = job.observedModel,
+                    done = job.done == true,
+                    started = job.startTime ~= nil,
+                    trFn = trSafeValue,
+                }),
+                -- A label that would extend below the viewport (only when the viewport is shorter than one row) is not
+                -- drawn; the bar stays the hover target for the model tooltip (truthful fallback, never overlaps Cancel).
+                hideLabel = (yPos + tBarH + PS(1) + multiTrackQueue._ft.rowLabelH) > (listAreaY + listAreaH) + 0.5,
+                hitRect = { x = tBarX, y = yPos, w = tBarW, h = tBarH },
+                xRight = tBarX + tBarW,
+                y = yPos + tBarH + PS(1),
+                maxW = tBarW,
+                fontSize = PS(8),
+                mx = mx,
+                my = my,
+                tooltipText = tooltipText,
+                tooltipX = tooltipX,
+                tooltipY = tooltipY,
+                tooltipPad = PS(10),
+                tooltipPadY = PS(15),
+            })
         end
 
         if scrollNeeded then
@@ -24202,171 +24594,17 @@ function drawMultiTrackProgressWindow()
         infoY = listAreaY + listAreaH + listGap
     end
 
-    local globalElapsed = multiTrackQueue.isPlusRun and math.floor(uiNow() - multiTrackQueue.elapsedStartedAt)
-        or os.time() - (multiTrackQueue.globalStartTime or os.time())
-    local completedJobs, totalAudioDur, completedAudioDur = 0, 0, 0
-    local activeJob
-    for _, job in ipairs(multiTrackQueue.jobs) do
-        totalAudioDur = totalAudioDur + (job.audioDuration or 0)
-        if job.done then
-            completedJobs = completedJobs + 1
-            if not job.workerFailed then completedAudioDur = completedAudioDur + (job.audioDuration or 0) end
-        elseif job.startTime and not activeJob then
-            activeJob = job
-        end
-    end
-    local realtimeFactor = globalElapsed > 0 and completedAudioDur / globalElapsed or 0
-    local eta = estimateQueueEta(multiTrackQueue.jobs)
-
-    -- Keep the UI minimal in terminal view (like the single-track Processing window).
-    local summaryLine1, summaryLine2 = nil, nil
-    if not terminalViewActive then
-        local function trSafeProgress(key, fallback)
-            local v = T(key)
-            if not v or v == "" or v == key or v == key:gsub("_", " ") then
-                return fallback
-            end
-            return v
-        end
-
-        -- Count expected stems
-        local selectedStemCount = 0
-        local countSet = (multiTrackQueue.isDrumKitWorkflow or isDrumKitWorkflowActive()) and DRUMKIT_STEMS or STEMS
-        local mtIs6Stem = isEffectiveRun6Stem()
-        for _, stem in ipairs(countSet) do
-            if stem.selected and (not stem.sixStemOnly or mtIs6Stem) then
-                selectedStemCount = selectedStemCount + 1
-            end
-        end
-        local expectedStems = multiTrackQueue.expectedStemCount
-        if not expectedStems or expectedStems <= 0 then
-            expectedStems = numJobs * selectedStemCount
-        end
-
-        local processedItemTotal = anyPerItem and ((multiTrackQueue.detectedItemCount or 0) > 0 and multiTrackQueue.detectedItemCount or numJobs) or numJobs
-        local itemUnit = (processedItemTotal == 1) and (T("footer_item") or "item") or (T("footer_items") or "items")
-        local trackUnit = (numJobs == 1) and (T("footer_track") or "track") or (T("footer_tracks") or "tracks")
-        local stemUnit = (expectedStems == 1) and (T("stem") or "stem") or (T("stems") or "stems")
-
-        local activeJobs = 0
-        local waitingJobs = 0
-        for _, job in ipairs(multiTrackQueue.jobs or {}) do
-            if job.done then
-                -- completedJobs already tracked elsewhere
-            elseif job.startTime then
-                activeJobs = activeJobs + 1
-            else
-                waitingJobs = waitingJobs + 1
-            end
-        end
-
-        local summaryDoneCount = anyPerItem and processedItemTotal or numJobs
-        local summaryUnit = anyPerItem and itemUnit or trackUnit
-        local tpl = trSafeProgress("mt_footer_summary_concurrency", "%d/%d %s | Active %d | Waiting %d | Audio %.1fs/%.1fs | %d %s")
-        summaryLine1 = string.format(
-            tpl,
-            completedJobs,
-            summaryDoneCount,
-            summaryUnit,
-            activeJobs,
-            waitingJobs,
-            completedAudioDur,
-            totalAudioDur,
-            expectedStems,
-            stemUnit
-        )
-
-        if realtimeFactor > 0 then
-            local speedFmt = trSafeProgress("mt_footer_est_speed_line", "Est. speed %.2fx realtime")
-            summaryLine2 = string.format(speedFmt, realtimeFactor)
-        else
-            summaryLine2 = T("mt_speed_calc") or "Speed calculating.."
-        end
-        if eta > 0 then
-            local etaMins = math.floor(eta / 60)
-            local etaSecs = math.floor(eta % 60)
-            summaryLine2 = summaryLine2 .. string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
-        end
-    end
-
-    -- (Terminal rendering moved into the shared display area above, so it works in both Seq and Par)
-
-    local totalMins = math.floor(globalElapsed / 60)
-    local totalSecs = math.floor(globalElapsed % 60)
-    local mtTime = T("mt_time") or "Time"
-    local mtCancel = T("mt_cancel") or "ESC=cancel"
-    local cancelBtnText = progressUiLabel("progress_cancel_button", T("cancel") or "Cancel")
-    local etaText = ""
-    if eta and eta > 0 then
-        local etaMins = math.floor(eta / 60)
-        local etaSecs = math.floor(eta % 60)
-        etaText = string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
-    end
-
-    local runModel = effectiveRunModel()
-    local modelDisplay
-    if plusRun then
-        modelDisplay = T(DEREVERB_WORKFLOW.plusSpec(plusRun.workflowMode).labelKey)
-            .. (plusRun.workflowMode == "vocal_dereverb" and " (ViperX + FoxJoy)" or " (ViperX RoFormer)")
-    elseif isDrumKitWorkflowActive() then
-        if isExtractDrumKitWorkflowActive() then
-            local mLabel = (runModel == "htdemucs_ft")
-                and (T("model_label_quality") or "Quality")
-                or ((runModel == "htdemucs_6s") and trSafeValue("main_kit_six_stem", "6-Stem") or trSafeValue("model_label_fast", "Fast"))
-            modelDisplay = trSafeValue("workflow_edks_label", "Kit Split") .. " (" .. mLabel .. " + DrumSep)"
-        else
-            modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit") .. " (DrumSep)"
-        end
-    else
-        modelDisplay = (runModel == "htdemucs_ft")
-            and (T("model_label_quality") or "Quality")
-            or ((runModel == "htdemucs_6s") and (T("model_label_6stem") or "6-Stem") or (T("model_label_fast") or "Fast"))
-    end
-    local modeDisplay = multiTrackQueue.sequentialMode and (T("sequential") or "Sequential") or (T("parallel") or "Parallel")
-    if (not multiTrackQueue.sequentialMode) and multiTrackQueue.parallelJobLimit then
-        local capLabel = T("mt_parallel_cap") or "Parallel cap %d"
-        modeDisplay = string.format(capLabel, multiTrackQueue.parallelJobLimit)
-    end
-    local leftParts = {
-        string.format("%s: %d:%02d%s", mtTime, totalMins, totalSecs, etaText),
-        modelDisplay,
-        modeDisplay,
-    }
-    local hardware = deriveMultiTrackRuntimeFooter(activeJob)
-    if hardware ~= "" then leftParts[#leftParts + 1] = hardware end
-    local rightParts = {}
-    if activeJob then
-        local jobElapsed = os.time() - (activeJob.startTime or os.time())
-        local jobMins = math.floor(jobElapsed / 60)
-        local jobSecs = jobElapsed % 60
-        local currentLabel = activeJob.trackName or "?"
-        if activeJob.perItem and activeJob.sourceTrackName and activeJob.sourceItemDisplayName then
-            currentLabel = activeJob.sourceTrackName .. " - " .. activeJob.sourceItemDisplayName
-        end
-        local audioDurStr = activeJob.audioDuration and string.format("%.1fs", activeJob.audioDuration) or "?"
-        rightParts[#rightParts + 1] = string.format("%s (%s, %d:%02d)", currentLabel, audioDurStr, jobMins, jobSecs)
-    end
-    rightParts[#rightParts + 1] = mtCancel
-    local leftText = table.concat(leftParts, " | ")
-    local rightText = table.concat(rightParts, " | ")
-
-    local statusFontSize = math.max(12, PS(11))
-    local statusPadX, statusBlockPadY = PS(10), PS(8)
-    local availableW = math.max(1, w - statusPadX * 2)
-    local gap = PS(12)
-    gfx.setfont(1, "Arial", statusFontSize)
-    local context = UI_DRAW.measureFooterRow(leftText, rightText, availableW, gap)
-    local execution = UI_DRAW.measureFooterRow(summaryLine1, summaryLine2, availableW, gap)
-    local rowGap = execution.height > 0 and PS(3) or 0
-    local statusBlockH = context.height + execution.height + rowGap + statusBlockPadY * 2
-    local statusBlockY = h - statusBlockH
+    local ft = multiTrackQueue._ft
+    local availableW, cancelBtnText, context, execution, rowGap, statusBlockH, statusBlockPadY, statusBlockY, statusPadX =
+        ft.availableW, ft.cancelBtnText, ft.context, ft.execution, ft.rowGap, ft.statusBlockH, ft.statusBlockPadY, ft.statusBlockY, ft.statusPadX
+    gfx.setfont(1, "Arial", math.max(12, PS(11)))  -- same font the footer rows were measured with
     gfx.set(THEME.inputBg[1], THEME.inputBg[2], THEME.inputBg[3], 1)
     gfx.rect(0, statusBlockY, w, statusBlockH, 1)
     gfx.set(THEME.border[1], THEME.border[2], THEME.border[3], 1)
     gfx.rect(0, statusBlockY, w, statusBlockH, 0)
 
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-    UI_DRAW.drawFooterRow(context, statusPadX, statusBlockY + statusBlockPadY, availableW)
+    tooltipText, tooltipX, tooltipY = UI_DRAW.drawFooterRow(context, statusPadX, statusBlockY + statusBlockPadY, availableW, tooltipText, tooltipX, tooltipY)
     UI_DRAW.drawFooterRow(execution, statusPadX, statusBlockY + statusBlockPadY + context.height + rowGap, availableW)
 
     -- Explicit cancel button in multi-track processing window (same behavior as ESC / window close).
@@ -24383,7 +24621,7 @@ function drawMultiTrackProgressWindow()
     gfx.x = cancelBtnX + (cancelBtnW - cancelTextW) / 2
     gfx.y = cancelBtnY + math.floor((cancelBtnH - gfx.texth) / 2)
     gfx.drawstr(cancelBtnText)
-    if cancelHover then
+    if cancelHover and not multiTrackQueue.listScrollDragging and not multiTrackQueue._scrollActive then
         GUI.uiClickedThisFrame = true
         tooltipText = progressUiLabel("progress_cancel_tooltip", progressUiLabel("tooltip_cancel_processing", "Cancel separation"))
         tooltipX, tooltipY = mx + PS(10), my + PS(15)
@@ -24414,6 +24652,7 @@ function drawMultiTrackProgressWindow()
     end
 
     -- === DRAW TOOLTIP (on top of everything, with STEM colors) ===
+    if multiTrackQueue.listScrollDragging or multiTrackQueue._scrollActive then tooltipText = nil end
     if tooltipText then
         gfx.setfont(1, "Arial", PS(11))
         local padding = PS(8)
@@ -24425,7 +24664,7 @@ function drawMultiTrackProgressWindow()
     -- Track mouse state for next frame
     multiTrackQueue.wasMouseDown = mouseDown
     multiTrackQueue.wasRightMouseDown = rightMouseDown
-    multiTrackQueue.lastMouseWheel = tonumber(mouseWheel) or 0
+    multiTrackQueue.lastMouseWheel = tonumber(gfx.mouse_wheel) or 0
 
     gfx.update()
 
@@ -24434,6 +24673,12 @@ function drawMultiTrackProgressWindow()
     if not utilityMode then
         UI_Window.handleArtAdvance(multiTrackQueue, mouseDown, char)
     end
+
+    -- Keyboard scrolling of the job list (Up/Down row, PageUp/PageDown viewport, Home/End). Only scrolling keys are
+    -- consumed; Escape/window-close still cancel and no key activates Cancel.
+    local keyScroll = UI_DRAW.keyboardScroll(char, multiTrackQueue.listScroll or 0, multiTrackQueue._maxScroll or 0,
+        1, math.max(1, (multiTrackQueue._visibleRows or 1) - 1))
+    if keyScroll then multiTrackQueue.listScroll = keyScroll end
 
     -- Check for cancel
     if char == -1 or char == 27 or cancelClicked then
@@ -24562,7 +24807,9 @@ _sep.showMultiTrackProgressWindow = function()
     GUI.snapshotMainGeometry()
     local winW, winH, winX, winY = GUI.applyLiveGeometry(840, 600)
     multiTrackQueue.listScroll = 0
-    multiTrackQueue.lastMouseWheel = 0
+    multiTrackQueue.listScrollDragging = false
+    multiTrackQueue.listScrollDragOffset = 0
+    multiTrackQueue.lastMouseWheel = gfx.mouse_wheel or 0
     multiTrackQueue.nextFrameAt = 0
     multiTrackQueue.nextPollAt = 0
     multiTrackQueue.windowTitle = getMultiTrackWindowTitle()

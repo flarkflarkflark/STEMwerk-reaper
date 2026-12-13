@@ -29,80 +29,302 @@ local function requireDep(name)
     return v
 end
 
-function M._wrapTextToWidth(text, maxWidth, breakLongWords)
+local function appendLineWord(lines, segs, line, lineSegs, word, tip)
+    if line == "" then
+        line = word
+    else
+        line = line .. " " .. word
+    end
+    local last = lineSegs[#lineSegs]
+    if last and last.tip == tip then
+        last.text = last.text .. " " .. word
+    else
+        lineSegs[#lineSegs + 1] = { text = word, tip = tip }
+    end
+    return line
+end
+
+local function flushWrappedLine(lines, segs, line, lineSegs)
+    lines[#lines + 1] = line
+    segs[#segs + 1] = lineSegs
+end
+
+function M._wrapRunsToWidth(runs, maxWidth, breakLongWords)
     local out = {}
-    for raw in (tostring(text or "") .. "\n"):gmatch("(.-)\n") do
-        if raw == "" then
-            out[#out + 1] = ""
-        else
-            local line = ""
-            for word in raw:gmatch("%S+") do
-                if breakLongWords and gfx.measurestr(word) > maxWidth then
-                    if line ~= "" then out[#out + 1] = line; line = "" end
-                    local glyphs = utf8.len(word) and "[%z\1-\127\194-\244][\128-\191]*" or "."
-                    for glyph in word:gmatch(glyphs) do
-                        if line ~= "" and gfx.measurestr(line .. glyph) > maxWidth then
-                            out[#out + 1] = line
-                            line = ""
-                        end
-                        line = line .. glyph
-                    end
-                elseif line == "" then
-                    line = word
+    local outSegs = {}
+    local runList = type(runs) == "table" and runs or { { text = runs } }
+    for _, run in ipairs(runList) do
+        local runText = type(run) == "table" and run.text or run
+        local runTip = type(run) == "table" and run.tip or nil
+        if runTip == "" then runTip = nil end
+        for raw in (tostring(runText or "") .. "\n"):gmatch("(.-)\n") do
+            if raw == "" then
+                if #runList == 1 then
+                    out[#out + 1] = ""
+                    outSegs[#outSegs + 1] = {}
+                end
+            else
+                local line = out[#out] or ""
+                local lineSegs = outSegs[#outSegs] or {}
+                if #out > 0 and #runList > 1 then
+                    out[#out] = nil
+                    outSegs[#outSegs] = nil
                 else
-                    local candidate = line .. " " .. word
-                    if gfx.measurestr(candidate) <= maxWidth then
-                        line = candidate
+                    line = ""
+                    lineSegs = {}
+                end
+                for word in raw:gmatch("%S+") do
+                    if breakLongWords and gfx.measurestr(word) > maxWidth then
+                        if line ~= "" then
+                            flushWrappedLine(out, outSegs, line, lineSegs)
+                            line = ""
+                            lineSegs = {}
+                        end
+                        local glyphs = utf8.len(word) and "[%z\1-\127\194-\244][\128-\191]*" or "."
+                        for glyph in word:gmatch(glyphs) do
+                            if line ~= "" and gfx.measurestr(line .. glyph) > maxWidth then
+                                flushWrappedLine(out, outSegs, line, lineSegs)
+                                line = ""
+                                lineSegs = {}
+                            end
+                            line = line .. glyph
+                        end
+                        if line ~= "" then
+                            lineSegs[#lineSegs + 1] = { text = line, tip = runTip }
+                        end
+                    elseif line == "" then
+                        line = appendLineWord(out, outSegs, line, lineSegs, word, runTip)
                     else
-                        out[#out + 1] = line
-                        line = word
+                        local candidate = line .. " " .. word
+                        if gfx.measurestr(candidate) <= maxWidth then
+                            line = appendLineWord(out, outSegs, line, lineSegs, word, runTip)
+                        else
+                            flushWrappedLine(out, outSegs, line, lineSegs)
+                            line = word
+                            lineSegs = { { text = word, tip = runTip } }
+                        end
                     end
                 end
-            end
-            if line ~= "" then
-                out[#out + 1] = line
+                if line ~= "" then
+                    flushWrappedLine(out, outSegs, line, lineSegs)
+                end
             end
         end
     end
     if #out > 0 and out[#out] == "" then
         out[#out] = nil
+        outSegs[#outSegs] = nil
     end
+    return out, outSegs
+end
+
+function M._wrapTextToWidth(text, maxWidth, breakLongWords)
+    local out = M._wrapRunsToWidth({ { text = text } }, maxWidth, breakLongWords)
     return out
+end
+
+local function normalizeFooterInput(spec)
+    if type(spec) ~= "table" then
+        local text = spec and tostring(spec) or ""
+        return text, { { text = text } }
+    end
+    local runs = {}
+    local parts = {}
+    for _, part in ipairs(spec) do
+        local txt = type(part) == "table" and tostring(part.text or "") or tostring(part or "")
+        local tip = type(part) == "table" and part.tip or nil
+        if txt ~= "" then
+            if #runs > 0 then
+                runs[#runs + 1] = { text = "|" }
+                parts[#parts + 1] = "|"
+            end
+            runs[#runs + 1] = { text = txt, tip = (tip and tip ~= "") and tip or nil }
+            parts[#parts + 1] = txt
+        end
+    end
+    return table.concat(parts, " "), runs
 end
 
 -- Measure both columns before placing a footer so neither side loses data.
 function M.measureFooterRow(left, right, width, gap)
+    local leftText, leftRuns = normalizeFooterInput(left)
+    local rightText, rightRuns = normalizeFooterInput(right)
     local usable = math.max(2, width - gap)
     local leftWidth = usable
-    if right and right ~= "" then
-        local leftNeed = gfx.measurestr(left or "")
-        local rightNeed = gfx.measurestr(right)
+    if rightText ~= "" then
+        local leftNeed = gfx.measurestr(leftText)
+        local rightNeed = gfx.measurestr(rightText)
         if leftNeed + rightNeed > 0 then
             leftWidth = math.min(usable * 0.7, math.max(usable * 0.3, usable * leftNeed / (leftNeed + rightNeed)))
         end
     end
     local rightWidth = math.max(1, usable - leftWidth)
-    local leftLines = M._wrapTextToWidth(left, leftWidth, true)
-    local rightLines = M._wrapTextToWidth(right, rightWidth, true)
+    local leftLines, leftSegs = M._wrapRunsToWidth(leftRuns, leftWidth, true)
+    local rightLines, rightSegs = M._wrapRunsToWidth(rightRuns, rightWidth, true)
     return {
         left = leftLines, right = rightLines,
+        leftSegments = leftSegs, rightSegments = rightSegs,
+        leftW = leftWidth, rightW = rightWidth,
         height = math.max(#leftLines, #rightLines) * gfx.texth,
     }
 end
 
-function M.drawFooterRow(row, x, y, width)
+local function hitTestSegments(segs, lineX, lineY, lineH, mx, my)
+    if not segs or my < lineY or my >= lineY + lineH then
+        return nil
+    end
+    local acc = ""
+    for _, seg in ipairs(segs) do
+        local prefix = acc == "" and "" or (acc .. " ")
+        if seg.tip then
+            local x1 = lineX + (prefix ~= "" and gfx.measurestr(prefix) or 0)
+            local x2 = x1 + gfx.measurestr(seg.text)
+            if mx >= x1 and mx <= x2 then
+                return seg.tip
+            end
+        end
+        acc = prefix .. seg.text
+    end
+    return nil
+end
+
+function M.drawFooterRow(row, x, y, width, curTip, curX, curY)
+    local allowTooltip = not (SETTINGS and SETTINGS.tooltips == false)
+    local mx = allowTooltip and (tonumber(gfx.mouse_x) or 0) or 0
+    local my = allowTooltip and (tonumber(gfx.mouse_y) or 0) or 0
+    local lineH = gfx.texth
+    local hitTip = nil
     for i, line in ipairs(row.left) do
-        gfx.x, gfx.y = x, y + (i - 1) * gfx.texth
+        local ly = y + (i - 1) * lineH
+        gfx.x, gfx.y = x, ly
         gfx.drawstr(line)
+        if allowTooltip and not hitTip and row.leftSegments then
+            hitTip = hitTestSegments(row.leftSegments[i], x, ly, lineH, mx, my)
+        end
     end
     for i, line in ipairs(row.right) do
-        gfx.x, gfx.y = x + width - gfx.measurestr(line), y + (i - 1) * gfx.texth
+        local lx = x + width - gfx.measurestr(line)
+        local ly = y + (i - 1) * lineH
+        gfx.x, gfx.y = lx, ly
         gfx.drawstr(line)
+        if allowTooltip and not hitTip and row.rightSegments then
+            hitTip = hitTestSegments(row.rightSegments[i], lx, ly, lineH, mx, my)
+        end
     end
+    if hitTip then
+        return hitTip, mx + 10, my + 15
+    end
+    return curTip, curX, curY
+end
+
+function M.sanitizeUtf8(text)
+    local s = tostring(text or "")
+    if s == "" or utf8.len(s) then
+        return s
+    end
+    local out = {}
+    local i, len = 1, #s
+    while i <= len do
+        local ok, errPos = utf8.len(s, i)
+        if ok then
+            out[#out + 1] = s:sub(i)
+            break
+        end
+        if errPos > i then
+            out[#out + 1] = s:sub(i, errPos - 1)
+        end
+        out[#out + 1] = "\xEF\xBF\xBD"
+        i = errPos + 1
+    end
+    return table.concat(out)
+end
+
+local function isClusterExtend(cp, prevCp)
+    if prevCp == 0x200D then return true end
+    if cp == 0x200D then return true end
+    if (cp >= 0x0300 and cp <= 0x036F)
+        or (cp >= 0x1AB0 and cp <= 0x1AFF)
+        or (cp >= 0x1DC0 and cp <= 0x1DFF)
+        or (cp >= 0x20D0 and cp <= 0x20FF)
+        or (cp >= 0xFE20 and cp <= 0xFE2F)
+        or (cp >= 0xFE00 and cp <= 0xFE0F)
+        or (cp >= 0xE0100 and cp <= 0xE01EF)
+        or (cp >= 0x1F3FB and cp <= 0x1F3FF)
+    then
+        return true
+    end
+    return false
+end
+
+function M.utf8ClusterEnds(text)
+    local s = M.sanitizeUtf8(text)
+    local ends = {}
+    local prevCp = nil
+    local riCount = 0
+    for pos, cp in utf8.codes(s) do
+        local nextByte = utf8.offset(s, 2, pos)
+        local endByte = nextByte and (nextByte - 1) or #s
+        local isRI = (cp >= 0x1F1E6 and cp <= 0x1F1FF)
+        if #ends > 0 and (isClusterExtend(cp, prevCp) or (isRI and riCount % 2 == 1)) then
+            ends[#ends] = endByte
+        else
+            ends[#ends + 1] = endByte
+        end
+        riCount = isRI and (riCount + 1) or 0
+        prevCp = cp
+    end
+    return s, ends
+end
+
+function M.truncateUtf8ToWidth(text, maxW, suffix, measureFn)
+    measureFn = measureFn or (gfx and gfx.measurestr)
+    suffix = tostring(suffix or "..")
+    local s, ends = M.utf8ClusterEnds(text)
+    if not measureFn or not maxW or maxW <= 0 then
+        return s, false
+    end
+    if measureFn(s) <= maxW then
+        return s, false
+    end
+    local lo, hi, best = 1, #ends, 0
+    while lo <= hi do
+        local mid = math.floor((lo + hi) / 2)
+        local cand = s:sub(1, ends[mid]) .. suffix
+        if measureFn(cand) <= maxW then
+            best = mid
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    if best > 0 then
+        return s:sub(1, ends[best]) .. suffix, true
+    end
+    if measureFn(suffix) <= maxW then
+        return suffix, true
+    end
+    return "", true
+end
+
+function M.truncateUtf8Chars(text, maxChars, suffix)
+    suffix = tostring(suffix or "..")
+    local s, ends = M.utf8ClusterEnds(text)
+    if not maxChars or maxChars <= 0 then
+        return ""
+    end
+    if #ends <= maxChars then
+        return s
+    end
+    local _, suffixEnds = M.utf8ClusterEnds(suffix)
+    local keep = math.max(0, maxChars - #suffixEnds)
+    if keep > 0 and ends[keep] then
+        return s:sub(1, ends[keep]) .. suffix
+    end
+    return (#suffixEnds <= maxChars) and suffix or ""
 end
 
 function M.fitTextToBox(text, availableW, baseFontSize, minFontSize)
-    text = tostring(text or "")
+    text = M.sanitizeUtf8(text)
     local fontSize = baseFontSize
     gfx.setfont(1, "Arial", fontSize)
     local tw = gfx.measurestr(text)
@@ -112,18 +334,7 @@ function M.fitTextToBox(text, availableW, baseFontSize, minFontSize)
         gfx.setfont(1, "Arial", fontSize)
         tw = gfx.measurestr(text)
         if tw > availableW then
-            local ell = ".."
-            local ellW = gfx.measurestr(ell)
-            local maxW = math.max(0, availableW - ellW)
-            local n = #text
-            while n > 0 and gfx.measurestr(text:sub(1, n)) > maxW do
-                n = n - 1
-            end
-            if n > 0 then
-                text = text:sub(1, n) .. ell
-            else
-                text = ell
-            end
+            text = M.truncateUtf8ToWidth(text, availableW, "..", gfx.measurestr)
             tw = gfx.measurestr(text)
         end
     end
@@ -1145,6 +1356,142 @@ function M.drawButton(x, y, w, h, label, isDefault, color, fontSizeOverride)
     end
 
     return clicked
+end
+
+-- Shared vertical scrollbar state machine and renderer.
+-- Handles mousewheel (when wheelHover is true), thumb drag (even when pointer
+-- drifts horizontally outside the track, releasing cleanly anywhere), track
+-- page clicks, resize/shrink clamping, and optional reversed (bottom-up) range.
+function M.handleVerticalScrollbar(opts)
+    opts = opts or {}
+    local state = opts.state
+    if type(state) ~= "table" then
+        state = {}
+    end
+    local maxScroll = math.max(0, tonumber(opts.maxScroll) or 0)
+    local track = opts.track or {}
+    local tx = tonumber(track.x) or 0
+    local ty = tonumber(track.y) or 0
+    local tw = math.max(1, tonumber(track.w) or 4)
+    local th = math.max(1, tonumber(track.h) or 1)
+    if maxScroll <= 0 or th <= 4 then
+        state.dragging = false
+        state.dragOffset = 0
+        return 0, nil, false
+    end
+
+    local scroll = math.max(0, math.min(maxScroll, tonumber(opts.scroll) or 0))
+    local ratioVal = math.max(0.01, math.min(1.0, tonumber(opts.contentRatio) or 0.5))
+    local thumbMinH = math.max(8, tonumber(opts.thumbMinH) or 18)
+    local thumbH = math.max(thumbMinH, math.min(th, math.floor(th * ratioVal + 0.5)))
+    local travel = math.max(0, th - thumbH)
+    local reversed = opts.reversed == true
+
+    local function thumbYFor(val)
+        local frac = (maxScroll > 0) and (val / maxScroll) or 0
+        if reversed then frac = 1 - frac end
+        return ty + math.floor(travel * frac + 0.5)
+    end
+
+    local thumbY = thumbYFor(scroll)
+    local mx = tonumber(opts.mx) or -1
+    local my = tonumber(opts.my) or -1
+    local hitPadX = math.max(0, tonumber(opts.hitPadX) or 6)
+    local overTrack = mx >= (tx - hitPadX) and mx <= (tx + tw + hitPadX) and my >= ty and my <= (ty + th)
+    local mouseDown = opts.mouseDown == true
+    local wasDown = opts.wasMouseDown == true
+    local locked = opts.locked == true
+    local active = false
+
+    if not locked then
+        local wheelDelta = tonumber(opts.wheelDelta) or 0
+        if opts.wheelHover and wheelDelta ~= 0 and not state.dragging then
+            local nextScroll = scroll + wheelDelta
+            if opts.round ~= false then nextScroll = math.floor(nextScroll + 0.5) end
+            scroll = math.max(0, math.min(maxScroll, nextScroll))
+            thumbY = thumbYFor(scroll)
+        end
+
+        if mouseDown and not wasDown and overTrack then
+            active = true
+            if my >= thumbY and my <= (thumbY + thumbH) then
+                state.dragging = true
+                state.dragOffset = my - thumbY
+            else
+                local pageStep = math.max(1, tonumber(opts.pageStep) or 1)
+                local thumbCenter = thumbY + (thumbH * 0.5)
+                local dir = (my < thumbCenter) and -1 or 1
+                if reversed then dir = -dir end
+                scroll = math.max(0, math.min(maxScroll, scroll + dir * pageStep))
+                thumbY = thumbYFor(scroll)
+            end
+        end
+
+        if state.dragging then
+            if mouseDown then
+                active = true
+                local rel = my - ty - (tonumber(state.dragOffset) or 0)
+                local thumbPos = math.max(0, math.min(travel, rel))
+                local dragFrac = (travel > 0) and (thumbPos / travel) or 0
+                if reversed then dragFrac = 1 - dragFrac end
+                local nextScroll = maxScroll * dragFrac
+                if opts.round ~= false then nextScroll = math.floor(nextScroll + 0.5) end
+                scroll = math.max(0, math.min(maxScroll, nextScroll))
+                thumbY = thumbYFor(scroll)
+            else
+                state.dragging = false
+                state.dragOffset = 0
+            end
+        end
+    else
+        state.dragging = false
+        state.dragOffset = 0
+    end
+
+    local geom = {
+        x = tx,
+        y = ty,
+        w = tw,
+        h = th,
+        thumbY = thumbY,
+        thumbH = thumbH,
+        hovered = overTrack,
+        dragging = state.dragging == true,
+    }
+    return scroll, geom, active
+end
+
+function M.drawVerticalScrollbar(geom, trackCol, thumbCol, trackAlpha, thumbAlpha)
+    if type(geom) ~= "table" then return end
+    local tc = trackCol or { 0.4, 0.4, 0.4 }
+    local ac = thumbCol or { 0.35, 0.65, 0.95 }
+    gfx.set(tc[1] or 0.4, tc[2] or 0.4, tc[3] or 0.4, trackAlpha or 0.40)
+    gfx.rect(geom.x, geom.y, geom.w, geom.h, 1)
+    gfx.set(ac[1] or 0.35, ac[2] or 0.65, ac[3] or 0.95, geom.dragging and 1.0 or (thumbAlpha or 0.90))
+    gfx.rect(geom.x, geom.thumbY, geom.w, geom.thumbH, 1)
+end
+
+-- Shared keyboard scrolling for every scrollable area (Multi-Track list, Component Setup panels, Help,
+-- Result box, ...): Up/Down move one line/row, PageUp/PageDown one viewport, Home/End jump to the ends.
+-- Returns the new (clamped) scroll offset, or nil when `char` is not a scrolling key so callers never
+-- swallow keys meant for anything else (Enter, Escape, Tab, Space, text input ...).
+-- Offsets grow downward (0 = top). Callers pass the step sizes in the unit of their offset.
+function M.keyboardScroll(char, scroll, maxScroll, lineStep, pageStep)
+    local c = tonumber(char)
+    if not c or c <= 0 then return nil end
+    local maxS = math.max(0, tonumber(maxScroll) or 0)
+    local cur = tonumber(scroll) or 0
+    local line = math.max(1, tonumber(lineStep) or 1)
+    local page = math.max(1, tonumber(pageStep) or line)
+    local nextScroll
+    if c == 30064 then nextScroll = cur - line                -- Up
+    elseif c == 1685026670 then nextScroll = cur + line       -- Down
+    elseif c == 1885828464 then nextScroll = cur - page       -- Page Up
+    elseif c == 1885824110 then nextScroll = cur + page       -- Page Down
+    elseif c == 1752132965 then nextScroll = 0                -- Home
+    elseif c == 6647396 then nextScroll = maxS                -- End
+    else return nil end
+    return math.max(0, math.min(maxS, nextScroll))
 end
 
 return M

@@ -272,9 +272,18 @@ local function buildSurfacePrimitives(S)
     }
 end
 
+-- Stage K-R3.01: display labels go through the one shared hardware display-name
+-- formatter. Guarded so this module also works when it is exercised on its own.
+local function hardwareDisplayLabel(name)
+    if type(DEVICE_RUNTIME) == "table" and type(DEVICE_RUNTIME.formatHardwareDisplayName) == "function" then
+        return DEVICE_RUNTIME.formatHardwareDisplayName(name)
+    end
+    return tostring(name or "")
+end
+
 local function deviceDisplayName(device)
     if device.label and device.label ~= "" then
-        return tostring(device.label)
+        return hardwareDisplayLabel(tostring(device.label))
     end
     local id = tostring(device.device or ""):lower()
     if id == "0x7550" then
@@ -283,12 +292,12 @@ local function deviceDisplayName(device)
         if simd == 128 then return "RX 9070 XT" end
         if simd == 96 then return "RX 9070 GRE" end
         if device.family and device.family ~= "" then
-            return "AMD " .. tostring(device.family)
+            return hardwareDisplayLabel("AMD " .. tostring(device.family))
         end
-        return "AMD 0x7550"
+        return hardwareDisplayLabel("AMD 0x7550")
     end
-    if id == "0x15bf" then return "Radeon 780M" end
-    return "AMD " .. tostring(device.device or "")
+    if id == "0x15bf" then return hardwareDisplayLabel("Radeon 780M") end
+    return hardwareDisplayLabel("AMD " .. tostring(device.device or ""))
 end
 
 local function deviceTooltip(device, tr)
@@ -375,6 +384,9 @@ function M.open(ctx)
     local backendMode = ctx.canApply and "auto" or "cpu"
     local focus, scroll, pageScroll = 1, 0, 0
     local panelMax, pageMax = 0, 0
+    local panelScrollState = { dragging = false, dragOffset = 0 }
+    local pageScrollState = { dragging = false, dragOffset = 0 }
+    local scrollbarActive = false
     local stickLog, logSeen, lastProgressKey = true, 0, nil
     local buttons = {}
     local currentClip = nil
@@ -1767,6 +1779,7 @@ function M.open(ctx)
         local clip = { top = midTop, bot = midBot }
 
         -- 2. Scrollable middle page (hardware card, component rows, Details/Plan/Activity).
+        scrollbarActive = false
         local wheel = gfx.mouse_wheel or 0
         local wheelDelta = wheel - lastWheel
         lastWheel = wheel
@@ -1989,9 +2002,10 @@ function M.open(ctx)
 
         -- The document uses the remaining height, with page fallback on very short clients.
         local panelTop = cursor + S(2)
-        local remaining = midBot - panelTop - S(8) + pageScroll
+        local naturalPanelTop = panelTop + pageScroll
+        local remaining = midBot - naturalPanelTop - S(8)
         local panelH = math.max(S(model.GEOMETRY.detailsMin), remaining)
-        local pageContentBottom = panelTop + panelH
+        local pageContentBottom = naturalPanelTop + panelH
         pageMax = math.max(0, math.floor(pageContentBottom + S(8) - midBot))
         -- Tabs
         local tabH = S(27)
@@ -2035,28 +2049,49 @@ function M.open(ctx)
         end
 
         local overPanel = mx >= pad and mx <= pad + contentW and my >= boxTop and my < midBot and my <= boxTop + boxH
-        if wheelDelta ~= 0 and not locked then
-            local step = (wheelDelta > 0 and -1 or 1) * S(34)
-            if overPanel and panelMax > 0 then
-                scroll = math.max(0, math.min(panelMax, scroll + step))
-                stickLog = scroll >= panelMax
-            elseif pageMax > 0 then
-                pageScroll = math.max(0, math.min(pageMax, pageScroll + step))
-            end
+        local prevPanelScroll = scroll
+        -- Keyboard scrolling: Up/Down line, PageUp/PageDown viewport, Home/End. It goes to the region under the
+        -- pointer (outer page when the pointer is on the page outside the panel, otherwise the inner panel when
+        -- it overflows, else the page). Never while the confirmation overlay or a lock owns input; only
+        -- scrolling keys are consumed (Tab/Enter/Space/Escape keep their meaning).
+        local keyRegion
+        if not confirmState and not locked then
+            local onPageOnly = my >= midTop and my <= midBot and not (overPanel and panelMax > 0)
+            if pageMax > 0 and onPageOnly then keyRegion = "page"
+            elseif panelMax > 0 then keyRegion = "panel"
+            elseif pageMax > 0 then keyRegion = "page" end
         end
-        scroll = math.max(0, math.min(panelMax, scroll))
-        pageScroll = math.max(0, math.min(pageMax, pageScroll))
+        if keyRegion == "panel" then
+            local keyScroll = uiDraw.keyboardScroll(ch, scroll, panelMax, S(24), math.max(S(24), math.floor(visibleH * 0.85)))
+            if keyScroll then scroll = keyScroll end
+        end
+        local panelGeom, panelActive
+        scroll, panelGeom, panelActive = uiDraw.handleVerticalScrollbar({
+            state = panelScrollState,
+            scroll = scroll,
+            maxScroll = (visibleH > S(16)) and panelMax or 0,
+            pageStep = math.max(S(24), math.floor(visibleH * 0.85)),
+            wheelHover = overPanel and not pageScrollState.dragging,
+            wheelDelta = (wheelDelta ~= 0) and ((wheelDelta > 0 and -1 or 1) * S(34)) or 0,
+            track = { x = pad + contentW - S(10), y = viewTop, w = S(5), h = visibleH },
+            hitPadX = S(6),
+            thumbMinH = S(18),
+            contentRatio = visibleH / math.max(1, totalH),
+            mx = mx,
+            my = my,
+            mouseDown = mouseDown,
+            wasMouseDown = wasDown,
+            locked = locked,
+        })
+        if panelActive then scrollbarActive = true end
+        if viewMode == "diagnostics" and (scroll ~= prevPanelScroll or (overPanel and wheelDelta ~= 0)) then
+            stickLog = scroll >= panelMax
+        end
 
         renderDoc(doc, innerX, viewTop, innerW, viewTop, viewBot, scroll)
-        if panelMax > 0 and visibleH > S(16) then
-            local trackX = pad + contentW - S(10)
-            local thumbH = math.max(S(18), math.floor(visibleH * visibleH / totalH))
-            local thumbY = viewTop + math.floor((visibleH - thumbH) * (scroll / math.max(1, panelMax)))
-            gfx.set(border[1], border[2], border[3], 0.45)
-            gfx.rect(trackX, viewTop, S(5), visibleH, 1)
+        if panelGeom then
             local acc = ctx.color("accent", {0.4, 0.6, 0.9})
-            gfx.set(acc[1], acc[2], acc[3], 0.9)
-            gfx.rect(trackX, thumbY, S(5), thumbH, 1)
+            uiDraw.drawVerticalScrollbar(panelGeom, border, acc, 0.45, 0.90)
         end
 
         -- 3. Cover scrolled overflow, then draw fixed bands on top.
@@ -2066,16 +2101,34 @@ function M.open(ctx)
             paintBackdrop(midBot, h, w, h, utility, appBg)
             if not utility then drawStemBorderBar(0, 0, w, S(3)) end
         end
-        if pageMax > 0 then
-            -- Page scrollbar for the middle region.
-            local trackH = midBot - midTop
-            local thumbH = math.max(S(24), math.floor(trackH * trackH / (trackH + pageMax)))
-            local thumbY = midTop + math.floor((trackH - thumbH) * (pageScroll / math.max(1, pageMax)))
-            gfx.set(border[1], border[2], border[3], 0.45)
-            gfx.rect(w - S(7), midTop, S(5), trackH, 1)
+        local trackH = math.max(1, midBot - midTop)
+        if keyRegion == "page" then
+            local keyScroll = uiDraw.keyboardScroll(ch, pageScroll, pageMax, S(24), math.max(S(24), math.floor(trackH * 0.85)))
+            if keyScroll then pageScroll = keyScroll end
+        end
+        local overMid = my >= midTop and my <= midBot and not (overPanel and panelMax > 0) and not panelScrollState.dragging
+        local pageGeom, pageActive
+        pageScroll, pageGeom, pageActive = uiDraw.handleVerticalScrollbar({
+            state = pageScrollState,
+            scroll = pageScroll,
+            maxScroll = pageMax,
+            pageStep = math.max(S(24), math.floor(trackH * 0.85)),
+            wheelHover = overMid,
+            wheelDelta = (wheelDelta ~= 0) and ((wheelDelta > 0 and -1 or 1) * S(34)) or 0,
+            track = { x = w - S(7), y = midTop, w = S(5), h = trackH },
+            hitPadX = S(6),
+            thumbMinH = S(24),
+            contentRatio = trackH / math.max(1, trackH + pageMax),
+            mx = mx,
+            my = my,
+            mouseDown = mouseDown,
+            wasMouseDown = wasDown,
+            locked = locked,
+        })
+        if pageActive then scrollbarActive = true end
+        if pageGeom then
             local acc = ctx.color("accent", {0.4, 0.6, 0.9})
-            gfx.set(acc[1], acc[2], acc[3], 0.9)
-            gfx.rect(w - S(7), thumbY, S(5), thumbH, 1)
+            uiDraw.drawVerticalScrollbar(pageGeom, border, acc, 0.45, 0.90)
         end
 
         -- Header: branding, theme preset, shared top-right controls.
@@ -2333,7 +2386,7 @@ function M.open(ctx)
             if b.clip and (my < b.clip.top or my > b.clip.bot) then return false end
             return true
         end
-        if mouseDown and not wasDown and not topControlHovered then
+        if mouseDown and not wasDown and not topControlHovered and not scrollbarActive then
             for index, b in ipairs(buttons) do
                 if hit(b) then
                     focus = index
@@ -2358,7 +2411,7 @@ function M.open(ctx)
             local actionsNow = plannedActions()
             ctx.onFrame({
                 w = w, h = h, scale = uiScale, midTop = midTop, midBot = midBot,
-                pageScroll = pageScroll, pageMax = pageMax, panelMax = panelMax,
+                pageScroll = pageScroll, pageMax = pageMax, panelScroll = scroll, panelMax = panelMax,
                 documentTop = viewTop, documentBottom = viewBot, targets = buttons,
                 viewMode = viewMode, details = details, confirm = confirmState ~= nil,
                 statusKind = statusKind, statusText = statusText, detailText = detailText,
@@ -2370,6 +2423,7 @@ function M.open(ctx)
         end
 
         -- 9. Styled tooltip above all controls.
+        if scrollbarActive then GUI.tooltip = nil end
         if GUI.tooltip and GUI.tooltip ~= "" then
             uiDraw.drawTooltip()
         end
