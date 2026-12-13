@@ -1826,6 +1826,13 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         return msg
     end
 
+    if lowerLog:find("error_reason=drumsep_python_optimized", 1, true) then
+        return trSafeValue("drumsep_python_optimized", "Drum Kit Split cannot start with Python optimization enabled. Run Setup/Repair and disable PYTHONOPTIMIZE or the -O option.")
+            .. "\nerror_stage=stage2_runtime\nerror_reason=drumsep_python_optimized"
+            .. "\n\nPython log (" .. tostring(logPath or "unknown") .. "):\n"
+            .. tostring(logSnippet or "(no log output found)")
+    end
+
     if lowerLog:find("error_reason=drumsep_helper_failed", 1, true)
         or lowerLog:find("error_reason=drumsep_model_load_failed", 1, true)
         or lowerLog:find("error_reason=drumsep_separate_failed", 1, true)

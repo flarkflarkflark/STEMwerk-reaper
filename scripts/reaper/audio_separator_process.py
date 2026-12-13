@@ -104,6 +104,7 @@ DRUMSEP_RUNTIME_CUDA_DIRNAME = ".venv-drumsep-cuda"
 DRUMSEP_RUNTIME_DIRECTML_DIRNAME = ".venv-drumsep-directml"
 DRUMSEP_RUNTIME_GUIDANCE = "Run Setup/Repair Drum Kit Split runtime."
 DRUMSEP_HELPER_RELATIVE = Path("_internal") / "stemwerk_drumsep_process.py"
+DRUMSEP_LAUNCHER_RELATIVE = Path("_internal") / "stemwerk_drumsep_launcher.py"
 DKS_EXTRACT_STAGE2_CONCURRENCY_CAP = 2  # ROCm/CUDA DrumSep stage 2: 4 concurrent jobs on one GPU stalls (see 2.3.1.3 Linux AMD release-gate finding); cap=2 is proven stable
 DKS_EXTRACT_STAGE2_BENCHMARK_CAPS = {1, 2, 4}
 BENCHMARK_CPU_CAPS = {1, 2, 4}
@@ -1378,6 +1379,10 @@ def _repository_root() -> Path:
 
 def _drumsep_helper_path() -> Path:
     return Path(__file__).resolve().parent / DRUMSEP_HELPER_RELATIVE
+
+
+def _drumsep_launcher_path() -> Path:
+    return Path(__file__).resolve().parent / DRUMSEP_LAUNCHER_RELATIVE
 
 
 @contextmanager
@@ -3253,11 +3258,13 @@ def _run_direct_dks_drumsep_helper(
     )
     _emit_drumsep_subprocess_env_diagnostics(helper_env_diag)
 
-    if not helper_path.exists():
+    launcher_path = _drumsep_launcher_path()
+    if not helper_path.exists() or not launcher_path.exists():
         return False, {}, "drumsep_helper_failed", f"helper script missing: {helper_path}"
 
     cmd = [
         str(drumsep_python),
+        str(launcher_path),
         str(helper_path),
         "--input",
         str(input_path),
@@ -3930,6 +3937,7 @@ def build_drumsep_subprocess_env(
 
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
+    env.pop("PYTHONOPTIMIZE", None)
     env["ORT_DISABLE_TELEMETRY"] = "1"
     env["VIRTUAL_ENV"] = str(runtime_venv)
 
@@ -3959,6 +3967,7 @@ def build_drumsep_subprocess_env(
     diagnostics = {
         "drumsep_subprocess_env_profile": profile,
         "drumsep_helper_device_arg": backend or "unknown",
+        "drumsep_python_optimize": "inherited_removed",
         "drumsep_python": str(runtime_python),
         "drumsep_virtual_env": str(runtime_venv),
         "drumsep_cuda_visible_devices": str(env.get("CUDA_VISIBLE_DEVICES", "")),
