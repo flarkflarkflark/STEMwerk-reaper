@@ -809,9 +809,7 @@ def check_shell_payload(root: Path, payload_dir: Path | None = None) -> Section:
         except OSError as exc:
             section.fail(f"could not read shell payload {path.name}: {exc}")
 
-    repo = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root,
-                          capture_output=True, text=True)
-    if repo.returncode != 0 or Path(repo.stdout.strip()).resolve() != root.resolve():
+    if not (root / ".git").exists():
         return section
     try:
         paths = subprocess.check_output(
@@ -851,6 +849,10 @@ def run_check(
     else:
         payload_section = Section("B. ReaPack payload completeness")
         payload_section.fail("skipped: index.xml could not be parsed")
+    shell_payload = check_shell_payload(root)
+    if shell_payload.status == "FAIL":
+        for message in shell_payload.messages:
+            payload_section.fail(message)
     sections.append(payload_section)
 
     deferred = load_deferred_development_payload(root, tree, is_custom_index=is_custom_index)
@@ -860,7 +862,6 @@ def run_check(
     sections.append(check_vendor_wheel_index_parity(root, sources, network=network))
     sections.append(check_immutable_payload_refs(root, sources, network=network))
     sections.append(check_production_payload_contract(root, payload_paths, deferred=deferred))
-    sections.append(check_shell_payload(root))
 
     fail_count = sum(1 for s in sections if s.status == "FAIL")
     return sections, fail_count
