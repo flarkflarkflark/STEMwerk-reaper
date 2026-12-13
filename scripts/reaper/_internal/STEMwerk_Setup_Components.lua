@@ -1283,7 +1283,13 @@ function M.open(ctx)
     local function backendStateText(row, backend)
         if not row then return tr("components_status_checking") end
         local cls = model.backendClass(row, backend)
-        if cls == "ready" then return tr("components_ready") end
+        if cls == "ready" then
+            local legacy = row.dependency_status and row.dependency_status[backend]
+            if legacy == "legacy_julius_0.2.7" then
+                return tr("components_ready") .. " · " .. tr("components_legacy_julius_ready")
+            end
+            return tr("components_ready")
+        end
         if cls == "not_installed" then return tr("components_not_installed"):lower() end
         if cls == "models_missing" then return tr("components_st_models_missing") end
         if cls == "models_invalid" then return tr("components_st_models_invalid") end

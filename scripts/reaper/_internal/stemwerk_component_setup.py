@@ -832,6 +832,7 @@ def evaluate_drumsep_runtime_dependencies(
     errors = []
     missing_imports = []
     version_mismatches = []
+    actual_pins = {}
 
     for dist_name, expected in DRUMSEP_MDXC_PINS.items():
         try:
@@ -840,6 +841,7 @@ def evaluate_drumsep_runtime_dependencies(
             errors.append(f"missing_pinned_distribution:{dist_name}")
             version_mismatches.append(dist_name)
         else:
+            actual_pins[dist_name] = actual
             if actual != expected:
                 errors.append(f"pin_mismatch:{dist_name}:{actual}!={expected}")
                 version_mismatches.append(dist_name)
@@ -931,6 +933,17 @@ def evaluate_drumsep_runtime_dependencies(
         }
     )
     errors.extend(metadata_report["errors"])
+    python_optimize = int(sys.flags.optimize)
+    julius_mismatch = "pin_mismatch:julius:0.2.7!=0.2.8"
+    other_errors = [error for error in errors if error != julius_mismatch]
+    legacy_julius_candidate = (
+        actual_pins.get("julius") == "0.2.7"
+        and version_mismatches == ["julius"]
+        and not other_errors
+        and python_optimize == 0
+    )
+    if legacy_julius_candidate:
+        errors = other_errors
     return {
         "ok": not errors,
         "errors": sorted(set(errors)),
@@ -940,6 +953,9 @@ def evaluate_drumsep_runtime_dependencies(
         "installed_versions": metadata_report["installed_versions"],
         "missing_packages": metadata_report["missing_packages"],
         "conflicting_packages": metadata_report["conflicting_packages"],
+        "legacy_julius_candidate": legacy_julius_candidate,
+        "dependency_contract": "drumsep-mdxc-legacy-julius-0.2.7" if legacy_julius_candidate else "drumsep-mdxc",
+        "python_optimize": python_optimize,
     }
 
 
@@ -1039,6 +1055,10 @@ def drum_identity(base, cache, source, *, stage_g=False):
         else:
             stamps.append((str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
                            stat.st_mtime_ns, stat.st_ctime_ns))
+    return _drum_identity_digest(pins, stamps, stage_g=stage_g)
+
+
+def _drum_identity_digest(pins, stamps, *, stage_g=False):
     digest = hashlib.sha256(json.dumps([pins, stamps]).encode("utf-8"))
     for source_file in (HERE / "stemwerk_drumsep_process.py", HERE.parent / "STEMwerk_Bootstrap_Linux.sh",
                         HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py"):
@@ -1113,6 +1133,13 @@ def verified_drum_source(base, cache, state, backend):
 def drum_readiness(base, cache, probes, state, backend):
     source, reason = verified_drum_source(base, cache, state, backend)
     if source is None:
+        receipt_source = state.get("drum_verification", {}).get(backend, {}).get("source", backend)
+        dependency_map = probes.get("drum_dependency_consistency", {})
+        if receipt_source not in dependency_map and backend == "cpu" and "rocm" in dependency_map:
+            receipt_source = "rocm"
+        dependency = dependency_map.get(receipt_source, {})
+        if dependency.get("legacy_julius_candidate"):
+            return False, "drumsep_dependency_legacy_unverified"
         return False, reason
     return bool(probes.get("drum_sources", {}).get(source, {}).get(backend)), None
 
@@ -1156,6 +1183,11 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
                 drum_ok, reason = (drum_readiness(base, cache, probes, state or {}, backend)
                                    if base is not None else (False, None))
                 row.setdefault("runtime_verified", {})[backend] = drum_ok
+                if drum_ok:
+                    receipt_src = (state or {}).get("drum_verification", {}).get(backend, {}).get("source", backend)
+                    dependency = probes.get("drum_dependency_consistency", {}).get(receipt_src, {})
+                    if dependency.get("legacy_julius_candidate"):
+                        row.setdefault("dependency_status", {})[backend] = "legacy_julius_0.2.7"
                 if reason:
                     row.setdefault("runtime_details", {})[backend] = reason
                 elif not drum_ok and base is not None:
@@ -1418,7 +1450,13 @@ if source == "rocm" and dep_report["ok"]:
             pass
 print(json.dumps({
     "drum": {"cpu": cpu, "rocm": gpu},
-    "dependency_consistency": {"ok": dep_report["ok"], "errors": dep_report["errors"]},
+    "dependency_consistency": {
+        "ok": dep_report["ok"],
+        "errors": dep_report["errors"],
+        "legacy_julius_candidate": dep_report["legacy_julius_candidate"],
+        "dependency_contract": dep_report["dependency_contract"],
+        "python_optimize": dep_report["python_optimize"],
+    },
     "evidence": {"versions": versions, "torch_hip": torch.version.hip or "", "device_names": names},
 }))
 """
@@ -1897,6 +1935,23 @@ def existing_drum_sources(base, backend):
     return [source for source in sources if drum_python(base, source).is_file()]
 
 
+def _successful_drum_receipt(base, source, backend, identity, verification_mode):
+    vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
+    probe = run_probe(drum_python(base, source), DRUM_PROBE, vendor_core, source, str(HERE))
+    dependency = probe.get("dependency_consistency", {})
+    receipt = {
+        "status": "ok",
+        "source": source,
+        "identity": identity,
+        "dependency_contract": dependency.get("dependency_contract", "drumsep-mdxc"),
+        "verified_backend": backend,
+        "verification_mode": verification_mode,
+    }
+    if verification_mode == "auxiliary_cpu":
+        receipt["reason"] = None
+    return receipt
+
+
 def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, permit=None):
     existing = existing_drum_sources(base, backend)
     mode = "drumsep-rocm-runtime" if backend == "rocm" else "drumsep-runtime"
@@ -1908,7 +1963,7 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
         emit({"event": "stage", "stage": "runtime_install", "component": "drum_separation", "backend": backend})
         emit({"event": "runtime", "component": "drum_separation", "backend": backend})
         bootstrap(base, cache, mode, backend)
-        receipts[backend] = {"status": "ok", "source": backend, "identity": drum_identity(base, cache, backend)}
+        receipts[backend] = _successful_drum_receipt(base, backend, backend, drum_identity(base, cache, backend), "primary")
         return
 
     emit({"event": "stage", "stage": "verify", "component": "drum_separation", "backend": backend})
@@ -1939,9 +1994,12 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
     terminal = [f for f in failures if f["reason"] in _UNRECOVERABLE_DRUM_VERIFY_REASONS]
     if healthy and not terminal:
         source, identity, cpu_reason = healthy[0]
-        receipts[backend] = {"status": "ok", "source": source, "identity": identity, "sources": per_source}
+        receipts[backend] = {
+            **_successful_drum_receipt(base, source, backend, identity, "primary"),
+            "sources": per_source,
+        }
         if verify_cpu:
-            _record_auxiliary_cpu(receipts, source, identity, cpu_reason, emit)
+            _record_auxiliary_cpu(base, receipts, source, identity, cpu_reason, emit)
         return
     if terminal:
         decisive = min(terminal, key=lambda f: _DRUM_TERMINAL_PRECEDENCE.index(f["reason"]))
@@ -1970,7 +2028,7 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
         raise ValueError(reason) from exc
 
     identity = drum_identity(base, cache, backend)
-    receipts[backend] = {"status": "ok", "source": backend, "identity": identity}
+    receipts[backend] = _successful_drum_receipt(base, backend, backend, identity, "primary")
     if backend == "rocm" and not drum_python(base, "cpu").exists():
         try:
             # A CPU-backend verify of the ROCm source succeeds only on an "ok" verdict.
@@ -1979,14 +2037,14 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             cpu_reason = str(exc) if isinstance(exc, ValueError) else (
                 "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
-        _record_auxiliary_cpu(receipts, "rocm", identity, cpu_reason, emit)
+        _record_auxiliary_cpu(base, receipts, "rocm", identity, cpu_reason, emit)
 
 
-def _record_auxiliary_cpu(receipts, source, identity, cpu_reason, emit):
+def _record_auxiliary_cpu(base, receipts, source, identity, cpu_reason, emit):
     # A repairable auxiliary CPU verdict leaves the ROCm component usable and
     # is reported; a terminal one fails the whole component transaction.
     if cpu_reason == "ok":
-        receipts["cpu"] = {"status": "ok", "source": source, "identity": identity, "reason": None}
+        receipts["cpu"] = _successful_drum_receipt(base, source, "cpu", identity, "auxiliary_cpu")
         return
     receipts["cpu"] = {"status": "failed", "source": source, "identity": identity, "reason": cpu_reason}
     if cpu_reason in _UNRECOVERABLE_DRUM_VERIFY_REASONS:

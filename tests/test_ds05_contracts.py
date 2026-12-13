@@ -215,7 +215,15 @@ def test_rocm_repair_records_the_true_auxiliary_cpu_verdict(tmp_path, aux, ready
                 setup.ensure_drum_runtime(base, base / "models", "rocm", receipts, lambda e: None, verify_only=False)
     assert calls, "the repairable ROCm verdict was repaired"
     if ready:
-        assert receipts["cpu"] == {"status": "ok", "source": "rocm", "identity": "9" * 64, "reason": None}
+        assert receipts["cpu"] == {
+            "status": "ok",
+            "source": "rocm",
+            "identity": "9" * 64,
+            "reason": None,
+            "dependency_contract": "drumsep-mdxc",
+            "verified_backend": "cpu",
+            "verification_mode": "auxiliary_cpu",
+        }
     else:
         assert receipts["cpu"]["status"] == "failed" and receipts["cpu"]["terminal"] is True
 
