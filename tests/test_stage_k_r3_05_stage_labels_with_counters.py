@@ -257,9 +257,9 @@ def test_the_stage_label_is_never_added_twice():
         "assert(p.composeStageLabel('Stage 2/2 \u2014 De-Reverb', '', 'vocal_dereverb', "
         "'Stage 2/2 - De-Reverb: FoxJoy chunks 3/7', 80) == 'Stage 2/2 \u2014 De-Reverb')",
         # Localised labels are compared against their localised form.
-        "VALUES['progress_stage_label_1_of_2'] = 'Stap 1/2'",
-        "assert(p.composeStageLabel('Stap 1/2 \u00b7 3/5 segments processed \u00b7 pass 1/1', 'dks_extract', nil, "
-        "'Stage 1/2 - Extracting drums: Demucs segments 3/5 pass 1/1', 20) == 'Stap 1/2 \u00b7 3/5 segments processed \u00b7 pass 1/1')",
+        "VALUES['progress_stage_label_1_of_2'] = 'Fase 1/2'",
+        "assert(p.composeStageLabel('Fase 1/2 \u00b7 3/5 segments processed \u00b7 pass 1/1', 'dks_extract', nil, "
+        "'Stage 1/2 - Extracting drums: Demucs segments 3/5 pass 1/1', 20) == 'Fase 1/2 \u00b7 3/5 segments processed \u00b7 pass 1/1')",
     ]
     assert _harness(statements) == "PASS"
 
@@ -303,7 +303,9 @@ def test_stage_labels_have_en_nl_and_de_parity():
     for key in ("progress_stage_label_1_of_2", "progress_stage_label_2_of_2"):
         for language in ("en", "nl", "de"):
             assert values[language][key], (language, key)
-    for language, stage in (("en", "Stage"), ("nl", "Stap"), ("de", "Schritt")):
+    for language, stage in (("en", "Stage"), ("nl", "Fase"), ("de", "Stufe")):
+        assert values[language]["progress_stage_label_1_of_2"] == f"{stage} 1/2", language
+        assert values[language]["progress_stage_label_2_of_2"] == f"{stage} 2/2", language
         statements = [
             "p.configure({ progressState = { workflowSource = 'dks_extract' } })",
             f"assert(p.composeStageLabel('3/5 segments processed \u00b7 pass 1/1', 'dks_extract', nil, "

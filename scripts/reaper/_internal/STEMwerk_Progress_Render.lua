@@ -314,6 +314,8 @@ local function normalizeProgressStage(stage)
     stage = stage:gsub("^[Ss]chritt%s+%d+/%d+%s*:%s*", "")
     if not isExtractDrumKitProgress() then
         stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*%-%s*[^:]+:%s*", "")
+        stage = stage:gsub("^[Ff]ase%s+%d+/%d+%s*:%s*", "")
+        stage = stage:gsub("^[Ss]tufe%s+%d+/%d+%s*:%s*", "")
     end
     local lower = stage:lower()
     local flat = lower:gsub("[%s%.:]+$", "")
