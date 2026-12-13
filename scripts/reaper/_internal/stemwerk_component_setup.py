@@ -2409,7 +2409,11 @@ def main():
     parser.add_argument("--plan-id", help="plan_id from the confirmed Component Setup plan")
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--progress-events", action="store_true")
+    parser.add_argument("--wheelcache-compatibility", action="store_true",
+                        help="Include full read-only wheelcache validation in inspect or plan output")
     args = parser.parse_args()
+    if args.wheelcache_compatibility and args.action not in {"inspect", "plan"}:
+        parser.error("--wheelcache-compatibility requires inspect or plan")
     system, machine = platform.system(), platform.machine()
 
     def emit(result):
@@ -2495,6 +2499,10 @@ def main():
             wheel_cache.cache_root(args.base), system, machine, effective_backend, probes,
             py_abi=probes.get("python_abi", "cp312")
         )
+        if args.wheelcache_compatibility:
+            wc_summary["compatibility"] = wheel_cache.inspect_wheelcache_compatibility(
+                Path(wc_summary["root"]), system, machine, py_abi=wc_summary["py_abi"],
+            )
         verify_only = (system == "Linux"
                        and can_verify_drum_only(plan, state, readiness_map, effective_backend))
         operations = approved_id = None

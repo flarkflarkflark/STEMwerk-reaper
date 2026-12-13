@@ -1,5 +1,6 @@
 """LI-03.2 provisioning with synthetic wheels and a child-process socket guard."""
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -140,3 +141,42 @@ def test_corrupt_bundle_refuses_even_with_valid_cache_and_online_policy(local_so
     with pytest.raises(ValueError, match="wheelcache_bundle_integrity:p1alpha"):
         wheels.cache_and_install(sys.executable, cache, ["p1alpha==1.0"], find_links=[bundle],
                                  no_deps=True, prepare_only=True)
+
+
+def test_amd_cache_compatibility_and_bucket_isolation(tmp_path, local_sources):
+    _, cache, add = local_sources
+    tag = "cp312-cp312-manylinux_2_28_x86_64"
+    rocm = add("torch", "cache", "2.10.0+rocm7.0", "rocm7.0", tag)
+    cuda = add("torch", "cache", "2.10.0+cu128", "cu128", tag)
+    cpu = add("torch", "cache", "2.12.0+cpu", "cpu", tag)
+    wrong = add("torch", "cache", "2.10.0+cu128", "rocm7.0", tag)
+    shared_wrong = add("torch", "cache", "2.10.0+rocm7.0", "pypi", tag)
+    triton = add("pytorch_triton_rocm", "cache", "3.6.0", "rocm7.0", tag)
+
+    def contents():
+        return {p.relative_to(cache): p.read_bytes() for p in cache.rglob("*") if p.is_file()}
+
+    before = contents()
+    report = wheels.inspect_wheelcache_compatibility(cache, "Linux", "x86_64")["buckets"]
+    assert {row["name"] for row in report["rocm7.0"]["reusable"]} == {rocm.name, triton.name}
+    assert [row["name"] for row in report["cu128"]["reusable"]] == [cuda.name]
+    assert [row["name"] for row in report["cpu"]["reusable"]] == [cpu.name]
+    assert report["rocm7.0"]["ignored"] == [
+        {"name": wrong.name, "reason": "incompatible_backend", "bytes": wrong.stat().st_size},
+    ]
+    assert report["pypi"]["ignored"][0]["name"] == shared_wrong.name
+    assert report["pypi"]["reusable"] == []
+
+    for slug, pin in (("cu128", "2.10.0+rocm7.0"), ("rocm7.0", "2.12.0+cpu"), ("cpu", "2.10.0+cu128")):
+        with pytest.raises(ValueError, match="wheelcache_offline_miss"):
+            wheels.cache_and_install(sys.executable, cache, [f"torch=={pin}"], no_deps=True,
+                                     offline=True, index_url=f"https://download.pytorch.org/whl/{slug}")
+    assert contents() == before
+
+    setup = Path(wheels.__file__).with_name("stemwerk_component_setup.py")
+    run = subprocess.run([sys.executable, "-I", "-B", str(setup), "inspect", "--wheelcache-compatibility",
+                          "--base", str(tmp_path), "--models", str(tmp_path / "models")],
+                         capture_output=True, text=True, check=True,
+                         env={**os.environ, "STEMWERK_WHEEL_CACHE_DIR": str(cache)})
+    assert json.loads(run.stdout)["wheelcache"]["compatibility"]["buckets"] == report
+    assert contents() == before

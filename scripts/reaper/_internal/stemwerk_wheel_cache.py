@@ -2639,6 +2639,44 @@ def cache_and_install(
             return result
 
 
+def inspect_wheelcache_compatibility(root: Path, system: str, machine: str, *, py_abi: str = "cp312") -> dict:
+    """Classify existing wheels in their own buckets without locks or writes."""
+    platform = normalize_platform(system, machine)
+    namespace = root / f"{py_abi}-{platform}"
+    report = {"py_abi": py_abi, "platform": platform, "buckets": {}}
+    if root.is_symlink() or namespace.is_symlink() or not namespace.is_dir():
+        return report
+    for bucket in sorted(namespace.iterdir()):
+        if bucket.is_symlink() or not bucket.is_dir():
+            continue
+        reuse, ignored = [], []
+        for path in sorted(bucket.glob("*.whl")):
+            ok, reason, size = inspect_cached_wheel_metadata(path, py_abi, platform, bucket.name)
+            if ok:
+                try:
+                    meta = json.loads(meta_path_for(path).read_bytes())
+                    digest = meta["sha256"]
+                    if _TRUSTED_VENDOR_WHEELS.get(path.name, digest) != digest:
+                        reason = "vendor_pin_conflict"
+                    else:
+                        _, reason = _check_wheel_payload(path, py_abi, platform, bucket.name, digest, size)
+                except (OSError, ValueError, KeyError, TypeError):
+                    reason = "malformed_metadata"
+            if reason == "ok":
+                reuse.append({"name": path.name, "bytes": size})
+            else:
+                if size is None and not path.is_symlink():
+                    with contextlib.suppress(OSError):
+                        size = path.stat().st_size
+                ignored.append({"name": path.name, "reason": reason, "bytes": size})
+        report["buckets"][bucket.name] = {
+            "reusable": reuse, "ignored": ignored,
+            "reusable_bytes": sum(row["bytes"] for row in reuse),
+            "ignored_bytes": sum(row["bytes"] or 0 for row in ignored),
+        }
+    return report
+
+
 def inspect_wheelcache_summary(
     root: Path,
     system: str,
