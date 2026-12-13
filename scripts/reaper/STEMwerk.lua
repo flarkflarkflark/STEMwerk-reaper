@@ -17789,7 +17789,7 @@ function drawProgressWindow()
                 if lineY < displayY + displayH - PS(5) then
                     local line = progressState.terminalLines[i] or ""
                     -- Truncate long lines
-                    if #line > 80 then line = line:sub(1, 77) .. ".." end
+                    line = UI_DRAW.truncateUtf8Chars(line, 80, "..")
 
                     -- Color based on content
                     if line:match("error") or line:match("Error") or line:match("ERROR") then
@@ -24001,7 +24001,7 @@ function drawMultiTrackProgressWindow()
         for i = startLine, #(multiTrackQueue.terminalLines or {}) do
             if lineY < displayY + displayH - PS(5) then
                 local line = multiTrackQueue.terminalLines[i] or ""
-                if #line > 100 then line = line:sub(1, 97) .. ".." end
+                line = UI_DRAW.truncateUtf8Chars(line, 100, "..")
                 -- Per-track tint (line prefixes are like: [3] ...). Headers use the same track tint.
                 local lineTrackIdx = tonumber(line:match("^%[(%d+)%]"))
                 local lineAccent = (lineTrackIdx and jobBarColor(lineTrackIdx)) or nil

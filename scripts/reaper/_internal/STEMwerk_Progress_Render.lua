@@ -441,12 +441,65 @@ end
 -- Stage K-R3.03: per-row identity label for the Multi-Track Progress list.
 -- The stable job number and the actual selected audio duration are fixed
 -- segments so duplicate names stay visually distinguishable; only the name
--- segment is shortened to fit availableW, and the full label is returned for
--- the row tooltip whenever that shortening happened.
+-- segment is shortened to fit availableW (on UTF-8 grapheme boundaries), and
+-- the full label is returned for the row tooltip whenever that shortening happened.
 local function formatProgressJobLabel(job, availableW)
+    local function sanitizeUtf8Display(text)
+        local s = tostring(text or "")
+        if s == "" or utf8.len(s) then
+            return s
+        end
+        local out = {}
+        local i, len = 1, #s
+        while i <= len do
+            local ok, errPos = utf8.len(s, i)
+            if ok then
+                out[#out + 1] = s:sub(i)
+                break
+            end
+            if errPos > i then
+                out[#out + 1] = s:sub(i, errPos - 1)
+            end
+            out[#out + 1] = "\xEF\xBF\xBD"
+            i = errPos + 1
+        end
+        return table.concat(out)
+    end
+
+    local function utf8ClusterEnds(text)
+        local s = sanitizeUtf8Display(text)
+        local ends = {}
+        local prevCp = nil
+        local riCount = 0
+        for pos, cp in utf8.codes(s) do
+            local nextByte = utf8.offset(s, 2, pos)
+            local endByte = nextByte and (nextByte - 1) or #s
+            local isRI = (cp >= 0x1F1E6 and cp <= 0x1F1FF)
+            local extend = (prevCp == 0x200D) or (cp == 0x200D)
+                or (cp >= 0x0300 and cp <= 0x036F)
+                or (cp >= 0x1AB0 and cp <= 0x1AFF)
+                or (cp >= 0x1DC0 and cp <= 0x1DFF)
+                or (cp >= 0x20D0 and cp <= 0x20FF)
+                or (cp >= 0xFE20 and cp <= 0xFE2F)
+                or (cp >= 0xFE00 and cp <= 0xFE0F)
+                or (cp >= 0xE0100 and cp <= 0xE01EF)
+                or (cp >= 0x1F3FB and cp <= 0x1F3FF)
+                or (isRI and riCount % 2 == 1)
+            if #ends > 0 and extend then
+                ends[#ends] = endByte
+            else
+                ends[#ends + 1] = endByte
+            end
+            riCount = isRI and (riCount + 1) or 0
+            prevCp = cp
+        end
+        return s, ends
+    end
+
     local idx = tonumber(job and job.index) or 0
-    local name = tostring(job and job.trackName or "")
-    if name == "" then name = tostring(job and job.jobId or "") end
+    local rawName = tostring(job and job.trackName or "")
+    if rawName == "" then rawName = tostring(job and job.jobId or "") end
+    local name, ends = utf8ClusterEnds(rawName)
     local duration = job and tonumber(job.audioDuration)
     local labelFormat = progressUiLabel("mt_row_label", "%02d · %s · %.1f s")
     local nameOnlyFormat = progressUiLabel("mt_row_label_no_duration", "%02d · %s")
@@ -460,20 +513,54 @@ local function formatProgressJobLabel(job, availableW)
 
     local fullLabel = buildRowLabel(name)
     if not availableW or availableW <= 0 then return fullLabel, nil end
-    if not gfx or not gfx.measurestr or gfx.measurestr(fullLabel) <= availableW then
+    local budget = (availableW > 24) and (availableW - 6) or availableW
+    if not gfx or not gfx.measurestr or gfx.measurestr(fullLabel) <= budget then
         return fullLabel, nil
     end
 
-    -- The number and duration segments stay intact; shorten only the name.
-    local n = #name
-    while n > 1 do
-        n = n - 1
-        local shortened = buildRowLabel(name:sub(1, n) .. "..")
-        if gfx.measurestr(shortened) <= availableW then
-            return shortened, fullLabel
+    local function fitFormatted(fmtFn)
+        local lo, hi, best = 1, #ends, 0
+        while lo <= hi do
+            local mid = math.floor((lo + hi) / 2)
+            local cand = fmtFn(name:sub(1, ends[mid]) .. "..")
+            if gfx.measurestr(cand) <= budget then
+                best = mid
+                lo = mid + 1
+            else
+                hi = mid - 1
+            end
+        end
+        if best > 0 then
+            return fmtFn(name:sub(1, ends[best]) .. "..")
+        end
+        local ellOnly = fmtFn("..")
+        if gfx.measurestr(ellOnly) <= budget then
+            return ellOnly
+        end
+        return nil
+    end
+
+    -- Normal layout: keep both job number and duration intact; shorten only the name.
+    local normalFit = fitFormatted(buildRowLabel)
+    if normalFit then
+        return normalFit, fullLabel
+    end
+
+    -- Narrow layout: omit duration and prioritize job number + name.
+    if duration then
+        local nameOnlyFit = fitFormatted(function(np) return string.format(nameOnlyFormat, idx, np) end)
+        if nameOnlyFit then
+            return nameOnlyFit, fullLabel
         end
     end
-    return buildRowLabel(name:sub(1, 1) .. ".."), fullLabel
+
+    -- Extremely narrow layout: prioritize job identity only, never exceed budget.
+    for _, idCand in ipairs({ string.format("%02d", idx), tostring(idx) }) do
+        if gfx.measurestr(idCand) <= budget then
+            return idCand, fullLabel
+        end
+    end
+    return "", fullLabel
 end
 
 -- ── Terminal FX animation ─────────────────────────────────────────────────────

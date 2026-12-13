@@ -134,10 +134,13 @@ def test_number_stays_visible_even_when_the_label_cannot_fit_at_all():
     job = _lua_job({"index": "2", "trackName": name, "audioDuration": "19.0"})
     statements = [
         f"local label, tip = formatProgressJobLabel({job}, 14)",
-        # The fixed segments already exceed the width: the name collapses to its
-        # minimum but the number and duration segments remain fully visible.
-        'assert(label == "02 · S.. · 19.0 s", label)',
+        # Stage K-R3 Patch 58: when fixed segments exceed availableW, drop
+        # lower-priority duration first and never return an oversized label.
+        'assert(#label <= 14 and label:sub(1, 2) == "02", label)',
         'assert(tip == "02 · ' + name.strip('"') + ' · 19.0 s", tip)',
+        f"local labelNarrow, tipNarrow = formatProgressJobLabel({job}, 4)",
+        'assert(labelNarrow == "02", labelNarrow)',
+        'assert(tipNarrow == tip, tipNarrow)',
     ]
     assert _harness("function T(key) return nil end", statements) == "PASS"
 

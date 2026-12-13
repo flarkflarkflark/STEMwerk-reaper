@@ -217,8 +217,114 @@ function M.drawFooterRow(row, x, y, width, curTip, curX, curY)
     return curTip, curX, curY
 end
 
+function M.sanitizeUtf8(text)
+    local s = tostring(text or "")
+    if s == "" or utf8.len(s) then
+        return s
+    end
+    local out = {}
+    local i, len = 1, #s
+    while i <= len do
+        local ok, errPos = utf8.len(s, i)
+        if ok then
+            out[#out + 1] = s:sub(i)
+            break
+        end
+        if errPos > i then
+            out[#out + 1] = s:sub(i, errPos - 1)
+        end
+        out[#out + 1] = "\xEF\xBF\xBD"
+        i = errPos + 1
+    end
+    return table.concat(out)
+end
+
+local function isClusterExtend(cp, prevCp)
+    if prevCp == 0x200D then return true end
+    if cp == 0x200D then return true end
+    if (cp >= 0x0300 and cp <= 0x036F)
+        or (cp >= 0x1AB0 and cp <= 0x1AFF)
+        or (cp >= 0x1DC0 and cp <= 0x1DFF)
+        or (cp >= 0x20D0 and cp <= 0x20FF)
+        or (cp >= 0xFE20 and cp <= 0xFE2F)
+        or (cp >= 0xFE00 and cp <= 0xFE0F)
+        or (cp >= 0xE0100 and cp <= 0xE01EF)
+        or (cp >= 0x1F3FB and cp <= 0x1F3FF)
+    then
+        return true
+    end
+    return false
+end
+
+function M.utf8ClusterEnds(text)
+    local s = M.sanitizeUtf8(text)
+    local ends = {}
+    local prevCp = nil
+    local riCount = 0
+    for pos, cp in utf8.codes(s) do
+        local nextByte = utf8.offset(s, 2, pos)
+        local endByte = nextByte and (nextByte - 1) or #s
+        local isRI = (cp >= 0x1F1E6 and cp <= 0x1F1FF)
+        if #ends > 0 and (isClusterExtend(cp, prevCp) or (isRI and riCount % 2 == 1)) then
+            ends[#ends] = endByte
+        else
+            ends[#ends + 1] = endByte
+        end
+        riCount = isRI and (riCount + 1) or 0
+        prevCp = cp
+    end
+    return s, ends
+end
+
+function M.truncateUtf8ToWidth(text, maxW, suffix, measureFn)
+    measureFn = measureFn or (gfx and gfx.measurestr)
+    suffix = tostring(suffix or "..")
+    local s, ends = M.utf8ClusterEnds(text)
+    if not measureFn or not maxW or maxW <= 0 then
+        return s, false
+    end
+    if measureFn(s) <= maxW then
+        return s, false
+    end
+    local lo, hi, best = 1, #ends, 0
+    while lo <= hi do
+        local mid = math.floor((lo + hi) / 2)
+        local cand = s:sub(1, ends[mid]) .. suffix
+        if measureFn(cand) <= maxW then
+            best = mid
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    if best > 0 then
+        return s:sub(1, ends[best]) .. suffix, true
+    end
+    if measureFn(suffix) <= maxW then
+        return suffix, true
+    end
+    return "", true
+end
+
+function M.truncateUtf8Chars(text, maxChars, suffix)
+    suffix = tostring(suffix or "..")
+    local s, ends = M.utf8ClusterEnds(text)
+    if not maxChars or maxChars <= 0 then
+        return ""
+    end
+    if #ends <= maxChars then
+        return s
+    end
+    local _, suffixEnds = M.utf8ClusterEnds(suffix)
+    local keep = math.max(0, maxChars - #suffixEnds)
+    if keep > 0 and ends[keep] then
+        return s:sub(1, ends[keep]) .. suffix
+    end
+    return (#suffixEnds <= maxChars) and suffix or ""
+end
+
 function M.fitTextToBox(text, availableW, baseFontSize, minFontSize)
-    text = tostring(text or "")
+    text = M.sanitizeUtf8(text)
     local fontSize = baseFontSize
     gfx.setfont(1, "Arial", fontSize)
     local tw = gfx.measurestr(text)
@@ -228,18 +334,7 @@ function M.fitTextToBox(text, availableW, baseFontSize, minFontSize)
         gfx.setfont(1, "Arial", fontSize)
         tw = gfx.measurestr(text)
         if tw > availableW then
-            local ell = ".."
-            local ellW = gfx.measurestr(ell)
-            local maxW = math.max(0, availableW - ellW)
-            local n = #text
-            while n > 0 and gfx.measurestr(text:sub(1, n)) > maxW do
-                n = n - 1
-            end
-            if n > 0 then
-                text = text:sub(1, n) .. ell
-            else
-                text = ell
-            end
+            text = M.truncateUtf8ToWidth(text, availableW, "..", gfx.measurestr)
             tw = gfx.measurestr(text)
         end
     end
