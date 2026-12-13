@@ -11492,11 +11492,15 @@ do
                 -- The code carries the model registry identity and the asset file (`model_asset_missing:
                 -- <model>:<file>`, the stage preflight's machine-readable reason). Only the presentation is
                 -- localized: the key value holds tokens, filled with the code's own parts. A bare code has
-                -- no parts, so the plain copy stands.
+                -- no parts, so the plain copy stands. The i18n platform rule picks the copy, so this mapping
+                -- and the stage preflight show the same line on the same platform: on Windows the copy names
+                -- the installer, because Repair does not exist inside REAPER there.
+                local key = I18N.platformKey("components_model_asset_missing", OS)
                 local model, file = raw:match("^[^:]+:([^:]+):(.+)$")
                 if model then
-                    return OptionalModels.text("components_model_asset_missing", { model = model, file = file })
+                    return OptionalModels.text(key, { model = model, file = file })
                 end
+                return T(key)
             end
             return T(allowedReasons[baseCode] and ("components_" .. baseCode) or "components_generic_error")
         end

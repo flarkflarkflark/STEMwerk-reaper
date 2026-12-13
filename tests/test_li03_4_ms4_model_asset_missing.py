@@ -18,6 +18,11 @@ against a read-only directory without creating, writing or removing anything. No
 is changed by this slice, so these tests exercise the existing read-only verification together
 with the preflight that reports it. Unowned files in the model directory are ignored by
 readiness and never deleted.
+
+The localized copy names the route that exists on the running platform. On Windows, Repair does
+not exist inside REAPER (the fail-closed guard refuses the mutating actions and the shipped guide
+states that install and repair are owned by the installer), so the same key has a `_windows`
+variant with the installer copy. One selection rule in the i18n module is used by both sides.
 """
 
 import importlib.util
@@ -49,6 +54,7 @@ def _s(value) -> str:
 
 REASON_CODE = "model_asset_missing"
 REASON_KEY = "components_" + REASON_CODE
+REASON_KEY_WINDOWS = REASON_KEY + "_windows"
 
 FOXJOY_FILE = "Reverb_HQ_By_FoxJoy.onnx"
 FAST_WEIGHT = "955717e8-8726e21a.th"
@@ -69,9 +75,26 @@ EXPECTED_TEXT = {
     "de": "Die erforderliche Modelldatei <file> für <model> fehlt. Setup-Reparatur ausführen, um sie neu zu installieren.",
 }
 
+# The Windows copy of the same key. The state clause is the same in every language; only the
+# recommended route changes, because Repair does not exist inside REAPER on Windows: the
+# fail-closed guard refuses the mutating actions there and the shipped Windows guide states that
+# install and repair are owned by the installer. A Windows copy that still recommended Repair
+# would tell the user to do something the product refuses to do, and would contradict the pinned
+# Windows block message shown above it.
+EXPECTED_TEXT_WINDOWS = {
+    "en": "The required model file <file> for <model> is missing. Re-run the STEMwerk installer to install it again.",
+    "nl": "Het vereiste modelbestand <file> voor <model> ontbrekt. Voer de STEMwerk-installer opnieuw uit om het opnieuw te installeren.",
+    "de": "Die erforderliche Modelldatei <file> für <model> fehlt. STEMwerk-Installer erneut ausführen, um sie neu zu installieren.",
+}
+
+# A Windows copy must name the route Windows actually has, and must not name the one it refuses.
+WINDOWS_ROUTE_WORDS = {"en": ("repair", "setup"), "nl": ("herstel", "setup"), "de": ("reparatur", "setup")}
+WINDOWS_INSTALLER_WORDS = {"en": "installer", "nl": "installer", "de": "installer"}
+
 # The 2.3.1.1 Repair guidance pinned by test_2311_setup_ui_policy.py: it must still reach the
 # shown message as the OS-specific copy, unchanged.
 PINNED_REPAIR_COPY = "Open STEMwerk Setup and run Repair to install the required models before processing."
+PINNED_WINDOWS_COPY = "Re-run the STEMwerk installer to install the required models before processing."
 
 DEREVERB_OPTIONS = "DEREVERB_WORKFLOW.buildDereverbRunOptions()"
 DIRECT_OPTIONS = "DKS_WORKFLOW.buildDirectRunOptions()"
@@ -141,6 +164,28 @@ def _fill(value: str, model: str, file: str, tmp_path: Path) -> str:
     return _lua_fill(value, model, file, tmp_path)
 
 
+def _resolve_key(key: str, os_name: str, tmp_path: Path, loaded: bool = False) -> str:
+    """Resolve a key through the shipped platform rule, not a copy of it.
+
+    `loaded` runs the rule with the shipped language file loaded; without it the rule has no
+    language table, which is the state the caller's own English copy covers.
+    """
+    if not LUA:
+        pytest.skip("no Lua interpreter available")
+    prepare = ("I18N.setLanguage(\"en\")\n") if loaded else ""
+    harness = (
+        "local I18N = dofile(" + _s(I18N_MODULE_PATH) + ")\n"
+        + prepare
+        + "io.write(I18N.platformKey(" + _s(key) + ", " + _s(os_name) + ") .. \"\\n\")\n"
+    )
+    harness_path = tmp_path / "key_harness.lua"
+    harness_path.write_text(harness, encoding="utf-8")
+    proc = subprocess.run([LUA, str(harness_path)], cwd=ROOT, capture_output=True, text=True, timeout=30)
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 0, output
+    return output.strip()
+
+
 def _function_source(source: str, marker: str) -> str:
     """A function taken byte-for-byte from the real source."""
     start = source.index(marker)
@@ -169,17 +214,26 @@ def _reason_source() -> str:
     )
 
 
-def _run_setup_reason(tmp_path: Path, t_value: str, code: str) -> tuple[str, list[str]]:
+def _run_setup_reason(
+    tmp_path: Path,
+    t_values: dict[str, str],
+    code: str,
+    os_name: str = "Linux",
+) -> tuple[str, list[str]]:
     """Render a Setup reason through the shipped mapping.
 
     `T` is injected as the shipped language value and records the key it is asked for, so the
-    test can see which key the mapping actually reads.
+    test can see which key the mapping actually reads. `OS` is the platform the mapping is run
+    on, so the copy can be checked on each platform.
     """
     if not LUA:
         pytest.skip("no Lua interpreter available")
+    pairs = ", ".join(f"[{_s(key)}] = {_s(value)}" for key, value in t_values.items())
     harness = (
-        "T = function(key) t_keys[#t_keys + 1] = key return " + _s(t_value) + " end\n"
+        "tv = {" + pairs + "}\n"
+        + "T = function(key) t_keys[#t_keys + 1] = key return tv[key] end\n"
         + "t_keys = {}\n"
+        + "OS = " + _s(os_name) + "\n"
         + _reason_source()
         + "\nlocal rendered = reason(" + _s(code) + ")\n"
         + "io.write(rendered .. \"\\n\")\n"
@@ -197,15 +251,16 @@ def _run_setup_reason(tmp_path: Path, t_value: str, code: str) -> tuple[str, lis
 def _run_preflight(
     tmp_path: Path,
     options_expr: str,
-    t_value: str | None = None,
+    t_values: dict[str, str] | None = None,
     model: str = RUN_MODEL,
+    os_name: str = "Linux",
 ) -> dict:
     """Run the real B0 preflight source through the existing Class C harness style.
 
     Mirrors `tests/test_b0_model_preflight.py::_run_preflight_raw` and adds what that harness
     does not have: `DEREVERB_WORKFLOW` loaded from the real module so the De-Reverb asset list
     is the production one; the real `STEMwerk_I18N.lua` module so token fill is the shipped
-    implementation; an optional `T` stub returning a shipped language value, which proves the
+    implementation; an optional `T` stub returning shipped language values, which proves the
     failure text is read through i18n rather than hardcoded; and an `ExecProcess` counter, so a
     preflight that reaches for a subprocess (worker launch or download) before the asset check is
     visible in the result. The model directory is kept separate from the harness file so a
@@ -217,15 +272,16 @@ def _run_preflight(
     models = tmp_path / "models"
     models.mkdir(exist_ok=True)
     t_stub = ""
-    if t_value is not None:
+    if t_values:
+        pairs = ", ".join(f"[{_s(key)}] = {_s(value)}" for key, value in t_values.items())
         t_stub = (
-            "T = function(key) if key == " + _s(REASON_KEY)
-            + " then return " + _s(t_value) + " end return nil end\n"
+            "tv = {" + pairs + "}\n"
+            + "T = function(key) return tv[key] end\n"
         )
 
     harness = f"""
 PATH_SEP = "/"
-OS = "Linux"
+OS = {_s(os_name)}
 SETTINGS = {{ model = {_s(model)} }}
 effectiveRunModel = function() return SETTINGS.model end
 getRuntimePaths = function() return nil end
@@ -389,7 +445,7 @@ def test_failure_text_is_read_through_i18n_for_every_shipped_language(tmp_path):
         if code != "en":
             assert value != EXPECTED_TEXT["en"], f"{code}.{REASON_KEY} must be translated, not copied"
 
-        result = _run_preflight(tmp_path, DEREVERB_OPTIONS, t_value=value)
+        result = _run_preflight(tmp_path, DEREVERB_OPTIONS, t_values={REASON_KEY: value})
         assert not result["ready"]
         assert _fill(expected, model, FOXJOY_FILE, tmp_path) in result["message"]
         assert "<model>" not in result["message"] and "<file>" not in result["message"]
@@ -402,31 +458,54 @@ def test_failure_text_falls_back_to_english_when_i18n_is_not_loaded(tmp_path):
     assert _fill(EXPECTED_TEXT["en"], model, FOXJOY_FILE, tmp_path) in result["message"]
     assert "Run Setup Repair" in result["message"]
 
+    # An unresolved key must not make a Windows run recommend a route Windows refuses: the
+    # fallback is the English copy for the platform that is running.
+    result = _run_preflight(tmp_path, DEREVERB_OPTIONS, os_name="Windows")
+    assert _fill(EXPECTED_TEXT_WINDOWS["en"], model, FOXJOY_FILE, tmp_path) in result["message"]
+    assert "repair" not in result["message"].lower(), result["message"]
+
+    # The fallback table is indexed by the key spelling the rule resolves, and each entry is the
+    # English key value byte for byte, so an unresolved key says what the language file says.
+    table = _b0_source()
+    table = table[table.index("B0_MODEL_ASSET_MISSING_EN = {"):]
+    table = table[:table.index("}") + 1]
+    entries = dict(re.findall(r'\[([^\]]+)\] = "([^"]*)"', table))
+    en = extract_language_block(LANG_FILES[0], "en")
+    assert entries == {
+        "B0_MODEL_ASSET_MISSING_KEY": extract_string_value(en, REASON_KEY),
+        'B0_MODEL_ASSET_MISSING_KEY .. "_windows"': extract_string_value(en, REASON_KEY_WINDOWS),
+    }, f"the fallback is not the English key values: {entries}"
+    assert 'B0_MODEL_ASSET_MISSING_EN[key]' in _b0_source(), "the fallback must be looked up for the resolved key"
+
 
 def test_the_setup_reason_maps_the_code_to_the_localized_copy(tmp_path):
     model = _registry_identity_for_asset(FOXJOY_FILE)
     for code, expected in EXPECTED_TEXT.items():
         value = extract_string_value(extract_language_block(LANG_FILES[0], code), REASON_KEY)
 
-        rendered, keys = _run_setup_reason(tmp_path, value, f"{REASON_CODE}:{model}:{FOXJOY_FILE}")
+        rendered, keys = _run_setup_reason(tmp_path, {REASON_KEY: value}, f"{REASON_CODE}:{model}:{FOXJOY_FILE}")
         assert keys == [REASON_KEY], f"{code}: the mapping reads {keys}, not the key it owns"
         assert rendered == _fill(expected, model, FOXJOY_FILE, tmp_path), f"{code} reason mapping: {rendered!r}"
 
         # A code without the model and file parts keeps the plain copy, with no placeholders
         # left in the shown text.
-        rendered, keys = _run_setup_reason(tmp_path, value, REASON_CODE)
+        rendered, keys = _run_setup_reason(tmp_path, {REASON_KEY: value}, REASON_CODE)
         assert keys == [REASON_KEY] and rendered == expected, f"{code} bare code: {rendered!r}"
 
-        # Other codes keep their existing mapping.
-        rendered, keys = _run_setup_reason(tmp_path, value, "verification_failed")
-        assert keys == ["components_verification_failed"], f"{code} fell through to {keys}"
-        assert rendered == value, f"{code}: {rendered!r}"
-        rendered, keys = _run_setup_reason(tmp_path, value, "wheelcache_offline_miss")
-        assert keys == ["components_wheelcache_offline_miss"] and rendered == value, f"{code}: {rendered!r}"
-
-        # An unrecognised code still falls back to the generic copy, not to this one.
-        rendered, keys = _run_setup_reason(tmp_path, value, "something_else")
-        assert keys == ["components_generic_error"], f"{code}: {keys}"
+        # Other codes keep their existing mapping: each reads its own key, and the value it reads
+        # is that key's value in the same language. `something_else` is not an allowed reason, so
+        # it reads the generic key rather than a key named after the code.
+        block = extract_language_block(LANG_FILES[0], code)
+        for other, other_key in (
+            ("verification_failed", "components_verification_failed"),
+            ("wheelcache_offline_miss", "components_wheelcache_offline_miss"),
+            ("something_else", "components_generic_error"),
+        ):
+            other_value = extract_string_value(block, other_key)
+            assert other_value, f"{code}.{other_key} missing"
+            rendered, keys = _run_setup_reason(tmp_path, {REASON_KEY: value, other_key: other_value}, other)
+            assert keys == [other_key], f"{code}.{other}: reads {keys}, not its own key"
+            assert rendered == other_value, f"{code}.{other}: {rendered!r}"
 
 
 def test_key_parity_across_en_nl_de(tmp_path):
@@ -438,6 +517,89 @@ def test_key_parity_across_en_nl_de(tmp_path):
     for code in ("en", "nl", "de"):
         assert REASON_KEY in keysets[code], f"{code}.{REASON_KEY} missing"
         assert extract_string_value(extract_language_block(LANG_FILES[0], code), REASON_KEY)
+        # The platform rule resolves to the Windows copy on Windows, so every language must carry
+        # it; a language that lacks it would resolve to a key the file does not have.
+        assert REASON_KEY_WINDOWS in keysets[code], f"{code}.{REASON_KEY_WINDOWS} missing"
+        assert extract_string_value(extract_language_block(LANG_FILES[0], code), REASON_KEY_WINDOWS)
+
+
+def test_the_windows_copy_names_the_installer_not_the_route_windows_refuses(tmp_path):
+    for file_path in LANG_FILES:
+        assert file_path.read_bytes() == LANG_FILES[0].read_bytes(), f"{file_path} must stay byte-identical"
+
+    for code, expected in EXPECTED_TEXT_WINDOWS.items():
+        value = extract_string_value(extract_language_block(LANG_FILES[0], code), REASON_KEY_WINDOWS)
+        assert value == expected, f"{code}.{REASON_KEY_WINDOWS} missing or drifted: {value!r}"
+        tokens = sorted(re.findall(r"<(\w+)>", value))
+        assert tokens == ["file", "model"], f"{code}.{REASON_KEY_WINDOWS} token mismatch: {tokens}"
+        assert not re.search(r"[{}=]", value), f"{code}.{REASON_KEY_WINDOWS} has a character the i18n tooling mis-parses"
+        assert value != EXPECTED_TEXT[code], f"{code}.{REASON_KEY_WINDOWS} must be the platform copy, not the base value"
+        lower = value.lower()
+        for word in WINDOWS_ROUTE_WORDS[code]:
+            assert word not in lower, f"{code}.{REASON_KEY_WINDOWS} recommends the route Windows refuses: {value!r}"
+        assert "installer" in lower, f"{code}.{REASON_KEY_WINDOWS} must name the route Windows has: {value!r}"
+
+
+def test_the_platform_copy_rule_is_one_implementation_used_by_both_sides(tmp_path):
+    i18n_source = I18N_MODULE.read_text(encoding="utf-8")
+    assert "local function platformKey(key, osName)" in i18n_source
+    assert "    platformKey = platformKey," in i18n_source, "the rule must be exported by the i18n module"
+
+    # Executed through the shipped module, not restated here.
+    assert _resolve_key(REASON_KEY, "Linux", tmp_path) == REASON_KEY
+    assert _resolve_key(REASON_KEY, "macOS", tmp_path) == REASON_KEY
+    assert _resolve_key(REASON_KEY, "Windows", tmp_path) == REASON_KEY_WINDOWS
+    # With the language file loaded, the rule can only resolve a copy that exists: it must not
+    # invent a Windows spelling for a key no language has.
+    assert _resolve_key(REASON_KEY, "Windows", tmp_path, loaded=True) == REASON_KEY_WINDOWS
+    assert _resolve_key("components_generic_error", "Windows", tmp_path, loaded=True) == "components_generic_error", (
+        "the rule invented a Windows copy a language does not have"
+    )
+
+    # Both sides call that one rule and carry no platform test of their own for this key.
+    setup_source = SETUP_INTERNAL.read_text(encoding="utf-8", errors="replace")
+    branch = setup_source[setup_source.index('if baseCode == "model_asset_missing"'):]
+    branch = branch[:branch.index("\n            end")]
+    assert "I18N.platformKey(" in branch and "OS ==" not in branch, branch
+    b0 = _b0_source()
+    assert "I18N.platformKey(B0_MODEL_ASSET_MISSING_KEY, OS)" in b0, b0
+    text_fn = _function_source(b0, "function B0_modelAssetMissingText(model, file)")
+    assert "OS ==" not in text_fn, (
+        "the key selection must go through the shared rule, not a platform test of its own; the "
+        "preflight's existing platform tests (the pinned 2.3.1.1 block copy, the Windows path "
+        "resolution, the quoting choice) stay as they are"
+    )
+    assert 'B0_MODEL_BLOCK_MESSAGE = (OS == "Windows")' in b0, b0
+
+
+def test_the_shown_windows_copy_names_the_installer_on_both_surfaces(tmp_path):
+    model = _registry_identity_for_asset(FOXJOY_FILE)
+    for code, expected in EXPECTED_TEXT_WINDOWS.items():
+        # The preflight message: the pinned Windows block copy plus the localized line.
+        result = _run_preflight(
+            tmp_path, DEREVERB_OPTIONS,
+            t_values={REASON_KEY: EXPECTED_TEXT[code], REASON_KEY_WINDOWS: expected},
+            os_name="Windows",
+        )
+        assert not result["ready"]
+        assert result["title"] == "Model Not Installed"
+        assert PINNED_WINDOWS_COPY in result["message"], "the pinned Windows block copy must still be shown"
+        assert _fill(expected, model, FOXJOY_FILE, tmp_path) in result["message"]
+        for word in WINDOWS_ROUTE_WORDS[code]:
+            assert word not in result["message"].lower(), f"{code} on Windows shows the refused route: {result['message']!r}"
+        assert "<model>" not in result["message"] and "<file>" not in result["message"]
+
+        # The Setup reason mapping reads the same key on the same platform.
+        rendered, keys = _run_setup_reason(
+            tmp_path, {REASON_KEY_WINDOWS: expected}, f"{REASON_CODE}:{model}:{FOXJOY_FILE}", os_name="Windows"
+        )
+        assert keys == [REASON_KEY_WINDOWS], f"{code} on Windows reads {keys}, not the Windows copy"
+        assert rendered == _fill(expected, model, FOXJOY_FILE, tmp_path), f"{code} on Windows: {rendered!r}"
+
+        # A bare code has no tokens to fill, but the platform copy is still the copy for the
+        # platform that is running.
+        rendered, keys = _run_setup_reason(tmp_path, {REASON_KEY_WINDOWS: expected}, REASON_CODE, os_name="Windows")
+        assert keys == [REASON_KEY_WINDOWS] and rendered == expected, f"{code} bare code on Windows: {rendered!r}"
 
 
 def test_the_preflight_and_the_setup_reason_use_one_fill_implementation(tmp_path):
@@ -458,17 +620,15 @@ def test_the_preflight_and_the_setup_reason_use_one_fill_implementation(tmp_path
 
     branch = setup_source[setup_source.index('if baseCode == "model_asset_missing"'):]
     branch = branch[:branch.index("\n            end")]
-    assert 'OptionalModels.text("components_model_asset_missing"' in branch, branch
+    assert 'I18N.platformKey("components_model_asset_missing", OS)' in branch, branch
+    assert "OS ==" not in branch, "the mapping must use the shared platform rule, not its own platform test"
     assert "Expected" not in branch and "Run Setup Repair" not in branch, (
         "the reason mapping must read the key, not a copied sentence"
     )
 
-    # The fallback copy is the English key value, byte for byte, so a run that cannot resolve the
-    # key says the same thing the English language file says.
-    en_fallback = _b0_source()
-    fallback = re.search(r'^B0_MODEL_ASSET_MISSING_EN = "([^"]*)"', en_fallback, re.MULTILINE)
-    assert fallback, "no English fallback copy in the preflight"
-    assert fallback.group(1) == extract_string_value(extract_language_block(LANG_FILES[0], "en"), REASON_KEY)
+    # The preflight uses the same rule as the mapping; the rule's own assertions are in
+    # test_the_platform_copy_rule_is_one_implementation_used_by_both_sides.
+    assert "I18N.platformKey(B0_MODEL_ASSET_MISSING_KEY, OS)" in b0, b0
 
 
 def test_the_preflights_registry_projection_matches_the_registry(tmp_path):

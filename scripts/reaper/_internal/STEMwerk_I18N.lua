@@ -140,12 +140,29 @@ local function fill(template, tokens)
     end))
 end
 
+-- The platform copy of a key. A `_windows` variant exists only where a language actually carries
+-- one, so this rule can never name a key the language file does not have: it resolves the variant
+-- only when it is present and otherwise returns the key unchanged. Both surfaces that present this
+-- reason -- the B0 stage preflight and the Setup reason mapping -- ask this one rule instead of
+-- testing the platform themselves, so they show the same copy.
+local function platformKey(key, osName)
+    local base = tostring(key or "")
+    if osName ~= "Windows" then return base end
+    if not LANGUAGES then loadLanguages() end
+    local variant = base .. "_windows"
+    if (LANG and LANG[variant]) or (LANGUAGES and LANGUAGES.en and LANGUAGES.en[variant]) then
+        return variant
+    end
+    return base
+end
+
 return {
     loadLanguages = loadLanguages,
     setLanguage = setLanguage,
     T = T,
     trPlural = trPlural,
     fill = fill,
+    platformKey = platformKey,
     getAvailableLanguages = getAvailableLanguages,
     LANGUAGES = function() return LANGUAGES end,
     LANG = function() return LANG end,

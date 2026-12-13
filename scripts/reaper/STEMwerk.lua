@@ -14736,15 +14736,25 @@ end
 
 -- Only the presentation of the reason is localized: the code itself is language-independent. The
 -- user-visible copy is the i18n key `components_model_asset_missing` read through T(); the English
--- constant is byte-identical to that key's English value and is the copy used when i18n has not
--- resolved the key. `<model>`/`<file>` are filled by the i18n module's single fill implementation,
--- which the Setup reason mapping also uses through OptionalModels.fill.
+-- constants are byte-identical to those keys' English values and are the copy used when i18n has not
+-- resolved the key. They are indexed by the key spelling the platform rule resolves, so an unresolved
+-- key still says the right thing for the platform that is running: on Windows the copy names the
+-- installer, because Repair does not exist inside REAPER there. `<model>`/`<file>` are filled by the
+-- i18n module's single fill implementation, which the Setup reason mapping also uses through
+-- OptionalModels.fill.
 B0_MODEL_ASSET_MISSING_CODE = "model_asset_missing"
 B0_MODEL_ASSET_MISSING_KEY = "components_model_asset_missing"
-B0_MODEL_ASSET_MISSING_EN = "The required model file <file> for <model> is missing. Run Setup Repair to install it again."
+B0_MODEL_ASSET_MISSING_EN = {
+    [B0_MODEL_ASSET_MISSING_KEY] = "The required model file <file> for <model> is missing. Run Setup Repair to install it again.",
+    [B0_MODEL_ASSET_MISSING_KEY .. "_windows"] = "The required model file <file> for <model> is missing. Re-run the STEMwerk installer to install it again.",
+}
 
 function B0_modelAssetMissingText(model, file)
-    local template = (type(T) == "function" and T(B0_MODEL_ASSET_MISSING_KEY)) or B0_MODEL_ASSET_MISSING_EN
+    local key = B0_MODEL_ASSET_MISSING_KEY
+    if type(I18N) == "table" and type(I18N.platformKey) == "function" then
+        key = I18N.platformKey(B0_MODEL_ASSET_MISSING_KEY, OS)
+    end
+    local template = (type(T) == "function" and T(key)) or B0_MODEL_ASSET_MISSING_EN[key]
     local fill = (type(I18N) == "table" and I18N.fill) or nil
     if not fill then return template end
     return fill(template, { model = tostring(model or ""), file = tostring(file or "") })
