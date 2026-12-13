@@ -7101,8 +7101,9 @@ def test_multitrack_progress_scroll_uses_mouse_wheel_delta_tracking():
     script = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
     assert "lastMouseWheel = 0," in script
-    assert 'local wheelDelta = (tonumber(mouseWheel) or 0) - (tonumber(multiTrackQueue.lastMouseWheel) or 0)' in script
-    assert 'multiTrackQueue.lastMouseWheel = tonumber(mouseWheel) or 0' in script
+    assert 'local wheelDelta = (tonumber((_G["gfx"] and _G["gfx"]["mouse_wheel"]) or mouseWheel) or 0) - (tonumber(multiTrackQueue.lastMouseWheel) or 0)' in script
+    assert 'multiTrackQueue.lastMouseWheel = tonumber(gfx.mouse_wheel) or 0' in script
+    assert 'multiTrackQueue.listScroll = math.max(0, math.min(maxScroll, (multiTrackQueue.listScroll or 0) + delta))' in script
 
 
 def test_multitrack_footer_hides_internal_stage2_scheduling_copy():
@@ -7293,7 +7294,13 @@ def test_drumkit_progress_copy_uses_explicit_stage2_and_kit_split_wording():
     assert 'local flat = lower:gsub("[%s%.:]+$", "")' in progress_render
     assert 'elseif flat == "starting backend" or flat == "checking drum kit backend" then' in progress_render
     assert 'or flat == "splitting drum kit"' in progress_render
-    assert 'elseif isExtractDrumKitProgress() and stageIndex then' in progress_render
+    # Reviewed single Kit Split stage designation: an extract workflow with a
+    # known stage index resolves its label through drumKitStageBaseLabel, and
+    # only the pre-stage loading/queued rows keep their own wording.
+    assert 'elseif isExtractDrumKitProgress() and stageIndex' in progress_render
+    assert 'and flat ~= "loading drum model"' in progress_render
+    assert 'and flat ~= "stage 2 queued for drumsep"' in progress_render
+    assert 'local extractLabel = drumKitStageBaseLabel(stageIndex)' in progress_render
 
 
 def test_german_kit_split_stage_prefixes_are_consistent_and_not_duplicated():
@@ -7931,7 +7938,7 @@ def test_result_window_keeps_method_line_and_uses_runtime_metadata_sanitizer():
     assert 'local methodLabel = resolveResultReportingTriple(data)' in script
     assert 'return sanitizeUserFacingMethodLabel(data and data.methodLabel or "")' in script
     assert 'string.format(trSafeValue("result_method_line", "Method: %s"), method)' in script
-    assert 'local methodSuffix, methodDetail = resultMethodReportingText(data)' in script
+    assert 'local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)' in script
     assert 'line2 = line2 .. methodSuffix' in script
     assert 'resultData.methodLabel = tostring(resolveResultMethodLabel(resultData) or resultData.methodLabel or "")' in script
     assert 'local resolvedMethod = resolveResultMethodLabel(data)' in script
