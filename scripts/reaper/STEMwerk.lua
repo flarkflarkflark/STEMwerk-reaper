@@ -24015,9 +24015,15 @@ function drawMultiTrackProgressWindow()
         local trackY = listAreaY
         local defaultTrackSpacing = PS(30)
         local minTrackSpacing = PS(22)
+        -- Stage K-R3.04: one compact, consistent row pitch. The pitch is the
+        -- compact default whenever the queue fits at it; it only tightens toward
+        -- the minimum when a row cannot fit, and never stretches to spread a
+        -- small queue across the whole list area. Surplus space stays below the
+        -- last row, between it and the info block. The existing scroll branch
+        -- keeps the minimum pitch for queues that overflow the list area.
         local trackSpacing = defaultTrackSpacing
         if numJobs > 0 then
-            trackSpacing = math.max(minTrackSpacing, math.floor(listAreaH / numJobs))
+            trackSpacing = math.min(defaultTrackSpacing, math.max(minTrackSpacing, math.floor(listAreaH / numJobs)))
         end
 
         local visibleStart = 1
