@@ -633,10 +633,69 @@ def evaluate_main_runtime_dependencies(
     }
 
 
-def repair_targets_for_main_dependencies(report):
-    """Identify non-torch packages requiring targeted repair or reinstall."""
+MAIN_REPAIR_PINS = {
+    "audio-separator": "0.23.0",
+    "stemwerk-core": "0.1.1",
+    "numpy": "1.26.4",
+    "onnxruntime": "1.29.0",
+    "onnx": "1.22.0",
+    "onnx2torch": "1.5.15",
+    "numba": "0.59.1",
+    "llvmlite": "0.42.0",
+    "librosa": "0.11.0",
+    "scipy": "1.17.1",
+    "soundfile": "0.14.0",
+    "ml-collections": "1.1.0",
+    "beartype": "0.18.5",
+    "diffq": "0.2.4",
+    "einops": "0.8.2",
+    "julius": "0.2.8",
+    "pydub": "0.25.1",
+    "PyYAML": "6.0.3",
+    "requests": "2.34.2",
+    "resampy": "0.4.3",
+    "rotary-embedding-torch": "0.6.5",
+    "samplerate": "0.1.0",
+    "six": "1.17.0",
+    "tqdm": "4.67.3",
+}
+
+
+def _exact_repair_pins(pins, canon):
+    entries = pins.items() if hasattr(pins, "items") else pins
+    exact = {}
+    for entry in entries:
+        if isinstance(entry, str):
+            name, separator, version = entry.partition("==")
+            if not separator:
+                raise ValueError(f"repair_pin_invalid:{entry}")
+        else:
+            name, version = entry
+        name = canon(str(name))
+        version = str(version).strip()
+        if not name or not version or any(char.isspace() for char in version):
+            raise ValueError(f"repair_pin_invalid:{name}")
+        previous = exact.get(name)
+        if previous is not None and previous != version:
+            raise ValueError(f"repair_pin_conflict:{name}")
+        exact[name] = version
+    return exact
+
+
+def repair_targets_for_main_dependencies(report, *, profile=None, pins=None):
+    """Identify non-torch packages requiring exactly pinned targeted repair."""
     helpers = _load_packaging_helpers()
     canon = helpers[4] if helpers else (lambda s: str(s).lower().replace("_", "-"))
+    if pins is None:
+        selected_profile = profile
+        if selected_profile is None:
+            selected_profile = "cuda" if report.get("installed_versions", {}).get("torch") == CUDA_PROFILE["torch"] else "cpu"
+        trusted = dict(MAIN_REPAIR_PINS)
+        if selected_profile == "cuda":
+            trusted.update({name: CUDA_PROFILE[name] for name in CUDA_PROFILE_NON_TORCH_PINS})
+    else:
+        trusted = pins
+    exact = _exact_repair_pins(trusted, canon)
     installed = report.get("installed_versions", {})
     force_reinstall_no_deps = set()
     install_packages = set()
@@ -651,16 +710,27 @@ def repair_targets_for_main_dependencies(report):
         else:
             install_packages.add(dist_name)
 
+    version_mismatches = report.get("version_mismatches", ())
+    if report.get("legacy_julius_candidate"):
+        version_mismatches = [pkg for pkg in version_mismatches if canon(pkg) != "julius"]
     for pkg in (*report.get("missing_packages", ()),
                 *report.get("conflicting_packages", ()),
-                *report.get("version_mismatches", ())):
+                *version_mismatches):
         dist_name = canon(pkg)
         if dist_name not in TORCH_STACK_DISTRIBUTIONS:
             install_packages.add(dist_name)
 
+    def exact_target(name):
+        if name == "diffq":
+            return name
+        try:
+            return f"{name}=={exact[name]}"
+        except KeyError:
+            raise ValueError(f"repair_pin_missing:{name}") from None
+
     return {
-        "force_reinstall_no_deps": sorted(force_reinstall_no_deps),
-        "install_packages": sorted(install_packages),
+        "force_reinstall_no_deps": sorted(exact_target(name) for name in force_reinstall_no_deps),
+        "install_packages": sorted(exact_target(name) for name in install_packages),
     }
 
 
@@ -794,9 +864,13 @@ def evaluate_drumsep_runtime_dependencies(
     }
 
 
-def repair_targets_for_drumsep_dependencies(report):
-    """Identify non-torch DrumSep packages needing targeted repair/reinstall."""
-    return repair_targets_for_main_dependencies(report)
+def repair_targets_for_drumsep_dependencies(report, *, source="cpu", rocm_profile=None, pins=None):
+    """Identify non-torch DrumSep packages needing exactly pinned repair."""
+    trusted = pins if pins is not None else {
+        **drumsep_torch_pins(source, rocm_profile),
+        **DRUMSEP_MDXC_PINS,
+    }
+    return repair_targets_for_main_dependencies(report, pins=trusted)
 
 
 def cuda_runtime_available(*, require_device=True):

@@ -436,7 +436,7 @@ def test_repair_targets_distinguish_broken_module_from_missing_pkg(tmp_path):
     p = subprocess.run([str(py), "-I", "-B", "-c", code], capture_output=True, text=True, check=True)
     data = json.loads(p.stdout)
     assert not data["report"]["ok"]
-    assert data["targets"]["force_reinstall_no_deps"] == ["beartype"]
+    assert data["targets"]["force_reinstall_no_deps"] == ["beartype==0.18.5"]
     assert "torch" not in data["targets"]["force_reinstall_no_deps"]
     assert "torch" not in data["targets"]["install_packages"]
 
