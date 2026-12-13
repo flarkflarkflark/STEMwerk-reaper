@@ -87,6 +87,30 @@ IMPORT_TO_DISTRIBUTION = {
     "rotary_embedding_torch": "rotary-embedding-torch",
     "yaml": "PyYAML",
 }
+MAIN_COMPONENT_GROUPS = {
+    "demucs": {
+        "imports": ("audio_separator.separator.architectures.demucs_separator", "julius", "diffq", "einops"),
+        "distributions": ("diffq", "julius", "einops"),
+        "pins": {},
+    },
+    "roformer": {
+        "imports": ("ml_collections", "beartype", "rotary_embedding_torch", "einops"),
+        "distributions": ("ml-collections", "beartype", "rotary-embedding-torch", "einops"),
+        "pins": {},
+    },
+    "foxjoy": {
+        "imports": ("onnx", "onnx2torch"),
+        "distributions": ("onnx", "onnx2torch"),
+        "pins": {"onnx2torch": "1.5.15"},
+    },
+}
+MAIN_GROUP_IMPORTS = frozenset(
+    name for group in MAIN_COMPONENT_GROUPS.values() for name in group["imports"]
+)
+MAIN_GROUP_DISTRIBUTIONS = frozenset(
+    name for group in MAIN_COMPONENT_GROUPS.values() for name in group["distributions"]
+)
+MAIN_CORE_IMPORTS = tuple(name for name in MAIN_RUNTIME_IMPORTS if name not in MAIN_GROUP_IMPORTS)
 
 DRUM_VENVS = {"cpu": ".venv-drumsep", "rocm": ".venv-drumsep-rocm"}
 DRUM_FAILURES = {
@@ -439,6 +463,7 @@ def evaluate_distribution_consistency(
     *,
     required_roots=(),
     allowed_missing=None,
+    component_groups=None,
     distributions=None,
     environ=None,
 ):
@@ -460,6 +485,11 @@ def evaluate_distribution_consistency(
         canonicalize_name(parent): {canonicalize_name(dep) for dep in deps}
         for parent, deps in (allowed_missing or {}).items()
     }
+    component_errors = {name: set() for name in (component_groups or {})}
+    dependency_groups = {}
+    for group, distributions_for_group in (component_groups or {}).items():
+        for dependency in distributions_for_group:
+            dependency_groups.setdefault(canonicalize_name(dependency), set()).add(group)
     raw_dists = md.distributions() if distributions is None else distributions
     seen_paths = set()
     installed = {}
@@ -534,8 +564,13 @@ def evaluate_distribution_consistency(
             if dep not in installed:
                 if dep in allowed_map.get(pkg, ()):
                     continue
-                errors.append(f"missing_dependency:{pkg}:{req}")
                 missing_packages.add(dep)
+                groups = dependency_groups.get(dep, ())
+                if groups:
+                    for group in groups:
+                        component_errors[group].add(f"component_dependency_missing:{group}:{dep}")
+                else:
+                    errors.append(f"missing_dependency:{pkg}:{req}")
                 continue
             dep_version, _ = installed[dep]
             if not req.specifier.contains(dep_version, prereleases=True):
@@ -554,6 +589,7 @@ def evaluate_distribution_consistency(
         "installed_versions": {k: str(v[0]) for k, v in installed.items()},
         "missing_packages": sorted(missing_packages),
         "conflicting_packages": sorted(conflicting_packages),
+        "component_errors": {name: sorted(values) for name, values in component_errors.items()},
     }
 
 
@@ -574,16 +610,26 @@ def evaluate_main_runtime_dependencies(
     distributions=None,
     environ=None,
 ):
-    """Authoritative dependency-consistency check shared by readiness and bootstrap."""
+    """Evaluate backend-wide L1 integrity and closed component-group L2 readiness."""
     import importlib
     import importlib.metadata as md
 
-    required_imports = ("audio_separator", *AUDIO_SEPARATOR_RUNTIME_IMPORTS) if scope == "audio_separator" else MAIN_RUNTIME_IMPORTS
+    required_imports = (
+        ("audio_separator", *(name for name in AUDIO_SEPARATOR_RUNTIME_IMPORTS if name not in MAIN_GROUP_IMPORTS))
+        if scope == "audio_separator" else MAIN_CORE_IMPORTS
+    )
     required_roots = ("audio-separator",) if scope == "audio_separator" else MAIN_REQUIRED_DISTRIBUTIONS
-    expected_pins = _expected_main_pins(profile=profile, scope=scope)
+    expected_pins = {
+        name: version for name, version in _expected_main_pins(profile=profile, scope=scope).items()
+        if name not in MAIN_GROUP_DISTRIBUTIONS
+    }
     errors = []
     missing_imports = []
     version_mismatches = []
+    component_dependencies = {
+        name: {"errors": [], "missing_imports": [], "version_mismatches": []}
+        for name in MAIN_COMPONENT_GROUPS
+    }
 
     for dist_name, expected in expected_pins.items():
         try:
@@ -603,10 +649,32 @@ def evaluate_main_runtime_dependencies(
             except Exception as exc:
                 errors.append(f"import_failed:{mod_name}:{exc}")
                 missing_imports.append(mod_name)
+        for group, contract in MAIN_COMPONENT_GROUPS.items():
+            group_report = component_dependencies[group]
+            for mod_name in contract["imports"]:
+                try:
+                    importlib.import_module(mod_name)
+                except Exception as exc:
+                    group_report["errors"].append(f"component_import_failed:{group}:{mod_name}:{exc}")
+                    group_report["missing_imports"].append(mod_name)
+                    missing_imports.append(mod_name)
+            for dist_name, expected in contract["pins"].items():
+                try:
+                    actual = md.version(dist_name)
+                except Exception:
+                    group_report["errors"].append(f"component_dependency_missing:{group}:{dist_name}")
+                else:
+                    if actual != expected:
+                        group_report["errors"].append(f"component_pin_mismatch:{group}:{dist_name}:{actual}!={expected}")
+                        group_report["version_mismatches"].append(dist_name)
+                        version_mismatches.append(dist_name)
 
     metadata_report = (
         evaluate_distribution_consistency(
             required_roots=required_roots,
+            component_groups={
+                name: contract["distributions"] for name, contract in MAIN_COMPONENT_GROUPS.items()
+            },
             distributions=distributions,
             environ=environ,
         )
@@ -618,11 +686,21 @@ def evaluate_main_runtime_dependencies(
             "installed_versions": {},
             "missing_packages": [],
             "conflicting_packages": [],
+            "component_errors": {},
         }
     )
     errors.extend(metadata_report["errors"])
+    for group, group_errors in metadata_report.get("component_errors", {}).items():
+        component_dependencies[group]["errors"].extend(group_errors)
+    for group_report in component_dependencies.values():
+        group_report["errors"] = sorted(set(group_report["errors"]))
+        group_report["missing_imports"] = sorted(set(group_report["missing_imports"]))
+        group_report["version_mismatches"] = sorted(set(group_report["version_mismatches"]))
+        group_report["ok"] = not group_report["errors"]
+        version_mismatches.extend(group_report["version_mismatches"])
+    all_groups_ok = all(group["ok"] for group in component_dependencies.values())
     return {
-        "ok": not errors,
+        "ok": not errors and (scope != "audio_separator" or all_groups_ok),
         "errors": sorted(set(errors)),
         "missing_imports": sorted(set(missing_imports)),
         "version_mismatches": sorted(set(version_mismatches)),
@@ -630,6 +708,7 @@ def evaluate_main_runtime_dependencies(
         "installed_versions": metadata_report["installed_versions"],
         "missing_packages": metadata_report["missing_packages"],
         "conflicting_packages": metadata_report["conflicting_packages"],
+        "component_dependencies": component_dependencies,
     }
 
 
@@ -1235,6 +1314,7 @@ import importlib.metadata as md, importlib.util, json, pathlib, sys
 import torch
 sys.path.insert(0, sys.argv[2])
 from stemwerk_component_setup import (
+    MAIN_GROUP_DISTRIBUTIONS,
     _expected_main_pins,
     cuda_stack_available,
     evaluate_main_runtime_dependencies,
@@ -1264,7 +1344,7 @@ if cuda_stack:
     base_pins = _expected_main_pins(profile=None, scope="main")
     cuda_errors = list(base_deps["errors"])
     for dist_name, expected in _expected_main_pins(profile="cuda", scope="main").items():
-        if dist_name in base_pins:
+        if dist_name in base_pins or dist_name in MAIN_GROUP_DISTRIBUTIONS:
             continue
         try:
             actual = md.version(dist_name)
@@ -1285,21 +1365,13 @@ if rocm_stack and not devices.has_rocm_gfx_override():
         rocm_device = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
     except ValueError:
         pass
-cpu = cpu_stack and base_deps["ok"]
-gpu = rocm_stack and rocm_device and base_deps["ok"]
-cuda = cuda_stack and cuda_device and cuda_deps_ok
-missing_imports = set(base_deps["missing_imports"])
-viperx = not any(name in missing_imports for name in (
-    "numpy", "scipy", "soundfile", "ml_collections", "yaml", "beartype",
-    "einops", "rotary_embedding_torch",
-))
-try:
-    foxjoy = (
-        not any(name in missing_imports for name in ("onnx", "onnxruntime", "onnx2torch"))
-        and md.version("onnx2torch") == "1.5.15"
-    )
-except Exception:
-    foxjoy = False
+groups = base_deps["component_dependencies"]
+demucs = groups["demucs"]["ok"]
+viperx = groups["roformer"]["ok"]
+foxjoy = groups["foxjoy"]["ok"]
+cpu = cpu_stack and base_deps["ok"] and demucs
+gpu = rocm_stack and rocm_device and base_deps["ok"] and demucs
+cuda = cuda_stack and cuda_device and cuda_deps_ok and demucs
 print(json.dumps({
     "python_abi": f"cp{sys.version_info.major}{sys.version_info.minor}",
     "torch_stack": {"cpu": cpu_stack, "rocm": rocm_stack, "cuda": cuda_stack},
@@ -1308,6 +1380,7 @@ print(json.dumps({
         "ok": cuda_deps_ok if cuda_stack else base_deps["ok"],
         "errors": dep_errors,
     },
+    "component_dependency_consistency": groups,
     "main": {"cpu": cpu, "rocm": gpu, "cuda": cuda},
     "viperx": {"cpu": cpu and viperx, "rocm": gpu and viperx, "cuda": cuda and viperx},
     "foxjoy": {"cpu": cpu and foxjoy, "rocm": gpu and foxjoy, "cuda": cuda and foxjoy},
@@ -1790,8 +1863,19 @@ def _bootstrap_process(base, cache, mode, backend, *, drum_source=None, verify_c
         return verdicts[1] if len(verdicts) == 2 else "verify_failed"
 
 
+COMPONENT_RUNTIME_PROBES = {
+    "normal_stems": ("main",),
+    "vocals_hq": ("main", "viperx"),
+    "vocal_dereverb": ("main", "viperx", "foxjoy"),
+}
+
+
+def component_runtime_ready(cid, backend, probes):
+    return all(probes.get(name, {}).get(backend) for name in COMPONENT_RUNTIME_PROBES[cid])
+
+
 def ensure_runtime(cid, base, cache, backend, probes, emit, *, permit=None):
-    if cid == "normal_stems" and not probes.get("main", {}).get(backend):
+    if cid in COMPONENT_RUNTIME_PROBES and not component_runtime_ready(cid, backend, probes):
         if permit:
             permit(cid, "component-main", backend, (base / ".venv/bin/python").is_file())
         emit({"event": "stage", "stage": "runtime_install", "component": cid, "backend": backend})
@@ -1938,8 +2022,9 @@ def planned_operations(base, plan, before, state, backend, probes, ready, *, ver
     if verify_only:
         return operations
     runtime = operations["runtime"]
-    if "normal_stems" in plan["components"] and not probes.get("main", {}).get(backend):
-        runtime["normal_stems"] = runtime_operation("component-main", backend, (base / ".venv/bin/python").is_file())
+    for cid in COMPONENT_RUNTIME_PROBES:
+        if cid in plan["components"] and not component_runtime_ready(cid, backend, probes):
+            runtime[cid] = runtime_operation("component-main", backend, (base / ".venv/bin/python").is_file())
     if "drum_separation" in plan["components"]:
         target = component_backend("drum_separation", backend)
         existing = existing_drum_sources(base, target)
@@ -2091,7 +2176,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                     if not verify_only:
                         ensure_runtime(cid, base, cache, effective_backend, probes, emit, permit=permit_runtime)
                     emit({"event": "stage", "stage": "verify", "component": cid, "backend": target_backend})
-                if cid in {"normal_stems", "drum_separation"}:
+                if cid in COMPONENT_RUNTIME_PROBES or cid == "drum_separation":
                     probes = runtime_probes(base, system)
                 current = make_plan([cid], cache, system, machine)
                 # Ignore prior stale failure for cid itself when evaluating its fresh verification attempt.

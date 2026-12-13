@@ -99,6 +99,7 @@ def test_apply_optional_failure_keeps_successful_normal(tmp_path, monkeypatch):
     monkeypatch.setattr(setup, "runtime_probes", lambda *args: {"main": {"cpu": True}})
     monkeypatch.setattr(setup, "asset_status", lambda path, entry: "ok")
     monkeypatch.setattr(setup, "verify_models", lambda *args: set())
+    monkeypatch.setattr(setup, "bootstrap", lambda *args: None)
     failures = setup.apply_selection(base, cache, plan, "Linux", "x86_64", "cpu", None, lambda event: None)
     assert failures == {"vocal_dereverb": "verification_failed"}
     assert setup.load_state(base, cache, "Linux", "x86_64")["selected"] == ["normal_stems"]

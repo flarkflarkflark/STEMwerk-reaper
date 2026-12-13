@@ -346,20 +346,21 @@ def test_main_probe_and_readiness_parity_across_backends(tmp_path, monkeypatch, 
     base, py, _ = _create_isolated_main_venv(tmp_path, backend=backend, corrupt=corrupt)
     vendor_core = str(ROOT / "scripts/reaper/vendor/stemwerk-core/src")
     probe = setup.run_probe(py, setup.MAIN_PROBE, vendor_core, str(INTERNAL))
-    healthy = corrupt is None
+    group_only = corrupt in {"withhold_beartype", "broken_beartype_module"}
+    core_healthy = corrupt is None or group_only
 
-    assert probe["dependency_consistency"]["ok"] is healthy
+    assert probe["dependency_consistency"]["ok"] is core_healthy
     assert probe["torch_stack"][backend] is True
     if backend == "cuda":
         assert probe["device_qualified"]["cuda"] is True
-        assert probe["main"]["cuda"] is healthy
-        assert probe["main"]["cpu"] is healthy
+        assert probe["main"]["cuda"] is core_healthy
+        assert probe["main"]["cpu"] is core_healthy
     elif backend == "rocm":
         assert probe["device_qualified"]["rocm"] is True
-        assert probe["main"]["rocm"] is healthy
-        assert probe["main"]["cpu"] is healthy
+        assert probe["main"]["rocm"] is core_healthy
+        assert probe["main"]["cpu"] is core_healthy
     else:
-        assert probe["main"]["cpu"] is healthy
+        assert probe["main"]["cpu"] is core_healthy
         assert probe["main"]["rocm"] is False
         assert probe["main"]["cuda"] is False
 
@@ -369,12 +370,18 @@ def test_main_probe_and_readiness_parity_across_backends(tmp_path, monkeypatch, 
         if backend == "cuda"
         else ([{"device": "0x7550", "arch": "gfx1201", "simd_count": 112}] if backend == "rocm" else [])
     )
-    plan = setup.make_plan([], base / "models", "Linux", "x86_64")
+    plan = setup.make_plan(["vocals_hq", "vocal_dereverb"], base / "models", "Linux", "x86_64")
     rows = setup.readiness(plan, probe, base, hardware, cache=base / "models")
-    expected_ready = "ready" if healthy else ("runtime_unverified" if backend == "cpu" else "backend_unverified")
+    expected_ready = "ready" if core_healthy else ("runtime_unverified" if backend == "cpu" else "backend_unverified")
     assert rows["normal_stems"][backend] == expected_ready
-    if not healthy:
+    if not core_healthy:
         assert rows["normal_stems"]["runtime_details"][backend] == "dependency_consistency_failed"
+    if corrupt is not None:
+        assert rows["vocals_hq"][backend] != "ready"
+        assert rows["vocal_dereverb"][backend] != "ready"
+    else:
+        assert rows["vocals_hq"][backend] == "ready"
+        assert rows["vocal_dereverb"][backend] == "ready"
 
 
 def test_check_only_inspect_and_plan_are_non_mutating_on_broken_venv(tmp_path):
@@ -389,9 +396,10 @@ def test_check_only_inspect_and_plan_are_non_mutating_on_broken_venv(tmp_path):
         )
         payload = json.loads(proc.stdout.splitlines()[-1])
         assert payload["ok"] is True
-        assert payload["readiness"]["normal_stems"]["cpu"] == "runtime_unverified"
+        assert payload["readiness"]["normal_stems"]["cpu"] == "models_missing"
+        assert payload["readiness"]["vocals_hq"]["cpu"] == "runtime_unverified"
         if action == "plan":
-            assert payload["storage_estimate"]["runtime_needed"] is True
+            assert payload["storage_estimate"]["runtime_needed"] is False
     after = sorted((str(p.relative_to(base)), p.stat().st_mtime_ns) for p in base.rglob("*") if p.is_file())
     assert before == after
     assert not models.exists()
@@ -421,8 +429,8 @@ out_probe="$(probe_main_runtime_ready {str(py)!r} cpu)" || rc_probe=$?
 printf 'VERIFY_RC=%s DEPS=%s PROBE_RC=%s PROBE=%s\\n' "$rc_verify" "$AUDIO_SEPARATOR_DEPS_COMPLETE" "$rc_probe" "$out_probe"
 '''
     p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
-    assert "VERIFY_RC=1 DEPS=no PROBE_RC=1" in p.stdout
-    assert "broken|" in p.stdout and "beartype" in p.stdout
+    assert "VERIFY_RC=1 DEPS=no PROBE_RC=0" in p.stdout
+    assert "missing|" in p.stdout
 
 
 def test_repair_targets_distinguish_broken_module_from_missing_pkg(tmp_path):
@@ -436,6 +444,7 @@ def test_repair_targets_distinguish_broken_module_from_missing_pkg(tmp_path):
     p = subprocess.run([str(py), "-I", "-B", "-c", code], capture_output=True, text=True, check=True)
     data = json.loads(p.stdout)
     assert not data["report"]["ok"]
+    assert not data["report"]["component_dependencies"]["roformer"]["ok"]
     assert data["targets"]["force_reinstall_no_deps"] == ["beartype==0.18.5"]
     assert "torch" not in data["targets"]["force_reinstall_no_deps"]
     assert "torch" not in data["targets"]["install_packages"]
@@ -638,15 +647,16 @@ def test_withheld_beartype_triggers_repair_preserves_torch_and_verifies_freshly(
     vendor_core = str(ROOT / "scripts/reaper/vendor/stemwerk-core/src")
     pre_probe = setup.run_probe(vpy, setup.MAIN_PROBE, vendor_core, str(INTERNAL))
     assert pre_probe["torch_stack"]["cuda"] is True
-    assert pre_probe["dependency_consistency"]["ok"] is False
-    assert pre_probe["main"]["cuda"] is False
+    assert pre_probe["dependency_consistency"]["ok"] is True
+    assert pre_probe["main"]["cuda"] is True
+    assert pre_probe["viperx"]["cuda"] is False
 
-    plan = setup.make_plan(["normal_stems"], models, "Linux", "x86_64")
+    plan = setup.make_plan(["vocals_hq"], models, "Linux", "x86_64")
     events = []
     errors = setup.apply_selection(real_base, models, plan, "Linux", "x86_64", "cuda", None, events.append)
     assert errors == {}, (real_base / "logs/components.log").read_text()
     assert boot_calls == [("component-main", "cuda")]
-    assert any(ev.get("event") == "component_ready" and ev.get("component") == "normal_stems" for ev in events)
+    assert any(ev.get("event") == "component_ready" and ev.get("component") == "vocals_hq" for ev in events)
     assert (vsite / "torch.py").stat().st_ino == torch_stat.st_ino
     assert (vsite / "torch.py").stat().st_mtime_ns == torch_stat.st_mtime_ns
     assert "torch_pin_reapply_skipped=current_stack_already_matches_requested_pin" in (real_base / "logs/components.log").read_text()
@@ -663,7 +673,7 @@ def test_broken_module_with_intact_metadata_repairs_via_targeted_force_reinstall
     real_base, vpy, vsite, models, torch_stat, boot_calls = _setup_real_repair_fixture(
         tmp_path, monkeypatch, corrupt_mode="broken_beartype_module"
     )
-    plan = setup.make_plan(["normal_stems"], models, "Linux", "x86_64")
+    plan = setup.make_plan(["vocals_hq"], models, "Linux", "x86_64")
     events = []
     errors = setup.apply_selection(real_base, models, plan, "Linux", "x86_64", "cuda", None, events.append)
     log_text = (real_base / "logs/components.log").read_text()
@@ -678,13 +688,13 @@ def test_unrepairable_dependency_failure_fails_closed_without_ready(tmp_path, mo
     real_base, vpy, vsite, models, torch_stat, boot_calls = _setup_real_repair_fixture(
         tmp_path, monkeypatch, corrupt_mode="withhold_beartype", drop_beartype_wheel=True
     )
-    plan = setup.make_plan(["normal_stems"], models, "Linux", "x86_64")
+    plan = setup.make_plan(["vocals_hq"], models, "Linux", "x86_64")
     events = []
     errors = setup.apply_selection(real_base, models, plan, "Linux", "x86_64", "cuda", None, events.append)
-    assert errors == {"normal_stems": "runtime_provision_failed"}
+    assert errors == {"vocals_hq": "runtime_provision_failed"}
     assert boot_calls == [("component-main", "cuda")]
-    assert not any(ev.get("event") == "component_ready" for ev in events)
-    receipt = setup.read_attempt(real_base / "state/provisioning_latest_normal_stems.env")
+    assert not any(ev.get("event") == "component_ready" and ev.get("component") == "vocals_hq" for ev in events)
+    receipt = setup.read_attempt(real_base / "state/provisioning_latest_vocals_hq.env")
     assert receipt["STATUS"] == "failed"
     assert (vsite / "torch.py").stat().st_ino == torch_stat.st_ino
 
@@ -700,12 +710,12 @@ def test_post_repair_verification_failure_still_blocks_apply_success(tmp_path, m
     # Simulate bootstrap returning 0 without actually repairing beartype.
     monkeypatch.setattr(setup, "_bootstrap_process", lambda *a, **kw: None)
 
-    plan = setup.make_plan(["normal_stems"], models, "Linux", "x86_64")
+    plan = setup.make_plan(["vocals_hq"], models, "Linux", "x86_64")
     events = []
     errors = setup.apply_selection(base, models, plan, "Linux", "x86_64", "cuda", None, events.append)
-    assert errors == {"normal_stems": "verification_failed"}
-    assert not any(ev.get("event") == "component_ready" for ev in events)
-    receipt = setup.read_attempt(base / "state/provisioning_latest_normal_stems.env")
+    assert errors == {"vocals_hq": "verification_failed"}
+    assert not any(ev.get("event") == "component_ready" and ev.get("component") == "vocals_hq" for ev in events)
+    receipt = setup.read_attempt(base / "state/provisioning_latest_vocals_hq.env")
     assert receipt["STATUS"] == "failed" and receipt["STATUS_REASON"] == "verification_failed"
 
 
