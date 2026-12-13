@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -788,6 +789,47 @@ def check_production_payload_contract(
     return section
 
 
+def check_shell_payload(root: Path, payload_dir: Path | None = None) -> Section:
+    """Check committed bytes and the actual shell scripts selected for packaging."""
+    section = Section("H. REAPER shell payload bytes")
+    scripts = root / "scripts/reaper"
+    payload = scripts if payload_dir is None else payload_dir
+    if not payload.is_dir():
+        if payload_dir is not None:
+            section.fail(f"missing shell payload directory: {payload}")
+        return section
+
+    for path in sorted(payload.glob("*.sh")):
+        try:
+            content = path.read_bytes()
+            if b"\r\n" in content:
+                section.fail(f"payload contains CRLF: {path.name}")
+            if payload_dir is not None and content != (scripts / path.name).read_bytes():
+                section.fail(f"packaged shell bytes differ from source: {path.name}")
+        except OSError as exc:
+            section.fail(f"could not read shell payload {path.name}: {exc}")
+
+    repo = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root,
+                          capture_output=True, text=True)
+    if repo.returncode != 0 or Path(repo.stdout.strip()).resolve() != root.resolve():
+        return section
+    try:
+        paths = subprocess.check_output(
+            ["git", "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "scripts/reaper"],
+            cwd=root, stderr=subprocess.PIPE,
+        )
+        for name in paths.decode().split("\0"):
+            path = PurePosixPath(name)
+            if path.parent != PurePosixPath("scripts/reaper") or path.suffix != ".sh":
+                continue
+            content = subprocess.check_output(["git", "show", f"HEAD:{name}"], cwd=root, stderr=subprocess.PIPE)
+            if b"\r\n" in content:
+                section.fail(f"committed shell script contains CRLF: {name}")
+    except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+        section.fail(f"could not read committed shell scripts: {exc}")
+    return section
+
+
 def run_check(
     root: Path, network: bool = False, index_path: Path | None = None
 ) -> tuple[list[Section], int]:
@@ -818,6 +860,7 @@ def run_check(
     sections.append(check_vendor_wheel_index_parity(root, sources, network=network))
     sections.append(check_immutable_payload_refs(root, sources, network=network))
     sections.append(check_production_payload_contract(root, payload_paths, deferred=deferred))
+    sections.append(check_shell_payload(root))
 
     fail_count = sum(1 for s in sections if s.status == "FAIL")
     return sections, fail_count
@@ -844,10 +887,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="Run release gate checks")
     parser.add_argument("--network", action="store_true", help="Also verify wheel <source> URLs hash-match the repo files")
     parser.add_argument("--index", type=Path, default=None, help="Audit an alternate ReaPack index (strict mode, no dev exemptions)")
+    parser.add_argument("--shell-payload-dir", type=Path, help="Check shell bytes in a staged package directory")
     args = parser.parse_args(argv)
 
+    if args.shell_payload_dir is not None:
+        section = check_shell_payload(ROOT, args.shell_payload_dir)
+        fail_count = int(section.status == "FAIL")
+        print_report([section], fail_count)
+        return fail_count
+
     if not args.check:
-        parser.error("only --check is supported")
+        parser.error("use --check or --shell-payload-dir")
 
     sections, fail_count = run_check(ROOT, network=args.network, index_path=args.index)
     print_report(sections, fail_count)

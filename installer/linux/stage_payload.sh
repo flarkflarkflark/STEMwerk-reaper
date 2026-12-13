@@ -37,6 +37,8 @@ copy_linux_payload() {
     "$root_dir/LICENSE" \
     "$dest_dir/"
 
+  python3 "$root_dir/tools/release_gate.py" --shell-payload-dir "$dest_dir" || return 1
+
   local variant="${STEMWERK_LINUX_VARIANT:-online-minimal}"
   local bundle_dir="${STEMWERK_BUNDLED_PAYLOAD_DIR:-}"
   if [[ "$variant" != "online-minimal" && -z "$bundle_dir" ]]; then

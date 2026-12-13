@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -630,3 +631,33 @@ def test_dev_snapshot_index_strictly_validates_source_state_and_no_deferral(tmp_
     by_name_stripped = {s.name: s for s in sections_stripped}
     assert by_name_stripped["C. Runtime dependency completeness"].status == "FAIL"
     assert by_name_stripped["F. Production payload contract completeness"].status == "FAIL"
+
+
+def test_release_gate_refuses_committed_and_payload_crlf(tmp_path):
+    scripts = tmp_path / "scripts/reaper"
+    scripts.mkdir(parents=True)
+    script = scripts / "STEMwerk_Bootstrap_Linux.sh"
+    script.write_bytes(b"#!/bin/sh\r\n")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "core.autocrlf=false",
+                    "add", str(script)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=Test",
+                    "-c", "user.email=test@example.invalid", "commit", "-qm", "CRLF fixture"], check=True)
+    section = release_gate.check_shell_payload(tmp_path)
+    assert section.status == "FAIL"
+    assert any("committed" in msg and script.name in msg for msg in section.messages)
+    assert any("payload" in msg and script.name in msg for msg in section.messages)
+
+
+def test_packaging_refuses_crlf_export_of_lf_source(tmp_path):
+    scripts = tmp_path / "source/scripts/reaper"
+    scripts.mkdir(parents=True)
+    package = tmp_path / "package"
+    package.mkdir()
+    name = "STEMwerk_Bootstrap_Linux.sh"
+    (scripts / name).write_bytes(b"#!/bin/sh\n")
+    (package / name).write_bytes(b"#!/bin/sh\r\n")
+
+    assert release_gate.check_shell_payload(tmp_path / "source", package).status == "FAIL"
+    (package / name).write_bytes((scripts / name).read_bytes())
+    assert release_gate.check_shell_payload(tmp_path / "source", package).status == "PASS"
