@@ -43,18 +43,14 @@ ROW_LABEL_CALL = (
     "                    end"
 )
 FOOTER_LABEL_CALL = (
-    "sourceJobText = sourceJobText .. \" · \" .. UI_PROGRESS.composeStageLabel(\n"
-    "            UI_PROGRESS.workCounterText(currentSourceJob.counter),\n"
-    "            tostring(currentSourceJob.workflowSource or multiTrackQueue.workflowSource or \"\"),\n"
-    "            currentSourceJob.workflowMode, currentSourceJob.stage, currentSourceJob.rawPercent)"
+    "local sourceJobText = UI_PROGRESS.composeMultiTrackQueueSummary(\n"
+    "        multiTrackQueue.jobs, multiTrackQueue.workflowSource, trSafeValue)"
 )
 SINGLE_LABEL_CALL = (
-    "local out = composeStageLabel(counterText, progressWorkflowSource(),\n"
-    "            opts.plusRun and opts.plusRun.workflowMode, opts.rawStage or opts.stage, opts.rawPercent)\n"
-    "            .. \" · \" .. elapsed"
+    "local out = counterText .. \" · \" .. elapsed"
 )
 PLUS_LABEL_CALL = (
-    "return composeStageLabel(plusText, progressWorkflowSource(), plusRun.workflowMode, rawStage, opts.rawPercent)"
+    "return plusText"
 )
 PLUS_ROW_BRANCH = (
     "if job.plusRunOptions and job.startTime then\n"
@@ -181,11 +177,11 @@ def test_stage_labels_survive_measured_counters_in_two_stage_workflows():
         "'Stage 1/2 - Vocals HQ: ViperX chunks 6/10', 30) == 'Stage 1/2 \u00b7 6/10 chunks processed')",
         "assert(p.composeStageLabel('3/7 chunks processed', '', 'vocal_dereverb', "
         "'Stage 2/2 - De-Reverb: FoxJoy chunks 3/7', 80) == 'Stage 2/2 \u00b7 3/7 chunks processed')",
-        # The single activity line composes the same display from its own options.
+        # The single activity line preserves counters, elapsed and ETA without repeating the bar's stage prefix.
         "local activity = p.buildSingleActivityText({ counter = c2, counterEta = 42, elapsed = '0:18', "
         "etaFormatter = function(sec) return string.format('%d:%02d', math.floor(sec/60), sec%60) end, "
         "rawStage = s2, rawPercent = 60 })",
-        "assert(activity == 'Stage 2/2 \u00b7 48/59 batches processed \u00b7 0:18 \u00b7 Stage ETA 0:42', activity)",
+        "assert(activity == '48/59 batches processed \u00b7 0:18 \u00b7 Stage ETA 0:42', activity)",
     ]
     assert _harness(statements) == "PASS"
 
@@ -343,7 +339,7 @@ def test_render_sites_apply_the_label_only_when_a_counter_is_present():
     assert ROW_LABEL_CALL in branch
     assert branch.count("composeStageLabel") == 1
     assert "if job.counter then" in branch
-    assert _multitrack_source().count("composeStageLabel") == 2  # row + footer
+    assert _multitrack_source().count("composeStageLabel") == 1  # row; footer delegates to composeMultiTrackQueueSummary
     assert "UI_PROGRESS.composeStageLabel" in _read_utf8(MAIN)
     # No new top-level Lua local may enter the main chunk.
     assert [line for line in _read_utf8(MAIN).splitlines() if line.startswith("local ")].__len__() == 199

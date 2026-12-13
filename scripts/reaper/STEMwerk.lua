@@ -17963,17 +17963,7 @@ function drawProgressWindow()
                 summaryRight = routeSummaryRight
             end
         elseif (not summaryLeft or summaryLeft == "") then
-            if progressState.plusRun and activeStageIdx then
-                local stBadge = activeStageIdx == 1
-                    and trSafeValue("progress_stage_label_1_of_2", "Stage 1/2")
-                    or trSafeValue("progress_stage_label_2_of_2", "Stage 2/2")
-                local stPart = activeStageIdx == 1
-                    and trSafeValue("workflow_vocals_hq_label", "Vocals HQ")
-                    or trSafeValue("plus_stage_dereverb_short", "De-Reverb")
-                summaryLeft = stBadge .. " · " .. stPart
-            else
-                summaryLeft = modelDisplay
-            end
+            summaryLeft = modelDisplay
         end
     end
 
@@ -23706,21 +23696,8 @@ function drawMultiTrackProgressWindow()
     gfx.y = nerdBtnY + PS(3)
     gfx.drawstr(">_")
 
-    local finishedSourceJobs = 0
-    local currentSourceJob = nil
-    for _, job in ipairs(multiTrackQueue.jobs or {}) do
-        if job.done then finishedSourceJobs = finishedSourceJobs + 1
-        elseif job.startTime and not currentSourceJob then currentSourceJob = job end
-    end
-    local sourceJobText = string.format(
-        trSafeValue("progress_source_jobs", "%d/%d source jobs finished"),
-        finishedSourceJobs, #(multiTrackQueue.jobs or {}))
-    if currentSourceJob and currentSourceJob.counter then
-        sourceJobText = sourceJobText .. " · " .. UI_PROGRESS.composeStageLabel(
-            UI_PROGRESS.workCounterText(currentSourceJob.counter),
-            tostring(currentSourceJob.workflowSource or multiTrackQueue.workflowSource or ""),
-            currentSourceJob.workflowMode, currentSourceJob.stage, currentSourceJob.rawPercent)
-    end
+    local sourceJobText = UI_PROGRESS.composeMultiTrackQueueSummary(
+        multiTrackQueue.jobs, multiTrackQueue.workflowSource, trSafeValue)
     gfx.setfont(1, "Arial", PS(10))
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
     gfx.x = nerdBtnX + nerdBtnW + PS(8)
