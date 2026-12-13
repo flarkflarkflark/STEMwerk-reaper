@@ -424,20 +424,22 @@ end
 """
 
 
-@pytest.mark.parametrize("size", [(420, 300), (360, 300)])
+# K-R3.09: the viewport now ends above Cancel at every usable size, so the scroll track can only reach Cancel height in
+# extremely small windows (the viewport keeps at least one bar). The guard is still required there.
+@pytest.mark.parametrize("size", [(420, 160), (360, 165)])
 def test_multitrack_scroll_track_press_at_cancel_height_never_cancels(size):
     w, h = size
     body = _MT_HELPERS + f"""
 local items = setup(16, {w}, {h})
 local cancel = findText(items, "Cancel")
 assert(cancel, "K65:cancel-button-present")
-local thumb = findThumb(drawnRects, {w})
+local thumb
+for _, r in ipairs(drawnRects) do if r.w <= 8 and r.h >= 3 and r.x > {w} * 0.85 and (not thumb or r.h > thumb.h) then thumb = r end end
 assert(thumb, "K65:scroll-thumb-present")
 local cy = math.floor(cancel.y + cancel.h / 2)
 local tx = math.floor(thumb.x + thumb.w / 2)
--- the reviewer's scenario: the scroll track overlaps the Cancel button's height in this compact window
-local cx0, cx1 = cancel.x - 8, cancel.x + cancel.w + 8
-assert(tx >= cx0 - 14 and tx <= cx1 + 14, "K65:scenario-track-near-cancel-x")
+-- the scroll track overlaps the Cancel button's height and column only in these extremely small windows
+assert(cy >= thumb.y and cy <= thumb.y + thumb.h, "K65:scenario-track-at-cancel-height")
 renderMT(tx, cy, 0, 0)  -- hover, button up
 local _, _, _, cancelled = renderMT(tx, cy, 1, 0)  -- press edge on the scroll track
 assert(not cancelled, "K65:cancel-not-activated-by-scroll-track-press")

@@ -23870,10 +23870,180 @@ function drawMultiTrackProgressWindow()
 
     -- Individual track progress (only when not in terminal view)
     local numJobs = #multiTrackQueue.jobs
+    -- Stage K-R3.09: the footer/status block is measured BEFORE the job list so the list viewport can be derived from
+    -- the space that really remains above the Cancel button (header, controls, info and footer are reserved first).
+    do
+    local globalElapsed = multiTrackQueue.isPlusRun and math.floor(uiNow() - multiTrackQueue.elapsedStartedAt)
+        or os.time() - (multiTrackQueue.globalStartTime or os.time())
+    local completedJobs, totalAudioDur, completedAudioDur = 0, 0, 0
+    for _, job in ipairs(multiTrackQueue.jobs) do
+        totalAudioDur = totalAudioDur + (job.audioDuration or 0)
+        if job.done then
+            completedJobs = completedJobs + 1
+            if not job.workerFailed then completedAudioDur = completedAudioDur + (job.audioDuration or 0) end
+        end
+    end
+    local realtimeFactor = globalElapsed > 0 and completedAudioDur / globalElapsed or 0
+    local eta = estimateQueueEta(multiTrackQueue.jobs)
+
+    -- Keep the UI minimal in terminal view (like the single-track Processing window).
+    local summaryLine1, summaryLine2 = nil, nil
+    if not terminalViewActive then
+        local function trSafeProgress(key, fallback)
+            local v = T(key)
+            if not v or v == "" or v == key or v == key:gsub("_", " ") then
+                return fallback
+            end
+            return v
+        end
+
+        -- Count expected stems
+        local selectedStemCount = 0
+        local countSet = (multiTrackQueue.isDrumKitWorkflow or isDrumKitWorkflowActive()) and DRUMKIT_STEMS or STEMS
+        local mtIs6Stem = isEffectiveRun6Stem()
+        for _, stem in ipairs(countSet) do
+            if stem.selected and (not stem.sixStemOnly or mtIs6Stem) then
+                selectedStemCount = selectedStemCount + 1
+            end
+        end
+        local expectedStems = multiTrackQueue.expectedStemCount
+        if not expectedStems or expectedStems <= 0 then
+            expectedStems = numJobs * selectedStemCount
+        end
+
+        local processedItemTotal = anyPerItem and ((multiTrackQueue.detectedItemCount or 0) > 0 and multiTrackQueue.detectedItemCount or numJobs) or numJobs
+        local itemUnit = (processedItemTotal == 1) and (T("footer_item") or "item") or (T("footer_items") or "items")
+        local trackUnit = (numJobs == 1) and (T("footer_track") or "track") or (T("footer_tracks") or "tracks")
+        local stemUnit = (expectedStems == 1) and (T("stem") or "stem") or (T("stems") or "stems")
+
+        local activeJobs = 0
+        local waitingJobs = 0
+        for _, job in ipairs(multiTrackQueue.jobs or {}) do
+            if job.done then
+                -- completedJobs already tracked elsewhere
+            elseif job.startTime then
+                activeJobs = activeJobs + 1
+            else
+                waitingJobs = waitingJobs + 1
+            end
+        end
+
+        local summaryDoneCount = anyPerItem and processedItemTotal or numJobs
+        local summaryUnit = anyPerItem and itemUnit or trackUnit
+        local tpl = trSafeProgress("mt_footer_summary_concurrency", "%d/%d %s | Active %d | Waiting %d | Audio %.1fs/%.1fs | %d %s")
+        summaryLine1 = string.format(
+            tpl,
+            completedJobs,
+            summaryDoneCount,
+            summaryUnit,
+            activeJobs,
+            waitingJobs,
+            completedAudioDur,
+            totalAudioDur,
+            expectedStems,
+            stemUnit
+        )
+
+        if realtimeFactor > 0 then
+            local speedFmt = trSafeProgress("mt_footer_est_speed_line", "Est. speed %.2fx realtime")
+            summaryLine2 = string.format(speedFmt, realtimeFactor)
+        else
+            summaryLine2 = T("mt_speed_calc") or "Speed calculating.."
+        end
+        if eta > 0 then
+            local etaMins = math.floor(eta / 60)
+            local etaSecs = math.floor(eta % 60)
+            summaryLine2 = summaryLine2 .. string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
+        end
+    end
+
+    -- (Terminal rendering moved into the shared display area above, so it works in both Seq and Par)
+
+    local totalMins = math.floor(globalElapsed / 60)
+    local totalSecs = math.floor(globalElapsed % 60)
+    local mtTime = T("mt_time") or "Time"
+    local mtCancel = T("mt_cancel") or "ESC=cancel"
+    local cancelBtnText = progressUiLabel("progress_cancel_button", T("cancel") or "Cancel")
+    -- Stage K-R3.02: Queue ETA shows once per footer. In the normal view the single
+    -- copy lives in the bottom-right execution row next to the estimated speed
+    -- (summaryLine2 above), so the left time segment stays plain here. In terminal
+    -- view the estimated-speed row is suppressed, so this gated copy remains the
+    -- footer's only ETA placement for that mode. Localization and the suppression
+    -- gate (eta > 0, backed by estimateQueueEta's reliability gate) are unchanged.
+    local etaText = ""
+    if terminalViewActive and eta and eta > 0 then
+        local etaMins = math.floor(eta / 60)
+        local etaSecs = math.floor(eta % 60)
+        etaText = string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
+    end
+
+    local runModel = effectiveRunModel()
+    local modelDisplay
+    if plusRun then
+        modelDisplay = T(DEREVERB_WORKFLOW.plusSpec(plusRun.workflowMode).labelKey)
+    elseif isDrumKitWorkflowActive() then
+        if isExtractDrumKitWorkflowActive() then
+            modelDisplay = trSafeValue("workflow_edks_label", "Kit Split")
+        else
+            modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit")
+        end
+    else
+        modelDisplay = (runModel == "htdemucs_ft")
+            and (T("model_label_quality") or "Quality")
+            or ((runModel == "htdemucs_6s") and (T("model_label_6stem") or "6-Stem") or (T("model_label_fast") or "Fast"))
+    end
+    local modeDisplay = multiTrackQueue.sequentialMode and (T("sequential") or "Sequential") or (T("parallel") or "Parallel")
+    if (not multiTrackQueue.sequentialMode) and multiTrackQueue.parallelJobLimit then
+        local capLabel = T("mt_parallel_cap") or "Parallel cap %d"
+        modeDisplay = string.format(capLabel, multiTrackQueue.parallelJobLimit)
+    end
+    local leftParts = {
+        string.format("%s: %d:%02d%s", mtTime, totalMins, totalSecs, etaText),
+        modelDisplay,
+        modeDisplay,
+    }
+    local hardware, hardwareTooltip = deriveMultiTrackRuntimeFooter(activeJob)
+    if hardware ~= "" then
+        leftParts[#leftParts + 1] = (hardwareTooltip and hardwareTooltip ~= "")
+            and { text = hardware, tip = hardwareTooltip }
+            or hardware
+    end
+    local rightParts = {}
+    if activeJob then
+        local jobElapsed = os.time() - (activeJob.startTime or os.time())
+        local jobMins = math.floor(jobElapsed / 60)
+        local jobSecs = jobElapsed % 60
+        local currentLabel = activeJob.trackName or "?"
+        if activeJob.perItem and activeJob.sourceTrackName and activeJob.sourceItemDisplayName then
+            currentLabel = activeJob.sourceTrackName .. " - " .. activeJob.sourceItemDisplayName
+        end
+        local audioDurStr = activeJob.audioDuration and string.format("%.1fs", activeJob.audioDuration) or "?"
+        rightParts[#rightParts + 1] = string.format("%s (%s, %d:%02d)", currentLabel, audioDurStr, jobMins, jobSecs)
+    end
+    rightParts[#rightParts + 1] = mtCancel
+    local rightText = table.concat(rightParts, " | ")
+
+    local statusFontSize = math.max(12, PS(11))
+    local statusPadX, statusBlockPadY = PS(10), PS(8)
+    local availableW = math.max(1, w - statusPadX * 2)
+    local gap = PS(12)
+    gfx.setfont(1, "Arial", statusFontSize)
+    local context = UI_DRAW.measureFooterRow(leftParts, rightText, availableW, gap)
+    local execution = UI_DRAW.measureFooterRow(summaryLine1, summaryLine2, availableW, gap)
+    local rowGap = execution.height > 0 and PS(3) or 0
+    local statusBlockH = context.height + execution.height + rowGap + statusBlockPadY * 2
+    local statusBlockY = h - statusBlockH
+    multiTrackQueue._ft = { availableW = availableW, cancelBtnText = cancelBtnText, context = context, execution = execution,
+        rowGap = rowGap, statusBlockH = statusBlockH, statusBlockPadY = statusBlockPadY, statusBlockY = statusBlockY, statusPadX = statusPadX }
+    end
+    multiTrackQueue._ft.rowLabelH = select(3, UI_PROGRESS.readableRowPitch(PS))
     local infoBlockReserve = terminalViewActive and 0 or PS(34)
     local listGap = terminalViewActive and PS(8) or PS(4)
     local listAreaY = displayY
-    local listAreaH = terminalViewActive and displayH or math.max(PS(78), displayH - infoBlockReserve - listGap)
+    -- The viewport never extends below the Cancel button (top = statusBlockY - button height - gap); at least one bar
+    -- height is kept so an extremely small window still shows a clipped first row instead of nothing.
+    local listAreaH = terminalViewActive and displayH or math.max(PS(18), math.min(displayH - infoBlockReserve - listGap,
+        multiTrackQueue._ft.statusBlockY - PS(28) - PS(10) - PS(4) - listAreaY))
     local infoY = listAreaY + listAreaH + listGap
 
     if terminalViewActive then
@@ -24173,7 +24343,7 @@ function drawMultiTrackProgressWindow()
         local visibleRows = numJobs
         local scrollTrackX, scrollTrackY, scrollTrackH, thumbY, thumbH
         multiTrackQueue._scrollActive = false
-        if (numJobs * trackSpacing) > listAreaH then
+        if (numJobs * trackSpacing) > listAreaH and numJobs > math.max(1, math.floor(listAreaH / trackSpacing)) then
             scrollNeeded = true
             visibleRows = math.max(1, math.floor(listAreaH / trackSpacing))
             local maxScroll = math.max(0, numJobs - visibleRows)
@@ -24382,6 +24552,9 @@ function drawMultiTrackProgressWindow()
                     started = job.startTime ~= nil,
                     trFn = trSafeValue,
                 }),
+                -- A label that would extend below the viewport (only when the viewport is shorter than one row) is not
+                -- drawn; the bar stays the hover target for the model tooltip (truthful fallback, never overlaps Cancel).
+                hideLabel = (yPos + tBarH + PS(1) + multiTrackQueue._ft.rowLabelH) > (listAreaY + listAreaH) + 0.5,
                 hitRect = { x = tBarX, y = yPos, w = tBarW, h = tBarH },
                 xRight = tBarX + tBarW,
                 y = yPos + tBarH + PS(1),
@@ -24421,169 +24594,10 @@ function drawMultiTrackProgressWindow()
         infoY = listAreaY + listAreaH + listGap
     end
 
-    local globalElapsed = multiTrackQueue.isPlusRun and math.floor(uiNow() - multiTrackQueue.elapsedStartedAt)
-        or os.time() - (multiTrackQueue.globalStartTime or os.time())
-    local completedJobs, totalAudioDur, completedAudioDur = 0, 0, 0
-    local activeJob
-    for _, job in ipairs(multiTrackQueue.jobs) do
-        totalAudioDur = totalAudioDur + (job.audioDuration or 0)
-        if job.done then
-            completedJobs = completedJobs + 1
-            if not job.workerFailed then completedAudioDur = completedAudioDur + (job.audioDuration or 0) end
-        elseif job.startTime and not activeJob then
-            activeJob = job
-        end
-    end
-    local realtimeFactor = globalElapsed > 0 and completedAudioDur / globalElapsed or 0
-    local eta = estimateQueueEta(multiTrackQueue.jobs)
-
-    -- Keep the UI minimal in terminal view (like the single-track Processing window).
-    local summaryLine1, summaryLine2 = nil, nil
-    if not terminalViewActive then
-        local function trSafeProgress(key, fallback)
-            local v = T(key)
-            if not v or v == "" or v == key or v == key:gsub("_", " ") then
-                return fallback
-            end
-            return v
-        end
-
-        -- Count expected stems
-        local selectedStemCount = 0
-        local countSet = (multiTrackQueue.isDrumKitWorkflow or isDrumKitWorkflowActive()) and DRUMKIT_STEMS or STEMS
-        local mtIs6Stem = isEffectiveRun6Stem()
-        for _, stem in ipairs(countSet) do
-            if stem.selected and (not stem.sixStemOnly or mtIs6Stem) then
-                selectedStemCount = selectedStemCount + 1
-            end
-        end
-        local expectedStems = multiTrackQueue.expectedStemCount
-        if not expectedStems or expectedStems <= 0 then
-            expectedStems = numJobs * selectedStemCount
-        end
-
-        local processedItemTotal = anyPerItem and ((multiTrackQueue.detectedItemCount or 0) > 0 and multiTrackQueue.detectedItemCount or numJobs) or numJobs
-        local itemUnit = (processedItemTotal == 1) and (T("footer_item") or "item") or (T("footer_items") or "items")
-        local trackUnit = (numJobs == 1) and (T("footer_track") or "track") or (T("footer_tracks") or "tracks")
-        local stemUnit = (expectedStems == 1) and (T("stem") or "stem") or (T("stems") or "stems")
-
-        local activeJobs = 0
-        local waitingJobs = 0
-        for _, job in ipairs(multiTrackQueue.jobs or {}) do
-            if job.done then
-                -- completedJobs already tracked elsewhere
-            elseif job.startTime then
-                activeJobs = activeJobs + 1
-            else
-                waitingJobs = waitingJobs + 1
-            end
-        end
-
-        local summaryDoneCount = anyPerItem and processedItemTotal or numJobs
-        local summaryUnit = anyPerItem and itemUnit or trackUnit
-        local tpl = trSafeProgress("mt_footer_summary_concurrency", "%d/%d %s | Active %d | Waiting %d | Audio %.1fs/%.1fs | %d %s")
-        summaryLine1 = string.format(
-            tpl,
-            completedJobs,
-            summaryDoneCount,
-            summaryUnit,
-            activeJobs,
-            waitingJobs,
-            completedAudioDur,
-            totalAudioDur,
-            expectedStems,
-            stemUnit
-        )
-
-        if realtimeFactor > 0 then
-            local speedFmt = trSafeProgress("mt_footer_est_speed_line", "Est. speed %.2fx realtime")
-            summaryLine2 = string.format(speedFmt, realtimeFactor)
-        else
-            summaryLine2 = T("mt_speed_calc") or "Speed calculating.."
-        end
-        if eta > 0 then
-            local etaMins = math.floor(eta / 60)
-            local etaSecs = math.floor(eta % 60)
-            summaryLine2 = summaryLine2 .. string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
-        end
-    end
-
-    -- (Terminal rendering moved into the shared display area above, so it works in both Seq and Par)
-
-    local totalMins = math.floor(globalElapsed / 60)
-    local totalSecs = math.floor(globalElapsed % 60)
-    local mtTime = T("mt_time") or "Time"
-    local mtCancel = T("mt_cancel") or "ESC=cancel"
-    local cancelBtnText = progressUiLabel("progress_cancel_button", T("cancel") or "Cancel")
-    -- Stage K-R3.02: Queue ETA shows once per footer. In the normal view the single
-    -- copy lives in the bottom-right execution row next to the estimated speed
-    -- (summaryLine2 above), so the left time segment stays plain here. In terminal
-    -- view the estimated-speed row is suppressed, so this gated copy remains the
-    -- footer's only ETA placement for that mode. Localization and the suppression
-    -- gate (eta > 0, backed by estimateQueueEta's reliability gate) are unchanged.
-    local etaText = ""
-    if terminalViewActive and eta and eta > 0 then
-        local etaMins = math.floor(eta / 60)
-        local etaSecs = math.floor(eta % 60)
-        etaText = string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
-    end
-
-    local runModel = effectiveRunModel()
-    local modelDisplay
-    if plusRun then
-        modelDisplay = T(DEREVERB_WORKFLOW.plusSpec(plusRun.workflowMode).labelKey)
-    elseif isDrumKitWorkflowActive() then
-        if isExtractDrumKitWorkflowActive() then
-            modelDisplay = trSafeValue("workflow_edks_label", "Kit Split")
-        else
-            modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit")
-        end
-    else
-        modelDisplay = (runModel == "htdemucs_ft")
-            and (T("model_label_quality") or "Quality")
-            or ((runModel == "htdemucs_6s") and (T("model_label_6stem") or "6-Stem") or (T("model_label_fast") or "Fast"))
-    end
-    local modeDisplay = multiTrackQueue.sequentialMode and (T("sequential") or "Sequential") or (T("parallel") or "Parallel")
-    if (not multiTrackQueue.sequentialMode) and multiTrackQueue.parallelJobLimit then
-        local capLabel = T("mt_parallel_cap") or "Parallel cap %d"
-        modeDisplay = string.format(capLabel, multiTrackQueue.parallelJobLimit)
-    end
-    local leftParts = {
-        string.format("%s: %d:%02d%s", mtTime, totalMins, totalSecs, etaText),
-        modelDisplay,
-        modeDisplay,
-    }
-    local hardware, hardwareTooltip = deriveMultiTrackRuntimeFooter(activeJob)
-    if hardware ~= "" then
-        leftParts[#leftParts + 1] = (hardwareTooltip and hardwareTooltip ~= "")
-            and { text = hardware, tip = hardwareTooltip }
-            or hardware
-    end
-    local rightParts = {}
-    if activeJob then
-        local jobElapsed = os.time() - (activeJob.startTime or os.time())
-        local jobMins = math.floor(jobElapsed / 60)
-        local jobSecs = jobElapsed % 60
-        local currentLabel = activeJob.trackName or "?"
-        if activeJob.perItem and activeJob.sourceTrackName and activeJob.sourceItemDisplayName then
-            currentLabel = activeJob.sourceTrackName .. " - " .. activeJob.sourceItemDisplayName
-        end
-        local audioDurStr = activeJob.audioDuration and string.format("%.1fs", activeJob.audioDuration) or "?"
-        rightParts[#rightParts + 1] = string.format("%s (%s, %d:%02d)", currentLabel, audioDurStr, jobMins, jobSecs)
-    end
-    rightParts[#rightParts + 1] = mtCancel
-    local rightText = table.concat(rightParts, " | ")
-
-    local statusFontSize = math.max(12, PS(11))
-    local statusPadX, statusBlockPadY = PS(10), PS(8)
-    local availableW = math.max(1, w - statusPadX * 2)
-    local gap = PS(12)
-    gfx.setfont(1, "Arial", statusFontSize)
-    local context = UI_DRAW.measureFooterRow(leftParts, rightText, availableW, gap)
-    local execution = UI_DRAW.measureFooterRow(summaryLine1, summaryLine2, availableW, gap)
-    local rowGap = execution.height > 0 and PS(3) or 0
-    local statusBlockH = context.height + execution.height + rowGap + statusBlockPadY * 2
-    local statusBlockY = h - statusBlockH
+    local ft = multiTrackQueue._ft
+    local availableW, cancelBtnText, context, execution, rowGap, statusBlockH, statusBlockPadY, statusBlockY, statusPadX =
+        ft.availableW, ft.cancelBtnText, ft.context, ft.execution, ft.rowGap, ft.statusBlockH, ft.statusBlockPadY, ft.statusBlockY, ft.statusPadX
+    gfx.setfont(1, "Arial", math.max(12, PS(11)))  -- same font the footer rows were measured with
     gfx.set(THEME.inputBg[1], THEME.inputBg[2], THEME.inputBg[3], 1)
     gfx.rect(0, statusBlockY, w, statusBlockH, 1)
     gfx.set(THEME.border[1], THEME.border[2], THEME.border[3], 1)

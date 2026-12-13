@@ -171,7 +171,7 @@ def test_pinned_patch_54_hover_and_bar_geometry_and_the_existing_branches_are_un
     assert HOVER_LINE in loop
     assert TBARH_LINE in loop
     assert "tooltipText = rowLabelTooltip" in loop
-    assert "if (numJobs * trackSpacing) > listAreaH then" in region
+    assert "if (numJobs * trackSpacing) > listAreaH and numJobs > math.max(1, math.floor(listAreaH / trackSpacing)) then" in region
     assert "visibleRows = math.max(1, math.floor(listAreaH / trackSpacing))" in region
     assert "thumbH = math.max(PS(18), math.floor(scrollTrackH * (visibleRows / math.max(1, numJobs))))" in region
     assert "visibleEnd = math.min(numJobs, visibleStart + visibleRows - 1)" in region
@@ -182,7 +182,9 @@ def test_pinned_patch_54_hover_and_bar_geometry_and_the_existing_branches_are_un
     assert "local tBarW = barW - PS(150)" in loop
     assert "local infoBlockReserve = terminalViewActive and 0 or PS(34)" in fn
     assert "local infoY = listAreaY + listAreaH + listGap" in fn
-    assert "local listAreaH = terminalViewActive and displayH or math.max(PS(78), displayH - infoBlockReserve - listGap)" in fn
+    # K-R3.09: the viewport is bounded by the Cancel button top (footer measured first), never by a fixed minimum row block
+    assert "local listAreaH = terminalViewActive and displayH or math.max(PS(18), math.min(displayH - infoBlockReserve - listGap," in fn
+    assert "PS(78)" not in fn
     assert "if terminalViewActive then" in fn
     assert fn.index("if terminalViewActive then") < fn.index(PITCH_LINE)
     assert "else\n        if multiTrackQueue.showTerminal then" in fn

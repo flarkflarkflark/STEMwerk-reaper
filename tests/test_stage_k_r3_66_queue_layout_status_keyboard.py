@@ -148,11 +148,11 @@ def test_label_fallback_only_for_genuinely_narrow_bars_and_stays_discoverable():
 -- genuinely narrow windows: not even one glyph + ellipsis fits beside the bar -> no label text, but the bar
 -- itself is a hover target that still names the model (truthful, discoverable fallback)
 for _, w in ipairs({ 100, 140, 160 }) do
-    local items = setup(16, w, 420)
+    local items = setup(16, w, 900)
     local _, labels = collect(items)
     assert(#labels == 0, "K66:narrow-fallback-hides-unreadable-label at width " .. w)
     local found
-    for y = 120, 400, 5 do
+    for y = 60, 800, 5 do
         for x = 4, w - 4, 5 do
             local _, _, tips = renderMT(x, y, 0, nil)
             if #tips == 1 and tips[1]:find(" model: ", 1, true) then found = tips[1]; break end
