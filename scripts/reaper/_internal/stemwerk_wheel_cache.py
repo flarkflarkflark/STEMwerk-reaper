@@ -5,6 +5,7 @@ import contextlib
 import email.parser
 import email.policy
 import hashlib
+import html
 import http.client
 import json
 import os
@@ -284,10 +285,12 @@ def _requires_dist_violation(
             return "requirement_malformed"
         except Exception:
             return "requirement_marker_invalid"
-        if not applies:
-            continue
+        # A later resolver may enable an extra or evaluate a different marker.
+        # Never pass wheels with external dependency URLs to local resolution.
         if req.url:
             return "direct_reference_dependency"
+        if not applies:
+            continue
         acc_kind = _is_accelerator_dependency(req.name)
         if acc_kind is None:
             continue
@@ -565,18 +568,6 @@ def _bucket_locks(primary: Path, shared: list[Path]):
         for path in sorted(wanted, key=lambda item: str(item)):
             stack.enter_context(_lock_one(path, exclusive=wanted[path]))
         yield
-
-
-def _clean_stale_temps(bucket: Path) -> None:
-    if not bucket.is_dir():
-        return
-    for entry in bucket.iterdir():
-        if entry.name.startswith(".tmp-"):
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry, ignore_errors=True)
-            else:
-                with contextlib.suppress(OSError):
-                    entry.unlink()
 
 
 def parse_wheel_filename(filename: str) -> tuple[str, str, list[str], list[str], list[str]] | None:
@@ -1486,7 +1477,6 @@ def _stage_verified_sources(
     staged_wheels: dict[str, dict] | None = None,
     conflicts: dict[str, str] | None = None,
     accounting: dict | None = None,
-    root_specs: list[str] | None = None,
 ) -> dict:
     """Populate private staging wheelhouse strictly from verified artifacts.
 
@@ -1503,14 +1493,6 @@ def _stage_verified_sources(
     cache_namespace = bucket.parent.resolve()
     extras_by_name = extras_by_name or {}
     bundle_identities: list[dict] = []
-
-    def _selected(parsed) -> bool:
-        if allowed_pkgs is not None and parsed[0] not in allowed_pkgs:
-            return False
-        return root_specs is None or any(
-            parse_spec_requirement(spec)[0] == parsed[0] and _version_satisfies(spec, parsed[1])
-            for spec in root_specs
-        )
 
     def _admit(whl: Path, parsed, src_slug: str, sha_val: str, size_val, *, from_cache: bool, origin: str) -> str:
         # Even when the cache has an identical filename and expected digest,
@@ -1584,7 +1566,7 @@ def _stage_verified_sources(
             parsed = parse_wheel_filename(whl.name)
             if not parsed:
                 continue
-            if not _selected(parsed):
+            if allowed_pkgs is not None and parsed[0] not in allowed_pkgs:
                 continue
             if not wheel_matches_target(whl.name, expected_abi, expected_platform):
                 continue
@@ -1665,7 +1647,7 @@ def _stage_verified_sources(
                 if is_bundle:
                     raise ValueError(f"wheelcache_bundle_integrity:{fname}:invalid_wheel_name")
                 continue
-            if not _selected(parsed):
+            if allowed_pkgs is not None and parsed[0] not in allowed_pkgs:
                 continue
             if fname in conflicts:
                 continue
@@ -1732,10 +1714,11 @@ def _resolve_in_stage(
     specs: list[str],
     *,
     ignore_installed: bool = False,
+    catalog: Path | None = None,
 ) -> tuple[dict | None, str]:
-    """Dry-run resolution restricted to the private verified wheelhouse."""
+    """Dry-run resolution restricted to verified local wheels."""
     report = vstage / f".report-{len(list(vstage.glob('.report-*')))}.json"
-    cmd = _pip(python_exe, "install", "--dry-run", "--no-index", "--find-links", str(vstage),
+    cmd = _pip(python_exe, "install", "--dry-run", "--no-index", "--find-links", str(catalog or vstage),
                "--only-binary=:all:", "--report", str(report))
     if ignore_installed:
         cmd.append("--ignore-installed")
@@ -1863,34 +1846,54 @@ def _classify_specs(specs: list[str]) -> tuple[list[dict], dict[str, set[str]]]:
     return entries, extras
 
 
-def _is_active_exact_pin(spec: str, target_env: dict) -> bool:
-    Requirement, _, _, _, _ = _packaging()
-    req = Requirement(spec)
-    return any(s.operator == "==" and "*" not in s.version for s in req.specifier) and (
-        req.marker is None or req.marker.evaluate(target_env)
-    )
-
-
-def _online_resolution_specs(specs: list[str], staged_wheels: dict, target_env: dict) -> tuple[list[str], list[str]]:
-    """Keep staged exact roots off the index while resolving their dependencies."""
+def _online_resolution_specs(specs: list[str], staged_wheels: dict) -> tuple[list[str], list[str]]:
+    """Keep local roots off the index while resolving their dependencies."""
     Requirement, _, _, Version, _ = _packaging()
     missing, local = [], []
     for spec in specs:
         req = Requirement(spec)
-        if req.marker is not None and not req.marker.evaluate(target_env):
+        candidates = [
+            info for info in staged_wheels.values()
+            if info["pkg"] == _canonicalize_name(req.name) and _version_satisfies(spec, info["version"])
+        ]
+        if not candidates:
+            missing.append(spec)
             continue
-        if _is_active_exact_pin(spec, target_env):
-            candidates = [
-                info for info in staged_wheels.values()
-                if info["pkg"] == _canonicalize_name(req.name) and _version_satisfies(spec, info["version"])
-            ]
-            if candidates:
-                choice = max(candidates, key=lambda info: (Version(info["version"]), not info["from_cache"]))
-                extras = f"[{','.join(sorted(req.extras))}]" if req.extras else ""
-                local.append(f"{req.name}{extras} @ {choice['path'].resolve().as_uri()}")
-                continue
-        missing.append(spec)
+        choice = max(candidates, key=lambda info: (Version(info["version"]), not info["from_cache"]))
+        extras = f"[{','.join(sorted(req.extras))}]" if req.extras else ""
+        local.append(f"{req.name}{extras} @ {choice['path'].resolve().as_uri()}")
     return missing, local
+
+
+def _preflight_offline_closure(
+    python_exe: str, specs: list[str], local: dict, pip_flags: list[str], constraint_bytes: bytes | None,
+    *, ignore_installed: bool,
+) -> None:
+    """Resolve a hash-bound catalog before creating a cache lock or staging wheels."""
+    missing, _ = _online_resolution_specs(specs, local["wheels"])
+    if local["conflicts"] and missing:
+        raise ValueError("wheelcache_artifact_conflict:" + ",".join(sorted(local["conflicts"])))
+    if missing:
+        raise ValueError("wheelcache_offline_miss:" + ",".join(missing))
+    with tempfile.TemporaryDirectory(prefix="stemwerk-wheel-preflight-") as tmp:
+        scratch = Path(tmp)
+        catalog = scratch / "wheels.html"
+        catalog.write_text("".join(
+            f'<a href="{html.escape(info["path"].resolve().as_uri())}#sha256={info["sha256"]}">'
+            f'{html.escape(name)}</a>\n'
+            for name, info in local["wheels"].items()
+        ), encoding="utf-8")
+        flags = [*pip_flags, "--no-cache-dir"]
+        if constraint_bytes is not None:
+            flags.extend(("-c", str(_write_constraints(constraint_bytes, scratch))))
+        report, failure = _resolve_in_stage(
+            python_exe, scratch, flags, specs, ignore_installed=ignore_installed, catalog=catalog,
+        )
+        if report is None:
+            print(f"wheelcache_offline_resolution:{failure}", file=sys.stderr)
+            if local["conflicts"]:
+                raise ValueError("wheelcache_artifact_conflict:" + ",".join(sorted(local["conflicts"])))
+            raise ValueError("wheelcache_offline_miss:" + ",".join(specs))
 
 
 def _is_local_project_target(spec: str) -> bool:
@@ -2405,27 +2408,28 @@ def cache_and_install(
     elif constraints_sha256 is not None:
         raise ValueError("wheelcache_constraints_missing")
 
+    Requirement, _, _, _, _ = _packaging()
+    entries = [
+        entry for entry in entries
+        if entry["kind"] != "requirement" or _requirement_applies(Requirement(entry["spec"]), target_env, ())
+    ]
     all_requirements = all(e["kind"] == "requirement" for e in entries)
     allowed_pkgs = {e["name"] for e in entries} if no_deps and all_requirements else None
     staging_kwargs = dict(
         pinned_constraints=pinned_constraints, torch_bucket=torch_bucket,
         target_env=target_env, extras_by_name=extras_by_name, offline=offline_active,
     )
-    if offline_active and all_requirements:
-        exact_specs = [spec for spec in specs if _is_active_exact_pin(spec, target_env)]
-        if exact_specs:
-            local = _stage_verified_sources(
-                None, bucket, extra_links, py_abi, plat, idx_slug,
-                root_specs=exact_specs, **staging_kwargs,
-            )
-            missing = specs_satisfied_by_wheels(exact_specs, local["wheels"])[1]
-            if missing:
-                if local["conflicts"]:
-                    raise ValueError("wheelcache_artifact_conflict:" + ",".join(sorted(local["conflicts"])))
-                raise ValueError("wheelcache_offline_miss:" + ",".join(missing))
+    if offline_active and all_requirements and entries:
+        local = _stage_verified_sources(
+            None, bucket, extra_links, py_abi, plat, idx_slug,
+            allowed_pkgs=allowed_pkgs, **staging_kwargs,
+        )
+        _preflight_offline_closure(
+            python_exe, [e["spec"] for e in entries], local, pip_flags, constraint_bytes,
+            ignore_installed=prepare_only,
+        )
 
     with _bucket_locks(bucket, shared):
-        _clean_stale_temps(bucket)
         with tempfile.TemporaryDirectory(prefix=".tmp-verified-", dir=bucket) as vtmp:
             vstage = Path(vtmp)
             os.chmod(vstage, 0o700)
@@ -2561,7 +2565,7 @@ def cache_and_install(
             failure = "roots_missing"
             if not missing_specs:
                 report, failure = _resolve_in_stage(
-                    python_exe, vstage, pip_flags, resolved_specs, ignore_installed=prepare_only
+                    python_exe, vstage, pip_flags, resolved_specs or specs, ignore_installed=prepare_only
                 )
             cache_hit = report is not None
             if not cache_hit:
@@ -2572,7 +2576,7 @@ def cache_and_install(
                     print(f"wheelcache_offline_resolution:{failure}", file=sys.stderr)
                     raise _conflict_or(f"wheelcache_offline_miss:{detail}")
                 resolution_flags = [f for f in pip_flags if f not in {"--upgrade", "--force-reinstall"}]
-                missing, local = _online_resolution_specs(resolved_specs, staged_wheels, target_env)
+                missing, local = _online_resolution_specs(resolved_specs, staged_wheels)
                 if missing or (local and not no_deps):
                     _acquire(missing, resolution_flags, deps_off=no_deps,
                              local_specs=tuple(local) if not no_deps else ())

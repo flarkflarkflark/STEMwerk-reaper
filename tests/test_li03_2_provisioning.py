@@ -43,8 +43,25 @@ def local_sources(tmp_path, monkeypatch):
     return bundle, cache, add
 
 
+@pytest.fixture
+def guarded_python(tmp_path):
+    target = tmp_path / "venv"
+    venv.EnvBuilder(with_pip=True).create(target)
+    python = target / "bin/python"
+    site = next(target.glob("lib/python*/site-packages"))
+    socket_log = tmp_path / "socket-attempts"
+    (site / "li03_socket_guard.pth").write_text(
+        "import sys; sys.addaudithook(lambda event, args: "
+        f"(open({str(socket_log)!r}, 'a').write(event + '\\n'), "
+        "(_ for _ in ()).throw(RuntimeError('network forbidden'))) "
+        "if event in ('socket.connect', 'socket.getaddrinfo') else None)\n"
+    )
+    return python, socket_log
+
+
 @pytest.mark.parametrize("sources", [("bundle", "bundle"), ("cache", "cache"), ("bundle", "cache")])
-def test_local_pins_install_without_sockets_or_bundle_cache_copies(tmp_path, monkeypatch, local_sources, sources):
+def test_local_pins_install_without_sockets_or_bundle_cache_copies(monkeypatch, local_sources,
+                                                                 guarded_python, sources):
     bundle, cache, add = local_sources
     for name, source in zip(("p1alpha", "p1beta"), sources):
         path = add(name, source)
@@ -58,17 +75,7 @@ def test_local_pins_install_without_sockets_or_bundle_cache_copies(tmp_path, mon
     (bundle / "payload-manifest.txt").write_text("".join(
         f"{path.name}\t{path.stat().st_size}\t{wheels._sha256_file(path)}\n" for path in bundle.glob("*.whl")
     ))
-    target = tmp_path / "venv"
-    venv.EnvBuilder(with_pip=True).create(target)
-    python = target / "bin/python"
-    site = next(target.glob("lib/python*/site-packages"))
-    socket_log = tmp_path / "socket-attempts"
-    (site / "li03_socket_guard.pth").write_text(
-        "import sys; sys.addaudithook(lambda event, args: "
-        f"(open({str(socket_log)!r}, 'a').write(event + '\\n'), "
-        "(_ for _ in ()).throw(RuntimeError('network forbidden'))) "
-        "if event in ('socket.connect', 'socket.getaddrinfo') else None)\n"
-    )
+    python, socket_log = guarded_python
     before = sorted(path.relative_to(cache) for path in cache.rglob("*.whl"))
     commands = []
     run = wheels._run_pip
@@ -110,7 +117,34 @@ def test_offline_miss_does_not_create_cache_or_stage(local_sources, monkeypatch)
     assert not cache.exists()
 
 
-def test_online_requests_only_missing_pins(local_sources, monkeypatch):
+def test_offline_transitive_miss_does_not_stage_wheels(local_sources, monkeypatch, guarded_python):
+    bundle, cache, add = local_sources
+    root = add("p1alpha", "bundle")
+    with zipfile.ZipFile(root) as source:
+        entries = {name: source.read(name) for name in source.namelist()}
+    with zipfile.ZipFile(root, "w") as archive:
+        for name, data in entries.items():
+            if name.endswith("/METADATA"):
+                data += b"Requires-Dist: p1missing==1.0\n"
+            archive.writestr(name, data)
+    (bundle / "payload-manifest.txt").write_text(
+        f"{root.name}\t{root.stat().st_size}\t{wheels._sha256_file(root)}\n"
+    )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("offline closure miss reached wheel staging")
+
+    monkeypatch.setattr(wheels, "_copy_and_verify_wheel_into_stage", unexpected)
+    python, socket_log = guarded_python
+    with pytest.raises(ValueError, match="wheelcache_offline_miss"):
+        wheels.cache_and_install(str(python), cache, ["p1alpha==1.0"], find_links=[bundle],
+                                 prepare_only=True, offline=True)
+    assert not cache.exists()
+    assert not socket_log.exists()
+
+
+@pytest.mark.parametrize("no_deps", [True, False])
+def test_online_requests_only_missing_pins(local_sources, monkeypatch, no_deps):
     bundle, cache, add = local_sources
     add("p1alpha", "bundle")
     add("p1beta", "cache")
@@ -118,12 +152,20 @@ def test_online_requests_only_missing_pins(local_sources, monkeypatch):
     def acquire(python, stage, dest, index, flags, specs, **kwargs):
         assert specs == ["p1gamma==1.0"]
         assert index == "https://pypi.org/simple"
+        local = kwargs.get("local_specs", ())
+        if no_deps:
+            assert local == ()
+        else:
+            assert local == tuple(
+                f"{name} @ {(stage / (name + '-1.0-py3-none-any.whl')).as_uri()}"
+                for name in ("p1alpha", "p1beta")
+            )
         make_wheel(dest, "p1gamma", "1.0")
         return []
 
     monkeypatch.setattr(wheels, "_acquire_online", acquire)
-    result = wheels.cache_and_install(sys.executable, cache, ["p1alpha==1.0", "p1beta==1.0", "p1gamma==1.0"],
-                                      find_links=[bundle], no_deps=True, prepare_only=True)
+    result = wheels.cache_and_install(sys.executable, cache, ["p1alpha==1.0", "p1beta", "p1gamma==1.0"],
+                                      find_links=[bundle], no_deps=no_deps, prepare_only=True)
     assert result["downloaded"] == ["p1gamma-1.0-py3-none-any.whl"]
 
 
