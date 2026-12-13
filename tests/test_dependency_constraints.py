@@ -7468,9 +7468,171 @@ def test_lua_wav_render_path_guards_unsigned_pack_overflow_and_invalid_samples()
     assert 'string.pack("<I4", safeRiffBytes' not in script
     assert 'safeWritePack(f, "<I4", safeRiffBytes, "riff_size", 32)' in script
     assert 'safeWritePack(f, "<I4", safeDataBytes, "data_size", 32)' in script
-    assert 'parts[i] = string.pack("<f", clampSampleFloat(buf[i] or 0.0))' in script
+    # Re-anchored per test-debt row 14 to the equivalent guard form that the
+    # actual render path executes (equivalence demonstrated behaviourally by
+    # the tests below and the review record; intent unchanged, strengthened).
+    assert 'local sample = buf[i] or 0.0' in script
+    assert 'sample = clampSampleFloat(sample)' in script
+    assert 'parts[i] = string.pack("<f", sample)' in script
+    assert 'if not isFiniteNumber(sample) or math.abs(sample) > 3.4028234663852886e38 then' in script
+    assert 'closeWithError(f, acc, "non-finite float32 sample")' in script
     assert "WAV render failed:" in script
     assert "out of range for uint%d" in script
+
+
+def _lua_wav_block(script: str, header: str, indent: str = "") -> str:
+    start = script.index(indent + header)
+    end = script.index("\n" + indent + "end\n", start)
+    return script[start : end + len(indent) + 4]
+
+
+LUA_WAV_BIN = shutil.which("lua5.4") or shutil.which("lua5.3") or shutil.which("lua") or shutil.which("luajit")
+
+
+def _lua_samples_literal(values: list) -> str:
+    def literal(value):
+        if value is None:
+            return "0.0 / 0.0"
+        if value == float("inf"):
+            return "math.huge"
+        if value == float("-inf"):
+            return "-math.huge"
+        return repr(value)
+    return "{" + ", ".join(literal(value) for value in values) + "}"
+
+
+def _lua_wav_stub_program(samples_literal: str, block_text: str, checks: str) -> str:
+    return (
+        "sidx = 1\n"
+        "local SAMPLES = " + samples_literal + "\n"
+        "local reaper = {\n"
+        '    CreateTakeAudioAccessor = function() return "acc" end,\n'
+        "    GetAudioAccessorSamples = function(acc, sr, ch, t, need, buf)\n"
+        "        for i = 1, need * ch do buf[i] = SAMPLES[sidx] or 0.0; sidx = sidx + 1 end\n"
+        "        return true\n"
+        "    end,\n"
+        "    DestroyAudioAccessor = function() end,\n"
+        "    ValidatePtr = function() return true end,\n"
+        "    GetMediaItemTake_Item = function() return nil end,\n"
+        "    GetAudioAccessorStartTime = function() return nil end,\n"
+        "    GetAudioAccessorEndTime = function() return nil end,\n"
+        "    new_array = function(n) local a = {} for i = 1, n do a[i] = 0.0 end return a end,\n"
+        "}\n"
+        + block_text + "\n"
+        + checks
+    )
+
+
+def _run_lua_wav_guard(program: str, tmp_path) -> str:
+    script = tmp_path / "case.lua"
+    script.write_text(program)
+    result = subprocess.run([LUA_WAV_BIN, str(script)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "FAIL" not in result.stdout, result.stdout
+    return result.stdout
+
+
+@pytest.mark.skipif(LUA_WAV_BIN is None, reason="no lua interpreter available on this host")
+def test_lua_wav_render_guard_behaviour_rejects_non_finite_and_overflow_samples(tmp_path):
+    script = Path("scripts/reaper/STEMwerk.lua").read_text()
+    render = _lua_wav_block(script, "local function renderTakeAccessorToWav(take, startTime, endTime, outputPath, exactFloat)")
+    samples = [None] + [0.5] * 175
+    checks = (
+        'local out = "' + str(tmp_path / "case.wav") + '"\n'
+        "local ok, err = renderTakeAccessorToWav(\"take\", 0.0, 0.002, out, true)\n"
+        'print((ok == false and err == "WAV render failed: non-finite float32 sample") and "PASS nan_rejected" or "FAIL nan_rejected")\n'
+        'print((not io.open(out, "rb")) and "PASS nan_output_removed" or "FAIL nan_output_removed")\n'
+    )
+    stdout = _run_lua_wav_guard(_lua_wav_stub_program(_lua_samples_literal(samples), render, checks), tmp_path)
+    assert "PASS nan_rejected" in stdout
+    assert "PASS nan_output_removed" in stdout
+
+    samples = [0.5, 1e39] + [0.5] * 174
+    checks = (
+        'local out = "' + str(tmp_path / "case.wav") + '"\n'
+        "local ok, err = renderTakeAccessorToWav(\"take\", 0.0, 0.002, out, true)\n"
+        'print((ok == false and err == "WAV render failed: non-finite float32 sample") and "PASS overflow_rejected" or "FAIL overflow_rejected")\n'
+    )
+    stdout = _run_lua_wav_guard(_lua_wav_stub_program(_lua_samples_literal(samples), render, checks), tmp_path)
+    assert "PASS overflow_rejected" in stdout
+
+
+@pytest.mark.skipif(LUA_WAV_BIN is None, reason="no lua interpreter available on this host")
+def test_lua_wav_render_guard_behaviour_clamps_invalid_and_keeps_valid_samples(tmp_path):
+    script = Path("scripts/reaper/STEMwerk.lua").read_text()
+    render = _lua_wav_block(script, "local function renderTakeAccessorToWav(take, startTime, endTime, outputPath, exactFloat)")
+    samples = [None, float("inf"), float("-inf"), 2.0, -2.0, 0.5, -0.5, 1.0, -1.0] + [0.0] * 167
+    checks = (
+        'local out = "' + str(tmp_path / "case.wav") + '"\n'
+        "local ok, err = renderTakeAccessorToWav(\"take\", 0.0, 0.002, out, false)\n"
+        'print(ok and "PASS clamp_success" or "FAIL clamp_success")\n'
+        'local f = io.open(out, "rb")\n'
+        'local bytes = f:read("*a")\n'
+        "f:close()\n"
+        'print((select(1, string.unpack("<I4", bytes, 41)) == 176 * 4) and "PASS data_size_finalized" or "FAIL data_size_finalized")\n'
+        "local expected = {0.0, 0.0, 0.0, 1.0, -1.0, 0.5, -0.5, 1.0, -1.0}\n"
+        "local all_ok = true\n"
+        "for i = 1, 176 do\n"
+        '    local v = select(1, string.unpack("<f", bytes, 45 + (i - 1) * 4))\n'
+        "    if v ~= (expected[i] or 0.0) then all_ok = false end\n"
+        "end\n"
+        'print(all_ok and "PASS guarded_sample_bytes" or "FAIL guarded_sample_bytes")\n'
+    )
+    stdout = _run_lua_wav_guard(_lua_wav_stub_program(_lua_samples_literal(samples), render, checks), tmp_path)
+    assert "PASS clamp_success" in stdout
+    assert "PASS data_size_finalized" in stdout
+    assert "PASS guarded_sample_bytes" in stdout
+
+
+@pytest.mark.skipif(LUA_WAV_BIN is None, reason="no lua interpreter available on this host")
+def test_lua_wav_render_guard_behaviour_keeps_valid_samples_exactly(tmp_path):
+    script = Path("scripts/reaper/STEMwerk.lua").read_text()
+    render = _lua_wav_block(script, "local function renderTakeAccessorToWav(take, startTime, endTime, outputPath, exactFloat)")
+    samples = [0.125, -0.25, 0.0, 0.5] + [0.0] * 172
+    checks = (
+        'local out = "' + str(tmp_path / "case.wav") + '"\n'
+        "local ok, err = renderTakeAccessorToWav(\"take\", 0.0, 0.002, out, true)\n"
+        'print(ok and "PASS exact_float_success" or "FAIL exact_float_success")\n'
+        'local f = io.open(out, "rb")\n'
+        'local bytes = f:read("*a")\n'
+        "f:close()\n"
+        "local wanted = {0.125, -0.25, 0.0, 0.5}\n"
+        "local good = true\n"
+        "for i = 1, 4 do\n"
+        '    local v = select(1, string.unpack("<f", bytes, 45 + (i - 1) * 4))\n'
+        "    if v ~= wanted[i] then good = false end\n"
+        "end\n"
+        'print(good and "PASS valid_round_trip" or "FAIL valid_round_trip")\n'
+    )
+    stdout = _run_lua_wav_guard(_lua_wav_stub_program(_lua_samples_literal(samples), render, checks), tmp_path)
+    assert "PASS exact_float_success" in stdout
+    assert "PASS valid_round_trip" in stdout
+
+
+@pytest.mark.skipif(LUA_WAV_BIN is None, reason="no lua interpreter available on this host")
+def test_lua_wav_safeuint_contract_rejects_negative_and_overflow(tmp_path):
+    script = Path("scripts/reaper/STEMwerk.lua").read_text()
+    safe_uint = _lua_wav_block(script, "local function safeUint(name, v, bits)", indent="    ")
+    safe_uint = safe_uint.replace("local function safeUint(name, v, bits)", "function safeUint(name, v, bits)", 1)
+    checks = (
+        "function isFiniteNumber(v)\n"
+        '    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge\n'
+        "end\n"
+        'print((safeUint("x", -1, 32) == nil) and "PASS negative_rejected" or "FAIL negative_rejected")\n'
+        'print((select(2, safeUint("x", -1, 32)):match("out of range for uint32") ~= nil) and "PASS negative_message" or "FAIL negative_message")\n'
+        'print((safeUint("x", 4294967296, 32) == nil) and "PASS uint32_overflow_rejected" or "FAIL uint32_overflow_rejected")\n'
+        'print((safeUint("x", 4294967295, 32) == 4294967295) and "PASS uint32_boundary_accepted" or "FAIL uint32_boundary_accepted")\n'
+        'print((safeUint("x", 65536, 16) == nil) and "PASS uint16_overflow_rejected" or "FAIL uint16_overflow_rejected")\n'
+        'print((safeUint("x", 65535, 16) == 65535) and "PASS uint16_boundary_accepted" or "FAIL uint16_boundary_accepted")\n'
+        'print((select(2, safeUint("x", 0.0 / 0.0, 32)):find("invalid (non-finite)", 1, true) ~= nil) and "PASS non_finite_rejected" or "FAIL non_finite_rejected")\n'
+    )
+    stdout = _run_lua_wav_guard(_lua_wav_stub_program("{0.0}", safe_uint, checks), tmp_path)
+    assert "PASS negative_rejected" in stdout
+    assert "PASS negative_message" in stdout
+    assert "PASS uint32_overflow_rejected" in stdout
+    assert "PASS uint32_boundary_accepted" in stdout
+    assert "PASS uint16_boundary_accepted" in stdout
+    assert "PASS non_finite_rejected" in stdout
 
 
 def test_lua_wav_render_failures_log_context_in_item_and_time_selection_paths():
