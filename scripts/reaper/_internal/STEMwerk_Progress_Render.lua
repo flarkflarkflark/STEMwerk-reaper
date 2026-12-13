@@ -844,12 +844,13 @@ local function formatProcessingHardwareSummary(opts)
         end
     end
     if confirmedBackend == "" then
-        return progressUiLabel("progress_backend_initializing", "Backend: initializing...")
+        return progressUiLabel("progress_backend_initializing", "Backend: initializing..."), ""
     end
 
     if confirmedBackend == cpuLabel then
         local rawCpuDev, fullCpuDev = resolveDevFn({ deviceName = opts.cpuDeviceName })
-        local cpuDev = hardwareNameFn(rawCpuDev)
+        rawCpuDev = tostring(rawCpuDev or "")
+        local cpuDev = rawCpuDev ~= "" and tostring(hardwareNameFn(rawCpuDev) or "") or ""
         fullCpuDev = (type(fullCpuDev) == "string" and fullCpuDev ~= "") and fullCpuDev or rawCpuDev
         local fallback = tostring(opts.drumsepCpuFallback or ""):gsub("^%s+", ""):gsub("%s+$", "")
         if cpuDev ~= "" then
@@ -857,16 +858,17 @@ local function formatProcessingHardwareSummary(opts)
         elseif fallback ~= "" and fallback ~= cpuLabel then
             return cpuLabel .. " · " .. fallback, fallback
         end
-        return cpuLabel
+        return cpuLabel, ""
     end
 
     local rawDev, fullDev = resolveDevFn({ deviceName = activeDevRaw })
-    local resolvedDev = hardwareNameFn(rawDev)
+    rawDev = tostring(rawDev or "")
+    local resolvedDev = rawDev ~= "" and tostring(hardwareNameFn(rawDev) or "") or ""
     fullDev = (type(fullDev) == "string" and fullDev ~= "") and fullDev or rawDev
     if resolvedDev ~= "" then
         return confirmedBackend .. " · " .. resolvedDev, fullDev
     end
-    return confirmedBackend
+    return confirmedBackend, ""
 end
 
 M.PROGRESS_BASE_W             = PROGRESS_BASE_W

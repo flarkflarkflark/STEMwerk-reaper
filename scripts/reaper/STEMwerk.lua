@@ -9689,19 +9689,21 @@ end
 
 function resolveResultDeviceName(data)
     local name = tostring((data and data.deviceName) or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    if name == "" then return "" end
+    if name == "" then return "", "" end
     local lower = name:lower()
-    if lower == "auto" or lower == "cpu" or lower == "gpu" or lower == "directml" then return "" end
+    if lower == "auto" or lower == "cpu" or lower == "gpu" or lower == "directml" then return "", "" end
     for _, prefix in ipairs({ "cuda", "directml", "privateuseone", "gpu" }) do
         if lower:match("^" .. prefix .. "%s*:?%s*%d*$") or lower:match("^" .. prefix .. "%s+gpu%s*%d*$") then
-            return ""
+            return "", ""
         end
     end
     -- Report the compact display name, never the raw identifier. Guarded inline
     -- because harnesses run this resolver on its own.
     local sharedFormatter = type(DEVICE_RUNTIME) == "table" and DEVICE_RUNTIME.formatHardwareDisplayName
     if type(sharedFormatter) == "function" then
-        return sharedFormatter(name), name
+        local formatted = tostring(sharedFormatter(name) or "")
+        if formatted == "" then return "", "" end
+        return formatted, name
     end
     return name, name
 end
@@ -9724,13 +9726,13 @@ function resolveResultReportingTriple(data)
             end
         end
         table.sort(labels)
-        if #labels == 0 then return "", "", "" end
-        if cpu and not gpu then return cpuLabel, "", "" end
+        if #labels == 0 then return "", "", "", "" end
+        if cpu and not gpu then return cpuLabel, "", "", "" end
         local method = cpu and trSafeValue("result_method_mixed_gpu_cpu", "Mixed (GPU + CPU)")
             or (#labels > 1 and trSafeValue("result_method_mixed_gpu", "Mixed (GPU)") or gpuLabel)
         local backendLabel = table.concat(labels, " + ")
         local dev, fullDev = resolveResultDeviceName(data)
-        return method, backendLabel ~= gpuLabel and backendLabel or "", dev, fullDev
+        return method, backendLabel ~= gpuLabel and backendLabel or "", dev or "", fullDev or ""
     end
     local stage2StatusLower = tostring((data and data.stage2Status) or ""):lower()
     if stage2StatusLower ~= "skipped_digital_silence" then
@@ -9751,15 +9753,18 @@ function resolveResultReportingTriple(data)
             local function stageDev(devRaw, bLabel)
                 if bLabel == cpuLabel then
                     local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data and data.cpuDeviceName })
-                    if cpuDev ~= "" then return cpuDev, fullCpuDev end
+                    if cpuDev ~= "" then return cpuDev, fullCpuDev or "" end
                     return cpuLabel, ""
                 end
                 local d, fd = resolveResultDeviceName({ deviceName = devRaw })
-                if d ~= "" then return d, fd end
-                return resolveResultDeviceName(data)
+                if d ~= "" then return d, fd or "" end
+                local fallbackDev, fallbackFull = resolveResultDeviceName(data)
+                return fallbackDev or "", fallbackFull or ""
             end
             local s1Dev, fullS1Dev = stageDev(data and data.stage1DeviceName, s1Backend)
             local s2Dev, fullS2Dev = stageDev(data and data.stage2DeviceName, s2Backend)
+            s1Dev, fullS1Dev = s1Dev or "", fullS1Dev or ""
+            s2Dev, fullS2Dev = s2Dev or "", fullS2Dev or ""
             local combinedDevice = ""
             if s1Dev ~= "" and s2Dev ~= "" and s1Dev ~= s2Dev then
                 combinedDevice = s1Dev .. " + " .. s2Dev
@@ -9776,11 +9781,11 @@ function resolveResultReportingTriple(data)
         end
     end
     local label = resolveResultMethodLabel(data)
-    if label == "" then return "", "", "" end
+    if label == "" then return "", "", "", "" end
     if label == cpuLabel then return cpuLabel, "", "" end
     local backendLabel = (label ~= gpuLabel) and label or ""
     local dev, fullDev = resolveResultDeviceName(data)
-    return gpuLabel, backendLabel, dev, fullDev
+    return gpuLabel, backendLabel, dev or "", fullDev or ""
 end
 
 function resolveSingleTrackMethodLabel(data)
@@ -9816,7 +9821,7 @@ function resultMethodReportingText(data)
         local deviceText = string.format(trSafeValue("result_device_line", "Device: %s"), device)
         detail = (detail ~= "") and (detail .. " | " .. deviceText) or deviceText
     end
-    return suffix, detail, fullDevice
+    return suffix, detail, fullDevice or ""
 end
 
 -- failedJobIndices is a raw comma-joined list of job NUMBERS ("2", "1,2").
@@ -9862,7 +9867,7 @@ function buildResultMessageLines()
                 table.insert(msgLines, line)
             end
         end
-        return msgLines
+        return msgLines, {}
     end
 
     data = attachResultRuntimeMetadata(data)
@@ -9891,26 +9896,26 @@ function buildResultMessageLines()
 
     local function formatStageEntry(runtimeRaw, devNameRaw, stageStatus)
         if tostring(stageStatus or ""):lower() == "skipped_digital_silence" then
-            return trSafeValue("result_stage2_skipped_silence", "Skipped (digital silence)")
+            return trSafeValue("result_stage2_skipped_silence", "Skipped (digital silence)"), ""
         end
         local rt = tostring(runtimeRaw or ""):gsub("^%s+", ""):gsub("%s+$", "")
         local rtLower = rt:lower()
-        if rtLower == "" or rtLower == "normal" or rtLower == "drumsep" then return "" end
+        if rtLower == "" or rtLower == "normal" or rtLower == "drumsep" then return "", "" end
         local backend = sanitizeUserFacingMethodLabel(rt)
         if backend == "" then backend = rt end
         local cpuLabel = trSafeValue("footer_device_cpu_label", "CPU")
         if backend == cpuLabel then
             local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
             if cpuDev ~= "" then
-                return string.format("%s (%s)", backend, cpuDev), fullCpuDev
+                return string.format("%s (%s)", backend, cpuDev), fullCpuDev or ""
             end
-            return backend
+            return backend, ""
         end
         local dev, fullDev = resolveResultDeviceName({ deviceName = devNameRaw })
         if dev ~= "" then
-            return string.format("%s (%s)", backend, dev), fullDev
+            return string.format("%s (%s)", backend, dev), fullDev or ""
         end
-        return backend
+        return backend, ""
     end
 
     local function appendWorkflowUniformLines(targetLines)
@@ -10008,7 +10013,7 @@ function buildResultMessageLines()
             for _, note in ipairs(data.fidelityNotes or {}) do
                 table.insert(lines, note)
             end
-            return lines
+            return lines, lineTips
         end
         local stemWord = drumKitCopy
             and trPlural(stemsCreated, "drumkit_result_track_one", "drumkit_result_track_many", "drum track", "drum tracks")
@@ -16869,7 +16874,7 @@ function deriveResolvedRuntimeFooter(footerDeviceDetail)
 end
 
 function deriveMultiTrackRuntimeFooter(job)
-    if not job then return "" end
+    if not job then return "", "" end
     local stage
     if job.workflowSource == "dks_extract" then
         stage = UI_PROGRESS.inferDrumKitStageIndex(job.stage)
@@ -18451,7 +18456,7 @@ function sourceFidelityNoteLines()
         end
         SW_LOG.logExecResult("source_fidelity_note=" .. tostring(code), nil, "")
     end
-    return lines, lineTips
+    return lines
 end
 
 -- Active Take FX are not part of the separation input and take gain comes
