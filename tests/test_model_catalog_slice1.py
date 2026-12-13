@@ -44,8 +44,11 @@ cat = _load_catalog_module()
 # ---------------------------------------------------------------------------
 
 def test_catalog_is_complete():
+    # Completeness is one check over the shared registry -- the registry source plus the additive
+    # catalog (MS5B) -- not the catalog alone. The catalog-owned ids must still be in the report.
     report = cat.catalog_completeness()
-    assert set(report.keys()) == {"vocals_hq", "dereverb"}
+    assert set(report.keys()) == set(cat.model_registry())
+    assert {"vocals_hq", "dereverb"} <= set(report.keys())
     for logical_id, missing in report.items():
         assert missing == [], f"{logical_id} missing metadata: {missing}"
 

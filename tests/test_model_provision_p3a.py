@@ -229,7 +229,13 @@ def test_real_dereverb_pins_and_provisioning_metadata():
 
 
 def test_catalog_completeness_and_vocals_hq_opt_in_metadata():
-    assert cat.catalog_completeness() == {"vocals_hq": [], "dereverb": []}
+    # The single completeness check is over the shared registry: the registry source plus the
+    # additive catalog. The catalog-owned descriptors must still report complete here.
+    report = cat.catalog_completeness()
+    source = json.loads((INTERNAL / "stemwerk_core_models.json").read_text(encoding="utf-8"))
+    assert set(report) == set(source) | set(cat.MODEL_CATALOG)
+    for logical_id in ("vocals_hq", "dereverb"):
+        assert report[logical_id] == []
     assert cat.optional_model_ids() == ("dereverb", "vocals_hq")
     model = cat.get_model("vocals_hq")
     assert model["default_selected"] is False

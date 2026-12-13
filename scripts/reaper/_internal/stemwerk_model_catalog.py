@@ -12,6 +12,13 @@ commit verified in B-1b0. This module intentionally imports nothing beyond the s
 library so the bootstrap preflight and unit tests can load it in a clean
 interpreter (no torch / audio_separator / yaml).
 
+Pins are resolved through one merged composition: the registry source
+(`stemwerk_core_models.json`) plus `MODEL_CATALOG`, the same composition
+`stemwerk_component_setup.py` uses. Completeness and integrity verification are
+therefore over every declared model, not this catalog alone, and a pin that
+cannot be checked is never reported verified. Identity resolution stays
+catalog-only.
+
 It is purely additive: it does not change how Demucs (``stemwerk_core.models``)
 or DrumSep (``audio_separator_process.py`` DIRECT_DKS_* constants) resolve.
 """
@@ -19,7 +26,9 @@ or DrumSep (``audio_separator_process.py`` DIRECT_DKS_* constants) resolve.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
 import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Dict, List, Mapping, Optional, Tuple
@@ -105,6 +114,55 @@ MODEL_CATALOG: Dict[str, Dict] = {
     "vocals_hq": VOCALS_HQ_MODEL,
 }
 
+# ---------------------------------------------------------------------------
+# The model registry: one composition, one source
+# ---------------------------------------------------------------------------
+# Every consumer of pins must see the same registry. `stemwerk_component_setup.py` merges
+# `stemwerk_core_models.json` with MODEL_CATALOG, and `stemwerk_drumsep_process.py` reads that same
+# file, so this is the only composition and no pin is re-declared here. The source is read on first
+# use, never at import (the bootstrap preflight loads this module in a clean interpreter), and only
+# read: a source that cannot be read fails closed instead of answering `ok`.
+REGISTRY_SOURCE_PATH = Path(__file__).with_name("stemwerk_core_models.json")
+
+_CORE_MODELS: Optional[Dict[str, Dict]] = None
+
+# The pin shape a check can actually be run against -- the same rule the provisioner applies in
+# `catalog_problems()`, so completeness and verification agree on an uncheckable pin.
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def core_models() -> Dict[str, Dict]:
+    """The registry source, parsed once and cached. Entries are the parsed descriptors themselves."""
+    global _CORE_MODELS
+    if _CORE_MODELS is None:
+        try:
+            parsed = json.loads(REGISTRY_SOURCE_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError("model_registry_source_unreadable") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("model_registry_source_unreadable")
+        _CORE_MODELS = parsed
+    return _CORE_MODELS
+
+
+def model_registry() -> Dict[str, Dict]:
+    """The registry as the tooling assembles it: the source, then the additive catalog.
+
+    Same sources and the same order as ``stemwerk_component_setup.MODELS``. The result references the
+    live descriptors rather than copying them, so a pin change is seen by every consumer of this
+    composition, and no identity or asset from the source is re-declared by the catalog.
+    """
+    return {**core_models(), **MODEL_CATALOG}
+
+
+def _pin_is_checkable(asset: Dict) -> bool:
+    """Whether a declared pin can be verified: a positive integer size and a lowercase 64-hex SHA-256."""
+    size = asset.get("size")
+    if not isinstance(size, int) or size <= 0:
+        return False
+    return bool(_SHA256_RE.match(str(asset.get("sha256") or "")))
+
+
 # Ordered list of the optional 2.3.2.x model identities this slice provisions.
 REQUIRED_MODEL_IDS: Tuple[str, ...] = ("vocals_hq", "dereverb")
 
@@ -158,15 +216,16 @@ def resolve_model_identity(name: str) -> Dict:
 
 
 def model_files(logical_id: str) -> List[str]:
-    """Asset filenames required for a logical id ([] when unknown)."""
-    model = get_model(logical_id)
+    """Asset filenames the merged registry declares for a logical id ([] when unknown)."""
+    model = model_registry().get(str(logical_id or "").strip())
     if model is None:
         return []
     return [a.get("file") for a in model.get("assets", [])]
 
 
 def _asset_by_filename(filename: str) -> Optional[Dict]:
-    for model in MODEL_CATALOG.values():
+    """The declared asset for a filename, resolved through the merged registry ([] when none owns it)."""
+    for model in model_registry().values():
         for asset in model.get("assets", []):
             if asset.get("file") == filename:
                 return asset
@@ -196,16 +255,26 @@ def _sha256_file(path: str) -> str:
 def verify_model_asset(path: str, filename: str) -> str:
     """Offline integrity check for a single cached model asset.
 
-    Returns one of ``ok`` / ``missing`` / ``invalid``. Never performs any
-    download; a missing or mismatched file is reported, never repaired.
+    Returns one of ``ok`` / ``missing`` / ``invalid`` / ``unpinned`` / ``unowned``. ``ok`` is reserved
+    for a member the merged registry declares and pins checkably and that matches its pin, so a file
+    L3 cannot pin is never reported verified: ``unpinned`` is a declared asset whose pin cannot be
+    checked, and ``unowned`` is a filename no declared identity owns -- an unrelated file that stays
+    outside readiness and outside removal decisions. The two are different conditions: the first is a
+    pin that must be repaired in the registry, the second is not a registry member at all.
+
+    The order of checks is unchanged: presence, then size, then hash. Never performs any download; a
+    missing or mismatched file is reported, never repaired.
     """
     if not os.path.exists(path):
         return "missing"
-    sha = expected_sha256(filename)
-    size = expected_size(filename)
-    if size is not None and os.path.getsize(path) != size:
+    asset = _asset_by_filename(str(filename))
+    if asset is None:
+        return "unowned"
+    if not _pin_is_checkable(asset):
+        return "unpinned"
+    if os.path.getsize(path) != asset["size"]:
         return "invalid"
-    if sha and _sha256_file(path) != sha:
+    if _sha256_file(path) != asset["sha256"]:
         return "invalid"
     return "ok"
 
@@ -373,15 +442,18 @@ def verify_local_mdx_model(path: str, logical_id: str) -> str:
 
 
 def catalog_completeness() -> Dict[str, List[str]]:
-    """Report missing metadata per logical id.
+    """Report missing metadata per logical id across the merged registry.
 
     Returns ``{logical_id: [missing_field, ...]}``; an empty list means the
-    descriptor is complete. An empty dict result means the whole catalog is
+    descriptor is complete. An empty dict result means the whole registry is
     complete. Missing fields are things like primary_asset, assets, sha256 or
-    size entries that would make provisioning/integrity checks impossible.
+    size entries that would make provisioning/integrity checks impossible. Every
+    declared model is checked, not only the additive catalog: the registry source
+    has pins, and a pin this module cannot check is a gap here for the same reason
+    ``verify_model_asset`` reports it as ``unpinned``.
     """
     report: Dict[str, List[str]] = {}
-    for logical_id, model in MODEL_CATALOG.items():
+    for logical_id, model in model_registry().items():
         missing: List[str] = []
         if not model.get("primary_asset"):
             missing.append("primary_asset")
@@ -394,18 +466,21 @@ def catalog_completeness() -> Dict[str, List[str]]:
                 missing.append("asset.file")
             if not asset.get("url"):
                 missing.append(f"{prefix}.url")
-            if not asset.get("sha256"):
-                missing.append(f"{prefix}.sha256")
             if not isinstance(asset.get("size"), int) or asset.get("size", 0) <= 0:
                 missing.append(f"{prefix}.size")
+            if not _SHA256_RE.match(str(asset.get("sha256") or "")):
+                missing.append(f"{prefix}.sha256")
             if "urls" in asset:
                 urls = asset.get("urls")
                 if not isinstance(urls, list) or not urls or not all(isinstance(u, str) and u for u in urls):
                     missing.append(f"{prefix}.urls")
                 elif asset.get("url") and urls[0] != asset.get("url"):
                     missing.append(f"{prefix}.urls[0]")
-        if model.get("optional") is True:
-            # Everything the provisioner needs to install and verify the model.
+        if model.get("optional") is True and logical_id in MODEL_CATALOG:
+            # Everything the provisioner needs to install and verify the model. These obligations
+            # belong to the additive catalog's own descriptors: the registry source carries no
+            # provenance or UI default, so completeness must not report a gap it cannot expect those
+            # descriptors to meet.
             verification = model.get("verification")
             if not isinstance(verification, list) or not verification:
                 missing.append("verification")
