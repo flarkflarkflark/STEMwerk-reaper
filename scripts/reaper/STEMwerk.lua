@@ -24320,8 +24320,14 @@ function drawMultiTrackProgressWindow()
     local mtTime = T("mt_time") or "Time"
     local mtCancel = T("mt_cancel") or "ESC=cancel"
     local cancelBtnText = progressUiLabel("progress_cancel_button", T("cancel") or "Cancel")
+    -- Stage K-R3.02: Queue ETA shows once per footer. In the normal view the single
+    -- copy lives in the bottom-right execution row next to the estimated speed
+    -- (summaryLine2 above), so the left time segment stays plain here. In terminal
+    -- view the estimated-speed row is suppressed, so this gated copy remains the
+    -- footer's only ETA placement for that mode. Localization and the suppression
+    -- gate (eta > 0, backed by estimateQueueEta's reliability gate) are unchanged.
     local etaText = ""
-    if eta and eta > 0 then
+    if terminalViewActive and eta and eta > 0 then
         local etaMins = math.floor(eta / 60)
         local etaSecs = math.floor(eta % 60)
         etaText = string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
