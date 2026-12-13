@@ -57,7 +57,7 @@ def test_offline_exact_wheel_cache_hit_succeeds_without_mutation(tmp_path):
     wheel_cache.promote_downloaded_wheels(stage, bucket, "cp312", "linux_x86_64", "cpu")
     before = _tree_receipt(tmp_path)
 
-    result = setup.require_offline_exact_wheels(
+    result = wheel_cache.require_offline_exact_wheels(
         ["julius==0.2.8"],
         cache_root=cache,
         py_abi="cp312",
@@ -84,7 +84,7 @@ def test_offline_missing_exact_wheel_refuses_before_socket_stage_or_state_change
     monkeypatch.setattr(setup.tempfile, "TemporaryDirectory", forbidden)
 
     with pytest.raises(ValueError, match="^wheelcache_offline_miss:julius==0.2.8$"):
-        setup.require_offline_exact_wheels(
+        wheel_cache.require_offline_exact_wheels(
             ["julius==0.2.8"],
             cache_root=cache,
             py_abi="cp312",
@@ -106,7 +106,7 @@ def test_offline_legacy_wheel_does_not_satisfy_new_exact_target(tmp_path):
     before = _tree_receipt(tmp_path)
 
     with pytest.raises(ValueError, match="wheelcache_offline_miss:julius==0.2.8"):
-        setup.require_offline_exact_wheels(
+        wheel_cache.require_offline_exact_wheels(
             ["julius==0.2.8"],
             cache_root=cache,
             py_abi="cp312",

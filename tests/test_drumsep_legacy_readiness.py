@@ -132,12 +132,12 @@ def test_t_p0_14_acquisition_contract_remains_exact_julius_0_2_8():
 
 
 def test_new_receipts_include_informational_backend_and_contract_fields(tmp_path, monkeypatch):
-    monkeypatch.setattr(setup, "run_probe", lambda *args: {
-        "dependency_consistency": {
+    monkeypatch.setattr(setup, "runtime_probes", lambda *args: {
+        "drum_dependency_consistency": {"rocm": {
             "ok": True,
             "legacy_julius_candidate": True,
             "dependency_contract": "drumsep-mdxc-legacy-julius-0.2.7",
-        }
+        }}
     })
 
     primary = setup._successful_drum_receipt(tmp_path, "rocm", "rocm", IDENTITY, "primary")

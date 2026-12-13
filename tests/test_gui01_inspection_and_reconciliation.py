@@ -280,15 +280,17 @@ def test_main_probe_preserves_cuda_and_cpu_distinction_and_evaluates_closure_onc
     assert res_ok["dependency_consistency"]["ok"] is True
     assert res_ok["viperx"]["cuda"] is True and res_ok["foxjoy"]["cuda"] is True
 
-    # 2. Incomplete runtime: missing beartype fails both CPU and CUDA.
+    # 2. Missing beartype is scoped to RoFormer; core CPU/CUDA readiness remains intact.
     base_bad, py_bad, _ = _create_isolated_main_venv(tmp_path / "no-beartype", backend="cuda", corrupt="withhold_beartype")
     proc_bad = subprocess.run(
         [str(py_bad), "-I", "-B", "-c", setup.MAIN_PROBE, vendor_core, str(INTERNAL)],
         capture_output=True, text=True, check=True,
     )
     res_bad = json.loads(proc_bad.stdout.splitlines()[-1])
-    assert res_bad["main"]["cuda"] is False and res_bad["main"]["cpu"] is False
-    assert res_bad["dependency_consistency"]["ok"] is False
+    assert res_bad["main"]["cuda"] is True and res_bad["main"]["cpu"] is True
+    assert res_bad["dependency_consistency"]["ok"] is True
+    assert res_bad["viperx"]["cuda"] is False and res_bad["viperx"]["cpu"] is False
+    assert res_bad["foxjoy"]["cuda"] is True and res_bad["foxjoy"]["cpu"] is True
 
     # 3. Distinct backend semantics: base CPU/audio-separator deps healthy, but CUDA pin onnxruntime mismatched.
     base_pin, py_pin, site_pin = _create_isolated_main_venv(tmp_path / "cuda-pin-drift", backend="cuda")

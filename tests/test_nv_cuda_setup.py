@@ -128,8 +128,9 @@ def test_runtime_recognition_is_strict_and_cpu_survives_mask(monkeypatch, defect
     monkeypatch.setattr(importlib, "import_module", lambda name: SimpleNamespace(__version__=versions.get(name)))
     monkeypatch.setattr(setup.platform, "system", lambda: "Linux")
     monkeypatch.setattr(setup.platform, "release", lambda: "microsoft" if defect == "wsl" else "arch")
-    assert setup.cuda_runtime_available() == (defect is None)
-    assert setup.cuda_runtime_available(require_device=False) == (defect in {None, "missing_gpu", "hardware"})
+    core_healthy = defect in {None, "onnx", "onnx2torch", "beartype"}
+    assert setup.cuda_runtime_available() == core_healthy
+    assert setup.cuda_runtime_available(require_device=False) == (core_healthy or defect in {"missing_gpu", "hardware"})
 
 
 def test_clean_and_existing_readiness_and_failed_receipts(tmp_path, monkeypatch):

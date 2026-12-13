@@ -1013,6 +1013,29 @@ def specs_satisfied_by_wheels(specs: list[str], verified_wheels: dict, bundled_d
     return (len(missing) == 0), missing, matched_bytes
 
 
+def require_offline_exact_wheels(specs, *, cache_root, py_abi, platform, backend):
+    specs = list(specs)
+    for spec in specs:
+        parsed = parse_spec_requirement(spec)
+        if parsed is None or parsed[1] is None:
+            raise ValueError(f"wheelcache_offline_miss:{spec}")
+    verified = {}
+    for bucket_name in dict.fromkeys((backend, "pypi")):
+        bucket = bucket_dir(Path(cache_root), py_abi, platform, bucket_name)
+        found = list_verified_wheels(
+            bucket,
+            py_abi,
+            platform,
+            bucket_name,
+            quarantine=False,
+        )
+        verified.update(found["wheels"])
+    ok, missing, matched_bytes = specs_satisfied_by_wheels(specs, verified)
+    if not ok:
+        raise ValueError("wheelcache_offline_miss:" + ",".join(missing))
+    return {"ok": True, "matched_bytes": matched_bytes}
+
+
 def promote_downloaded_wheels(
     stage_dir: Path,
     bucket: Path,
