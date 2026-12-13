@@ -570,6 +570,14 @@ def _bucket_locks(primary: Path, shared: list[Path]):
         yield
 
 
+def _clean_interrupted_staging(bucket: Path) -> None:
+    """Remove only private staging directories abandoned under the bucket lock."""
+    for entry in bucket.iterdir():
+        if entry.name.startswith((".tmp-verified-", ".tmp-dl-", ".tmp-build-")):
+            if not entry.is_symlink() and entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+
+
 def parse_wheel_filename(filename: str) -> tuple[str, str, list[str], list[str], list[str]] | None:
     if not filename.endswith(".whl"):
         return None
@@ -1875,6 +1883,8 @@ def _preflight_offline_closure(
         raise ValueError("wheelcache_artifact_conflict:" + ",".join(sorted(local["conflicts"])))
     if missing:
         raise ValueError("wheelcache_offline_miss:" + ",".join(missing))
+    if "--no-deps" in pip_flags:
+        return
     with tempfile.TemporaryDirectory(prefix="stemwerk-wheel-preflight-") as tmp:
         scratch = Path(tmp)
         catalog = scratch / "wheels.html"
@@ -2430,6 +2440,7 @@ def cache_and_install(
         )
 
     with _bucket_locks(bucket, shared):
+        _clean_interrupted_staging(bucket)
         with tempfile.TemporaryDirectory(prefix=".tmp-verified-", dir=bucket) as vtmp:
             vstage = Path(vtmp)
             os.chmod(vstage, 0o700)
