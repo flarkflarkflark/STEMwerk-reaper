@@ -9426,7 +9426,7 @@ function renderResultMessageBox(ctx)
     local resultTokens = (UI_TOKENS and UI_TOKENS.result) or {}
     local padding = resultTokens.padding or {}
     local fonts = resultTokens.fonts or {}
-    local msgLines = buildResultMessageLines()
+    local msgLines, msgLineTips = buildResultMessageLines()
     local textTop = PS(padding.messageTextTop or 8)
     local msgBoxY = PS(padding.messageBoxTop or 170)
     local minBoxH = PS(padding.messageBoxHeight or 70)
@@ -9435,14 +9435,17 @@ function renderResultMessageBox(ctx)
     local msgBoxW = w - msgBoxX * 2
     local fitW = math.max(1, msgBoxW - PS(18))
     local fontSize = PS(fonts.message or 11)
-    local wrapped, lineStep
+    local wrapped, wrappedTips, lineStep
     repeat
         gfx.setfont(1, "Arial", fontSize)
         lineStep = gfx.texth + PS(1)
         wrapped = {}
-        for _, rawLine in ipairs(msgLines) do
+        wrappedTips = {}
+        for idx, rawLine in ipairs(msgLines) do
+            local tip = msgLineTips and msgLineTips[idx] or nil
             for _, line in ipairs(_wrapTextToWidth(rawLine, fitW, true)) do
                 wrapped[#wrapped + 1] = line
+                wrappedTips[#wrapped] = tip
             end
         end
         if #wrapped * lineStep + textTop * 2 <= maxBoxH or fontSize <= math.max(11, PS(9)) then break end
@@ -9463,12 +9466,24 @@ function renderResultMessageBox(ctx)
     end
     local scroll = math.max(0, math.min(maxScroll, math.floor(resultWindowState.messageScroll or 0)))
     resultWindowState.messageScroll = scroll
+    local allowTooltip = not (SETTINGS and SETTINGS.tooltips == false)
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
     for i = 1, math.min(#wrapped, visible) do
         local line = wrapped[i + scroll]
-        gfx.x = (w - gfx.measurestr(line)) / 2
-        gfx.y = msgBoxY + textTop + (i - 1) * lineStep
+        local lw = gfx.measurestr(line)
+        local lx = (w - lw) / 2
+        local ly = msgBoxY + textTop + (i - 1) * lineStep
+        gfx.x = lx
+        gfx.y = ly
         gfx.drawstr(line)
+        local lineTip = wrappedTips[i + scroll]
+        if allowTooltip and lineTip and lineTip ~= "" and ctx.mx and ctx.my then
+            if ctx.mx >= lx and ctx.mx <= lx + lw and ctx.my >= ly and ctx.my < ly + lineStep then
+                ctx.tooltipText = lineTip
+                ctx.tooltipX = ctx.mx + PS(10)
+                ctx.tooltipY = ctx.my + PS(15)
+            end
+        end
     end
     if maxScroll > 0 then
         local barHeight = math.max(PS(8), msgBoxH * visible / #wrapped)
@@ -9686,9 +9701,9 @@ function resolveResultDeviceName(data)
     -- because harnesses run this resolver on its own.
     local sharedFormatter = type(DEVICE_RUNTIME) == "table" and DEVICE_RUNTIME.formatHardwareDisplayName
     if type(sharedFormatter) == "function" then
-        return sharedFormatter(name)
+        return sharedFormatter(name), name
     end
-    return name
+    return name, name
 end
 
 -- Method says CPU vs GPU; Backend names the implementation that ran it
@@ -9714,7 +9729,8 @@ function resolveResultReportingTriple(data)
         local method = cpu and trSafeValue("result_method_mixed_gpu_cpu", "Mixed (GPU + CPU)")
             or (#labels > 1 and trSafeValue("result_method_mixed_gpu", "Mixed (GPU)") or gpuLabel)
         local backendLabel = table.concat(labels, " + ")
-        return method, backendLabel ~= gpuLabel and backendLabel or "", resolveResultDeviceName(data)
+        local dev, fullDev = resolveResultDeviceName(data)
+        return method, backendLabel ~= gpuLabel and backendLabel or "", dev, fullDev
     end
     local stage2StatusLower = tostring((data and data.stage2Status) or ""):lower()
     if stage2StatusLower ~= "skipped_digital_silence" then
@@ -9734,29 +9750,37 @@ function resolveResultReportingTriple(data)
             local combinedBackend = s1Backend .. " + " .. s2Backend
             local function stageDev(devRaw, bLabel)
                 if bLabel == cpuLabel then
-                    local cpuDev = resolveResultDeviceName({ deviceName = data and data.cpuDeviceName })
-                    return cpuDev ~= "" and cpuDev or cpuLabel
+                    local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data and data.cpuDeviceName })
+                    if cpuDev ~= "" then return cpuDev, fullCpuDev end
+                    return cpuLabel, ""
                 end
-                local d = resolveResultDeviceName({ deviceName = devRaw })
-                if d ~= "" then return d end
+                local d, fd = resolveResultDeviceName({ deviceName = devRaw })
+                if d ~= "" then return d, fd end
                 return resolveResultDeviceName(data)
             end
-            local s1Dev = stageDev(data and data.stage1DeviceName, s1Backend)
-            local s2Dev = stageDev(data and data.stage2DeviceName, s2Backend)
+            local s1Dev, fullS1Dev = stageDev(data and data.stage1DeviceName, s1Backend)
+            local s2Dev, fullS2Dev = stageDev(data and data.stage2DeviceName, s2Backend)
             local combinedDevice = ""
             if s1Dev ~= "" and s2Dev ~= "" and s1Dev ~= s2Dev then
                 combinedDevice = s1Dev .. " + " .. s2Dev
             else
                 combinedDevice = (s1Dev ~= "" and s1Dev) or s2Dev
             end
-            return mixedMethod, combinedBackend, combinedDevice
+            local combinedFull = ""
+            if fullS1Dev ~= "" and fullS2Dev ~= "" and fullS1Dev ~= fullS2Dev then
+                combinedFull = fullS1Dev .. " + " .. fullS2Dev
+            else
+                combinedFull = (fullS1Dev ~= "" and fullS1Dev) or fullS2Dev
+            end
+            return mixedMethod, combinedBackend, combinedDevice, combinedFull
         end
     end
     local label = resolveResultMethodLabel(data)
     if label == "" then return "", "", "" end
     if label == cpuLabel then return cpuLabel, "", "" end
     local backendLabel = (label ~= gpuLabel) and label or ""
-    return gpuLabel, backendLabel, resolveResultDeviceName(data)
+    local dev, fullDev = resolveResultDeviceName(data)
+    return gpuLabel, backendLabel, dev, fullDev
 end
 
 function resolveSingleTrackMethodLabel(data)
@@ -9779,7 +9803,7 @@ end
 -- line, plus the optional follow-up line carrying Backend and Device.
 -- Global, not local: this chunk sits at Lua's 200-local ceiling.
 function resultMethodReportingText(data)
-    local method, backend, device = resolveResultReportingTriple(data)
+    local method, backend, device, fullDevice = resolveResultReportingTriple(data)
     local suffix = ""
     if method ~= "" then
         suffix = " | " .. string.format(trSafeValue("result_method_line", "Method: %s"), method)
@@ -9792,7 +9816,7 @@ function resultMethodReportingText(data)
         local deviceText = string.format(trSafeValue("result_device_line", "Device: %s"), device)
         detail = (detail ~= "") and (detail .. " | " .. deviceText) or deviceText
     end
-    return suffix, detail
+    return suffix, detail, fullDevice
 end
 
 -- failedJobIndices is a raw comma-joined list of job NUMBERS ("2", "1,2").
@@ -9845,6 +9869,7 @@ function buildResultMessageLines()
 
     -- Dynamic (retranslatable) message
     local lines = {}
+    local lineTips = {}
     local timeStr = string.format("%d:%02d", math.floor((data.totalTimeSec or 0) / 60), (data.totalTimeSec or 0) % 60)
     local function buildInlineActionText(action)
         if type(action) ~= "table" or not action.key then return "" end
@@ -9875,15 +9900,15 @@ function buildResultMessageLines()
         if backend == "" then backend = rt end
         local cpuLabel = trSafeValue("footer_device_cpu_label", "CPU")
         if backend == cpuLabel then
-            local cpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
+            local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
             if cpuDev ~= "" then
-                return string.format("%s (%s)", backend, cpuDev)
+                return string.format("%s (%s)", backend, cpuDev), fullCpuDev
             end
             return backend
         end
-        local dev = resolveResultDeviceName({ deviceName = devNameRaw })
+        local dev, fullDev = resolveResultDeviceName({ deviceName = devNameRaw })
         if dev ~= "" then
-            return string.format("%s (%s)", backend, dev)
+            return string.format("%s (%s)", backend, dev), fullDev
         end
         return backend
     end
@@ -9892,7 +9917,7 @@ function buildResultMessageLines()
         local tripleMethod, tripleBackend = resolveResultReportingTriple(data)
         local cpuLabel = trSafeValue("footer_device_cpu_label", "CPU")
         if tripleMethod == cpuLabel and tripleBackend == "" then
-            local cpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
+            local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
             if cpuDev == "" then
                 cpuDev = trSafeValue("result_device_generic_cpu", "Generic CPU")
             end
@@ -9900,6 +9925,9 @@ function buildResultMessageLines()
                 .. " | "
                 .. string.format(trSafeValue("result_device_line", "Device: %s"), cpuDev)
             table.insert(targetLines, cpuDetail)
+            if fullCpuDev and fullCpuDev ~= "" then
+                lineTips[#targetLines] = fullCpuDev
+            end
         end
 
         local wfLabel = tostring(data.workflowLabel or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -9945,10 +9973,16 @@ function buildResultMessageLines()
             table.insert(targetLines, table.concat(countParts, " | "))
         end
 
-        local s1Text = formatStageEntry(data.stage1Runtime, data.stage1DeviceName, nil)
-        local s2Text = formatStageEntry(data.stage2Runtime, data.stage2DeviceName, data.stage2Status)
+        local s1Text, fullS1 = formatStageEntry(data.stage1Runtime, data.stage1DeviceName, nil)
+        local s2Text, fullS2 = formatStageEntry(data.stage2Runtime, data.stage2DeviceName, data.stage2Status)
         if s1Text ~= "" and s2Text ~= "" and s1Text ~= s2Text then
             table.insert(targetLines, string.format(trSafeValue("result_stages_line", "Stage 1: %s | Stage 2: %s"), s1Text, s2Text))
+            local stageTip = (fullS1 and fullS1 ~= "" and fullS2 and fullS2 ~= "" and fullS1 ~= fullS2)
+                and (fullS1 .. " | " .. fullS2)
+                or ((fullS1 and fullS1 ~= "" and fullS1) or fullS2)
+            if stageTip and stageTip ~= "" then
+                lineTips[#targetLines] = stageTip
+            end
         end
     end
 
@@ -9998,12 +10032,15 @@ function buildResultMessageLines()
         local speedStr = string.format("%.2fx", data.realtimeFactor or 0)
         local runtimeMode, _, runtimeReason = getRuntimeModeLabel(data)
         local line2 = string.format(T("result_stats") or "Time: %s | Speed: %s realtime | Mode: %s", timeStr, speedStr, runtimeMode)
-        local methodSuffix, methodDetail = resultMethodReportingText(data)
+        local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)
         line2 = line2 .. methodSuffix
         table.insert(lines, line1)
         table.insert(lines, line2)
         if methodDetail ~= "" then
             table.insert(lines, methodDetail)
+            if methodDeviceTip and methodDeviceTip ~= "" then
+                lineTips[#lines] = methodDeviceTip
+            end
         end
         appendWorkflowUniformLines(lines)
         if runtimeReason ~= "" then
@@ -10045,12 +10082,15 @@ function buildResultMessageLines()
                 table.insert(lines, failedLine)
             end
         end
-        local methodSuffix, methodDetail = resultMethodReportingText(data)
+        local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)
         line2 = line2 .. methodSuffix
         table.insert(lines, line1)
         table.insert(lines, line2)
         if methodDetail ~= "" then
             table.insert(lines, methodDetail)
+            if methodDeviceTip and methodDeviceTip ~= "" then
+                lineTips[#lines] = methodDeviceTip
+            end
         end
         appendWorkflowUniformLines(lines)
         if runtimeReason ~= "" then
@@ -10136,7 +10176,7 @@ function buildResultMessageLines()
             table.insert(lines, T(actionKey) or "")
         end
         local speed = tonumber(data.realtimeFactor or 0) or 0
-        local methodSuffix, methodDetail = resultMethodReportingText(data)
+        local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)
         if speed > 0 then
             local speedStr = string.format("%.2fx", speed)
             local line2 = string.format(T("result_time_speed_line") or "Time: %s | Speed: %s realtime", timeStr, speedStr)
@@ -10147,6 +10187,9 @@ function buildResultMessageLines()
         end
         if methodDetail ~= "" then
             table.insert(lines, methodDetail)
+            if methodDeviceTip and methodDeviceTip ~= "" then
+                lineTips[#lines] = methodDeviceTip
+            end
         end
         appendWorkflowUniformLines(lines)
         for _, note in ipairs(data.fidelityNotes or {}) do
@@ -10165,7 +10208,7 @@ function buildResultMessageLines()
         end
     end
 
-    return lines
+    return lines, lineTips
 end
 
 drawGlossyPill = function(x, y, w, h, baseR, baseG, baseB, baseA)
@@ -17880,13 +17923,13 @@ function drawProgressWindow()
         local speedFmt = trSafeValue("mt_footer_est_speed_line", "Est. speed %.2fx realtime")
         summaryLeft = string.format(speedFmt, realtimeFactor)
     end
-    local summaryRight = nil
+    local summaryRight, hwSummary, hwTooltip = nil, nil, nil
     if not progressState.showTerminal then
         local activeStageIdx = progressState.plusRun
             and UI_PROGRESS.inferPlusStageIndex(progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent)
             or (isExtractDrumKitWorkflowActive() and inferProgressStageIndex(progressState.rawStage or progressState.stage) or nil)
-        local hwSummary = (UI_PROGRESS and type(UI_PROGRESS.formatProcessingHardwareSummary) == "function")
-            and UI_PROGRESS.formatProcessingHardwareSummary({
+        if UI_PROGRESS and type(UI_PROGRESS.formatProcessingHardwareSummary) == "function" then
+            hwSummary, hwTooltip = UI_PROGRESS.formatProcessingHardwareSummary({
                 stageIdx = activeStageIdx,
                 runtimeSelected = progressState._runtimeSelected,
                 backendRuntime = progressState._backendRuntime,
@@ -17905,7 +17948,9 @@ function drawProgressWindow()
                 formatHardwareNameFn = hardwareDisplayLabel,
                 cpuLabel = trSafeValue("footer_device_cpu_label", "CPU"),
             })
-            or deviceDetail
+        else
+            hwSummary = deviceDetail
+        end
         summaryRight = hwSummary
         if isDrumKitWorkflowActive() then
             local routeSummaryLeft, routeSummaryRight = buildProgressRouteSummary(deviceDetail)
@@ -17938,7 +17983,10 @@ function drawProgressWindow()
     local gap = PS(12)
     gfx.setfont(1, "Arial", statusFontSize)
     local context = UI_DRAW.measureFooterRow(table.concat(leftParts, " | "), table.concat(rightParts, " | "), availableW, gap)
-    local execution = UI_DRAW.measureFooterRow(summaryLeft, summaryRight, availableW, gap)
+    local summaryRightArg = (hwTooltip and hwTooltip ~= "" and summaryRight == hwSummary and summaryRight and summaryRight ~= "")
+        and { { text = summaryRight, tip = hwTooltip } }
+        or summaryRight
+    local execution = UI_DRAW.measureFooterRow(summaryLeft, summaryRightArg, availableW, gap)
     local rowGap = execution.height > 0 and PS(3) or 0
     local statusBlockH = context.height + execution.height + rowGap + statusBlockPadY * 2
     local statusBlockY = h - statusBlockH
@@ -17949,7 +17997,7 @@ function drawProgressWindow()
 
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
     UI_DRAW.drawFooterRow(context, statusPadX, statusBlockY + statusBlockPadY, availableW)
-    UI_DRAW.drawFooterRow(execution, statusPadX, statusBlockY + statusBlockPadY + context.height + rowGap, availableW)
+    tooltipText, tooltipX, tooltipY = UI_DRAW.drawFooterRow(execution, statusPadX, statusBlockY + statusBlockPadY + context.height + rowGap, availableW, tooltipText, tooltipX, tooltipY)
 
     -- Explicit cancel button in processing window (same behavior as ESC / window close).
     local cancelBtnH = PS(28)
@@ -18413,7 +18461,7 @@ function sourceFidelityNoteLines()
         end
         SW_LOG.logExecResult("source_fidelity_note=" .. tostring(code), nil, "")
     end
-    return lines
+    return lines, lineTips
 end
 
 -- Active Take FX are not part of the separation input and take gain comes
@@ -20198,7 +20246,10 @@ function drawResultWindow()
         resultWindowState.messageScroll = (resultWindowState.messageScroll or 0) + 1
     end
     renderResultTitleArea({ w = w, PS = PS })
-    renderResultMessageBox({ w = w, h = h, PS = PS })
+    renderResultMessageBox(controlsCtx)
+    tooltipText = controlsCtx.tooltipText
+    tooltipX = controlsCtx.tooltipX
+    tooltipY = controlsCtx.tooltipY
 
     local buttons = {
         { label = T("complete_back_to_main"), action = "back", fill = THEME.buttonPrimary },
@@ -24380,8 +24431,12 @@ function drawMultiTrackProgressWindow()
         modelDisplay,
         modeDisplay,
     }
-    local hardware = deriveMultiTrackRuntimeFooter(activeJob)
-    if hardware ~= "" then leftParts[#leftParts + 1] = hardware end
+    local hardware, hardwareTooltip = deriveMultiTrackRuntimeFooter(activeJob)
+    if hardware ~= "" then
+        leftParts[#leftParts + 1] = (hardwareTooltip and hardwareTooltip ~= "")
+            and { text = hardware, tip = hardwareTooltip }
+            or hardware
+    end
     local rightParts = {}
     if activeJob then
         local jobElapsed = os.time() - (activeJob.startTime or os.time())
@@ -24395,7 +24450,6 @@ function drawMultiTrackProgressWindow()
         rightParts[#rightParts + 1] = string.format("%s (%s, %d:%02d)", currentLabel, audioDurStr, jobMins, jobSecs)
     end
     rightParts[#rightParts + 1] = mtCancel
-    local leftText = table.concat(leftParts, " | ")
     local rightText = table.concat(rightParts, " | ")
 
     local statusFontSize = math.max(12, PS(11))
@@ -24403,7 +24457,7 @@ function drawMultiTrackProgressWindow()
     local availableW = math.max(1, w - statusPadX * 2)
     local gap = PS(12)
     gfx.setfont(1, "Arial", statusFontSize)
-    local context = UI_DRAW.measureFooterRow(leftText, rightText, availableW, gap)
+    local context = UI_DRAW.measureFooterRow(leftParts, rightText, availableW, gap)
     local execution = UI_DRAW.measureFooterRow(summaryLine1, summaryLine2, availableW, gap)
     local rowGap = execution.height > 0 and PS(3) or 0
     local statusBlockH = context.height + execution.height + rowGap + statusBlockPadY * 2
@@ -24414,7 +24468,7 @@ function drawMultiTrackProgressWindow()
     gfx.rect(0, statusBlockY, w, statusBlockH, 0)
 
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-    UI_DRAW.drawFooterRow(context, statusPadX, statusBlockY + statusBlockPadY, availableW)
+    tooltipText, tooltipX, tooltipY = UI_DRAW.drawFooterRow(context, statusPadX, statusBlockY + statusBlockPadY, availableW, tooltipText, tooltipX, tooltipY)
     UI_DRAW.drawFooterRow(execution, statusPadX, statusBlockY + statusBlockPadY + context.height + rowGap, availableW)
 
     -- Explicit cancel button in multi-track processing window (same behavior as ESC / window close).

@@ -29,76 +29,192 @@ local function requireDep(name)
     return v
 end
 
-function M._wrapTextToWidth(text, maxWidth, breakLongWords)
+local function appendLineWord(lines, segs, line, lineSegs, word, tip)
+    if line == "" then
+        line = word
+    else
+        line = line .. " " .. word
+    end
+    local last = lineSegs[#lineSegs]
+    if last and last.tip == tip then
+        last.text = last.text .. " " .. word
+    else
+        lineSegs[#lineSegs + 1] = { text = word, tip = tip }
+    end
+    return line
+end
+
+local function flushWrappedLine(lines, segs, line, lineSegs)
+    lines[#lines + 1] = line
+    segs[#segs + 1] = lineSegs
+end
+
+function M._wrapRunsToWidth(runs, maxWidth, breakLongWords)
     local out = {}
-    for raw in (tostring(text or "") .. "\n"):gmatch("(.-)\n") do
-        if raw == "" then
-            out[#out + 1] = ""
-        else
-            local line = ""
-            for word in raw:gmatch("%S+") do
-                if breakLongWords and gfx.measurestr(word) > maxWidth then
-                    if line ~= "" then out[#out + 1] = line; line = "" end
-                    local glyphs = utf8.len(word) and "[%z\1-\127\194-\244][\128-\191]*" or "."
-                    for glyph in word:gmatch(glyphs) do
-                        if line ~= "" and gfx.measurestr(line .. glyph) > maxWidth then
-                            out[#out + 1] = line
-                            line = ""
-                        end
-                        line = line .. glyph
-                    end
-                elseif line == "" then
-                    line = word
+    local outSegs = {}
+    local runList = type(runs) == "table" and runs or { { text = runs } }
+    for _, run in ipairs(runList) do
+        local runText = type(run) == "table" and run.text or run
+        local runTip = type(run) == "table" and run.tip or nil
+        if runTip == "" then runTip = nil end
+        for raw in (tostring(runText or "") .. "\n"):gmatch("(.-)\n") do
+            if raw == "" then
+                if #runList == 1 then
+                    out[#out + 1] = ""
+                    outSegs[#outSegs + 1] = {}
+                end
+            else
+                local line = out[#out] or ""
+                local lineSegs = outSegs[#outSegs] or {}
+                if #out > 0 and #runList > 1 then
+                    out[#out] = nil
+                    outSegs[#outSegs] = nil
                 else
-                    local candidate = line .. " " .. word
-                    if gfx.measurestr(candidate) <= maxWidth then
-                        line = candidate
+                    line = ""
+                    lineSegs = {}
+                end
+                for word in raw:gmatch("%S+") do
+                    if breakLongWords and gfx.measurestr(word) > maxWidth then
+                        if line ~= "" then
+                            flushWrappedLine(out, outSegs, line, lineSegs)
+                            line = ""
+                            lineSegs = {}
+                        end
+                        local glyphs = utf8.len(word) and "[%z\1-\127\194-\244][\128-\191]*" or "."
+                        for glyph in word:gmatch(glyphs) do
+                            if line ~= "" and gfx.measurestr(line .. glyph) > maxWidth then
+                                flushWrappedLine(out, outSegs, line, lineSegs)
+                                line = ""
+                                lineSegs = {}
+                            end
+                            line = line .. glyph
+                        end
+                        if line ~= "" then
+                            lineSegs[#lineSegs + 1] = { text = line, tip = runTip }
+                        end
+                    elseif line == "" then
+                        line = appendLineWord(out, outSegs, line, lineSegs, word, runTip)
                     else
-                        out[#out + 1] = line
-                        line = word
+                        local candidate = line .. " " .. word
+                        if gfx.measurestr(candidate) <= maxWidth then
+                            line = appendLineWord(out, outSegs, line, lineSegs, word, runTip)
+                        else
+                            flushWrappedLine(out, outSegs, line, lineSegs)
+                            line = word
+                            lineSegs = { { text = word, tip = runTip } }
+                        end
                     end
                 end
-            end
-            if line ~= "" then
-                out[#out + 1] = line
+                if line ~= "" then
+                    flushWrappedLine(out, outSegs, line, lineSegs)
+                end
             end
         end
     end
     if #out > 0 and out[#out] == "" then
         out[#out] = nil
+        outSegs[#outSegs] = nil
     end
+    return out, outSegs
+end
+
+function M._wrapTextToWidth(text, maxWidth, breakLongWords)
+    local out = M._wrapRunsToWidth({ { text = text } }, maxWidth, breakLongWords)
     return out
+end
+
+local function normalizeFooterInput(spec)
+    if type(spec) ~= "table" then
+        local text = spec and tostring(spec) or ""
+        return text, { { text = text } }
+    end
+    local runs = {}
+    local parts = {}
+    for _, part in ipairs(spec) do
+        local txt = type(part) == "table" and tostring(part.text or "") or tostring(part or "")
+        local tip = type(part) == "table" and part.tip or nil
+        if txt ~= "" then
+            if #runs > 0 then
+                runs[#runs + 1] = { text = "|" }
+                parts[#parts + 1] = "|"
+            end
+            runs[#runs + 1] = { text = txt, tip = (tip and tip ~= "") and tip or nil }
+            parts[#parts + 1] = txt
+        end
+    end
+    return table.concat(parts, " "), runs
 end
 
 -- Measure both columns before placing a footer so neither side loses data.
 function M.measureFooterRow(left, right, width, gap)
+    local leftText, leftRuns = normalizeFooterInput(left)
+    local rightText, rightRuns = normalizeFooterInput(right)
     local usable = math.max(2, width - gap)
     local leftWidth = usable
-    if right and right ~= "" then
-        local leftNeed = gfx.measurestr(left or "")
-        local rightNeed = gfx.measurestr(right)
+    if rightText ~= "" then
+        local leftNeed = gfx.measurestr(leftText)
+        local rightNeed = gfx.measurestr(rightText)
         if leftNeed + rightNeed > 0 then
             leftWidth = math.min(usable * 0.7, math.max(usable * 0.3, usable * leftNeed / (leftNeed + rightNeed)))
         end
     end
     local rightWidth = math.max(1, usable - leftWidth)
-    local leftLines = M._wrapTextToWidth(left, leftWidth, true)
-    local rightLines = M._wrapTextToWidth(right, rightWidth, true)
+    local leftLines, leftSegs = M._wrapRunsToWidth(leftRuns, leftWidth, true)
+    local rightLines, rightSegs = M._wrapRunsToWidth(rightRuns, rightWidth, true)
     return {
         left = leftLines, right = rightLines,
+        leftSegments = leftSegs, rightSegments = rightSegs,
+        leftW = leftWidth, rightW = rightWidth,
         height = math.max(#leftLines, #rightLines) * gfx.texth,
     }
 end
 
-function M.drawFooterRow(row, x, y, width)
+local function hitTestSegments(segs, lineX, lineY, lineH, mx, my)
+    if not segs or my < lineY or my >= lineY + lineH then
+        return nil
+    end
+    local acc = ""
+    for _, seg in ipairs(segs) do
+        local prefix = acc == "" and "" or (acc .. " ")
+        if seg.tip then
+            local x1 = lineX + (prefix ~= "" and gfx.measurestr(prefix) or 0)
+            local x2 = x1 + gfx.measurestr(seg.text)
+            if mx >= x1 and mx <= x2 then
+                return seg.tip
+            end
+        end
+        acc = prefix .. seg.text
+    end
+    return nil
+end
+
+function M.drawFooterRow(row, x, y, width, curTip, curX, curY)
+    local allowTooltip = not (SETTINGS and SETTINGS.tooltips == false)
+    local mx = allowTooltip and (tonumber(gfx.mouse_x) or 0) or 0
+    local my = allowTooltip and (tonumber(gfx.mouse_y) or 0) or 0
+    local lineH = gfx.texth
+    local hitTip = nil
     for i, line in ipairs(row.left) do
-        gfx.x, gfx.y = x, y + (i - 1) * gfx.texth
+        local ly = y + (i - 1) * lineH
+        gfx.x, gfx.y = x, ly
         gfx.drawstr(line)
+        if allowTooltip and not hitTip and row.leftSegments then
+            hitTip = hitTestSegments(row.leftSegments[i], x, ly, lineH, mx, my)
+        end
     end
     for i, line in ipairs(row.right) do
-        gfx.x, gfx.y = x + width - gfx.measurestr(line), y + (i - 1) * gfx.texth
+        local lx = x + width - gfx.measurestr(line)
+        local ly = y + (i - 1) * lineH
+        gfx.x, gfx.y = lx, ly
         gfx.drawstr(line)
+        if allowTooltip and not hitTip and row.rightSegments then
+            hitTip = hitTestSegments(row.rightSegments[i], lx, ly, lineH, mx, my)
+        end
     end
+    if hitTip then
+        return hitTip, mx + 10, my + 15
+    end
+    return curTip, curX, curY
 end
 
 function M.fitTextToBox(text, availableW, baseFontSize, minFontSize)

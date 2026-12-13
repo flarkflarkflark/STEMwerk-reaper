@@ -736,19 +736,23 @@ local function formatProcessingHardwareSummary(opts)
     end
 
     if confirmedBackend == cpuLabel then
-        local cpuDev = hardwareNameFn(resolveDevFn({ deviceName = opts.cpuDeviceName }))
+        local rawCpuDev, fullCpuDev = resolveDevFn({ deviceName = opts.cpuDeviceName })
+        local cpuDev = hardwareNameFn(rawCpuDev)
+        fullCpuDev = (type(fullCpuDev) == "string" and fullCpuDev ~= "") and fullCpuDev or rawCpuDev
         local fallback = tostring(opts.drumsepCpuFallback or ""):gsub("^%s+", ""):gsub("%s+$", "")
         if cpuDev ~= "" then
-            return cpuLabel .. " · " .. cpuDev
+            return cpuLabel .. " · " .. cpuDev, fullCpuDev
         elseif fallback ~= "" and fallback ~= cpuLabel then
-            return cpuLabel .. " · " .. fallback
+            return cpuLabel .. " · " .. fallback, fallback
         end
         return cpuLabel
     end
 
-    local resolvedDev = hardwareNameFn(resolveDevFn({ deviceName = activeDevRaw }))
+    local rawDev, fullDev = resolveDevFn({ deviceName = activeDevRaw })
+    local resolvedDev = hardwareNameFn(rawDev)
+    fullDev = (type(fullDev) == "string" and fullDev ~= "") and fullDev or rawDev
     if resolvedDev ~= "" then
-        return confirmedBackend .. " · " .. resolvedDev
+        return confirmedBackend .. " · " .. resolvedDev, fullDev
     end
     return confirmedBackend
 end
