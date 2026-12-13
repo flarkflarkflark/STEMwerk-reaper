@@ -136,6 +136,28 @@ local function inferPlusStageIndex(workflowMode, rawStage, rawPercent)
     return (tonumber(rawPercent) or 0) >= 50 and 2 or 1
 end
 
+-- Stage K-R3.05 (presentation only): a display that shows a measured work counter
+-- keeps its explicit stage label alongside it. The label comes from the stage
+-- metadata of the same job the caller supplies (workflow source/mode plus that
+-- job's own raw stage text), so jobs in different stages keep their own labels;
+-- nothing here reads another job's counters, percentages or metadata. Single-stage
+-- workflows return the text unchanged, and text that already carries the stage
+-- label is never labelled twice. Unknown stage metadata produces no label rather
+-- than a guess, and the counters, percentages and ETA logic are untouched.
+local function composeStageLabel(displayText, workflowSource, workflowMode, rawStage, rawPercent)
+    local text = tostring(displayText or "")
+    local prefix = ""
+    if workflowMode == "vocal_dereverb" then
+        prefix = stagePrefixLabel(inferPlusStageIndex(workflowMode, rawStage, tonumber(rawPercent) or 0))
+    elseif workflowSource == "dks_extract" then
+        prefix = stagePrefixLabel(inferDrumKitStageIndex(rawStage))
+    end
+    if prefix == "" then return text end
+    if text == "" then return prefix end
+    if text:find(prefix, 1, true) == 1 then return text end
+    return prefix .. " · " .. text
+end
+
 -- A stage ETA needs at least three distinct counter observations spanning ten
 -- seconds. Reset on a stage/total change; suppress during long plateaus.
 local function observeCounterEta(state, counter, now)
@@ -611,7 +633,9 @@ local function buildSingleActivityText(opts)
     local counter = opts.counter
     local counterText = counter and workCounterText(counter) or nil
     if counterText then
-        local out = counterText .. " · " .. elapsed
+        local out = composeStageLabel(counterText, progressWorkflowSource(),
+            opts.plusRun and opts.plusRun.workflowMode, opts.rawStage or opts.stage, opts.rawPercent)
+            .. " · " .. elapsed
         local etaSec = tonumber(opts.counterEta)
         local fmt = opts.etaFormatter
         if etaSec and etaSec > 0 and type(fmt) == "function" then
@@ -630,7 +654,7 @@ local function buildSingleActivityText(opts)
     if plusRun and opts.plusActivityText then
         local plusText = opts.plusActivityText(plusRun, rawStage, tonumber(opts.rawPercent) or 0, elapsed, T)
         if plusText and plusText ~= "" then
-            return plusText
+            return composeStageLabel(plusText, progressWorkflowSource(), plusRun.workflowMode, rawStage, opts.rawPercent)
         end
     end
 
@@ -744,6 +768,7 @@ M.workCounterText             = workCounterText
 M.counterPercent              = counterPercent
 M.inferPlusStageIndex         = inferPlusStageIndex
 M.inferDrumKitStageIndex      = inferDrumKitStageIndex
+M.composeStageLabel           = composeStageLabel
 M.observeCounterEta           = observeCounterEta
 M.buildSingleActivityText     = buildSingleActivityText
 M.formatProcessingHardwareSummary = formatProcessingHardwareSummary

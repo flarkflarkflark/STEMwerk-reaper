@@ -23665,7 +23665,10 @@ function drawMultiTrackProgressWindow()
         trSafeValue("progress_source_jobs", "%d/%d source jobs finished"),
         finishedSourceJobs, #(multiTrackQueue.jobs or {}))
     if currentSourceJob and currentSourceJob.counter then
-        sourceJobText = sourceJobText .. " · " .. UI_PROGRESS.workCounterText(currentSourceJob.counter)
+        sourceJobText = sourceJobText .. " · " .. UI_PROGRESS.composeStageLabel(
+            UI_PROGRESS.workCounterText(currentSourceJob.counter),
+            tostring(currentSourceJob.workflowSource or multiTrackQueue.workflowSource or ""),
+            currentSourceJob.workflowMode, currentSourceJob.stage, currentSourceJob.rawPercent)
     end
     gfx.setfont(1, "Arial", PS(10))
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
@@ -24188,6 +24191,9 @@ function drawMultiTrackProgressWindow()
                     if work then stageText = stageText .. " · " .. work end
                 elseif hasProgressActivity then
                     stageText = UI_PROGRESS.workCounterText(job.counter) or normalizeProgressStage(job.stage)
+                    if job.counter then
+                        stageText = UI_PROGRESS.composeStageLabel(stageText, workflowSource, job.workflowMode, job.stage, job.rawPercent)
+                    end
                 elseif isActiveDrumKitPrestart then
                     stageText = T("progress_stage_loading_drum_model") or "Loading drum model..."
                 else
