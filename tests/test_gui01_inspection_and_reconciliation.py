@@ -177,7 +177,7 @@ def test_corrupt_wheel_with_unchanged_size_is_estimated_but_rejected_before_reus
     assert summary["integrity_verified_bytes"] == 0
     assert summary["inventory_mode"] == "metadata_estimate"
 
-    # Actual installation/reuse still enforces full ZIP + SHA-256 verification and rejects & quarantines it.
+    # Actual installation/reuse still enforces ZIP and SHA-256 verification and leaves the rejected entry in place.
     with pytest.raises(ValueError, match="wheelcache_offline_miss"):
         wheel_cache.cache_and_install(
             sys.executable,
@@ -186,8 +186,7 @@ def test_corrupt_wheel_with_unchanged_size_is_estimated_but_rejected_before_reus
             no_deps=True,
             offline=True,
         )
-    assert not whl.exists()
-    assert not wheel_cache.meta_path_for(whl).exists()
+    assert _snapshot_tree(wc_root) == before
 
 
 def test_backend_incompatible_wheels_are_excluded_from_inventory(tmp_path):

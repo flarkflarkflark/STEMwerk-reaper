@@ -411,8 +411,8 @@ pip_install_with_scope() {
     return $?
   fi
   if [ -n "${_dir}" ]; then
-    isolated_pip "${_py}" install --no-index --find-links "${_dir}" "$@"
-    return $?
+    log_step "wheelcache_bundle_integrity: verified wheelcache helper unavailable"
+    return 3
   fi
   isolated_pip "${_py}" install "$@"
 }
@@ -1131,7 +1131,7 @@ set_status() {
 
 audio_dependency_failure_is_deterministic() {
   [ -f "$1" ] || return 1
-  grep -Eiq 'ResolutionImpossible|No matching distribution found|wheelcache_offline_miss:|wheelcache_sdist_unsupported:|wheelcache_incompatible_backend_wheel:|unsupported or incomplete pip option:' "$1"
+  grep -Eiq 'ResolutionImpossible|No matching distribution found|wheelcache_offline_miss:|wheelcache_sdist_unsupported:|wheelcache_incompatible_backend_wheel:|wheelcache_bundle_integrity:|wheelcache_bundle_identity_untrusted:|unsupported or incomplete pip option:' "$1"
 }
 
 detect_build_tools_missing_log() {
@@ -2482,11 +2482,18 @@ install_linux_torch_stack() {
   # through the verified wheelcache; "direct" is the legacy explicit-index
   # fallback, an online-only exception.
   _route="managed"
+  _managed_helper=0
+  if command -v wheelcache_pip_available >/dev/null 2>&1 && wheelcache_pip_available; then
+    _managed_helper=1
+  elif [ -n "${BUNDLED_PAYLOAD_DIR:-}" ] && [ -d "${BUNDLED_PAYLOAD_DIR}/wheels/main" ]; then
+    log_step "wheelcache_bundle_integrity: verified wheelcache helper unavailable"
+    return 3
+  fi
   case "${_mode}" in
     cpu)
       _route_index="https://download.pytorch.org/whl/cpu"
       log_step "Torch source index: https://download.pytorch.org/whl/cpu (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
-      if ! bundled_main_has_required_torch_stack; then
+      if [ "${_managed_helper}" -eq 0 ] && ! bundled_main_has_required_torch_stack; then
         log_step "Bundled main wheelhouse does not contain the requested torch stack; using CPU index fallback"
         _route="direct"
       fi
@@ -2494,7 +2501,7 @@ install_linux_torch_stack() {
     rocm)
       _route_index="${_index}"
       log_step "Torch source index: ${_index} (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
-      if ! bundled_main_has_required_torch_stack; then
+      if [ "${_managed_helper}" -eq 0 ] && ! bundled_main_has_required_torch_stack; then
         log_step "Bundled main wheelhouse does not contain the requested torch stack; using ROCm index fallback"
         _route="direct"
       fi
@@ -2505,7 +2512,7 @@ install_linux_torch_stack() {
       else
         _route_index="https://pypi.org/simple"
         log_step "Torch source index: default pip index (torch/torchaudio pinned to ${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}})"
-        if ! bundled_main_has_required_torch_stack; then
+        if [ "${_managed_helper}" -eq 0 ] && ! bundled_main_has_required_torch_stack; then
           log_step "Bundled main wheelhouse does not contain the requested torch stack; using default pip index fallback"
           _route="direct"
         fi
@@ -2527,16 +2534,23 @@ install_linux_torch_stack() {
     _preflight_constraints=""
     [ -n "${CONSTRAINTS_FILE:-}" ] && _preflight_constraints="${CONSTRAINTS_FILE}"
     # shellcheck disable=SC2046 # pin specs are single words
-    if ! STEMWERK_WHEELCACHE_PREFLIGHT=1 pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir \
-        ${_preflight_constraints:+-c "${_preflight_constraints}"} --index-url "${_route_index}" "$@" $(runtime_python_pin_specs) >> "${LOG_FILE}" 2>&1; then
+    _replacement_rc=0
+    STEMWERK_WHEELCACHE_PREFLIGHT=1 pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir \
+        ${_preflight_constraints:+-c "${_preflight_constraints}"} --index-url "${_route_index}" "$@" $(runtime_python_pin_specs) >> "${LOG_FILE}" 2>&1 || _replacement_rc=$?
+    if [ "${_replacement_rc}" -ne 0 ]; then
       log_step "offline_torch_replacement_refused: ${_mode} replacement closure unavailable offline; existing torch stack left unchanged"
       set_status "deps_failed" "offline_torch_replacement_unavailable"
+      [ "${_replacement_rc}" -ne 3 ] || return 3
       return 1
     fi
     log_step "offline_torch_replacement_verified: ${_mode} closure resolves from verified local artifacts"
   fi
-  log_step "Uninstalling existing torch/vision/audio before ${_mode} torch install"
-  "${VENV_PY}" -m pip uninstall -y torch torchvision torchaudio >> "${LOG_FILE}" 2>&1 || true
+  # The managed install resolves and verifies its replacement before pip
+  # mutates the runtime. Only the legacy route needs the explicit uninstall.
+  if [ "${_managed_helper}" -eq 0 ]; then
+    log_step "Uninstalling existing torch/vision/audio before ${_mode} torch install"
+    "${VENV_PY}" -m pip uninstall -y torch torchvision torchaudio >> "${LOG_FILE}" 2>&1 || true
+  fi
   if [ "${_route}" = "managed" ]; then
     pip_install_with_scope main "${VENV_PY}" --upgrade --force-reinstall --no-cache-dir --index-url "${_route_index}" "$@" >> "${LOG_FILE}" 2>&1
     _pip_rc=$?
@@ -2546,6 +2560,7 @@ install_linux_torch_stack() {
   fi
   if [ "${_pip_rc}" -ne 0 ]; then
     log_step "${_mode} torch pip install failed with exit code ${_pip_rc}"
+    [ "${_route}" != "managed" ] || [ "${_pip_rc}" -ne 3 ] || return 3
     return 1
   fi
   enforce_runtime_python_pins || return 1
@@ -3254,14 +3269,24 @@ else
     VENV_PY="${RUNTIME_BASE}/.venv/bin/python"
     clear_stale_python_backend_reason
     log_step "Upgrading pip/setuptools/wheel"
-    pip_install_with_scope main "${VENV_PY}" --upgrade pip setuptools wheel >> "${LOG_FILE}" 2>&1 || set_status "pip_failed" "pip_upgrade_failed"
+    pip_install_with_scope main "${VENV_PY}" --upgrade pip setuptools wheel >> "${LOG_FILE}" 2>&1 || {
+      _tooling_rc=$?
+      set_status "pip_failed" "pip_upgrade_failed"
+      if [ "${_tooling_rc}" -eq 3 ]; then
+        exit 1
+      fi
+    }
     log_step "Selected profile=${PROFILE} backend=${BACKEND}"
     log_step "Installing pinned STEMwerk backend packages..."
 
     if [ "${BACKEND}" = "cpu" ]; then
       log_stage "Installing CPU torch"
       prepare_main_torch_wheelcache "cpu"
-      install_linux_torch_stack "cpu" || set_status "deps_failed" "torch_cpu_install_failed"
+      install_linux_torch_stack "cpu" || {
+        _torch_rc=$?
+        set_status "deps_failed" "torch_cpu_install_failed"
+        [ "${_torch_rc}" -ne 3 ] || exit 1
+      }
       STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
       log_nvidia_packages "CPU torch install"
       PACKAGE="audio-separator==0.23.0"
@@ -3269,7 +3294,11 @@ else
     elif [ "${BACKEND}" = "cuda" ]; then
       log_stage "Installing CUDA torch"
       prepare_main_torch_wheelcache "cuda" "${SELECTED_TORCH_INDEX}"
-      install_linux_torch_stack "cuda" || set_status "deps_failed" "torch_cuda_install_failed"
+      install_linux_torch_stack "cuda" || {
+        _torch_rc=$?
+        set_status "deps_failed" "torch_cuda_install_failed"
+        [ "${_torch_rc}" -ne 3 ] || exit 1
+      }
       # NV-02A: the pinned local-version wheels must remain visible to the
       # downstream download resolver, including dependency repair. PyPI stays
       # the general index; only the selected backend bucket is added as links.
@@ -3362,7 +3391,13 @@ if [ "${BACKEND}" = "rocm" ]; then
       do
         log_step "Trying ROCm torch index: ${idx} (no extra index; CUDA deps blocked)"
         prepare_main_torch_wheelcache "rocm" "${idx}"
-        if ! install_linux_torch_stack "rocm" "${idx}"; then
+        _torch_rc=0
+        install_linux_torch_stack "rocm" "${idx}" || _torch_rc=$?
+        if [ "${_torch_rc}" -eq 3 ]; then
+          set_status "deps_failed" "wheelcache_bundle_integrity"
+          exit 1
+        fi
+        if [ "${_torch_rc}" -ne 0 ]; then
           STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
           log_step "ROCm torch pip install failed for ${idx}"
           rocm_fail_reason="rocm_wheel_not_found"
@@ -3479,7 +3514,10 @@ EOF
         ACTIVE_TORCH_VERSION="${PINNED_TORCH_VERSION}"
         ACTIVE_TORCHVISION_VERSION="${PINNED_TORCHVISION_VERSION}"
         ACTIVE_TORCHAUDIO_VERSION="${PINNED_TORCHAUDIO_VERSION}"
-        install_linux_torch_stack "cpu" || true
+        install_linux_torch_stack "cpu" || {
+          _torch_rc=$?
+          [ "${_torch_rc}" -ne 3 ] || exit 1
+        }
         TORCH_RUNTIME_POLICY="service_line_default_torch_lt_2_6"
         PROFILE="linux-cpu"
         BACKEND="cpu"

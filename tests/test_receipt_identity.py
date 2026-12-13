@@ -63,3 +63,28 @@ def test_t_rid_03_crlf_bootstrap_is_rejected(tmp_path, monkeypatch):
     bootstrap.write_bytes(bootstrap.read_bytes().replace(b"\n", b"\r\n"))
 
     assert _digest(data, stage_g=True) is None
+
+
+def test_p1a_old_receipts_are_accepted_and_unregistered_bootstrap_is_refused(tmp_path, monkeypatch):
+    data = _fixture()
+    _copy_verifiers(tmp_path, monkeypatch)
+    bootstrap = tmp_path / "STEMwerk_Bootstrap_Linux.sh"
+    interpreter = setup.drum_python(tmp_path, "rocm")
+    interpreter.parent.mkdir(parents=True)
+    interpreter.touch()
+    monkeypatch.setattr(setup, "drum_marker", lambda *args: {
+        "STATUS": "ok", "DRUMSEP_ROCM_MODEL_STATUS": "ok",
+    })
+    monkeypatch.setattr(setup, "drum_identity", lambda *args, stage_g=False: _digest(data, stage_g=stage_g))
+
+    # The COMMON digest was also produced by the pre-LI-03.2 NVIDIA normalizer.
+    common = "e7065e1a03e3007d318e9c7b0c6710da6af3f5cccdba2003216a9a97fcf9fa18"
+    for backend, receipt in data["receipts"].items():
+        for old in (receipt, {**receipt, "identity": common}):
+            state = {"drum_verification": {backend: old}}
+            assert setup.verified_drum_source(tmp_path, tmp_path, state, backend) == ("rocm", None)
+
+    bootstrap.write_bytes(bootstrap.read_bytes() + b"# unregistered source edit\n")
+    for backend, receipt in data["receipts"].items():
+        state = {"drum_verification": {backend: receipt}}
+        assert setup.verified_drum_source(tmp_path, tmp_path, state, backend) == (None, "runtime_changed")

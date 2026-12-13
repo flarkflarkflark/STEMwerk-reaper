@@ -1199,8 +1199,7 @@ def _parse_exact_constraints(
     return _exact_pins(_parse_constraint_text(text), _marker_environment_for(expected_abi, expected_platform))
 
 
-def _stage_constraints(constraints: str | Path, stage: Path, expected_sha256: str | None) -> tuple[Path, bytes]:
-    """Snapshot the constraints file into private staging; pip reads only the snapshot."""
+def _read_constraints(constraints: str | Path, expected_sha256: str | None) -> bytes:
     src = Path(constraints)
     try:
         fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -1216,10 +1215,20 @@ def _stage_constraints(constraints: str | Path, stage: Path, expected_sha256: st
         _parse_constraint_text(data.decode("utf-8"))
     except UnicodeError:
         raise ValueError("wheelcache_constraints_unreadable") from None
+    return data
+
+
+def _write_constraints(data: bytes, stage: Path) -> Path:
     staged = stage / ".constraints.txt"
     staged.write_bytes(data)
     os.chmod(staged, 0o400)
-    return staged, data
+    return staged
+
+
+def _stage_constraints(constraints: str | Path, stage: Path, expected_sha256: str | None) -> tuple[Path, bytes]:
+    """Snapshot constraints so pip reads the same bytes as the policy check."""
+    data = _read_constraints(constraints, expected_sha256)
+    return _write_constraints(data, stage), data
 
 
 def _external_trust_records(directory: Path) -> tuple[dict[str, tuple[str, int | None]], dict[str, str], dict | None]:
@@ -1256,7 +1265,10 @@ def _external_trust_records(directory: Path) -> tuple[dict[str, tuple[str, int |
             if len(cols) != 3 or not _SHA256_RE.fullmatch(cols[2]) or not cols[1].isdigit():
                 continue
             rel = cols[0].replace("\\", "/")
-            if rel in manifest_rows and manifest_rows[rel] != (cols[2], int(cols[1])):
+            if (
+                rel in manifest_rows and manifest_rows[rel] != (cols[2], int(cols[1]))
+                and rel.startswith(rel_prefix) and "/" not in rel[len(rel_prefix):]
+            ):
                 conflicts[Path(rel).name] = "manifest_duplicate"
             manifest_rows[rel] = (cols[2], int(cols[1]))
             if rel.startswith(rel_prefix) and "/" not in rel[len(rel_prefix):]:
@@ -1355,6 +1367,43 @@ def _clone_or_copy(src_fd: int, dst_fd: int, size: int, stage_dir: Path) -> bool
 _STAGING_RESERVE_BYTES = 256 * 1024 * 1024
 
 
+def _wheel_candidate_rejection(path: Path, abi: str, platform: str, slug: str, pins) -> str | None:
+    if path.is_symlink() or not path.is_file():
+        return "invalid_wheel_entry"
+    parsed = parse_wheel_filename(path.name)
+    if not parsed:
+        return "invalid_wheel_name"
+    if not wheel_matches_target(path.name, abi, platform):
+        return "incompatible_target"
+    if not _wheel_compatible_with_bucket(path.name, slug, expected_platform=platform):
+        return "incompatible_backend"
+    if pins and parsed[0] in pins and parsed[1] != pins[parsed[0]]:
+        return "constraint_mismatch"
+    return None
+
+
+def _check_wheel_payload(
+    path: Path, abi: str, platform: str, slug: str, sha256: str, size: int | None,
+    *, target_env=None, extras=(),
+) -> tuple[dict | None, str]:
+    try:
+        if size is not None and path.stat().st_size != size:
+            return None, "size_mismatch"
+        if _sha256_file(path) != sha256:
+            return None, "sha256_mismatch"
+        metadata = _verify_zip_wheel(path, expected_abi=abi, expected_platform=platform)
+        if metadata is None:
+            return None, "corrupt_zip"
+        if not _wheel_compatible_with_bucket(
+            path.name, slug, expected_platform=platform, wheel_metadata=metadata,
+            expected_abi=abi, target_env=target_env, extras=extras,
+        ):
+            return None, "incompatible_metadata"
+    except OSError:
+        return None, "verify_failed"
+    return metadata, "ok"
+
+
 def _copy_and_verify_wheel_into_stage(
     src_whl: Path,
     stage_dir: Path,
@@ -1370,19 +1419,11 @@ def _copy_and_verify_wheel_into_stage(
     accounting: dict | None = None,
 ) -> tuple[bool, Path | None, str]:
     """Copy a candidate wheel into private staging and verify the copy itself."""
-    if src_whl.is_symlink() or not src_whl.is_file():
-        return False, None, "invalid_wheel_entry"
-    parsed = parse_wheel_filename(src_whl.name)
-    if not parsed:
-        return False, None, "invalid_wheel_name"
-    if not wheel_matches_target(src_whl.name, expected_abi, expected_platform):
-        return False, None, "incompatible_target"
-    if not _wheel_compatible_with_bucket(
-        src_whl.name, expected_slug, expected_platform=expected_platform
-    ):
-        return False, None, "incompatible_backend"
-    if pinned_constraints and parsed[0] in pinned_constraints and parsed[1] != pinned_constraints[parsed[0]]:
-        return False, None, "constraint_mismatch"
+    reason = _wheel_candidate_rejection(
+        src_whl, expected_abi, expected_platform, expected_slug, pinned_constraints,
+    )
+    if reason:
+        return False, None, reason
 
     tmp_copy = stage_dir / f".copy-{src_whl.name}"
     final_copy = stage_dir / src_whl.name
@@ -1412,45 +1453,24 @@ def _copy_and_verify_wheel_into_stage(
             tmp_copy.unlink()
         raise
 
-    try:
-        st = final_copy.stat()
-        if expected_size is not None and st.st_size != expected_size:
-            final_copy.unlink(missing_ok=True)
-            return False, None, "size_mismatch"
-        if _sha256_file(final_copy) != expected_sha256:
-            final_copy.unlink(missing_ok=True)
-            return False, None, "sha256_mismatch"
-        wheel_info = _verify_zip_wheel(
-            final_copy, expected_abi=expected_abi, expected_platform=expected_platform
-        )
-        if wheel_info is None:
-            final_copy.unlink(missing_ok=True)
-            return False, None, "corrupt_zip"
-        if not _wheel_compatible_with_bucket(
-            final_copy.name,
-            expected_slug,
-            expected_platform=expected_platform,
-            wheel_metadata=wheel_info,
-            expected_abi=expected_abi,
-            target_env=target_env,
-            extras=extras,
-        ):
-            final_copy.unlink(missing_ok=True)
-            return False, None, "incompatible_metadata"
-        if accounting is not None:
-            accounting["staged_bytes"] = accounting.get("staged_bytes", 0) + st.st_size
-            if reflinked:
-                accounting["reflinked_bytes"] = accounting.get("reflinked_bytes", 0) + st.st_size
-            accounting.setdefault("metadata", {})[final_copy.name] = wheel_info
-        return True, final_copy, "ok"
-    except OSError:
-        with contextlib.suppress(OSError):
-            final_copy.unlink()
-        return False, None, "verify_failed"
+    metadata, reason = _check_wheel_payload(
+        final_copy, expected_abi, expected_platform, expected_slug, expected_sha256, expected_size,
+        target_env=target_env, extras=extras,
+    )
+    if metadata is None:
+        final_copy.unlink(missing_ok=True)
+        return False, None, reason
+    if accounting is not None:
+        size = final_copy.stat().st_size
+        accounting["staged_bytes"] = accounting.get("staged_bytes", 0) + size
+        if reflinked:
+            accounting["reflinked_bytes"] = accounting.get("reflinked_bytes", 0) + size
+        accounting.setdefault("metadata", {})[final_copy.name] = metadata
+    return True, final_copy, "ok"
 
 
 def _stage_verified_sources(
-    stage_dir: Path,
+    stage_dir: Path | None,
     bucket: Path,
     extra_links: list[Path],
     expected_abi: str,
@@ -1459,7 +1479,6 @@ def _stage_verified_sources(
     *,
     pinned_constraints: dict[str, str] | None = None,
     allowed_pkgs: set[str] | None = None,
-    quarantine_primary: bool = True,
     torch_bucket: str | None = None,
     target_env: dict | None = None,
     extras_by_name: dict[str, set[str]] | None = None,
@@ -1467,6 +1486,7 @@ def _stage_verified_sources(
     staged_wheels: dict[str, dict] | None = None,
     conflicts: dict[str, str] | None = None,
     accounting: dict | None = None,
+    root_specs: list[str] | None = None,
 ) -> dict:
     """Populate private staging wheelhouse strictly from verified artifacts.
 
@@ -1475,64 +1495,96 @@ def _stage_verified_sources(
     carry a trusted digest (vendor pin or bundle payload manifest). Any other
     managed sibling is refused. A filename seen with two different verified
     digests is a conflict: it is removed from staging and never resolvable.
+    With no stage, only verify candidates for the read-only offline preflight.
     """
     staged_wheels = {} if staged_wheels is None else staged_wheels
     conflicts = {} if conflicts is None else conflicts
     accounting = {} if accounting is None else accounting
-    corrupt_removed: list[str] = []
     cache_namespace = bucket.parent.resolve()
     extras_by_name = extras_by_name or {}
     bundle_identities: list[dict] = []
 
+    def _selected(parsed) -> bool:
+        if allowed_pkgs is not None and parsed[0] not in allowed_pkgs:
+            return False
+        return root_specs is None or any(
+            parse_spec_requirement(spec)[0] == parsed[0] and _version_satisfies(spec, parsed[1])
+            for spec in root_specs
+        )
+
     def _admit(whl: Path, parsed, src_slug: str, sha_val: str, size_val, *, from_cache: bool, origin: str) -> str:
+        # Even when the cache has an identical filename and expected digest,
+        # verify the bundle bytes independently before accepting the source.
+        if not from_cache and whl.name in staged_wheels:
+            reason = _wheel_candidate_rejection(
+                whl, expected_abi, expected_platform, src_slug, pinned_constraints,
+            )
+            if reason:
+                return reason
+            _, reason = _check_wheel_payload(
+                whl, expected_abi, expected_platform, src_slug, sha_val, size_val,
+                target_env=target_env, extras=extras_by_name.get(parsed[0], ()),
+            )
+            if reason != "ok":
+                return reason
         if whl.name in conflicts:
             return "conflict"
         prior = staged_wheels.get(whl.name)
         if prior is not None:
             if prior["sha256"] != sha_val:
                 conflicts[whl.name] = f"{prior['origin']}!={origin}"
-                with contextlib.suppress(OSError):
-                    prior["path"].unlink()
+                if stage_dir is not None:
+                    with contextlib.suppress(OSError):
+                        prior["path"].unlink()
                 del staged_wheels[whl.name]
                 print(f"wheelcache_artifact_conflict:{whl.name}", file=sys.stderr)
                 return "conflict"
             return "duplicate"
-        ok, staged_path, reason = _copy_and_verify_wheel_into_stage(
-            whl,
-            stage_dir,
-            expected_abi=expected_abi,
-            expected_platform=expected_platform,
-            expected_slug=src_slug,
-            expected_sha256=sha_val,
-            expected_size=size_val,
-            pinned_constraints=pinned_constraints,
-            target_env=target_env,
-            extras=extras_by_name.get(parsed[0], ()),
-            accounting=accounting,
-        )
-        if ok and staged_path is not None:
-            staged_wheels[whl.name] = {
-                "path": staged_path,
-                "source_path": whl.resolve(),
-                "pkg": parsed[0],
-                "version": parsed[1],
-                "size": staged_path.stat().st_size,
-                "sha256": sha_val,
-                "from_cache": from_cache,
-                "slug": src_slug,
-                "origin": origin,
-                "metadata": accounting.get("metadata", {}).get(whl.name),
-            }
+        extras = extras_by_name.get(parsed[0], ())
+        if stage_dir is None:
+            reason = _wheel_candidate_rejection(
+                whl, expected_abi, expected_platform, src_slug, pinned_constraints,
+            )
+            if reason:
+                return reason
+            metadata, reason = _check_wheel_payload(
+                whl, expected_abi, expected_platform, src_slug, sha_val, size_val,
+                target_env=target_env, extras=extras,
+            )
+            if metadata is None:
+                return reason
+            staged_path = whl
+        else:
+            ok, staged_path, reason = _copy_and_verify_wheel_into_stage(
+                whl, stage_dir, expected_abi=expected_abi, expected_platform=expected_platform,
+                expected_slug=src_slug, expected_sha256=sha_val, expected_size=size_val,
+                pinned_constraints=pinned_constraints, target_env=target_env, extras=extras, accounting=accounting,
+            )
+            if not ok or staged_path is None:
+                return reason
+            metadata = accounting.get("metadata", {}).get(whl.name)
+        staged_wheels[whl.name] = {
+            "path": staged_path,
+            "source_path": whl.resolve(),
+            "pkg": parsed[0],
+            "version": parsed[1],
+            "size": staged_path.stat().st_size,
+            "sha256": sha_val,
+            "from_cache": from_cache,
+            "slug": src_slug,
+            "origin": origin,
+            "metadata": metadata,
+        }
         return reason
 
-    def _process_managed_dir(src_dir: Path, src_slug: str, *, is_primary: bool) -> None:
+    def _process_managed_dir(src_dir: Path, src_slug: str) -> None:
         if src_dir.is_symlink() or not src_dir.is_dir():
             return
         for whl in sorted(src_dir.glob("*.whl")):
             parsed = parse_wheel_filename(whl.name)
             if not parsed:
                 continue
-            if allowed_pkgs is not None and parsed[0] not in allowed_pkgs:
+            if not _selected(parsed):
                 continue
             if not wheel_matches_target(whl.name, expected_abi, expected_platform):
                 continue
@@ -1542,9 +1594,6 @@ def _stage_verified_sources(
                 continue
             meta_path = meta_path_for(whl)
             if whl.is_symlink() or not whl.is_file() or meta_path.is_symlink() or not meta_path.is_file():
-                if is_primary and quarantine_primary:
-                    _quarantine_wheel(whl)
-                    corrupt_removed.append(whl.name)
                 continue
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1563,14 +1612,8 @@ def _stage_verified_sources(
                     or meta.get("platform") != expected_platform
                     or meta.get("index_slug") != src_slug
                 ):
-                    if is_primary and quarantine_primary and meta.get("index_slug") == src_slug:
-                        _quarantine_wheel(whl)
-                        corrupt_removed.append(whl.name)
                     continue
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                if is_primary and quarantine_primary:
-                    _quarantine_wheel(whl)
-                    corrupt_removed.append(whl.name)
                 continue
             pin = _TRUSTED_VENDOR_WHEELS.get(whl.name)
             if pin is not None and pin != sha_val:
@@ -1580,13 +1623,9 @@ def _stage_verified_sources(
                             origin=f"bucket:{src_slug}")
             if reason not in {"ok", "already_staged", "duplicate"}:
                 print(f"wheelcache_candidate_rejected:{src_slug}:{whl.name}:{reason}", file=sys.stderr)
-            if is_primary and quarantine_primary and reason in {"size_mismatch", "corrupt_zip", "sha256_mismatch"}:
-                _quarantine_wheel(whl)
-                corrupt_removed.append(whl.name)
 
-    _process_managed_dir(bucket, idx_slug, is_primary=True)
     selected_profile = idx_slug if idx_slug != "pypi" else torch_bucket
-
+    siblings = []
     for link in extra_links:
         if not link or link.is_symlink() or not link.is_dir():
             continue
@@ -1597,9 +1636,9 @@ def _stage_verified_sources(
             sibling = resolved_link.name
             if sibling != "pypi" and sibling != torch_bucket:
                 raise ValueError(f"wheelcache_sibling_unauthorized:{sibling}")
-            _process_managed_dir(link, sibling, is_primary=False)
+            siblings.append((link, sibling))
             continue
-        # External/bundled directory: trusted digest required; never mutated.
+        # A manifest-backed bundle is verified independently of any cache hits.
         manifest, ext_conflicts, identity = _external_trust_records(link)
         if identity is not None:
             bundle_identities.append(identity)
@@ -1608,27 +1647,55 @@ def _stage_verified_sources(
                 print(mismatch, file=sys.stderr)
                 if offline or identity.get("runtime") == "drumsep":
                     raise ValueError(mismatch)
-                # Online, a wheelhouse built for another profile is not a source
-                # for this operation at all; the explicit index supplies it.
                 continue
         for fname, why in ext_conflicts.items():
             conflicts.setdefault(fname, why)
             print(f"wheelcache_artifact_conflict:{fname}", file=sys.stderr)
-        for whl in sorted(link.glob("*.whl")):
-            if whl.name not in manifest:
-                continue
-            parsed = parse_wheel_filename(whl.name)
+        bundle_roots = (link, link.parent, link.parent.parent)
+        is_bundle = identity is not None or any(
+            parent.name == "_bundled" or (parent / _BUNDLE_MANIFEST).exists() for parent in bundle_roots
+        )
+        filenames = set(manifest)
+        if is_bundle:
+            filenames.update(path.name for path in link.glob("*.whl"))
+        for fname in sorted(filenames):
+            whl = link / fname
+            parsed = parse_wheel_filename(fname)
             if not parsed:
+                if is_bundle:
+                    raise ValueError(f"wheelcache_bundle_integrity:{fname}:invalid_wheel_name")
                 continue
-            if allowed_pkgs is not None and parsed[0] not in allowed_pkgs:
+            if not _selected(parsed):
                 continue
-            sha_val, size_val = manifest[whl.name]
-            _admit(whl, parsed, idx_slug, sha_val, size_val, from_cache=False, origin=f"external:{link}")
+            if fname in conflicts:
+                continue
+            if fname not in manifest:
+                raise ValueError(f"wheelcache_bundle_integrity:{fname}:missing_manifest_record")
+            src_slug = idx_slug
+            if src_slug == "pypi" and _backend_policy_violation(
+                parsed[0], parsed[1], src_slug, expected_platform,
+            ):
+                if selected_profile:
+                    src_slug = selected_profile
+                elif identity is not None and identity.get("torch_slug"):
+                    # Generic bootstrap tooling has not selected a torch profile.
+                    continue
+            sha_val, size_val = manifest[fname]
+            reason = _admit(whl, parsed, src_slug, sha_val, size_val, from_cache=False, origin=f"external:{link}")
+            if is_bundle and reason not in {"ok", "already_staged", "duplicate", "constraint_mismatch", "conflict"}:
+                raise ValueError(f"wheelcache_bundle_integrity:{fname}:{reason}")
 
-    _purge_conflicts(staged_wheels, conflicts)
+    _process_managed_dir(bucket, idx_slug)
+    for link, sibling in siblings:
+        _process_managed_dir(link, sibling)
+
+    if stage_dir is not None:
+        _purge_conflicts(staged_wheels, conflicts)
+    else:
+        for name in conflicts:
+            staged_wheels.pop(name, None)
     return {
         "wheels": staged_wheels,
-        "corrupt_removed": corrupt_removed,
         "conflicts": conflicts,
         "bundle_identities": bundle_identities,
         "accounting": accounting,
@@ -1794,6 +1861,36 @@ def _classify_specs(specs: list[str]) -> tuple[list[dict], dict[str, set[str]]]:
             extras.setdefault(name, set()).update(req.extras)
         entries.append({"kind": "requirement", "spec": text, "name": name})
     return entries, extras
+
+
+def _is_active_exact_pin(spec: str, target_env: dict) -> bool:
+    Requirement, _, _, _, _ = _packaging()
+    req = Requirement(spec)
+    return any(s.operator == "==" and "*" not in s.version for s in req.specifier) and (
+        req.marker is None or req.marker.evaluate(target_env)
+    )
+
+
+def _online_resolution_specs(specs: list[str], staged_wheels: dict, target_env: dict) -> tuple[list[str], list[str]]:
+    """Keep staged exact roots off the index while resolving their dependencies."""
+    Requirement, _, _, Version, _ = _packaging()
+    missing, local = [], []
+    for spec in specs:
+        req = Requirement(spec)
+        if req.marker is not None and not req.marker.evaluate(target_env):
+            continue
+        if _is_active_exact_pin(spec, target_env):
+            candidates = [
+                info for info in staged_wheels.values()
+                if info["pkg"] == _canonicalize_name(req.name) and _version_satisfies(spec, info["version"])
+            ]
+            if candidates:
+                choice = max(candidates, key=lambda info: (Version(info["version"]), not info["from_cache"]))
+                extras = f"[{','.join(sorted(req.extras))}]" if req.extras else ""
+                local.append(f"{req.name}{extras} @ {choice['path'].resolve().as_uri()}")
+                continue
+        missing.append(spec)
+    return missing, local
 
 
 def _is_local_project_target(spec: str) -> bool:
@@ -2092,6 +2189,7 @@ def _acquire_online(
     *,
     no_deps: bool,
     audit: list[dict] | None = None,
+    local_specs: tuple[str, ...] = (),
 ) -> list[dict]:
     """Origin-enforced, checksum-verified acquisition of exactly the resolved closure.
 
@@ -2135,7 +2233,7 @@ def _acquire_online(
             common = ["--only-binary=:all:", "--find-links", str(vstage), "--index-url", index_url,
                       "--cache-dir", str(scratch / "http")]
             cmd = _pip(python_exe, "install", "--dry-run", "--ignore-installed", "--report", str(report_path),
-                       *common, *resolution_flags, *specs)
+                       *common, *resolution_flags, *specs, *local_specs)
             guard.phase = "resolution"
             proc = _run_pip(cmd, cwd=scratch, capture=True, guard=guard)
             resolution_hosts = _close_phase(guard, "resolution")
@@ -2145,16 +2243,18 @@ def _acquire_online(
                 raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
             report = json.loads(report_path.read_text(encoding="utf-8"))
             stage_root = vstage.resolve()
+            local_urls = {spec.rsplit(" @ ", 1)[1] for spec in local_specs}
             wanted: list[dict] = []
             for item in report.get("install", []):
                 info = item.get("download_info") or {}
                 url = urlsplit(str(info.get("url", "")))
                 name = _canonicalize_name((item.get("metadata") or {}).get("name", ""))
                 version = str((item.get("metadata") or {}).get("version", ""))
-                if item.get("is_direct"):
+                if item.get("is_direct") and url.geturl() not in local_urls:
                     raise ValueError(f"wheelcache_direct_reference_rejected:{name}")
                 if url.scheme == "file" and not url.netloc:
-                    if Path(unquote(url.path)).parent.resolve() != stage_root:
+                    path = Path(unquote(url.path))
+                    if path.parent.resolve() != stage_root or not path.is_file():
                         raise ValueError(f"wheelcache_unverified_source:{name}")
                     continue
                 if url.scheme != "https" or url.netloc not in allowed:
@@ -2297,48 +2397,60 @@ def cache_and_install(
         pip_flags.append("--force-reinstall")
 
     offline_active = offline or is_offline_env()
+    constraint_bytes = None
+    pinned_constraints: dict[str, str] = {}
+    if constraints:
+        constraint_bytes = _read_constraints(constraints, constraints_sha256)
+        pinned_constraints = _exact_pins(_parse_constraint_text(constraint_bytes.decode("utf-8")), target_env)
+    elif constraints_sha256 is not None:
+        raise ValueError("wheelcache_constraints_missing")
+
+    all_requirements = all(e["kind"] == "requirement" for e in entries)
+    allowed_pkgs = {e["name"] for e in entries} if no_deps and all_requirements else None
+    staging_kwargs = dict(
+        pinned_constraints=pinned_constraints, torch_bucket=torch_bucket,
+        target_env=target_env, extras_by_name=extras_by_name, offline=offline_active,
+    )
+    if offline_active and all_requirements:
+        exact_specs = [spec for spec in specs if _is_active_exact_pin(spec, target_env)]
+        if exact_specs:
+            local = _stage_verified_sources(
+                None, bucket, extra_links, py_abi, plat, idx_slug,
+                root_specs=exact_specs, **staging_kwargs,
+            )
+            missing = specs_satisfied_by_wheels(exact_specs, local["wheels"])[1]
+            if missing:
+                if local["conflicts"]:
+                    raise ValueError("wheelcache_artifact_conflict:" + ",".join(sorted(local["conflicts"])))
+                raise ValueError("wheelcache_offline_miss:" + ",".join(missing))
+
     with _bucket_locks(bucket, shared):
         _clean_stale_temps(bucket)
         with tempfile.TemporaryDirectory(prefix=".tmp-verified-", dir=bucket) as vtmp:
             vstage = Path(vtmp)
             os.chmod(vstage, 0o700)
-            pinned_constraints: dict[str, str] = {}
-            if constraints:
-                staged_constraints, data = _stage_constraints(constraints, vstage, constraints_sha256)
-                pinned_constraints = _exact_pins(_parse_constraint_text(data.decode("utf-8")), target_env)
-                pip_flags.extend(("-c", str(staged_constraints)))
-            elif constraints_sha256 is not None:
-                raise ValueError("wheelcache_constraints_missing")
+            if constraint_bytes is not None:
+                pip_flags.extend(("-c", str(_write_constraints(constraint_bytes, vstage))))
 
-            allowed_pkgs = None
-            if no_deps and all(e["kind"] == "requirement" for e in entries):
-                allowed_pkgs = {e["name"] for e in entries} or None
-
-            staging_kwargs = dict(
-                pinned_constraints=pinned_constraints,
-                torch_bucket=torch_bucket,
-                target_env=target_env,
-                extras_by_name=extras_by_name,
-                offline=offline_active,
-            )
             staged = _stage_verified_sources(
                 vstage, bucket, extra_links, py_abi, plat, idx_slug,
-                allowed_pkgs=allowed_pkgs, quarantine_primary=True, **staging_kwargs,
+                allowed_pkgs=allowed_pkgs, **staging_kwargs,
             )
             staged_wheels = staged["wheels"]
             conflicts = staged["conflicts"]
             accounting = staged["accounting"]
-            corrupt_removed = staged["corrupt_removed"]
             acquired: list[dict] = []
             origin_audit: list[dict] = []
             downloaded: list[str] = []
 
-            def _acquire(acquire_specs: list[str], flags: list[str], *, deps_off: bool) -> None:
+            def _acquire(acquire_specs: list[str], flags: list[str], *, deps_off: bool,
+                         local_specs: tuple[str, ...] = ()) -> None:
                 with tempfile.TemporaryDirectory(prefix=".tmp-dl-", dir=bucket) as tmp:
                     tmp_path = Path(tmp)
                     records = _acquire_online(
                         python_exe, vstage, tmp_path, index_url or _DEFAULT_INDEX_URL, flags, acquire_specs,
                         no_deps=deps_off, audit=origin_audit,
+                        **({"local_specs": local_specs} if local_specs else {}),
                     )
                     promoted = promote_downloaded_wheels(
                         tmp_path, bucket, py_abi, plat, idx_slug,
@@ -2352,7 +2464,6 @@ def cache_and_install(
                 if promoted:
                     _stage_verified_sources(
                         vstage, bucket, [], py_abi, plat, idx_slug,
-                        allowed_pkgs=None, quarantine_primary=False,
                         staged_wheels=staged_wheels, conflicts=conflicts, accounting=accounting,
                         **staging_kwargs,
                     )
@@ -2454,12 +2565,17 @@ def cache_and_install(
                 )
             cache_hit = report is not None
             if not cache_hit:
+                if conflicts:
+                    raise _conflict_or("wheelcache_resolution_failed")
                 if offline_active:
                     detail = ",".join(missing_specs) if missing_specs else ",".join(resolved_specs)
                     print(f"wheelcache_offline_resolution:{failure}", file=sys.stderr)
                     raise _conflict_or(f"wheelcache_offline_miss:{detail}")
                 resolution_flags = [f for f in pip_flags if f not in {"--upgrade", "--force-reinstall"}]
-                _acquire(resolved_specs, resolution_flags, deps_off=no_deps)
+                missing, local = _online_resolution_specs(resolved_specs, staged_wheels, target_env)
+                if missing or (local and not no_deps):
+                    _acquire(missing, resolution_flags, deps_off=no_deps,
+                             local_specs=tuple(local) if not no_deps else ())
                 missing_specs = _roots_staged()
                 if missing_specs:
                     raise _conflict_or(f"wheelcache_resolution_failed:{','.join(missing_specs)}")
@@ -2486,7 +2602,7 @@ def cache_and_install(
                 "index_slug": idx_slug,
                 "cache_hit": cache_hit,
                 "downloaded": downloaded,
-                "corrupt_removed": corrupt_removed,
+                "corrupt_removed": [],
                 "closure": closure,
                 "conflicts": dict(conflicts),
                 "acquired": acquired,
@@ -2709,7 +2825,13 @@ def main(argv=None) -> int:
             return 0
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
-            status = 2 if str(exc).startswith("wheelcache_offline_miss:") else 1
+            error = str(exc)
+            status = 1
+            if error.startswith("wheelcache_offline_miss:"):
+                status = 2
+            elif error.startswith(("wheelcache_bundle_integrity:", "wheelcache_bundle_identity_untrusted:",
+                                   "wheelcache_artifact_conflict:")):
+                status = 3
             _write_audit_record({**audit, "status": status, "error": str(exc)})
             return status
         except OSError as exc:
