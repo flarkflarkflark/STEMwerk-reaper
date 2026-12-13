@@ -5712,7 +5712,7 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
     for _, record in ipairs(readCurrentProcessingRecords(bundleDir, runsRoot)) do
         processingById[record.run_id] = record
     end
-    local maxRuns = #runNames
+    local maxRuns = math.min(16, #runNames)
     for i = 1, maxRuns do
         local runName = runNames[i]
         local runDir = joinPath(runsRoot, runName)
