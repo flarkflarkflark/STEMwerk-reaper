@@ -294,8 +294,8 @@ def test_unresolved_device_stays_unknown_and_is_not_guessed():
     assert evidence["selected_device"] == "unknown"
 
 
-def _executable_source(path: Path) -> str:
-    """Source with comments and docstrings removed.
+def _executable_tokens(data: bytes) -> list[str]:
+    """Token strings with comments and docstrings removed.
 
     Prose may legitimately name a vendor while explaining detection (e.g. that
     ROCm exposes AMD GPUs through cuda:N ids); what must not happen is a vendor
@@ -306,33 +306,81 @@ def _executable_source(path: Path) -> str:
 
     kept: list[str] = []
     previous_type = tokenize.INDENT
-    with open(path, "rb") as handle:
-        for token in tokenize.tokenize(handle.readline):
-            if token.type == tokenize.COMMENT:
-                continue
-            if token.type == tokenize.STRING and previous_type in (
-                tokenize.INDENT,
-                tokenize.DEDENT,
-                tokenize.NEWLINE,
-                tokenize.NL,
-                tokenize.ENCODING,
-            ):
-                # Bare string expression == docstring.
-                continue
-            kept.append(token.string)
-            if token.type not in (tokenize.NL, tokenize.COMMENT):
-                previous_type = token.type
-    return "\n".join(kept)
+    for token in tokenize.tokenize(_io.BytesIO(data).readline):
+        if token.type == tokenize.COMMENT:
+            continue
+        if token.type == tokenize.STRING and previous_type in (
+            tokenize.INDENT,
+            tokenize.DEDENT,
+            tokenize.NEWLINE,
+            tokenize.NL,
+            tokenize.ENCODING,
+        ):
+            # Bare string expression == docstring.
+            continue
+        kept.append(token.string)
+        if token.type not in (tokenize.NL, tokenize.COMMENT):
+            previous_type = token.type
+    return kept
+
+
+_VENDOR_NAMES = ("RX 9070", "Radeon", "AMD", "NVIDIA", "GeForce")
+
+# Backend-qualification diagnostics in devices.py that legitimately name the
+# supported backend or reference adapter. They are refusal/error text for the
+# Plus ROCm and CUDA routes, never evidence output, friendly device names or
+# result/progress labels. Any other vendor literal is a violation.
+_DEVICES_DIAGNOSTIC_ALLOWLIST = (
+    "expected RX 9070 (gfx1201)",
+    "the Plus CUDA route requires NVIDIA CUDA-enabled PyTorch",
+    "could not enumerate NVIDIA CUDA devices: ",
+    "expected an indexed NVIDIA device such as cuda:1",
+)
+
+
+def _vendor_hits(data: bytes, allowed: tuple[str, ...] = ()) -> list[str]:
+    hits = []
+    for token in _executable_tokens(data):
+        remainder = token
+        for fragment in allowed:
+            remainder = remainder.replace(fragment, "")
+        hits.extend(name for name in _VENDOR_NAMES if name in remainder)
+    return hits
 
 
 def test_evidence_never_hardcodes_a_vendor_or_adapter():
-    """Adapter identity must come from detection, never from a literal."""
+    """Adapter identity must come from detection, never from a literal.
+
+    separator.py builds the evidence and must stay vendor-free. devices.py may
+    only name a vendor in its enumerated backend-qualification diagnostics.
+    """
     evidence = _evidence(effective_device_name="Totally Fictional Adapter 123")
     assert evidence["selected_device_name"] == "Totally Fictional Adapter 123"
-    for module in ("separator.py", "devices.py"):
-        logic = _executable_source(CORE_SRC / "stemwerk_core" / module)
-        for banned in ("RX 9070", "Radeon", "AMD", "NVIDIA", "GeForce"):
-            assert banned not in logic, f"{module} hardcodes vendor/adapter '{banned}'"
+    for module, allowed in (("separator.py", ()), ("devices.py", _DEVICES_DIAGNOSTIC_ALLOWLIST)):
+        data = (CORE_SRC / "stemwerk_core" / module).read_bytes()
+        hits = _vendor_hits(data, allowed)
+        assert not hits, f"{module} hardcodes vendor/adapter {sorted(set(hits))}"
+
+
+def test_vendor_invariant_detects_hardcoded_evidence_and_label_fields():
+    """Negative fixtures: the narrowed invariant must still catch real violations."""
+    allowed = _DEVICES_DIAGNOSTIC_ALLOWLIST
+    for mutated in (
+        b'def evidence():\n    return {"friendly_device": "AMD Radeon RX 9070"}\n',
+        b'def label():\n    return "NVIDIA GeForce"\n',
+        b'def progress():\n    return f"Running on {name} (Radeon)"\n',
+        b'GPU_NAME = "RX 9070"\n',
+        # An allowlisted fragment must not shelter a second vendor literal.
+        b'raise ValueError("expected RX 9070 (gfx1201) on AMD")\n',
+    ):
+        assert _vendor_hits(mutated, allowed), mutated
+    # Allowed diagnostics, comments and docstrings alone are clean.
+    clean = (
+        b'def f():\n    """Mentions AMD and NVIDIA in prose."""\n'
+        b'    # Radeon in a comment\n'
+        b'    raise ValueError("expected an indexed NVIDIA device such as cuda:1")\n'
+    )
+    assert _vendor_hits(clean, allowed) == []
 
 
 def test_failed_legacy_directml_binding_falls_back_truthfully(monkeypatch):
