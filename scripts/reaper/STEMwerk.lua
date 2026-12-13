@@ -24088,17 +24088,23 @@ function drawMultiTrackProgressWindow()
             local job = multiTrackQueue.jobs[i]
             local rowIdx = i - visibleStart
             local yPos = trackY + rowIdx * trackSpacing
+            local tBarX = barX + PS(120)
 
-            -- Track name
+            -- Track name: row identity label (stable job number + actual selected
+            -- audio duration) so duplicate names stay distinguishable. Only the
+            -- name segment shortens to fit the label area; whenever it does, the
+            -- full label is kept as the row tooltip.
             gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
             gfx.x = barX
             gfx.y = yPos
-            local displayName = job.trackName
-            if #displayName > 20 then displayName = displayName:sub(1, 17) .. ".." end
+            local displayName, rowLabelTooltip = UI_PROGRESS.formatProgressJobLabel(job, tBarX - barX)
             gfx.drawstr(displayName)
+            if rowLabelTooltip and mx >= barX and mx <= tBarX and my >= yPos and my <= yPos + trackSpacing then
+                tooltipText = rowLabelTooltip
+                tooltipX, tooltipY = mx + PS(10), my + PS(15)
+            end
 
             -- Track progress bar
-            local tBarX = barX + PS(120)
             local tBarW = barW - PS(150)
             local tBarH = math.max(PS(14), math.min(PS(18), trackSpacing - PS(6)))
 

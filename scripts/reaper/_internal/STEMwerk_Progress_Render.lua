@@ -416,6 +416,44 @@ local function formatProgressLine(rawLine, trackIdx)
     return string.format("%s%s: %s%% %s", prefix, progressLabel, percent, stageLabel)
 end
 
+-- Stage K-R3.03: per-row identity label for the Multi-Track Progress list.
+-- The stable job number and the actual selected audio duration are fixed
+-- segments so duplicate names stay visually distinguishable; only the name
+-- segment is shortened to fit availableW, and the full label is returned for
+-- the row tooltip whenever that shortening happened.
+local function formatProgressJobLabel(job, availableW)
+    local idx = tonumber(job and job.index) or 0
+    local name = tostring(job and job.trackName or "")
+    if name == "" then name = tostring(job and job.jobId or "") end
+    local duration = job and tonumber(job.audioDuration)
+    local labelFormat = progressUiLabel("mt_row_label", "%02d · %s · %.1f s")
+    local nameOnlyFormat = progressUiLabel("mt_row_label_no_duration", "%02d · %s")
+
+    local function buildRowLabel(namePart)
+        if duration then
+            return string.format(labelFormat, idx, namePart, duration)
+        end
+        return string.format(nameOnlyFormat, idx, namePart)
+    end
+
+    local fullLabel = buildRowLabel(name)
+    if not availableW or availableW <= 0 then return fullLabel, nil end
+    if not gfx or not gfx.measurestr or gfx.measurestr(fullLabel) <= availableW then
+        return fullLabel, nil
+    end
+
+    -- The number and duration segments stay intact; shorten only the name.
+    local n = #name
+    while n > 1 do
+        n = n - 1
+        local shortened = buildRowLabel(name:sub(1, n) .. "..")
+        if gfx.measurestr(shortened) <= availableW then
+            return shortened, fullLabel
+        end
+    end
+    return buildRowLabel(name:sub(1, 1) .. ".."), fullLabel
+end
+
 -- ── Terminal FX animation ─────────────────────────────────────────────────────
 
 local function drawTerminalFx(x, y, w, h, now, borderR, borderG, borderB, progR, progG, progB)
@@ -700,6 +738,7 @@ M.normalizeMultiTrackProgress = normalizeMultiTrackProgress
 M.localizeProgressStagePrefix = localizeProgressStagePrefix
 M.readableTerminalAccent      = readableTerminalAccent
 M.formatProgressLine          = formatProgressLine
+M.formatProgressJobLabel      = formatProgressJobLabel
 M.parseWorkCounter            = parseWorkCounter
 M.workCounterText             = workCounterText
 M.counterPercent              = counterPercent
