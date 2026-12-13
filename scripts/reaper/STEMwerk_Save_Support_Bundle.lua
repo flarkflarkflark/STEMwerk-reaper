@@ -2833,10 +2833,37 @@ function PROVISIONING.collect(context, roots, destinationRoot, copiedFiles, summ
     local complete, count, bytes, edges = true, 0, 0, 0
     local queue, queued, cursor = {}, {}, 1
     local byteLimit, edgeLimit = PROVISIONING.maxTotalBytes, PROVISIONING.maxEdges
+    local redactedCopies, verbatimCopies = 0, 0
     local function note(key, value) manifest[#manifest + 1] = key .. "=" .. tostring(value) end
     local function omit(reason, value)
         complete = false
         note("omission." .. reason, value)
+    end
+    -- An export copy is not the stored original. Receipt values are rebuilt through the
+    -- same engine that already redacts copied text content, so a home path inside a prose
+    -- value (STATUS_REASON is str(exc), FAILURE_DETAIL masks URL userinfo only) cannot
+    -- travel into the bundle. Key order, line structure and identity fields are preserved
+    -- exactly as read, and the stored receipt is never rewritten.
+    local function exportReceiptValues(raw)
+        local out, changed, pos = {}, false, 1
+        while pos <= #raw do
+            local first, last, line, eol = raw:find("([^\r\n]*)(\r?\n)", pos)
+            if not first then line, eol, last = raw:sub(pos), "", pos + #raw - 1 end
+            local key, value = line:match("^([^=]+)=(.*)$")
+            if key then
+                local sanitized = sanitizeTextContent(value)
+                if sanitized ~= value then changed = true end
+                out[#out + 1] = key .. "=" .. sanitized .. eol
+            else out[#out + 1] = line .. eol end
+            pos = last + 1
+        end
+        return table.concat(out), changed
+    end
+    -- Copy mode comes from the bytes actually written, so a changed copy is never
+    -- claimed verbatim; only the receipt copies are counted here, not the manifest itself.
+    local function copyMode(changed)
+        if changed then redactedCopies = redactedCopies + 1 else verbatimCopies = verbatimCopies + 1 end
+        return changed and "redacted" or "full"
     end
     local function enqueue(id, depth)
         if queued[id] then return end
@@ -2857,8 +2884,11 @@ function PROVISIONING.collect(context, roots, destinationRoot, copiedFiles, summ
         local receipt, problem, raw = PROVISIONING.read(root.verdict.source, context)
         if receipt then
             local name = root.name .. ".env"
-            if writeFile(joinPath(destinationRoot, name), raw) then
-                copiedFiles[#copiedFiles + 1] = "current_session_evidence/" .. name .. " (full)"
+            local exported, changed = exportReceiptValues(raw)
+            if writeFile(joinPath(destinationRoot, name), exported) then
+                local mode = copyMode(changed)
+                copiedFiles[#copiedFiles + 1] = "current_session_evidence/" .. name .. " (" .. mode .. ")"
+                note("root." .. root.name .. ".copy_mode", mode)
             else omit("write_failed", name) end
             if PROVISIONING.validId(receipt.ATTEMPT_ID) then
                 note("root." .. root.name .. ".attempt_id", receipt.ATTEMPT_ID)
@@ -2881,16 +2911,21 @@ function PROVISIONING.collect(context, roots, destinationRoot, copiedFiles, summ
         local receipt, problem, raw = PROVISIONING.read(path, context)
         if not receipt then omit(problem or "missing_reference", item.id)
         elseif receipt.ATTEMPT_ID ~= item.id then omit("referenced_identity_mismatch", item.id)
-        elseif bytes + #raw > byteLimit then omit("byte_limit", item.id)
         else
-            local name = item.id .. ".env"
-            if writeFile(joinPath(historyDir, name), raw) then
-                count, bytes = count + 1, bytes + #raw
-                copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_attempts/" .. name .. " (full)"
-                note("attempt." .. item.id .. ".selection", item.depth == 0 and "latest_pointer" or "historical_reference")
-                note("attempt." .. item.id .. ".component", receipt.COMPONENT or "unknown")
-                note("attempt." .. item.id .. ".status", receipt.STATUS or "unknown")
-            else omit("write_failed", item.id) end
+            local exported, changed = exportReceiptValues(raw)
+            if bytes + #exported > byteLimit then omit("byte_limit", item.id)
+            else
+                local name = item.id .. ".env"
+                if writeFile(joinPath(historyDir, name), exported) then
+                    local mode = copyMode(changed)
+                    count, bytes = count + 1, bytes + #exported
+                    copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_attempts/" .. name .. " (" .. mode .. ")"
+                    note("attempt." .. item.id .. ".copy_mode", mode)
+                    note("attempt." .. item.id .. ".selection", item.depth == 0 and "latest_pointer" or "historical_reference")
+                    note("attempt." .. item.id .. ".component", receipt.COMPONENT or "unknown")
+                    note("attempt." .. item.id .. ".status", receipt.STATUS or "unknown")
+                else omit("write_failed", item.id) end
+            end
             local refs = PROVISIONING.references(receipt)
             if not refs then omit("invalid_reference", item.id)
             else
@@ -2908,9 +2943,14 @@ function PROVISIONING.collect(context, roots, destinationRoot, copiedFiles, summ
     local bootstrap = joinPath(context.runtimeBase, "state", "bootstrap.env")
     if context.safeFile(bootstrap) then
         local _, problem, raw = PROVISIONING.read(bootstrap, context)
-        if raw and writeFile(joinPath(destinationRoot, "provisioning_bootstrap.env"), raw) then
-            copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_bootstrap.env (full)"
-            note("bootstrap_snapshot", "copied")
+        if raw then
+            local exported, changed = exportReceiptValues(raw)
+            if writeFile(joinPath(destinationRoot, "provisioning_bootstrap.env"), exported) then
+                local mode = copyMode(changed)
+                copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_bootstrap.env (" .. mode .. ")"
+                note("bootstrap.copy_mode", mode)
+                note("bootstrap_snapshot", "copied")
+            else omit(problem or "bootstrap_copy_failed", "bootstrap.env"); note("bootstrap_snapshot", "unavailable") end
         else omit(problem or "bootstrap_copy_failed", "bootstrap.env"); note("bootstrap_snapshot", "unavailable") end
     else note("bootstrap_snapshot", "missing_or_unsafe") end
     local log = joinPath(context.runtimeBase, "logs", "components.log")
@@ -2929,6 +2969,11 @@ function PROVISIONING.collect(context, roots, destinationRoot, copiedFiles, summ
     note("receipt_chain_complete", complete and "yes" or "no")
     note("receipt_attempts_exported", count)
     note("receipt_bytes_exported", bytes)
+    note("export_copies_redacted", redactedCopies)
+    note("export_copies_verbatim", verbatimCopies)
+    -- The byte totals and any checksum computed from them describe the bytes actually
+    -- exported, so a copy that changed is disclosed as not the original.
+    note("export_copies_redacted_not_verbatim", redactedCopies > 0 and "yes" or "no")
     note("log_content_complete", logComplete and "yes" or "no")
     local ok = writeFile(joinPath(destinationRoot, "provisioning_history.env"), table.concat(manifest, "\n") .. "\n")
     if ok then copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_history.env (full)" end
