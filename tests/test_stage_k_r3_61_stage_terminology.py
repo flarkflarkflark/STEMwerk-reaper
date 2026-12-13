@@ -162,7 +162,7 @@ for n, raw in ipairs({{ "Stage 1/2 - Extracting drums", "DrumSep batches 1/4" }}
 end
 eq(string.format(T("progress_stage_pct"), 60), TERM .. " 60%")
 """)
-    assert 'trSafeValue("progress_stage_n_pct", "Stage %d: %d%%"), multiStageIdx' in main
+    assert 'percentText = string.format("%d%%", detPct)' in main
 
 
 def test_every_processing_stage_string_uses_the_approved_term():

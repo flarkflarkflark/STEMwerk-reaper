@@ -522,6 +522,7 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
     launchState.rawPercent = nil
     launchState.rawStage = nil
     launchState.stageIndex = nil
+    launchState._observedModel = nil
     launchState.counter = nil
     launchState.counterEta = nil
     launchState.counterEtaId = nil

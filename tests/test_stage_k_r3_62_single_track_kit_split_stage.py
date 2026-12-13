@@ -264,6 +264,7 @@ def test_single_track_kit_split_shows_stage_once_and_never_guesses_stage2_across
 local terms = { en = "Stage", nl = "Fase", de = "Stufe" }
 local isolating = { en = "Isolating drums…", nl = "Drums isoleren…", de = "Drums werden isoliert…" }
 local creating = { en = "Creating drum parts…", nl = "Drumpartijen maken…", de = "Drum-Parts werden erstellt…" }
+local loadingDrum = { en = "Loading drum model...", nl = "Drummodel laden...", de = "Drum-Modell wird geladen..." }
 local startingBackend = { en = "Starting backend...", nl = "Backend starten...", de = "Backend wird gestartet..." }
 local stageEta = { en = "Stage ETA", nl = "Fase-ETA", de = "Stufen-ETA" }
 
@@ -317,12 +318,13 @@ for _, lang in ipairs({ "en", "nl", "de" }) do
         assert(hitsTrans[1] == term .. " 2/2: " .. creating[lang], "unexpected S2 transition label: " .. tostring(hitsTrans[1]))
         assert(not hasAnyText(lTrans, term .. " 1/2"), lang .. " stale Stage 1/2 label after transition")
 
-        -- 6. Stage 2 loading drum model
+        -- 6. Stage 2 loading drum model (F-1: distinct from creating drum parts; preserves first-load note)
         feedProgressLine(0, "Loading drum model...")
         local lS2Load = renderSingle()
         local nS2Load, hitsS2Load = countStageDesignations(lS2Load)
         assert(nS2Load == 1, lang .. " Stage 2 loading expected 1 stage designation, got " .. nS2Load)
-        assert(hitsS2Load[1]:find(term .. " 2/2: " .. creating[lang], 1, true) == 1, lang .. " S2 loading wrong bar label: " .. tostring(hitsS2Load[1]))
+        assert(hitsS2Load[1]:find(term .. " 2/2: " .. loadingDrum[lang], 1, true) == 1, lang .. " S2 loading wrong bar label: " .. tostring(hitsS2Load[1]))
+        assert(hasAnyText(lS2Load, "__MODEL_LOAD_NOTE__"), lang .. " S2 loading model note missing")
 
         -- 7. Confirmed Stage 2/2 with counter
         feedProgressLine(80, "DrumSep batches 48/59")
@@ -438,17 +440,17 @@ assert(hasAnyText(lNorm, "Stage 60%"))
 assert(hasAnyText(lNorm, "Method: GPU"))
 assert(not hasAnyText(lNorm, "1/2") and not hasAnyText(lNorm, "2/2"))
 
--- 3. Vocal De-Reverb preserves Stage 1/2, Stage 2/2, and neutral Processing when unknown
+-- 3. Vocal De-Reverb preserves Stage 1/2, Stage 2/2, and neutral Processing when unknown (F-2: no duplicate stage in percentage)
 resetSingleState("vocal_dereverb", "normal", true)
 feedProgressLine(30, "Stage 1/2 - Vocals HQ: ViperX chunks 6/10")
 local lVdr1 = renderSingle()
 assert(hasAnyText(lVdr1, "Stage 1/2 — Vocals HQ"))
-assert(hasAnyText(lVdr1, "Stage 1: 60%"))
+assert(hasAnyText(lVdr1, "60%") and not hasAnyText(lVdr1, "Stage 1: 60%"))
 
 feedProgressLine(70, "Stage 2/2 - De-Reverb: FoxJoy chunks 3/7")
 local lVdr2 = renderSingle()
 assert(hasAnyText(lVdr2, "Stage 2/2 — De-Reverb"))
-assert(hasAnyText(lVdr2, "Stage 2: 42%"))
+assert(hasAnyText(lVdr2, "42%") and not hasAnyText(lVdr2, "Stage 2: 42%"))
 
 feedProgressLine(80, "Starting backend")
 local lVdrUnk = renderSingle()

@@ -15,6 +15,11 @@ function M.configure(deps)
     _deps.progressState               = deps.progressState
     _deps.getProcessingWindowTitle    = deps.getProcessingWindowTitle
     _deps.warnMissingJsWindowStyleApi = deps.warnMissingJsWindowStyleApi
+    _deps.models                      = deps.models
+    _deps.dksModel                    = deps.dksModel
+    _deps.plusSpecFn                  = deps.plusSpecFn
+    _deps.plusModelDetails            = deps.plusModelDetails
+    _deps.truncateUtf8ToWidth         = deps.truncateUtf8ToWidth
 end
 
 -- ── Text helpers ──────────────────────────────────────────────────────────────
@@ -392,6 +397,11 @@ local function normalizeProgressStage(stage, stageOpts)
     stage = stage:gsub("^[Ss]chritt%s+%d+/%d+%s*:%s*", "")
     if not isExtractDrumKitProgress() then
         stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*%-%s*[^:]+:%s*", "")
+        stage = stage:gsub("^[Ff]ase%s+%d+/%d+%s*%-%s*[^:]+:%s*", "")
+        stage = stage:gsub("^[Ss]tufe%s+%d+/%d+%s*%-%s*[^:]+:%s*", "")
+        stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*—%s*[^:]+:%s*", "")
+        stage = stage:gsub("^[Ff]ase%s+%d+/%d+%s*—%s*[^:]+:%s*", "")
+        stage = stage:gsub("^[Ss]tufe%s+%d+/%d+%s*—%s*[^:]+:%s*", "")
         stage = stage:gsub("^[Ff]ase%s+%d+/%d+%s*:%s*", "")
         stage = stage:gsub("^[Ss]tufe%s+%d+/%d+%s*:%s*", "")
     end
@@ -418,7 +428,10 @@ local function normalizeProgressStage(stage, stageOpts)
                 flat = lower:gsub("[%s%.:]+$", "")
             end
         end
-    elseif isExtractDrumKitProgress() and stageIndex then
+    elseif isExtractDrumKitProgress() and stageIndex
+        and flat ~= "loading drum model"
+        and flat ~= "stage 2 queued for drumsep"
+    then
         local extractLabel = drumKitStageBaseLabel(stageIndex)
         if extractLabel and extractLabel ~= "" then
             stage = extractLabel
@@ -438,6 +451,8 @@ local function normalizeProgressStage(stage, stageOpts)
             key = "progress_stage_loading_model"
         elseif flat == "loading ai model" then
             key = "progress_stage_loading_ai_model"
+        elseif flat == "loading drum model" then
+            key = "progress_stage_loading_drum_model"
         elseif flat == "starting backend" or flat == "checking drum kit backend" then
             key = "progress_starting_backend"
         elseif flat == "starting separation" then
@@ -950,6 +965,163 @@ local function formatProcessingHardwareSummary(opts)
     return confirmedBackend, ""
 end
 
+local function findNormalModelMeta(models, id)
+    local target = tostring(id or "")
+    for _, m in ipairs(models or {}) do
+        if m.id == target then return m end
+    end
+    return nil
+end
+
+local function formatPlusModelFull(modelEntry, plusModelDetails)
+    if type(modelEntry) ~= "table" then return "" end
+    local name = tostring(modelEntry.name or modelEntry.shortName or "")
+    local det = plusModelDetails and modelEntry.detail and plusModelDetails[modelEntry.detail]
+    local extra = det and (det.checkpoint or det.catalog) or nil
+    if extra and extra ~= "" and extra ~= name then
+        return name .. " (" .. tostring(extra) .. ")"
+    end
+    return name
+end
+
+local function resolveActiveModelInfo(opts)
+    opts = opts or {}
+    local wfMode = tostring(opts.workflowMode or "")
+    local wfSource = tostring(opts.workflowSource or "")
+    local models = opts.models or _deps.models
+    local configured = tostring(opts.configuredModel or "htdemucs")
+    if configured == "" then configured = "htdemucs" end
+    local dksModel = tostring(opts.requestedStage2Model or _deps.dksModel
+        or (type(DKS_WORKFLOW) == "table" and DKS_WORKFLOW.DIRECT_DKS_MODEL)
+        or "MDX23C-DrumSep-aufr33-jarredou.ckpt")
+    local plusSpecFn = opts.plusSpecFn or _deps.plusSpecFn
+        or (type(DEREVERB_WORKFLOW) == "table" and DEREVERB_WORKFLOW.plusSpec)
+    local plusSpec = opts.plusSpec or (type(plusSpecFn) == "function" and wfMode ~= "" and plusSpecFn(wfMode) or nil)
+    local plusDetails = opts.plusModelDetails or _deps.plusModelDetails
+        or (type(MAIN_CONTEXT) == "table" and MAIN_CONTEXT.PLUS_MODEL_DETAILS)
+    local obs = tostring(opts.observedModel or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local hasObs = (obs ~= "")
+    local hasCounter = (type(opts.counter) == "table")
+    local rawStage = opts.rawStage or opts.stage
+    local stageIdx = resolveStageIndex({
+        workflowSource = wfSource,
+        workflowMode = wfMode,
+        rawStage = rawStage,
+        rawPercent = opts.rawPercent,
+        stageIndex = opts.stageIndex,
+        counter = opts.counter,
+    })
+    local tr = type(opts.trFn) == "function" and opts.trFn or progressUiLabel
+    local isConfirmed = hasObs or hasCounter or (stageIdx == 1 or stageIdx == 2)
+        or (opts.done == true and opts.started ~= false)
+
+    local label, full
+    if wfMode == "vocal_dereverb" then
+        local m1 = plusSpec and plusSpec.models and plusSpec.models[1] or { name = "ViperX 1297 BS-Roformer", shortName = "ViperX 1297", detail = "viperx" }
+        local m2 = plusSpec and plusSpec.models and plusSpec.models[2] or { name = "FoxJoy De-Reverb", shortName = "FoxJoy", detail = "foxjoy" }
+        local l1 = tostring(m1.shortName or m1.name or "ViperX 1297")
+        local l2 = tostring(m2.shortName or m2.name or "FoxJoy")
+        local f1 = formatPlusModelFull(m1, plusDetails)
+        local f2 = formatPlusModelFull(m2, plusDetails)
+        if stageIdx == 1 then
+            label = l1
+            full = (hasObs and not obs:lower():find("foxjoy", 1, true) and not obs:lower():find("reverb", 1, true))
+                and (f1:find(obs, 1, true) and f1 or (f1 .. " [" .. obs .. "]")) or f1
+        elseif stageIdx == 2 then
+            label = l2
+            full = (hasObs and (obs:lower():find("foxjoy", 1, true) or obs:lower():find("reverb", 1, true)))
+                and (f2:find(obs, 1, true) and f2 or (f2 .. " [" .. obs .. "]")) or f2
+        else
+            label = l1 .. " → " .. l2
+            full = f1 .. " → " .. f2
+            isConfirmed = (opts.done == true and opts.started ~= false)
+        end
+    elseif wfMode == "vocals_hq" then
+        local m1 = plusSpec and plusSpec.models and plusSpec.models[1] or { name = "ViperX 1297 BS-Roformer", shortName = "ViperX 1297", detail = "viperx" }
+        label = tostring(m1.shortName or m1.name or "ViperX 1297")
+        local f1 = formatPlusModelFull(m1, plusDetails)
+        full = (hasObs and not f1:find(obs, 1, true)) and (f1 .. " [" .. obs .. "]") or f1
+    elseif wfMode == "dereverb" then
+        local m2 = plusDetails and plusDetails.foxjoy
+        label = (m2 and m2.label) or "FoxJoy"
+        full = (m2 and m2.checkpoint) and ("FoxJoy De-Reverb (" .. m2.checkpoint .. ")") or "FoxJoy De-Reverb"
+    elseif wfSource == "dks_extract" then
+        local s1Id = configured
+        if hasObs and not obs:lower():find("drumsep", 1, true) and not obs:lower():find("mdx23c", 1, true) then
+            s1Id = obs
+        end
+        local s1Meta = findNormalModelMeta(models, s1Id)
+        local s1Full = (s1Meta and s1Meta.desc) or s1Id
+        local s2Id = (hasObs and (obs:lower():find("drumsep", 1, true) or obs:lower():find("mdx23c", 1, true)))
+            and obs or dksModel
+        if stageIdx == 1 then
+            label = s1Id
+            full = s1Full
+        elseif stageIdx == 2 then
+            label = "DrumSep"
+            full = s2Id
+        else
+            label = configured .. " → DrumSep"
+            full = ((findNormalModelMeta(models, configured) and findNormalModelMeta(models, configured).desc) or configured) .. " → " .. dksModel
+            isConfirmed = (opts.done == true and opts.started ~= false)
+        end
+    elseif wfSource == "dks_direct" or wfMode == "drumkit" then
+        label = "DrumSep"
+        full = hasObs and obs or dksModel
+    else
+        local id = hasObs and obs or configured
+        local meta = findNormalModelMeta(models, id)
+        label = id
+        full = (meta and meta.desc) or id
+    end
+
+    local statusPrefix = isConfirmed
+        and tr("progress_model_active", "Active model")
+        or tr("progress_model_configured", "Configured model")
+    local tooltip = statusPrefix .. ": " .. full
+    return {
+        label = label,
+        full = full,
+        tooltip = tooltip,
+        confirmed = isConfirmed,
+    }
+end
+
+local function drawRightAlignedModelLabel(opts)
+    opts = opts or {}
+    local info = opts.info
+    if type(info) ~= "table" or not info.label or info.label == "" then
+        return opts.tooltipText, opts.tooltipX, opts.tooltipY
+    end
+    local fontSize = opts.fontSize or 10
+    local maxW = math.max(1, tonumber(opts.maxW) or 100)
+    local truncFn = opts.truncateFn or _deps.truncateUtf8ToWidth
+        or (type(UI_DRAW) == "table" and UI_DRAW.truncateUtf8ToWidth)
+    gfx.setfont(1, "Arial", fontSize)
+    local label = type(truncFn) == "function"
+        and truncFn(info.label, maxW, "…", gfx.measurestr)
+        or info.label
+    local textW = gfx.measurestr(label)
+    local textH = gfx.texth
+    local x = (tonumber(opts.xRight) or 0) - textW
+    local y = tonumber(opts.y) or 0
+    local c = opts.color or (type(THEME) == "table" and (THEME.textDim or THEME.text)) or {0.7, 0.7, 0.7}
+    gfx.set(c[1] or 0.7, c[2] or 0.7, c[3] or 0.7, opts.alpha or 0.92)
+    gfx.x = x
+    gfx.y = y
+    gfx.drawstr(label)
+    local mx, my = tonumber(opts.mx) or -1, tonumber(opts.my) or -1
+    local allowTooltip = (opts.allowTooltip ~= false) and not (type(SETTINGS) == "table" and SETTINGS.tooltips == false)
+    if allowTooltip and info.tooltip and info.tooltip ~= ""
+        and mx >= x and mx <= x + textW and my >= y and my <= y + textH
+    then
+        local pad = tonumber(opts.tooltipPad) or 10
+        local padY = tonumber(opts.tooltipPadY) or 15
+        return info.tooltip, mx + pad, my + padY
+    end
+    return opts.tooltipText, opts.tooltipX, opts.tooltipY
+end
+
 M.PROGRESS_BASE_W             = PROGRESS_BASE_W
 M.PROGRESS_BASE_H             = PROGRESS_BASE_H
 M.progressUiLabel             = progressUiLabel
@@ -972,6 +1144,8 @@ M.composeMultiTrackQueueSummary = composeMultiTrackQueueSummary
 M.observeCounterEta           = observeCounterEta
 M.buildSingleActivityText     = buildSingleActivityText
 M.formatProcessingHardwareSummary = formatProcessingHardwareSummary
+M.resolveActiveModelInfo      = resolveActiveModelInfo
+M.drawRightAlignedModelLabel  = drawRightAlignedModelLabel
 M.drawTerminalFx              = drawTerminalFx
 M.makeProgressWindowResizable = makeProgressWindowResizable
 M.waveformState               = waveformState

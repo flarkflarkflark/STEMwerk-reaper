@@ -16098,6 +16098,14 @@ function parseRuntimeMetadataFromLogFile(logFile, maxLines)
         if drumsepSchedulerUsesCpuFallback then
             info.drumsepSchedulerUsesCpuFallback = drumsepSchedulerUsesCpuFallback
         end
+        local logModelId = line:match("^model_id=([^\r\n]+)")
+        if logModelId and logModelId ~= "" then
+            info.modelId = logModelId
+        end
+        local logModelName = line:match("^model_name=([^\r\n]+)")
+        if logModelName and logModelName ~= "" then
+            info.modelName = logModelName
+        end
         if lineCap > 0 and n >= lineCap then break end
     end
     f:close()
@@ -16184,6 +16192,7 @@ function refreshProgressRuntimeMetadataFromLogFile(force)
     progressState._drumsepSchedulerBackend = info.drumsepSchedulerBackend or progressState._drumsepSchedulerBackend
     progressState._drumsepSchedulerPolicy = info.drumsepSchedulerPolicy or progressState._drumsepSchedulerPolicy
     progressState._drumsepSchedulerUsesCpuFallback = info.drumsepSchedulerUsesCpuFallback or progressState._drumsepSchedulerUsesCpuFallback
+    progressState._observedModel = info.modelId or info.modelName or progressState._observedModel
     return true
 end
 
@@ -16912,6 +16921,11 @@ UI_PROGRESS.configure({
     progressState               = progressState,
     getProcessingWindowTitle    = getProcessingWindowTitle,
     warnMissingJsWindowStyleApi = warnMissingJsWindowStyleApi,
+    models                      = MODELS,
+    dksModel                    = DKS_WORKFLOW.DIRECT_DKS_MODEL,
+    plusSpecFn                  = DEREVERB_WORKFLOW.plusSpec,
+    plusModelDetails            = MAIN_CONTEXT.PLUS_MODEL_DETAILS,
+    truncateUtf8ToWidth         = UI_DRAW.truncateUtf8ToWidth,
 })
 
 function getProcessingWindowGeometry()
@@ -17079,6 +17093,7 @@ function updateMultiTrackJobRuntimeMetadata(job, finished)
     job.stage2Runtime = twoStage and executionBackendToken(info.stage2Runtime) or nil
     job.stage2DeviceName = twoStage and info.stage2DeviceName or nil
     job.stage2Status = twoStage and info.stage2Status or nil
+    job.observedModel = info.modelId or info.modelName or job.observedModel
 end
 
 function applyMultiTrackResultRuntime(data, queue)
@@ -17329,37 +17344,6 @@ function drawProgressWindow()
     local barW = w - (barX * 2)
     local barH = PS(24)
 
-    -- Model badge (right-aligned cleanly on title row below top-right controls)
-    local modelText = runModel
-    if progressState.plusRun then
-        local pm = progressState.plusRun.workflowMode
-        if pm == "vocal_dereverb" then
-            local pStage = UI_PROGRESS.inferPlusStageIndex(pm, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent)
-            modelText = (pStage == 2) and "FoxJoy De-Reverb" or "ViperX RoFormer"
-        else
-            modelText = "ViperX RoFormer"
-        end
-    elseif isDrumKitWorkflowActive() then
-        if isExtractDrumKitWorkflowActive() then
-            local dStage = progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage)
-            modelText = (dStage == 2) and "DrumSep" or (runModel .. " → DrumSep")
-        else
-            modelText = "DrumSep"
-        end
-    end
-    gfx.setfont(1, "Arial", PS(11))
-    local modelW = gfx.measurestr(modelText) + PS(16)
-    local badgeX = barX + barW - modelW
-    local badgeY = PS(30)
-    local badgeH = PS(18)
-    local badgeRadius = getThemeRadius(PS, 8, math.floor(badgeH / 2))
-    local badgeBorderWeight = getThemeBorderWeight(PS, 1)
-    drawThemeSurfaceBox(badgeX, badgeY, modelW, badgeH, THEME.inputBg, THEME.border, 1, 1, badgeRadius, badgeBorderWeight, 0.55, "process")
-    UI_DRAW.setContrastingText(THEME.inputBg[1], THEME.inputBg[2], THEME.inputBg[3])
-    gfx.x = badgeX + PS(8)
-    gfx.y = badgeY + PS(2)
-    gfx.drawstr(modelText)
-
     -- Title / branding
     gfx.setfont(1, "Arial", PS(18), string.byte('b'))
     local titleX = PS(25)
@@ -17499,17 +17483,12 @@ function drawProgressWindow()
     gfx.setfont(1, "Arial", PS(14), string.byte('b'))
     local percentText = "…"
     if detPct ~= nil then
-        if isExtractDrumKitWorkflowActive() then
+        if isExtractDrumKitWorkflowActive()
+            or (progressState.plusRun and progressState.plusRun.workflowMode == "vocal_dereverb")
+        then
             percentText = string.format("%d%%", detPct)
         else
-            local multiStageIdx = progressState.plusRun and UI_PROGRESS.inferPlusStageIndex(
-                progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent
-            ) or nil
-            if multiStageIdx then
-                percentText = string.format(trSafeValue("progress_stage_n_pct", "Stage %d: %d%%"), multiStageIdx, detPct)
-            else
-                percentText = string.format(trSafeValue("progress_stage_pct", "Stage %d%%"), detPct)
-            end
+            percentText = string.format(trSafeValue("progress_stage_pct", "Stage %d%%"), detPct)
         end
     end
     local tw = gfx.measurestr(percentText)
@@ -17564,11 +17543,41 @@ function drawProgressWindow()
         drawProgressText(fittedStageText, barX + PS(10), barY + PS(4), 0.95)
     end
 
+    -- Active model label beneath the progress bar, right-aligned (F-1/model identity)
+    tooltipText, tooltipX, tooltipY = UI_PROGRESS.drawRightAlignedModelLabel({
+        info = UI_PROGRESS.resolveActiveModelInfo({
+            workflowMode = progressState.plusRun and progressState.plusRun.workflowMode or progressState.workflowMode,
+            workflowSource = progressState.workflowSource,
+            configuredModel = runModel,
+            requestedStage2Model = DKS_WORKFLOW.DIRECT_DKS_MODEL,
+            stageIndex = progressState.stageIndex,
+            rawStage = progressState.rawStage,
+            stage = progressState.stage,
+            counter = progressState.counter,
+            rawPercent = progressState.rawPercent or progressState.percent,
+            observedModel = progressState._observedModel,
+            done = progressState.running == false,
+            started = true,
+            trFn = trSafeValue,
+        }),
+        xRight = barX + barW,
+        y = barY + barH + PS(3),
+        maxW = barW,
+        fontSize = PS(10),
+        mx = mx,
+        my = my,
+        tooltipText = tooltipText,
+        tooltipX = tooltipX,
+        tooltipY = tooltipY,
+        tooltipPad = PS(10),
+        tooltipPadY = PS(15),
+    })
+
     -- === NERD TERMINAL TOGGLE BUTTON ===
     local nerdBtnW = PS(22)
     local nerdBtnH = PS(18)
     local nerdBtnX = PS(25)
-    local nerdBtnY = math.min(barY + barH + PS(8), h - PS(85))
+    local nerdBtnY = math.max(barY + barH + PS(18), math.min(barY + barH + PS(20), h - PS(85)))
     local nerdHover = mx >= nerdBtnX and mx <= nerdBtnX + nerdBtnW and my >= nerdBtnY and my <= nerdBtnY + nerdBtnH
 
     -- Draw nerd button (terminal icon: >_)
@@ -17885,12 +17894,9 @@ function drawProgressWindow()
         local footerModel = effectiveRunModel()
         if isDrumKitWorkflowActive() then
             if isExtractDrumKitWorkflowActive() then
-                local mLabel = (footerModel == "htdemucs_ft")
-                    and (T("model_label_quality") or "Quality")
-                    or ((footerModel == "htdemucs_6s") and trSafeValue("main_kit_six_stem", "6-Stem") or trSafeValue("model_label_fast", "Fast"))
-                modelDisplay = trSafeValue("workflow_edks_label", "Kit Split") .. " (" .. mLabel .. " + DrumSep)"
+                modelDisplay = trSafeValue("workflow_edks_label", "Kit Split")
             else
-                modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit") .. " (DrumSep)"
+                modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit")
             end
         else
             modelDisplay = (footerModel == "htdemucs_ft")
@@ -17980,8 +17986,6 @@ function drawProgressWindow()
             elseif routeSummaryRight and routeSummaryRight ~= "" then
                 summaryRight = routeSummaryRight
             end
-        elseif (not summaryLeft or summaryLeft == "") then
-            summaryLeft = modelDisplay
         end
     end
 
@@ -22836,6 +22840,7 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
     job.percent = 0
     job.rawStage = nil
     job.stageIndex = nil
+    job.observedModel = nil
     job.stage = T("progress_starting_backend") or "Starting backend..."
     job.startTime = os.time()
     SW_TIMING.beginJob(job.index, { track = job.trackName, audio_dur = job.audioDuration,
@@ -24277,6 +24282,38 @@ function drawMultiTrackProgressWindow()
             gfx.x = tBarX + tBarW + PS(8)
             gfx.y = yPos + PS(2)
             gfx.drawstr(rowDetPct ~= nil and string.format("%d%%", rowDetPct) or "…")
+
+            -- Active model label beneath each job's progress bar, right-aligned (compact row spacing preserved)
+            if (trackSpacing - tBarH) >= PS(10) then
+                tooltipText, tooltipX, tooltipY = UI_PROGRESS.drawRightAlignedModelLabel({
+                    info = UI_PROGRESS.resolveActiveModelInfo({
+                        workflowMode = job.workflowMode or (job.plusRunOptions and job.plusRunOptions.workflowMode) or multiTrackQueue.workflowMode,
+                        workflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or ""),
+                        configuredModel = (job.plusRunOptions and job.plusRunOptions.model) or job.model or effectiveRunModel(),
+                        requestedStage2Model = job.requestedStage2Model or multiTrackQueue.requestedStage2Model,
+                        stageIndex = job.stageIndex,
+                        rawStage = job.rawStage,
+                        stage = job.stage,
+                        counter = job.counter,
+                        rawPercent = job.rawPercent or job.percent,
+                        observedModel = job.observedModel,
+                        done = job.done == true,
+                        started = job.startTime ~= nil,
+                        trFn = trSafeValue,
+                    }),
+                    xRight = tBarX + tBarW,
+                    y = yPos + tBarH + PS(1),
+                    maxW = tBarW,
+                    fontSize = PS(8),
+                    mx = mx,
+                    my = my,
+                    tooltipText = tooltipText,
+                    tooltipX = tooltipX,
+                    tooltipY = tooltipY,
+                    tooltipPad = PS(10),
+                    tooltipPadY = PS(15),
+                })
+            end
         end
 
         if scrollNeeded then
@@ -24414,15 +24451,11 @@ function drawMultiTrackProgressWindow()
     local modelDisplay
     if plusRun then
         modelDisplay = T(DEREVERB_WORKFLOW.plusSpec(plusRun.workflowMode).labelKey)
-            .. (plusRun.workflowMode == "vocal_dereverb" and " (ViperX + FoxJoy)" or " (ViperX RoFormer)")
     elseif isDrumKitWorkflowActive() then
         if isExtractDrumKitWorkflowActive() then
-            local mLabel = (runModel == "htdemucs_ft")
-                and (T("model_label_quality") or "Quality")
-                or ((runModel == "htdemucs_6s") and trSafeValue("main_kit_six_stem", "6-Stem") or trSafeValue("model_label_fast", "Fast"))
-            modelDisplay = trSafeValue("workflow_edks_label", "Kit Split") .. " (" .. mLabel .. " + DrumSep)"
+            modelDisplay = trSafeValue("workflow_edks_label", "Kit Split")
         else
-            modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit") .. " (DrumSep)"
+            modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit")
         end
     else
         modelDisplay = (runModel == "htdemucs_ft")
