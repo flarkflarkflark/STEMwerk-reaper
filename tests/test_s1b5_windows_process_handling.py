@@ -443,7 +443,7 @@ def windows_branch(path: Path, start: str, end: str, launcher: str) -> str:
 @pytest.mark.parametrize("path,start,end,launcher", [
     (MAIN, "_sep.startSeparationProcessForJob = function(", "-- Normalize worker progress", "SYSTEM.writeWindowsProcessLauncher"),
     (WORKFLOW, "function WORKFLOW.startSeparationProcess(", "function WORKFLOW.progressLoop", "C.writeWindowsProcessLauncher"),
-    (WORKFLOW, "function WORKFLOW.runSeparation(", "-- Replace only a portion", "C.writeWindowsProcessLauncher"),
+    (WORKFLOW, "function WORKFLOW.runSeparation(", "function WORKFLOW.replaceInPlacePartial(", "C.writeWindowsProcessLauncher"),
 ])
 def test_separation_windows_routes_use_shared_direct_launcher(path, start, end, launcher):
     branch = windows_branch(path, start, end, launcher)
@@ -635,7 +635,7 @@ def test_windows_launchers_have_no_shell_or_popen_dispatch_fallback():
     for path, start, end, launcher in [
         (MAIN, "_sep.startSeparationProcessForJob = function(", "-- Normalize worker progress", "SYSTEM.writeWindowsProcessLauncher"),
         (WORKFLOW, "function WORKFLOW.startSeparationProcess(", "function WORKFLOW.progressLoop", "C.writeWindowsProcessLauncher"),
-        (WORKFLOW, "function WORKFLOW.runSeparation(", "-- Replace only a portion", "C.writeWindowsProcessLauncher"),
+        (WORKFLOW, "function WORKFLOW.runSeparation(", "function WORKFLOW.replaceInPlacePartial(", "C.writeWindowsProcessLauncher"),
     ]:
         branch = windows_branch(path, start, end, launcher)
         assert "io.popen" not in branch
