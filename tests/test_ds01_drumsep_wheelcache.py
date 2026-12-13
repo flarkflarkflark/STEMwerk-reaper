@@ -208,7 +208,7 @@ def test_repair_plan_never_targets_torch_stack():
     }
     plan = setup.repair_targets_for_drumsep_dependencies(report)
     everything = set(plan.get("force_reinstall_no_deps", ())) | set(plan.get("install_packages", ()))
-    assert "julius" in everything
+    assert "julius==0.2.8" in everything
     assert not everything & {"torch", "torchvision", "torchaudio"}
 
 

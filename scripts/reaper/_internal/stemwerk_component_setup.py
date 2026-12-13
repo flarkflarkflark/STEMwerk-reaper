@@ -241,6 +241,29 @@ def drumsep_mdxc_install_specs():
     return [f"{name}=={version}" for name, version in DRUMSEP_MDXC_PINS.items() if name != "audio-separator"]
 
 
+def require_offline_exact_wheels(specs, *, cache_root, py_abi, platform, backend):
+    specs = list(specs)
+    for spec in specs:
+        parsed = wheel_cache.parse_spec_requirement(spec)
+        if parsed is None or parsed[1] is None:
+            raise ValueError(f"wheelcache_offline_miss:{spec}")
+    verified = {}
+    for bucket_name in dict.fromkeys((backend, "pypi")):
+        bucket = wheel_cache.bucket_dir(Path(cache_root), py_abi, platform, bucket_name)
+        found = wheel_cache.list_verified_wheels(
+            bucket,
+            py_abi,
+            platform,
+            bucket_name,
+            quarantine=False,
+        )
+        verified.update(found["wheels"])
+    ok, missing, matched_bytes = wheel_cache.specs_satisfied_by_wheels(list(specs), verified)
+    if not ok:
+        raise ValueError("wheelcache_offline_miss:" + ",".join(missing))
+    return {"ok": True, "matched_bytes": matched_bytes}
+
+
 DRUMSEP_RUNTIME_IMPORTS = (
     "audio_separator",
     "audio_separator.separator",
