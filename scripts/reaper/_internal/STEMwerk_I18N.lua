@@ -127,11 +127,25 @@ local function getAvailableLanguages()
     return langs
 end
 
+-- The single "<token>" substitution for localized text (no braces or percent signs, which the
+-- i18n tooling dislikes). A key value carries tokens only; the values that are machine-readable
+-- reason codes stay language-independent and are presented through this fill. Every caller,
+-- including the Setup reason mapping (OptionalModels.fill), uses this one implementation.
+local function fill(template, tokens)
+    tokens = tokens or {}
+    return (tostring(template or ""):gsub("<(%w+)>", function(key)
+        local value = tokens[key]
+        if value == nil then return "<" .. key .. ">" end
+        return tostring(value)
+    end))
+end
+
 return {
     loadLanguages = loadLanguages,
     setLanguage = setLanguage,
     T = T,
     trPlural = trPlural,
+    fill = fill,
     getAvailableLanguages = getAvailableLanguages,
     LANGUAGES = function() return LANGUAGES end,
     LANG = function() return LANG end,

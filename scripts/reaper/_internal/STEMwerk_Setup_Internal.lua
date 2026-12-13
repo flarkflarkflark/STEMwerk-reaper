@@ -10673,14 +10673,10 @@ function OM.outcomeForExit(code)
     return (code and OM.OUTCOMES[code]) or OM.UNEXPECTED
 end
 
--- "<token>" substitution (no braces or percent signs, which the i18n tooling dislikes).
+-- "<token>" substitution. The implementation lives in the i18n module, which owns the localized
+-- text; this is the same single fill the stage preflight uses, so the two call sites cannot drift.
 function OM.fill(template, tokens)
-    tokens = tokens or {}
-    return (tostring(template or ""):gsub("<(%w+)>", function(key)
-        local value = tokens[key]
-        if value == nil then return "<" .. key .. ">" end
-        return tostring(value)
-    end))
+    return I18N.fill(template, tokens)
 end
 
 function OM.text(key, tokens)
@@ -11474,6 +11470,7 @@ do
             operation_in_progress = true, verification_failed = true, runtime_provision_failed = true,
             backend_unverified = true, probe_timeout = true, apply_timeout = true,
             apply_interrupted = true, helper_failed = true, wheelcache_offline_miss = true, model_download_offline = true,
+            model_asset_missing = true,
         }
         local function reason(code)
             local raw = tostring(code or "")
@@ -11490,6 +11487,16 @@ do
             end
             if baseCode == "wheelcache_offline_miss" then
                 return T("components_wheelcache_offline_miss")
+            end
+            if baseCode == "model_asset_missing" then
+                -- The code carries the model registry identity and the asset file (`model_asset_missing:
+                -- <model>:<file>`, the stage preflight's machine-readable reason). Only the presentation is
+                -- localized: the key value holds tokens, filled with the code's own parts. A bare code has
+                -- no parts, so the plain copy stands.
+                local model, file = raw:match("^[^:]+:([^:]+):(.+)$")
+                if model then
+                    return OptionalModels.text("components_model_asset_missing", { model = model, file = file })
+                end
             end
             return T(allowedReasons[baseCode] and ("components_" .. baseCode) or "components_generic_error")
         end

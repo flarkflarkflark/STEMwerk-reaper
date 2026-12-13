@@ -14713,6 +14713,43 @@ B0_MODEL_BLOCK_MESSAGE = (OS == "Windows")
     and "The required model for this workflow is not installed. Re-run the STEMwerk installer to install the required models before processing."
     or "The required model for this workflow is not installed. Open STEMwerk Setup and run Repair to install the required models before processing."
 
+-- Runtime contract §5, "Model deleted after Setup": a required model asset that is absent at the
+-- stage preflight is reported as `model_asset_missing:<model>:<file>`, where <model> is the model
+-- registry identity that owns the asset -- the same namespace as `component_dependency_missing:<group>:<dist>`
+-- and the model inspection. PRIMARY_ASSET_IDENTITY is that registry's logical-id projection: every
+-- pair is a `primary_asset` -> `logical_id` relationship from stemwerk_core_models.json and
+-- stemwerk_model_catalog.py, and tests/test_li03_4_ms4_model_asset_missing.py asserts each pair, plus
+-- the component ownership in stemwerk_components.json, against those files, so the preflight cannot
+-- name an identity the registry does not have. The registry is not read, and nothing is downloaded or
+-- substituted here: the absence is reported before the stage starts and the loader is unchanged.
+B0_MODEL_REGISTRY_PRIMARY_ASSET = {
+    ["htdemucs.yaml"] = "normal.fast",
+    ["htdemucs_ft.yaml"] = "normal.quality",
+    ["htdemucs_6s.yaml"] = "normal.sixstem",
+    ["aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt"] = "drumsep",
+    ["Reverb_HQ_By_FoxJoy.onnx"] = "dereverb",
+}
+
+function B0_registryModelIdentity(primaryAsset)
+    return B0_MODEL_REGISTRY_PRIMARY_ASSET[tostring(primaryAsset or "")] or ""
+end
+
+-- Only the presentation of the reason is localized: the code itself is language-independent. The
+-- user-visible copy is the i18n key `components_model_asset_missing` read through T(); the English
+-- constant is byte-identical to that key's English value and is the copy used when i18n has not
+-- resolved the key. `<model>`/`<file>` are filled by the i18n module's single fill implementation,
+-- which the Setup reason mapping also uses through OptionalModels.fill.
+B0_MODEL_ASSET_MISSING_CODE = "model_asset_missing"
+B0_MODEL_ASSET_MISSING_KEY = "components_model_asset_missing"
+B0_MODEL_ASSET_MISSING_EN = "The required model file <file> for <model> is missing. Run Setup Repair to install it again."
+
+function B0_modelAssetMissingText(model, file)
+    local template = (type(T) == "function" and T(B0_MODEL_ASSET_MISSING_KEY)) or B0_MODEL_ASSET_MISSING_EN
+    local fill = (type(I18N) == "table" and I18N.fill) or nil
+    if not fill then return template end
+    return fill(template, { model = tostring(model or ""), file = tostring(file or "") })
+end
+
 function B0_readSimpleEnvFile(path)
     local out = {}
     if not path or path == "" then return out end
@@ -14974,22 +15011,33 @@ function B0_collectProcessingRequiredAssets(runOptions)
     local workflowMode = tostring((runOptions and runOptions.workflowMode) or "")
     local workflowSource = tostring((runOptions and runOptions.workflowSource) or "")
     local requirements = {}
+    -- Each requirement carries the registry model that owns its assets. The registry lists
+    -- primary_asset first in a model's own asset list, so a requirement's first asset is that
+    -- model's primary asset; tests/test_li03_4_ms4_model_asset_missing.py asserts that ordering for
+    -- every registry entry, so the identity below is the registry's, not a name invented here.
+    local function addRequirement(route, assets)
+        requirements[#requirements + 1] = {
+            route = route,
+            model = B0_registryModelIdentity(assets[1] and assets[1].name),
+            assets = assets,
+        }
+    end
     if workflowMode == "dereverb" then
-        requirements[#requirements + 1] = { route = "De-Reverb", assets = DEREVERB_WORKFLOW.dereverbAssets() }
+        addRequirement("De-Reverb", DEREVERB_WORKFLOW.dereverbAssets())
         return requirements
     end
     if workflowMode == "drumkit" and workflowSource == DKS_WORKFLOW.SOURCE_DIRECT then
-        requirements[#requirements + 1] = { route = "Direct Kit", assets = B0_directKitAssets() }
+        addRequirement("Direct Kit", B0_directKitAssets())
         return requirements
     end
     if workflowMode == "drumkit" and workflowSource == DKS_WORKFLOW.SOURCE_EXTRACT then
         local normalRoute, normalAssets = B0_requiredNormalModelAssets(effectiveRunModel and effectiveRunModel() or SETTINGS.model)
-        requirements[#requirements + 1] = { route = normalRoute, assets = normalAssets }
-        requirements[#requirements + 1] = { route = "Kit Split", assets = B0_directKitAssets() }
+        addRequirement(normalRoute, normalAssets)
+        addRequirement("Kit Split", B0_directKitAssets())
         return requirements
     end
     local route, assets = B0_requiredNormalModelAssets(effectiveRunModel and effectiveRunModel() or SETTINGS.model)
-    requirements[#requirements + 1] = { route = route, assets = assets }
+    addRequirement(route, assets)
     return requirements
 end
 
@@ -15015,6 +15063,7 @@ function verifyProcessingAssetsReady(runOptions)
     local modelDir = B0_getDefaultModelCacheDir()
     local requirements = B0_collectProcessingRequiredAssets(runOptions)
     local missing = {}
+    local missingText = {}
     local routes = {}
     for _, req in ipairs(requirements) do
         routes[#routes + 1] = tostring(req.route or "")
@@ -15033,8 +15082,15 @@ function verifyProcessingAssetsReady(runOptions)
                 end
             end
             if not ready then
+                local code = tostring(reason or "asset_invalid")
+                -- Only the absent-asset case is the L6 contract reason; a present-but-too-small file
+                -- and every descriptor_* case keep their existing codes.
+                if reason == "asset_missing" then
+                    code = B0_MODEL_ASSET_MISSING_CODE .. ":" .. tostring(req.model or "") .. ":" .. tostring(asset.name or "")
+                    missingText[#missingText + 1] = B0_modelAssetMissingText(req.model, asset.name)
+                end
                 missing[#missing + 1] = tostring(req.route or "workflow") .. ":" .. path
-                    .. "[" .. tostring(reason or "asset_invalid") .. "]"
+                    .. "[" .. code .. "]"
             end
         end
     end
@@ -15049,7 +15105,13 @@ function verifyProcessingAssetsReady(runOptions)
         -1,
         detail
     )
-    showMessage("Model Not Installed", B0_MODEL_BLOCK_MESSAGE, "warning", false)
+    -- The pinned block message is the shown copy; the localized line for each missing asset is
+    -- appended to it, never substituted for it.
+    local shown = B0_MODEL_BLOCK_MESSAGE
+    if #missingText > 0 then
+        shown = shown .. "\n" .. table.concat(missingText, "\n")
+    end
+    showMessage("Model Not Installed", shown, "warning", false)
     return false
 end
 
