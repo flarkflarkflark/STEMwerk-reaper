@@ -322,18 +322,6 @@ local function dirname(path)
     return clean:match("^(.*)[/\\][^/\\]+$") or ""
 end
 
-local function sanitizePathValue(path)
-    local value = trim(path)
-    if value == "" then return "missing" end
-    return value
-end
-
-local function sanitizeUserFolder(path)
-    local value = trim(path)
-    if value == "" then return "not set" end
-    return basename(value) .. " (sanitized)"
-end
-
 local MEDIA_PATH_EXTENSIONS = {
     "wav", "flac", "mp3", "aiff", "aif", "m4a", "ogg", "opus", "mp4", "mov"
 }
@@ -354,11 +342,27 @@ local function classifyMediaArtifact(pathLower)
     return nil
 end
 
+local function classifyHomeRoot(pathLower)
+    -- Home roots for Linux, macOS and Windows; the username segment belongs to
+    -- the root, so exported paths never carry user identities. Matched on the
+    -- lowercased path and on either separator.
+    for _, pattern in ipairs({
+        "^(/home/[^/\\]+)",
+        "^(/users/[^/\\]+)",
+        "^([a-z]:[/\\]users[/\\][^/\\]+)"
+    }) do
+        local root = pathLower:match(pattern)
+        if root then return root end
+    end
+    return nil
+end
+
 local function sanitizeAbsolutePathToken(token)
     local suffix = token:match("([,%);%]%}]+)$") or ""
     local core = suffix ~= "" and token:sub(1, #token - #suffix) or token
     local lower = core:lower()
     local artifactKind = classifyMediaArtifact(lower)
+    local homeRoot = classifyHomeRoot(lower)
     local tempRoot, tempRest = core:match("^(.*[/\\]STEMwerk_[^/\\%s\"']+)(.*)$")
     local isTempPath = tempRoot ~= nil
 
@@ -377,7 +381,24 @@ local function sanitizeAbsolutePathToken(token)
     if isTempPath then
         return "[STEMWERK_TEMP_DIR]" .. (tempRest or "") .. suffix
     end
+    if homeRoot then
+        -- Keep the nested remainder so the diagnostic stays readable; only the
+        -- home root (including the username segment) is replaced.
+        return "[HOME_DIR]" .. core:sub(#homeRoot + 1) .. suffix
+    end
     return token
+end
+
+local function sanitizePathValue(path)
+    local value = trim(path)
+    if value == "" then return "missing" end
+    return sanitizeAbsolutePathToken(value)
+end
+
+local function sanitizeUserFolder(path)
+    local value = trim(path)
+    if value == "" then return "not set" end
+    return basename(sanitizeAbsolutePathToken(value)) .. " (sanitized)"
 end
 
 local function sanitizeTextContent(text)
