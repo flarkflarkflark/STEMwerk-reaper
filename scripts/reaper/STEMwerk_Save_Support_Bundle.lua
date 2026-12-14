@@ -640,6 +640,17 @@ local function getModelCacheDir()
     end
 end
 
+-- Model-dir resolution shared by the runtime diagnostics and the unowned category
+-- (MS5C, decision register OD-7): the value ready_to_go.env published, else the
+-- platform default. One route, so the two views of the model folder cannot disagree.
+local function resolveModelDir(readyState)
+    local modelDir = trim((readyState and readyState.CORE_MODEL_CACHE_DIR) or "")
+    if modelDir == "" then
+        modelDir = getModelCacheDir()
+    end
+    return modelDir
+end
+
 local function resolveCommandOnPath(name)
     if not name or name == "" then return "" end
     if OS == "Windows" then
@@ -2089,10 +2100,7 @@ local function buildDrumsepRuntimeDiagnostics(runtimeBase, runtimeStateDir, runt
     local lines = {}
     local readyStatePath = joinPath(runtimeStateDir, "ready_to_go.env")
     local readyState = readEnvFile(readyStatePath)
-    local modelDir = trim(readyState.CORE_MODEL_CACHE_DIR or "")
-    if modelDir == "" then
-        modelDir = getModelCacheDir()
-    end
+    local modelDir = resolveModelDir(readyState)
     local modelFile = joinPath(modelDir, "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt")
     local modelYaml = joinPath(modelDir, "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.yaml")
 
@@ -6701,6 +6709,296 @@ local function collectTempInventory(bundleDir, copiedFiles)
     }
 end
 
+-- MS5C (decision register OD-7): files in the model directory that no registry identity
+-- owns are reported as their own category, kept separate from the declared-asset outcomes
+-- (missing/invalid/unpinned) that L3 verify_model_asset already checks. Ownership comes from
+-- the unified registry the tooling assembles (model_registry(): stemwerk_core_models.json plus
+-- MODEL_CATALOG), never from model filenames duplicated in this script, so a read-only generated
+-- helper resolves it through the canonical import. A new _internal/*.py could not be used here:
+-- every such file is allowlisted one by one in the macOS payload manifest, the Windows payload
+-- installer and index.xml, so the helper is generated into a private scratch folder outside the
+-- exported bundle on the established exec route. It is stdlib-only, writes nothing and reaches no
+-- network, bytecode writing is disabled, and it is removed on every outcome. Entries are path plus
+-- metadata only: contents are never copied, links and Windows reparse points are described rather
+-- than followed, top-level subdirectories are not traversed, and unowned entries never change
+-- readiness or any removal decision.
+local function getModelDirEntryStat(path)
+    if not path or path == "" then
+        return {
+            ok = false,
+            epoch = 0,
+            size = nil,
+            sizeLabel = "unavailable (missing path)",
+            mtime = "unavailable (missing path)",
+            kind = "missing",
+            reason = "missing path",
+        }
+    end
+
+    -- The kind must come from the entry itself. getPathStat cannot be reused here: its kind
+    -- comes from io.open and os.rename, which follow a link to the target, so a link or a
+    -- junction would read as a regular file and the size would be the target size.
+    local rc, out
+    if OS == "Windows" then
+        local literal = tostring(path):gsub("'", "''")
+        rc, out = execPowerShell(
+            "$item = Get-Item -LiteralPath '" .. literal .. "' -Force -ErrorAction Stop; " ..
+            "if ($item.Attributes -band 1024) { Write-Output 'link' } " ..
+            "elseif ($item.PSIsContainer) { Write-Output 'dir' } else { Write-Output 'file' }; " ..
+            "Write-Output ([DateTimeOffset]$item.LastWriteTime).ToUnixTimeSeconds(); " ..
+            "if ($item.PSIsContainer) { Write-Output 0 } else { Write-Output $item.Length }",
+            5000
+        )
+    elseif OS == "macOS" then
+        rc, out = execCommand("stat", {"-f", "%HT\n%m\n%z", path}, 5000)
+    else
+        rc, out = execCommand("stat", {"-c", "%F\n%Y\n%s", path}, 5000)
+    end
+
+    local probeLines = {}
+    for line in tostring(out or ""):gmatch("[^\r\n]+") do
+        probeLines[#probeLines + 1] = trim(line)
+    end
+    if rc ~= 0 or #probeLines == 0 then
+        local reason = "entry metadata unavailable (stat failed)"
+        if rc == 124 then
+            reason = "entry metadata unavailable (stat timed out)"
+        elseif rc ~= 0 then
+            reason = "entry metadata unavailable (stat exit " .. tostring(rc) .. ")"
+        end
+        return {
+            ok = false,
+            epoch = 0,
+            size = nil,
+            sizeLabel = "unavailable (" .. reason .. ")",
+            mtime = "unavailable (" .. reason .. ")",
+            kind = "unresolved",
+            reason = reason,
+        }
+    end
+
+    local raw = probeLines[1]:lower()
+    local kind
+    if raw:find("link", 1, true) or raw == "reparse point" then
+        kind = "link"
+    elseif raw == "dir" or raw == "directory" then
+        kind = "dir"
+    else
+        kind = "file"
+    end
+    local epoch = tonumber(probeLines[2]) or 0
+    local size = tonumber(probeLines[3])
+    if kind == "dir" then
+        size = nil
+    end
+    return {
+        ok = true,
+        epoch = epoch,
+        size = size,
+        sizeLabel = (kind == "dir") and "-" or (size and humanBytes(size) or "unavailable (size probe failed)"),
+        mtime = (epoch > 0) and os.date("%Y-%m-%d %H:%M:%S", epoch) or "unavailable (invalid timestamp)",
+        kind = kind,
+        reason = "",
+    }
+end
+
+local function appendModelDirInventorySection(diagnostics, bundleDir, readyState, pythonPath, internalDir)
+    local maxEntries = 64
+    local inventoryLines = {}
+
+    local function displayModelDirPath(relPath)
+        return "[MODEL_DIR]/" .. tostring(relPath or ""):gsub("\\", "/")
+    end
+
+    local function collectModelOwnershipNames(pythonPath, internalDir)
+        if trim(pythonPath) == "" then
+            return nil, "no Python path detected"
+        end
+        if trim(internalDir) == "" then
+            return nil, "internal scripts folder not resolved"
+        end
+
+        -- Private scratch folder, deliberately outside the exported bundle. The underscore prefix
+        -- keeps it out of the temp inventory, which only lists STEMwerk-prefixed folders.
+        local scratchDir = joinPath(getTempBase(), "_stemwerk_model_ownership")
+        if not ensureDir(scratchDir) then
+            return nil, "private scratch folder unavailable"
+        end
+        local helperPath = joinPath(scratchDir, "model_ownership_probe.py")
+
+        -- Read-only, stdlib-only, no network, no filesystem writes, no bytecode: the helper imports
+        -- the canonical registry and prints only the asset names it declares.
+        local helperProgram = table.concat({
+            "import sys",
+            "",
+            "sys.dont_write_bytecode = True",
+            "sys.path.insert(0, sys.argv[1])",
+            "",
+            "from stemwerk_model_catalog import model_registry",
+            "",
+            'print("source=model_registry")',
+            "for entry in model_registry().values():",
+            "    for asset in entry.get('assets', []):",
+            "        name = asset.get('file')",
+            "        if name:",
+            "            print(name)",
+            "",
+        }, "\n")
+
+        if not writeFile(helperPath, helperProgram, "wb") then
+            os.remove(helperPath)
+            os.remove(scratchDir)
+            return nil, "helper write failed"
+        end
+
+        local rc, out = execCommand(pythonPath, {helperPath, internalDir}, 15000)
+        local names = {}
+        local reason = ""
+        if rc ~= 0 then
+            if rc == 124 then
+                reason = "helper timed out"
+            else
+                reason = "helper exited with code " .. tostring(rc)
+            end
+        else
+            local isFirstLine = true
+            for line in tostring(out or ""):gmatch("[^\r\n]+") do
+                local value = trim(line)
+                if value ~= "" then
+                    if isFirstLine then
+                        isFirstLine = false
+                        if value ~= "source=model_registry" then
+                            reason = "helper output did not report the registry source"
+                        end
+                    else
+                        names[#names + 1] = value
+                    end
+                end
+            end
+            if reason == "" and #names == 0 then
+                reason = "helper reported no declared asset names"
+            end
+        end
+
+        -- Reached on every outcome: success, non-zero exit and timeout.
+        os.remove(helperPath)
+        os.remove(scratchDir)
+        if reason ~= "" then
+            return nil, reason
+        end
+        return names, ""
+    end
+
+    local modelDir = resolveModelDir(readyState)
+    appendLine(
+        inventoryLines,
+        "category: unowned model-dir entries | reported separately from the declared-asset "
+        .. "outcomes missing, invalid and unpinned that L3 verify_model_asset checks | entry "
+        .. "contents are never copied | readiness and removal decisions are not affected"
+    )
+    appendLine(inventoryLines, "model dir: " .. sanitizePathValue(modelDir))
+
+    local dirStat = getModelDirEntryStat(modelDir)
+    local dirState
+    if dirStat.kind == "missing" then
+        dirState = "missing"
+    elseif dirStat.kind == "link" then
+        dirState = "link (entry not followed)"
+    elseif dirStat.kind == "dir" then
+        dirState = "ok"
+    else
+        dirState = "unresolved (" .. tostring(dirStat.reason) .. ")"
+    end
+    appendLine(inventoryLines, "model dir state: " .. dirState)
+
+    local names, ownershipReason = collectModelOwnershipNames(pythonPath, internalDir)
+    local ownershipSource
+    if names then
+        ownershipSource = "model_registry (" .. #names .. " declared asset names)"
+    else
+        ownershipSource = "unavailable (" .. tostring(ownershipReason) .. ")"
+    end
+    local owned = {}
+    for _, name in ipairs(names or {}) do
+        owned[tostring(name)] = true
+    end
+
+    local entries = {}
+    if names and dirStat.kind == "dir" then
+        for _, name in ipairs(enumerateFiles(modelDir)) do
+            entries[#entries + 1] = tostring(name)
+        end
+        for _, name in ipairs(enumerateSubdirs(modelDir)) do
+            entries[#entries + 1] = tostring(name)
+        end
+        table.sort(entries)
+    end
+
+    local reported = 0
+    local ownedSeen = 0
+    local hitEntryLimit = false
+
+    appendLine(inventoryLines, "ownership source: " .. ownershipSource)
+    if not names then
+        appendLine(inventoryLines, "unowned entries: not classified without the ownership source")
+    else
+        appendLine(inventoryLines, "")
+        for _, name in ipairs(entries) do
+            if owned[name] then
+                ownedSeen = ownedSeen + 1
+            else
+                if reported >= maxEntries then
+                    hitEntryLimit = true
+                    break
+                end
+                reported = reported + 1
+                local stat = getModelDirEntryStat(joinPath(modelDir, name))
+                local note = "unowned"
+                if stat.kind == "dir" then
+                    note = "unowned; subdir-not-traversed"
+                elseif stat.kind == "link" then
+                    note = "unowned; entry-not-followed"
+                end
+                appendLine(
+                    inventoryLines,
+                    string.format(
+                        "%s | %s | %s | report | %s | %s",
+                        stat.mtime or "unavailable",
+                        stat.sizeLabel or "unavailable",
+                        stat.kind or "file",
+                        displayModelDirPath(name),
+                        note
+                    )
+                )
+            end
+        end
+        if hitEntryLimit then
+            appendLine(inventoryLines, string.format("limit: max model-dir entries reached (%d)", maxEntries))
+        end
+    end
+
+    appendLine(
+        inventoryLines,
+        string.format(
+            "summary | entries=%d/%d unowned=%d owned=%d",
+            reported,
+            maxEntries,
+            reported,
+            ownedSeen
+        )
+    )
+
+    writeFile(joinPath(bundleDir, "model_dir_inventory.txt"), table.concat(inventoryLines, "\n"), "wb")
+
+    appendLine(diagnostics, "Model Dir Inventory (Unowned Files)")
+    appendKey(diagnostics, "Model dir inventory file", "model_dir_inventory.txt")
+    appendKey(diagnostics, "Model dir", sanitizePathValue(modelDir))
+    appendKey(diagnostics, "Model dir state", dirState)
+    appendKey(diagnostics, "Ownership source", names and ownershipSource or ("unavailable (" .. tostring(ownershipReason) .. ")"))
+    appendKey(diagnostics, "Unowned entries reported", string.format("%d/%d", reported, maxEntries))
+    appendLine(diagnostics, "")
+end
+
 local function performBundleCollection()
     local resourcePath = getResourcePath()
     local _, bundleSuffix = timestampParts(os.time())
@@ -7105,6 +7403,16 @@ local function performBundleCollection()
     appendKey(diagnostics, "Recent stderr.txt", tempSummary.stderr and "present" or "missing")
     appendLine(diagnostics, "")
 
+    local modelInventoryStartedAt = phaseStart("collect_model_dir_inventory")
+    appendModelDirInventorySection(
+        diagnostics,
+        bundleDir,
+        readEnvFile(joinPath(runtimePaths.runtimeState, "ready_to_go.env")),
+        detectedPythonPath,
+        joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "_internal")
+    )
+    phaseDone("collect_model_dir_inventory", modelInventoryStartedAt)
+
     appendLine(diagnostics, "Collected Files")
     if #copiedFiles == 0 then
         appendLine(diagnostics, "- no files copied")
@@ -7136,6 +7444,7 @@ local function performBundleCollection()
         "- support_evidence_manifest.txt and semantic current-session evidence when supplied",
         "- processing_summary.txt with recent processing speed/results",
         "- minimal temp_inventory.txt from recent STEMwerk temp folders",
+        "- model_dir_inventory.txt with unowned model-dir files (paths and metadata only, contents never copied)",
         "- support_bundle_timings.txt with phase timing checkpoints",
         "- platform_details.txt with platform probe output",
         "- python_diagnostics.txt with dependency probe output when available",
