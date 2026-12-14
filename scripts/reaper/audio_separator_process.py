@@ -97,6 +97,13 @@ DIRECT_DKS_MODEL_EXPECTED_SHA256 = {
     DIRECT_DKS_MODEL_FILENAME: DIRECT_DKS_MODEL_CKPT_SHA256,
     DIRECT_DKS_MODEL_YAML: DIRECT_DKS_MODEL_YAML_SHA256,
 }
+# The filenames this caller declares itself. They are the managed pair, and their pins are the table
+# above -- the table is also the test-only injection point. A filename outside this set is not this
+# caller's to pin: its ownership is resolved through the merged registry, the same composition every
+# other consumer reads, so a declared member the table does not re-declare is still judged instead of
+# passing unexamined. The two pins are asserted equal to the registry's for these names, so the table
+# is a copy of one pin value, not a second source of it.
+DIRECT_DKS_DECLARED_FILENAMES = frozenset({DIRECT_DKS_MODEL_FILENAME, DIRECT_DKS_MODEL_YAML})
 DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON = "asset_integrity_mismatch"
 DRUMSEP_RUNTIME_DIRNAME = ".venv-drumsep"
 DRUMSEP_RUNTIME_ROCM_DIRNAME = ".venv-drumsep-rocm"
@@ -1228,7 +1235,12 @@ def _classify_direct_dks_preflight_reason(known_err_lower: str) -> str:
     error_reason. An asset-integrity (checksum) mismatch is reported
     distinctly from an ordinary download/network failure -- retrying the
     same network path won't fix a corrupted/tampered download, so it must
-    not be misreported as a generic connectivity problem."""
+    not be misreported as a generic connectivity problem. A processing-time
+    acquisition refusal keeps its own reason word instead of being folded
+    into the network-failure reason: the user must not be told to retry a
+    download that processing is not allowed to make."""
+    if known_err_lower.startswith("processing_download_blocked"):
+        return "processing_download_blocked"
     if DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON in known_err_lower:
         return "drumsep_model_integrity_failed"
     if (
@@ -1665,7 +1677,21 @@ def _direct_dks_yaml_filename(asset_map: Dict[str, str]) -> str:
 
 
 def _expected_direct_dks_sha256(filename: str) -> Optional[str]:
-    return DIRECT_DKS_MODEL_EXPECTED_SHA256.get(str(filename))
+    """The pin this caller judges a filename by, or None when no identity owns it.
+
+    The managed pair is declared here and judged by this caller's own table (also the test-only injection
+    point). Every other filename in the managed map is judged by the merged registry's pin, so a member the
+    table does not re-declare is not passed unexamined; a filename no declared identity owns has no pin at
+    all and answers None. A registry that cannot be read fails closed: no answer, never a pass.
+    """
+    name = str(filename)
+    if name in DIRECT_DKS_DECLARED_FILENAMES:
+        return DIRECT_DKS_MODEL_EXPECTED_SHA256.get(name)
+    try:
+        catalog = _load_plus_model_catalog()
+        return catalog.expected_sha256(name)
+    except Exception:
+        return None
 
 
 # A pin this caller can judge is a lowercase 64-hex SHA-256, the same rule
@@ -1688,16 +1714,14 @@ def _direct_dks_asset_hash_ok(target: Path, filename: str) -> Tuple[bool, str]:
     for ``invalid``, so the readiness detail the worker returns can name the condition it found. Presence is
     answered before the pin, in L3's order. A table entry that is not a checkable pin is ``unpinned`` and is
     never reported verified: this caller cannot judge such a member, and that pin has to be repaired at its
-    source. A filename the table does not carry stays outside
-    this caller's scope -- in practice the asset_map it is called against always carries exactly the two pinned
-    DrumSep members -- and keeps its existing behaviour, because resolving membership through the registry here
-    would change accepted fixture behaviour other tests depend on; the unowned half of the vocabulary is left
-    for the next slice rather than settled here. A pass is reserved for content that matches a checkable pin."""
+    source. A filename for which neither this caller's declared pair nor the merged registry declares a pin is
+    ``unowned``: it is not judged, not removed and not required by readiness, which is the contract's answer for
+    an unowned file. A pass is reserved for content that matches a checkable pin."""
     expected = _expected_direct_dks_sha256(filename)
     if not target.exists():
         return False, "missing"
     if expected is None:
-        return True, "no_expected_hash"
+        return True, "unowned"
     if not _CHECKABLE_SHA256_RE.match(str(expected)):
         return False, "unpinned"
     actual = hashlib.sha256(target.read_bytes()).hexdigest()
@@ -1739,11 +1763,16 @@ def _direct_dks_assets_ready(model_cache_dir: Path, asset_map: Dict[str, str]) -
 
     Each entry names the condition found, so the detail the worker returns can distinguish a member whose pin
     must be repaired at its source from a genuinely absent one, instead of listing both as the same thing.
-    Nothing is removed by a decision that cannot be made."""
+    An ``unowned`` answer is not a pass on the asset, but the contract's answer for an unowned file is to
+    ignore it: it is named on stderr for the log and support bundle, contributes nothing to readiness, and is
+    never removed. Nothing is removed by a decision that cannot be made."""
     unready: List[str] = []
     for filename in asset_map:
         target = model_cache_dir / str(filename)
         ok, detail = _direct_dks_asset_hash_ok(target, str(filename))
+        if detail == "unowned":
+            print(f"drumsep_unowned_asset={target}", file=sys.stderr)
+            continue
         if not _judge_direct_dks_asset(target, ok, detail):
             unready.append(f"{target}:{detail}")
     return len(unready) == 0, unready
@@ -5646,6 +5675,32 @@ def _demix_viperx_with_progress(engine, mix, device, stage, ceiling):
         engine.chunk_progress = None
 
 
+def _verify_plus_loader_assets(cache_dir: Path, logical_id: str, reason_prefix: str = "") -> Dict[str, Any]:
+    """Verify a Plus route's declared loader read-set before the stage creates a workspace.
+
+    L6 is existence and size, no re-hash: the loader's own L3 verification still hashes the bytes when it
+    loads them. The declaration is the merged registry's, so a descriptor the loader reads (the YAML next to
+    the weights) is checked here too, and a missing or short one rejects the request before the directory the
+    stage would work in exists. Never downloads, writes, repairs or substitutes. ``reason_prefix`` lets a
+    caller keep the reason family its loader already reports for the same condition, so moving the check
+    earlier does not rename an existing failure.
+    """
+    catalog = _load_plus_model_catalog()
+    model = catalog.get_model(logical_id)
+    if not model:
+        raise RuntimeError(f"{logical_id}_model_unresolved")
+    prefix = reason_prefix or f"{logical_id}_model"
+    for asset in model.get("assets") or []:
+        filename = str(asset.get("file") or "")
+        target = Path(cache_dir) / filename
+        if not target.exists():
+            raise RuntimeError(f"{prefix}_missing:{filename}")
+        declared_size = asset.get("size")
+        if isinstance(declared_size, int) and declared_size >= 0 and target.stat().st_size != declared_size:
+            raise RuntimeError(f"{prefix}_invalid:{filename}")
+    return model
+
+
 def _run_vocals_hq_route(args):
     """CLI backend contract for Vocals HQ. Publish one JSON result on success."""
     _disable_onnxruntime_telemetry()
@@ -5939,10 +5994,6 @@ def _run_vocal_dereverb_route(args):
             for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
                 os.environ[key] = ""
         print(f"device={device}", file=sys.stderr)
-        stage1_dir = run_dir / "stage1_vocals_hq"
-        stage2_dir = run_dir / "stage2_dereverb"
-        stage1_dir.mkdir()
-        stage2_dir.mkdir()
 
         stage, fallback_error = "preflight", "vocal_dereverb_preflight_failed"
         emit_progress(0, "Stage 1/2 - Vocals HQ: verifying both local models")
@@ -5953,7 +6004,16 @@ def _run_vocal_dereverb_route(args):
         print(f"STEMWERK_DIAG model_cache_dir={cache_dir}", file=sys.stderr)
         _require_core()
         _emit_source_contamination_diagnostics()
+        # L6 for this run's loaders, before either stage's workspace exists: every declared read-set
+        # member (weights and the descriptor each loader reads) is checked by presence and declared size,
+        # with no re-hash and no download. A rejected request therefore leaves no stage directory behind.
+        _verify_plus_loader_assets(cache_dir, VOCALS_HQ_WORKFLOW_MODE, "local_roformer_asset")
+        _verify_plus_loader_assets(cache_dir, DEREVERB_MODEL_LOGICAL_ID)
         _verify_vocal_dereverb_foxjoy(cache_dir)
+        stage1_dir = run_dir / "stage1_vocals_hq"
+        stage2_dir = run_dir / "stage2_dereverb"
+        stage1_dir.mkdir()
+        stage2_dir.mkdir()
 
         fallback_error = "vocals_hq_source_invalid"
         mix, source = _read_vocals_hq_source(Path(args.input).resolve())
@@ -6251,7 +6311,6 @@ def main():
         stage1_root = output_root / "stage1_normal"
         stage2_root = output_root / "stage2_drumsep"
         stage1_root.mkdir(parents=True, exist_ok=True)
-        stage2_root.mkdir(parents=True, exist_ok=True)
         stage1_model = run_model
         stage1_requested, stage1_resolved, stage1_preview, live_device_ids = _resolve_normal_runtime_device(device_preference)
         stage1_preview_device, _sep, stage1_preview_name = stage1_preview.partition("|")
@@ -6350,6 +6409,9 @@ def main():
             return _finish_benchmark_run(benchmark_sampler, 1)
         requested_stage2_model = requested_model or requested_stage2_model
         run_model = resolved_model or run_model
+        # Stage 2's workspace is created only after its preflight accepted the request; a rejected request
+        # leaves no empty stage2 directory behind.
+        stage2_root.mkdir(parents=True, exist_ok=True)
         stage1_fallback_reason = ""
         if _is_unexpected_cpu_downgrade(stage1_requested, stage1_preview_device):
             stage1_fallback_reason = "live_runtime_cpu_only"

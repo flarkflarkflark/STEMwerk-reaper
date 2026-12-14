@@ -991,19 +991,41 @@ def _observed_demucs_apply(apply, report):
 
 
 def _demucs_progress_separator(separator, report):
-    """Return a private adapter for the reviewed dependency or the original."""
+    """Return a private adapter for the reviewed dependency or the original, naming why.
+
+    The adapter is an observation, not a correctness gate: the model still loads and runs without it, so
+    declining to attach it is not a substitution of the model or the device. It is still a version
+    condition, and a condition is reported rather than silently absorbed. Each early return therefore
+    names the reason it kept the original separator on stderr, where the worker's log carries it.
+    """
     from copy import copy
     from types import FunctionType, MethodType
 
     if _pkg_version("audio-separator") != "0.23.0":
+        print(
+            "STEMWERK_DIAG demucs_progress_adapter=original reason=audio_separator_version:"
+            + (_pkg_version("audio-separator") or "unknown"),
+            file=sys.stderr,
+            flush=True,
+        )
         return separator
     model = getattr(separator, "model_instance", None)
     demix = getattr(model, "demix_demucs", None)
     if not _demucs_source_matches(demix, _DEMUCS_ARCH_SHA256):
+        print(
+            "STEMWERK_DIAG demucs_progress_adapter=original reason=demucs_architecture_source_mismatch",
+            file=sys.stderr,
+            flush=True,
+        )
         return separator
     scope = demix.__func__.__globals__.copy()
     apply = scope.get("apply_model")
     if not _demucs_source_matches(apply, _DEMUCS_APPLY_SHA256):
+        print(
+            "STEMWERK_DIAG demucs_progress_adapter=original reason=demucs_apply_source_mismatch",
+            file=sys.stderr,
+            flush=True,
+        )
         return separator
     scope["apply_model"] = _observed_demucs_apply(apply, report)
     adapted = copy(separator)

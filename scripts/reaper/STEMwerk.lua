@@ -1786,6 +1786,24 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         return msg
     end
 
+    if lowerLog:find("error_reason=processing_download_blocked", 1, true) then
+        -- The worker or the DrumSep helper refused a processing-time acquisition. Keep the machine-readable
+        -- reason, and take the recovery sentence from the same platform rule the model preflight shows, so a
+        -- Windows user is not told to open a Setup screen and a macOS/Linux user is not told to re-install.
+        local msg = "A required model is not installed and processing is not allowed to download it.\n"
+            .. B0_MODEL_BLOCK_MESSAGE
+            .. "\nerror_reason=processing_download_blocked"
+            .. "\n\nExit code: " .. tostring(exitCode or "unknown")
+            .. "\nCommand: " .. tostring(cmdLine or "unknown")
+            .. "\nPython log (" .. tostring(logPath or "unknown") .. "):\n"
+            .. tostring(logSnippet or "(no log output found)")
+            .. "\n\nDebug log: " .. tostring(SW_LOG.getLogPath())
+        if stdoutSnippet and stdoutSnippet ~= "" then
+            msg = msg .. "\n\nStdout (first 1200 chars):\n" .. stdoutSnippet
+        end
+        return msg
+    end
+
     if lowerLog:find("error_stage=stage2_runtime", 1, true)
         and (lowerLog:find("error_reason=drumsep_runtime_missing", 1, true)
             or lowerLog:find("error_reason=drumsep_runtime_broken", 1, true)
