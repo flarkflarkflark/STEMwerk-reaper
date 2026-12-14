@@ -581,6 +581,11 @@ def _resolve_model_yaml_path(model_dir: Path, model_name: str) -> tuple[Path | N
         for _entry_name, entry in mdx23c.items():
             if not isinstance(entry, dict):
                 continue
+            # The same rule as the worker's consumption point: an entry that cannot express a name -> value
+            # pair is a condition, not content, so it is named rather than stringified into a path. The rule
+            # is stated at each point of consumption because neither module can import the other.
+            if not all(isinstance(key, str) and isinstance(value, str) for key, value in entry.items()):
+                return None, "catalog_entry_unusable"
             yaml_name = entry.get(model_name)
             if yaml_name:
                 return model_dir / str(yaml_name), "download_checks"

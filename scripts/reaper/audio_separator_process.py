@@ -1542,7 +1542,13 @@ def _resolve_direct_dks_model_catalog_entry(requested_model: str, model_cache_di
         entry = other_network.get(DIRECT_DKS_MODEL_ENTRY_NAME, {}) or {}
         if not isinstance(entry, dict):
             continue
-        normalized = {str(k): str(v) for k, v in entry.items() if str(v).strip()}
+        # A consumed entry is used only when it can express the pair it is consumed as: names to strings.
+        # A present entry that cannot is named as a condition instead of being stringified into a value.
+        # Emptiness is not content, so an entry with nothing consumable keeps its own answer. Mirrored at
+        # the helper's consumption point because neither module can import the other.
+        if not all(isinstance(key, str) and isinstance(value, str) for key, value in entry.items()):
+            return resolved_default, {}, path, checked_paths, "catalog_entry_unusable"
+        normalized = {key: value for key, value in entry.items() if value.strip()}
         if not normalized:
             return resolved_default, {}, path, checked_paths, "catalog_entry_empty"
         return resolved_default, normalized, path, checked_paths, "ok"

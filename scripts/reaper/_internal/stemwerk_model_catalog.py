@@ -19,13 +19,20 @@ therefore over every declared model, not this catalog alone, and a pin that
 cannot be checked is never reported verified. Identity resolution stays
 catalog-only.
 
+Package data a route reads has no registry identity, so its only bound is the installed distribution's own
+declaration (its RECORD) through ``manifest_row``: read on first use, read-only, fails closed, and no value
+is invented or duplicated from it. A row is the distribution's self-declaration, not proof of an upstream
+source, so it answers only when nothing owns the filename.
+
 It is purely additive: it does not change how Demucs (``stemwerk_core.models``)
 or DrumSep (``audio_separator_process.py`` DIRECT_DKS_* constants) resolve.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
@@ -244,6 +251,79 @@ def expected_size(filename: str) -> Optional[int]:
     return asset.get("size") if asset else None
 
 
+# The installed distribution whose package data a route reads is the only thing that declares a package
+# data file, so its RECORD is consulted only when no declared identity owns the filename -- the registry
+# stays the authority. A row proves the installed tree matches what that distribution declared: its
+# self-declaration, not an independent proof of an upstream source. Parsed on first use, never at import
+# (the bootstrap preflight loads this module in a clean interpreter), read-only, and it fails closed -- an
+# unreadable declaration answers nothing rather than answering verified. A digest row is urlsafe-base64, so
+# it is decoded rather than compared as text.
+MANIFEST_DISTRIBUTION = "audio-separator"
+
+_MANIFEST_ROWS: Optional[Dict[str, Tuple[str, int, str]]] = None
+
+
+def _record_digest(value: str) -> Optional[str]:
+    """A declared digest as hex, decoded from the manifest's urlsafe-base64 form when it is not hex."""
+    text = str(value or "")
+    if text.startswith("sha256="):
+        text = text.split("=", 1)[1]
+    if _SHA256_RE.match(text):
+        return text
+    try:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).hex()
+    except ValueError:
+        return None
+
+
+def manifest_rows() -> Dict[str, Tuple[str, int, str]]:
+    """The installed distribution's own declared rows (relative path, size, digest), parsed once and cached."""
+    global _MANIFEST_ROWS
+    if _MANIFEST_ROWS is None:
+        rows: Dict[str, Tuple[str, int, str]] = {}
+        try:
+            dist = importlib.metadata.distribution(MANIFEST_DISTRIBUTION)
+            record = next(f for f in dist.files if f.name == "RECORD")
+            for line in record.read_text(encoding="utf-8").splitlines():
+                parts = line.split(",")
+                if len(parts) < 3:
+                    continue
+                digest = _record_digest(parts[1])
+                if digest is None:
+                    continue
+                try:
+                    size = int(parts[2])
+                except ValueError:
+                    continue
+                rows[parts[0]] = (parts[0], size, digest)
+        except (AttributeError, OSError, TypeError, ValueError, StopIteration,
+                importlib.metadata.PackageNotFoundError):
+            # Fails closed: an unreadable declaration is no answer at all, not a verified file.
+            _MANIFEST_ROWS = {}
+        else:
+            _MANIFEST_ROWS = rows
+    return _MANIFEST_ROWS
+
+
+def manifest_row(filename: str) -> Optional[Tuple[str, int, str]]:
+    """The declared row for a package file, or None when the distribution does not declare it.
+
+    Matched by the declared relative path, and by the final component as well, because a package route
+    reads its data file by a bare name.
+    """
+    name = str(filename or "").strip()
+    if not name:
+        return None
+    rows = manifest_rows()
+    if name in rows:
+        return rows[name]
+    target = PurePosixPath(name.replace("\\", "/")).name
+    for key, row in rows.items():
+        if PurePosixPath(key).name == target:
+            return row
+    return None
+
+
 def _sha256_file(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -258,23 +338,34 @@ def verify_model_asset(path: str, filename: str) -> str:
     Returns one of ``ok`` / ``missing`` / ``invalid`` / ``unpinned`` / ``unowned``. ``ok`` is reserved
     for a member the merged registry declares and pins checkably and that matches its pin, so a file
     L3 cannot pin is never reported verified: ``unpinned`` is a declared asset whose pin cannot be
-    checked, and ``unowned`` is a filename no declared identity owns -- an unrelated file that stays
-    outside readiness and outside removal decisions. The two are different conditions: the first is a
-    pin that must be repaired in the registry, the second is not a registry member at all.
+    checked, and ``unowned`` is a filename no declared identity owns and no distribution declares --
+    an unrelated file that stays outside readiness and outside removal decisions. The two are different
+    conditions: the first is a pin that must be repaired in the registry, the second is not a registry
+    member at all.
 
-    The order of checks is unchanged: presence, then size, then hash. Never performs any download; a
-    missing or mismatched file is reported, never repaired.
+    The order of checks is unchanged: presence, then the registry pin, then the installed distribution's
+    own declaration, which answers only for a filename no declared identity owns -- so a declared pin wins
+    over the declaration it disagrees with. Hashing is over the bytes as installed; a library source guard
+    that hashes CRLF-normalised bytes is a different basis, and the two can diverge on a Windows checkout.
+    Never performs any download; a missing or mismatched file is reported, never repaired.
     """
     if not os.path.exists(path):
         return "missing"
     asset = _asset_by_filename(str(filename))
-    if asset is None:
+    if asset is not None:
+        if not _pin_is_checkable(asset):
+            return "unpinned"
+        if os.path.getsize(path) != asset["size"]:
+            return "invalid"
+        if _sha256_file(path) != asset["sha256"]:
+            return "invalid"
+        return "ok"
+    row = manifest_row(str(filename))
+    if row is None:
         return "unowned"
-    if not _pin_is_checkable(asset):
-        return "unpinned"
-    if os.path.getsize(path) != asset["size"]:
+    if os.path.getsize(path) != row[1]:
         return "invalid"
-    if _sha256_file(path) != asset["sha256"]:
+    if _sha256_file(path) != row[2]:
         return "invalid"
     return "ok"
 
