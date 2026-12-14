@@ -96,11 +96,32 @@ def _resolve_managed_drumsep_checkpoint(model_dir: Path, requested_model: str) -
 
 
 def _configure_managed_drumsep_checkpoint(separator: Any, resolution: ManagedDrumSepResolution) -> None:
-    original_download_model_files = separator.download_model_files
+    """Install the helper's local-only acquisition boundary on a constructed Separator.
+
+    This helper is a processing-only route, so it is never an authorized provisioning path
+    (approved plan LI-03.4, runtime contract SS5, decision OD-7). audio-separator's
+    `download_model_files` is its single network sink: a name outside the managed pair can only
+    be resolved by fetching download_checks.json and then the model files, which is both a request
+    and a model-cache write. It is therefore replaced here rather than delegated to: the managed
+    pair is answered from the local files this helper was given, and every other name is refused
+    before the library can request anything. That closes the residual risk recorded in
+    docs/INF-01-RCA.md R2, which was reachable through a standalone helper invocation because the
+    DKS worker rejects those names earlier (audio_separator_process.py:1514).
+
+    A refusal is not a substitution: no other model is loaded in place of the requested name, and
+    no device or route fallback is taken. The reason vocabulary is the one core already uses for a
+    blocked processing acquisition (vendor/stemwerk-core/src/stemwerk_core/separator.py:750-766), so
+    the result JSON reports the truthful reason rather than a generic model-load failure.
+    """
 
     def resolve_model_files(model_filename: str):
-        if Path(str(model_filename or "")).name not in {DRUMSEP_MODEL_ALIAS, DRUMSEP_MODEL_FILENAME}:
-            return original_download_model_files(model_filename)
+        requested_name = Path(str(model_filename or "")).name
+        if requested_name not in {DRUMSEP_MODEL_ALIAS, DRUMSEP_MODEL_FILENAME}:
+            raise DirectDemixValidationError(
+                "processing_download_blocked",
+                f"processing_download_blocked: requested model {requested_name} is not the managed DrumSep pair "
+                "and cannot be acquired during processing; run STEMwerk Setup Repair",
+            )
         return (
             DRUMSEP_MODEL_FILENAME,
             "MDXC",
@@ -986,8 +1007,10 @@ def run(args: argparse.Namespace) -> int:
         _apply_drumsep_amplification_policy(sep)
         print(f"amplification_threshold={sep.amplification_threshold}", file=sys.stderr)
         print("amplification_policy=stemwerk_explicit_preload", file=sys.stderr)
-        if model_resolution.action != "none":
-            _configure_managed_drumsep_checkpoint(sep, model_resolution)
+        # Installed for every constructed Separator, whatever the resolution reports: the
+        # boundary has to be in place before load_model() can reach the library sink, so a
+        # name outside the managed pair is refused instead of delegated.
+        _configure_managed_drumsep_checkpoint(sep, model_resolution)
         managed_macos_wrapper = (
             args.route == "wrapper"
             and model_resolution.action != "none"
@@ -1013,7 +1036,9 @@ def run(args: argparse.Namespace) -> int:
         write_result(
             result_json,
             _error_payload(
-                "drumsep_model_load_failed",
+                # A blocked acquisition must report why it was blocked; the generic load-failure
+                # reason is only the fallback for an unexpected exception.
+                getattr(exc, "reason", "") or "drumsep_model_load_failed",
                 "stage2_model_load",
                 f"{type(exc).__name__}: {exc}",
                 traceback=traceback.format_exc(),
