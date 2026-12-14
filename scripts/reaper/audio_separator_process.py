@@ -1662,49 +1662,85 @@ def _expected_direct_dks_sha256(filename: str) -> Optional[str]:
     return DIRECT_DKS_MODEL_EXPECTED_SHA256.get(str(filename))
 
 
+# A pin this caller can judge is a lowercase 64-hex SHA-256, the same rule
+# stemwerk_model_catalog._pin_is_checkable applies to a declared asset. It is
+# mirrored here because this caller's table carries pins without the size half,
+# and the two must answer the same file the same way; the test suite asserts
+# that agreement rather than relying on the comment.
+_CHECKABLE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _direct_dks_asset_outcome(detail: str) -> str:
+    """The outcome word of an answer: everything before the detail that follows it."""
+    return str(detail).split(":", 1)[0]
+
+
 def _direct_dks_asset_hash_ok(target: Path, filename: str) -> Tuple[bool, str]:
     """Verify target's content against the pinned expected SHA-256 for filename.
 
-    A filename with no entry in DIRECT_DKS_MODEL_EXPECTED_SHA256 is treated as
-    unpinned and passes (the asset_map this is called against always carries
-    exactly the two DrumSep filenames in practice, but this stays permissive
-    for any other entry rather than failing closed on an unrelated file)."""
+    The answer is one of L3's outcomes as the outcome word, with the established integrity detail kept after it
+    for ``invalid``, so the readiness detail the worker returns can name the condition it found. Presence is
+    answered before the pin, in L3's order. A table entry that is not a checkable pin is ``unpinned`` and is
+    never reported verified: this caller cannot judge such a member, and that pin has to be repaired at its
+    source. A filename the table does not carry stays outside
+    this caller's scope -- in practice the asset_map it is called against always carries exactly the two pinned
+    DrumSep members -- and keeps its existing behaviour, because resolving membership through the registry here
+    would change accepted fixture behaviour other tests depend on; the unowned half of the vocabulary is left
+    for the next slice rather than settled here. A pass is reserved for content that matches a checkable pin."""
     expected = _expected_direct_dks_sha256(filename)
-    if expected is None:
-        return True, "no_expected_hash"
     if not target.exists():
         return False, "missing"
+    if expected is None:
+        return True, "no_expected_hash"
+    if not _CHECKABLE_SHA256_RE.match(str(expected)):
+        return False, "unpinned"
     actual = hashlib.sha256(target.read_bytes()).hexdigest()
     if actual != expected:
-        return False, f"{DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON}:{filename}:expected={expected}:actual={actual}"
+        return False, f"invalid:{DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON}:{filename}:expected={expected}:actual={actual}"
     return True, "ok"
 
 
-def _evict_direct_dks_asset_if_hash_mismatched(target: Path, filename: str) -> bool:
-    """Return True if target is present and hash-valid (or unpinned).
+def _judge_direct_dks_asset(target: Path, ok: bool, detail: str) -> bool:
+    """Apply the single removal decision for one asset answer.
 
-    A present-but-mismatched file is deleted here so it can never be silently
-    reused as a valid cache hit -- the caller re-downloads it instead."""
-    if not target.exists():
-        return False
-    ok, detail = _direct_dks_asset_hash_ok(target, filename)
+    A removal decision requires a pin that can be judged: only a content mismatch against a checkable pin
+    is deleted here, so it can never be silently reused as a valid cache hit -- the caller re-downloads it
+    instead. A member whose pin cannot be judged, such as an ``unpinned`` one, is preserved byte-identical.
+    """
     if ok:
         return True
-    print(f"drumsep_cache_integrity_failed target={target} detail={detail}", file=sys.stderr)
-    try:
-        target.unlink()
-    except OSError:
-        pass
+    if _direct_dks_asset_outcome(detail) == "invalid":
+        print(f"drumsep_cache_integrity_failed target={target} detail={detail}", file=sys.stderr)
+        try:
+            target.unlink()
+        except OSError:
+            pass
     return False
 
 
+def _evict_direct_dks_asset_if_hash_mismatched(target: Path, filename: str) -> bool:
+    """Return True when target is present and this caller can accept it: content matches a checkable pin, or
+    the filename is outside the table's scope. A present-but-mismatched file against a checkable pin is
+    deleted here so it can never be silently reused as a valid cache hit -- the caller re-downloads it.
+    """
+    if not target.exists():
+        return False
+    return _judge_direct_dks_asset(target, *_direct_dks_asset_hash_ok(target, filename))
+
+
 def _direct_dks_assets_ready(model_cache_dir: Path, asset_map: Dict[str, str]) -> Tuple[bool, List[str]]:
-    missing_targets: List[str] = []
+    """Fail closed on every answer that is not a pass.
+
+    Each entry names the condition found, so the detail the worker returns can distinguish a member whose pin
+    must be repaired at its source from a genuinely absent one, instead of listing both as the same thing.
+    Nothing is removed by a decision that cannot be made."""
+    unready: List[str] = []
     for filename in asset_map:
         target = model_cache_dir / str(filename)
-        if not _evict_direct_dks_asset_if_hash_mismatched(target, str(filename)):
-            missing_targets.append(str(target))
-    return len(missing_targets) == 0, missing_targets
+        ok, detail = _direct_dks_asset_hash_ok(target, str(filename))
+        if not _judge_direct_dks_asset(target, ok, detail):
+            unready.append(f"{target}:{detail}")
+    return len(unready) == 0, unready
 
 
 def _validate_direct_dks_yaml(asset_map: Dict[str, str], model_cache_dir: Path, model_name: str) -> Tuple[bool, str]:
@@ -4763,6 +4799,11 @@ def _resolve_dereverb_model(model_cache_dir):
     stable reason when the model is absent, incomplete, invalid or has no
     pinned local loading spec. Never downloads anything and never substitutes
     another model.
+
+    The reason names the condition L3 found: each outcome of `verify_model_asset` keeps its own word under
+    the `dereverb_model_` prefix, so a declared asset whose pin cannot be checked is reported as
+    `unpinned` and a file no declared identity owns as `unowned`, not collapsed into a content mismatch.
+    Only `ok` proceeds to the MD5 binding step.
     """
     catalog = _load_plus_model_catalog()
     ident = catalog.resolve_model_identity(DEREVERB_MODEL_LOGICAL_ID)
@@ -4773,10 +4814,9 @@ def _resolve_dereverb_model(model_cache_dir):
         raise RuntimeError("dereverb_model_unresolved:no_primary_asset")
     model_path = Path(model_cache_dir) / primary
     status = catalog.verify_model_asset(str(model_path), primary)
-    if status == "missing":
-        raise RuntimeError("dereverb_model_missing:%s" % model_path)
     if status != "ok":
-        raise RuntimeError("dereverb_model_invalid:%s" % model_path)
+        # The word is L3's answer verbatim, so the reason cannot drift from the vocabulary.
+        raise RuntimeError("dereverb_model_%s:%s" % (status, model_path))
     spec = catalog.local_mdx_spec(DEREVERB_MODEL_LOGICAL_ID)
     if spec is None:
         raise RuntimeError("dereverb_model_unresolved:no_local_mdx_spec")
