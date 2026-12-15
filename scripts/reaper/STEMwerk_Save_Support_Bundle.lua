@@ -1337,20 +1337,19 @@ local function extBool(key)
     return trim(extStateValue(key)) == "1"
 end
 
-local mainScriptPath = joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "STEMwerk.lua")
-local setupScriptPath = joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "STEMwerk-SETUP.lua")
-local packageVersion = PATH_HELPER and PATH_HELPER.resolveVersion(SCRIPT_DIR) or readVersionHeader(mainScriptPath)
-local mainHeaderVersion = readVersionHeader(mainScriptPath)
-local setupVersion = readVersionHeader(setupScriptPath)
+local packageVersion, mainHeaderVersion, setupVersion
+do
+    local mainScriptPath = joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "STEMwerk.lua")
+    local setupScriptPath = joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "STEMwerk-SETUP.lua")
+    packageVersion = PATH_HELPER and PATH_HELPER.resolveVersion(SCRIPT_DIR) or readVersionHeader(mainScriptPath)
+    mainHeaderVersion = readVersionHeader(mainScriptPath)
+    setupVersion = readVersionHeader(setupScriptPath)
+end
 
 local runtimeBase, runtimeBaseSource = detectRuntimeBase()
 local runtimePaths = getRuntimePaths(runtimeBase)
-local bootstrapEnvPath = joinPath(runtimePaths.runtimeState, "bootstrap.env")
-local capabilitiesEnvPath = joinPath(runtimePaths.runtimeState, "capabilities.env")
-local bootstrapPidPath = joinPath(runtimePaths.runtimeState, "bootstrap.pid")
-local bootstrapGuardPath = joinPath(runtimePaths.runtimeState, "bootstrap.guard")
-local runtimeState = readEnvFile(bootstrapEnvPath)
-local capabilityState = readEnvFile(capabilitiesEnvPath)
+local runtimeState = readEnvFile(joinPath(runtimePaths.runtimeState, "bootstrap.env"))
+local capabilityState = readEnvFile(joinPath(runtimePaths.runtimeState, "capabilities.env"))
 local capabilityBootstrapStatus = trim(capabilityState.BOOTSTRAP_STATUS or "")
 local runtimeBootstrapStatus = trim(runtimeState.STATUS or "")
 local capabilityVerification = trim(capabilityState.VERIFICATION or "")
@@ -1378,28 +1377,34 @@ local function resolvedCapabilityValue(key, fallback)
     return trim(fallback or "")
 end
 
-local pythonPathCandidates = {
-    capabilityState.PYTHON_PATH or "",
-    runtimeState.PYTHON_PATH or "",
-    runtimeState.VENV_PYTHON or "",
-    extStateValue("pythonPath"),
-    runtimePaths.venvPython,
-}
-if OS ~= "Windows" then
-    pythonPathCandidates[#pythonPathCandidates + 1] = resolveCommandOnPath("python3")
-    pythonPathCandidates[#pythonPathCandidates + 1] = resolveCommandOnPath("python")
+local detectedPythonPath
+do
+    local pythonPathCandidates = {
+        capabilityState.PYTHON_PATH or "",
+        runtimeState.PYTHON_PATH or "",
+        runtimeState.VENV_PYTHON or "",
+        extStateValue("pythonPath"),
+        runtimePaths.venvPython,
+    }
+    if OS ~= "Windows" then
+        pythonPathCandidates[#pythonPathCandidates + 1] = resolveCommandOnPath("python3")
+        pythonPathCandidates[#pythonPathCandidates + 1] = resolveCommandOnPath("python")
+    end
+    detectedPythonPath = firstUsablePath(pythonPathCandidates)
 end
-local detectedPythonPath = firstUsablePath(pythonPathCandidates)
 
-local ffmpegPathCandidates = {
-    capabilityState.FFMPEG_PATH or "",
-    runtimeState.FFMPEG_PATH or "",
-    extStateValue("ffmpegPath"),
-}
-if OS ~= "Windows" then
-    ffmpegPathCandidates[#ffmpegPathCandidates + 1] = resolveCommandOnPath("ffmpeg")
+local detectedFfmpegPath
+do
+    local ffmpegPathCandidates = {
+        capabilityState.FFMPEG_PATH or "",
+        runtimeState.FFMPEG_PATH or "",
+        extStateValue("ffmpegPath"),
+    }
+    if OS ~= "Windows" then
+        ffmpegPathCandidates[#ffmpegPathCandidates + 1] = resolveCommandOnPath("ffmpeg")
+    end
+    detectedFfmpegPath = firstUsablePath(ffmpegPathCandidates)
 end
-local detectedFfmpegPath = firstUsablePath(ffmpegPathCandidates)
 
 local function detectReaPackVersion(resourcePath)
     local direct = reaper and reaper.ReaPack_GetVersion
@@ -2220,10 +2225,6 @@ local function buildDrumsepRuntimeDiagnostics(runtimeBase, runtimeStateDir, runt
     return lines
 end
 
-local function psLiteral(text)
-    return "'" .. tostring(text or ""):gsub("'", "''") .. "'"
-end
-
 local function tryCreateZipWithPython(bundleParent, bundleDir, zipPath, pythonPath)
     if trim(pythonPath) == "" or not fileExists(pythonPath) then
         return false, "Python runtime unavailable for zip", "python"
@@ -2271,6 +2272,9 @@ end
 local function tryCreateZipWithPowerShell(bundleDir, zipPath)
     if OS ~= "Windows" then
         return false, "PowerShell zip is Windows-only", "powershell"
+    end
+    local function psLiteral(text)
+        return "'" .. tostring(text or ""):gsub("'", "''") .. "'"
     end
     local script = table.concat({
         "$src = " .. psLiteral(bundleDir),
@@ -2455,11 +2459,11 @@ local function collectStateFiles(runtimeDir, bundleDir, copiedFiles)
     ensureDir(destDir)
     local readyToGoEnvPath = joinPath(runtimeDir, "ready_to_go.env")
 
-    collectExpectedFileStatus(statusLines, "bootstrap.env", bootstrapEnvPath)
-    collectExpectedFileStatus(statusLines, "capabilities.env", capabilitiesEnvPath)
+    collectExpectedFileStatus(statusLines, "bootstrap.env", joinPath(runtimeDir, "bootstrap.env"))
+    collectExpectedFileStatus(statusLines, "capabilities.env", joinPath(runtimeDir, "capabilities.env"))
     collectExpectedFileStatus(statusLines, "ready_to_go.env", readyToGoEnvPath)
-    collectExpectedFileStatus(statusLines, "bootstrap.pid", bootstrapPidPath)
-    collectExpectedFileStatus(statusLines, "bootstrap.guard", bootstrapGuardPath)
+    collectExpectedFileStatus(statusLines, "bootstrap.pid", joinPath(runtimeDir, "bootstrap.pid"))
+    collectExpectedFileStatus(statusLines, "bootstrap.guard", joinPath(runtimeDir, "bootstrap.guard"))
 
     for _, name in ipairs(enumerateFiles(runtimeDir)) do
         local src = joinPath(runtimeDir, name)

@@ -150,3 +150,29 @@ def test_r1b_confirmed_unowned_and_required_managed_assets_keep_contract(tmp_pat
     managed_target.write_bytes(b"tampered")
     bad_ok, bad_detail = work._direct_dks_asset_hash_ok(managed_target, managed_name)
     assert bad_ok is False and bad_detail.startswith("invalid:asset_integrity_mismatch:"), bad_detail
+
+
+# --- R1-C: STEMwerk_Save_Support_Bundle.lua top-level local ceiling ---
+
+
+def test_r1c_support_bundle_top_level_locals_have_compiler_headroom(tmp_path):
+    import shutil
+    import subprocess
+
+    bundle = ROOT / "scripts" / "reaper" / "STEMwerk_Save_Support_Bundle.lua"
+    src = bundle.read_text(encoding="utf-8")
+    top_locals = [
+        line for line in src.splitlines()
+        if line.startswith("local ") and not line.startswith("local --")
+    ]
+    assert len(top_locals) <= 195, f"expected <= 195 top-level locals, got {len(top_locals)}"
+
+    luac = shutil.which("luac5.4") or shutil.which("luac")
+    if luac:
+        # Must compile directly and still compile when harnesses prepend >= 5 top-level locals.
+        subprocess.check_call([luac, "-p", str(bundle)])
+        prologue = "\n".join(f"local _r1c_probe_{i} = {i}" for i in range(6)) + "\n"
+        probe = tmp_path / "support_bundle_headroom_probe.lua"
+        probe.write_text(prologue + src, encoding="utf-8")
+        subprocess.check_call([luac, "-p", str(probe)])
+
