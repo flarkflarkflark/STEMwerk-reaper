@@ -1554,16 +1554,18 @@ def _resolve_direct_dks_model_catalog_entry(requested_model: str, model_cache_di
         entry = other_network.get(DIRECT_DKS_MODEL_ENTRY_NAME, {}) or {}
         if not isinstance(entry, dict):
             continue
-        # A consumed entry is used only when it can express the pair it is consumed as: names to strings.
-        # A present entry that cannot is named as a condition instead of being stringified into a value.
-        # Emptiness is not content, so an entry with nothing consumable keeps its own answer. Mirrored at
-        # the helper's consumption point because neither module can import the other.
-        if not all(isinstance(key, str) and isinstance(value, str) for key, value in entry.items()):
-            return resolved_default, {}, path, checked_paths, "catalog_entry_unusable"
-        normalized = {key: value for key, value in entry.items() if value.strip()}
-        if not normalized:
+        # A consumed entry is used only when it can express the pair it is consumed as: non-blank
+        # names to non-blank strings. A present entry that cannot is named as a condition instead of
+        # being stringified or silently filtered. Genuinely empty `{}` keeps its own answer. Mirrored
+        # at the helper's consumption point because neither module can import the other.
+        if not entry:
             return resolved_default, {}, path, checked_paths, "catalog_entry_empty"
-        return resolved_default, normalized, path, checked_paths, "ok"
+        if not all(
+            isinstance(key, str) and bool(key.strip()) and isinstance(value, str) and bool(value.strip())
+            for key, value in entry.items()
+        ):
+            return resolved_default, {}, path, checked_paths, "catalog_entry_unusable"
+        return resolved_default, dict(entry), path, checked_paths, "ok"
 
     fallback_assets = _builtin_direct_dks_asset_map()
     return resolved_default, fallback_assets, None, checked_paths, "builtin_fallback"
@@ -1909,6 +1911,15 @@ def _format_direct_dks_backend_limit_detail(payload: Dict[str, Any]) -> str:
 
 
 def _download_direct_dks_assets(model_cache_dir: Path, asset_map: Dict[str, str]) -> Tuple[bool, str]:
+    # Resolve every required registry pin upfront before touching directories or the network so an
+    # unreadable or invalid registry fails closed with zero acquisition side effects.
+    expected_by_file: Dict[str, Optional[str]] = {}
+    for filename in asset_map:
+        try:
+            expected_by_file[filename] = _expected_direct_dks_sha256(filename)
+        except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            return False, f"registry_unreadable:{filename}:{detail}"
     for filename, url in asset_map.items():
         target = model_cache_dir / filename
         if _evict_direct_dks_asset_if_hash_mismatched(target, str(filename)):
@@ -1924,11 +1935,7 @@ def _download_direct_dks_assets(model_cache_dir: Path, asset_map: Dict[str, str]
             with urllib.request.urlopen(url, timeout=120) as response:
                 data = response.read()
             digest = hashlib.sha256(data).hexdigest()
-            try:
-                expected = _expected_direct_dks_sha256(filename)
-            except Exception as exc:
-                detail = str(exc).strip() or type(exc).__name__
-                return False, f"registry_unreadable:{filename}:{detail}"
+            expected = expected_by_file[filename]
             if expected is not None and digest != expected:
                 print(
                     f"drumsep_cache_error={filename}|{url}|{DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON}: "
@@ -1976,6 +1983,19 @@ def _direct_dks_preflight_check(
     if str(os.environ.get("STEMWERK_PROCESSING_MAY_DOWNLOAD", "")).strip().lower() in {"0", "false", "no"}:
         allow_downloads = False
     print(f"processing_may_download={'yes' if allow_downloads else 'no'}", file=sys.stderr)
+    for filename in asset_map:
+        try:
+            _expected_direct_dks_sha256(filename)
+        except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            if not allow_downloads:
+                return (
+                    False,
+                    requested_model,
+                    resolved_model,
+                    f"processing_download_blocked:asset_ready_check_failed:{model_cache_dir / filename}:registry_unreadable:{detail}",
+                )
+            return False, requested_model, resolved_model, f"registry_unreadable:{filename}:{detail}"
     if allow_downloads:
         ok, check_detail = _ensure_runtime_download_checks_has_drumsep(
             model_cache_dir,
@@ -5695,13 +5715,22 @@ def _verify_plus_loader_assets(cache_dir: Path, logical_id: str, reason_prefix: 
     if not model:
         raise RuntimeError(f"{logical_id}_model_unresolved")
     prefix = reason_prefix or f"{logical_id}_model"
-    for asset in model.get("assets") or []:
-        filename = str(asset.get("file") or "")
+    assets = model.get("assets")
+    if not isinstance(assets, list) or not assets:
+        raise RuntimeError(f"{prefix}_invalid:missing_assets")
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise RuntimeError(f"{prefix}_invalid:malformed_asset_entry")
+        filename = asset.get("file")
+        if not isinstance(filename, str) or not filename.strip():
+            raise RuntimeError(f"{prefix}_invalid:missing_asset_filename")
         target = Path(cache_dir) / filename
         if not target.exists():
             raise RuntimeError(f"{prefix}_missing:{filename}")
         declared_size = asset.get("size")
-        if isinstance(declared_size, int) and declared_size >= 0 and target.stat().st_size != declared_size:
+        if not isinstance(declared_size, int) or isinstance(declared_size, bool) or declared_size <= 0:
+            raise RuntimeError(f"{prefix}_invalid:{filename}:invalid_declared_size")
+        if target.stat().st_size != declared_size:
             raise RuntimeError(f"{prefix}_invalid:{filename}")
     return model
 
