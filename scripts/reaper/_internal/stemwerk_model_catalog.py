@@ -241,6 +241,20 @@ def model_registry() -> Dict[str, Dict]:
     return {**core_models(), **MODEL_CATALOG}
 
 
+def validate_registry() -> Dict[str, Dict]:
+    """Load and validate the authoritative core registry plus additive catalog, failing closed."""
+    return model_registry()
+
+
+def asset_pin_info(filename: str) -> Tuple[bool, Optional[str], bool]:
+    """Return ``(owned, sha256, checkable)`` for ``filename`` against the validated merged registry."""
+    validate_registry()
+    asset = _asset_by_filename(str(filename))
+    if asset is None:
+        return False, None, False
+    return True, asset.get("sha256"), _pin_is_checkable(asset)
+
+
 def _pin_is_checkable(asset: Dict) -> bool:
     """Whether a declared pin can be verified: a positive integer size and a lowercase 64-hex SHA-256."""
     size = asset.get("size")

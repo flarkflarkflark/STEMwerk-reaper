@@ -28,7 +28,7 @@ import time
 import urllib.request
 import yaml
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 StemSeparator = None
 get_available_devices = None
@@ -1681,23 +1681,24 @@ def _direct_dks_yaml_filename(asset_map: Dict[str, str]) -> str:
 def _expected_direct_dks_sha256(filename: str) -> Optional[str]:
     """The pin this caller judges a filename by, or None when no identity owns it.
 
-    The managed pair is declared here and judged by this caller's own table (also the test-only injection
-    point). Every other filename in the managed map is judged by the merged registry's pin, so a member the
-    table does not re-declare is not passed unexamined; a filename no declared identity owns has no pin at
-    all and answers None. A registry that cannot be read or fails required completeness validation fails
-    closed by raising instead of returning None; a registry-owned member with an uncheckable pin returns an
-    empty string so callers classify it as ``unpinned`` rather than ``unowned``.
+    Authoritative core-registry validation always executes first, regardless of whether the filename
+    belongs to the managed DrumSep pair or an arbitrary asset map entry. Only after registry
+    completeness and pin integrity succeed are managed pins read from this caller's table (which
+    preserves the six accepted DrumSep fixture overrides without bypassing registry validation). A
+    registry-owned member with an uncheckable pin returns an empty string so callers classify it as
+    ``unpinned`` rather than ``unowned``.
     """
     name = str(filename)
+    catalog = _load_plus_model_catalog()
+    catalog.validate_registry()
     if name in DIRECT_DKS_DECLARED_FILENAMES:
         return DIRECT_DKS_MODEL_EXPECTED_SHA256.get(name)
-    catalog = _load_plus_model_catalog()
-    asset = catalog._asset_by_filename(name)
-    if asset is None:
+    owned, sha256, checkable = catalog.asset_pin_info(name)
+    if not owned:
         return None
-    if not catalog._pin_is_checkable(asset):
+    if not checkable:
         return ""
-    return asset.get("sha256")
+    return sha256
 
 
 # A pin this caller can judge is a lowercase 64-hex SHA-256, the same rule
@@ -1708,23 +1709,38 @@ def _expected_direct_dks_sha256(filename: str) -> Optional[str]:
 _CHECKABLE_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 
+class _DirectDksPinValidation(NamedTuple):
+    ok: bool
+    expected_by_file: Dict[str, Optional[str]]
+    failed_file: str
+    reason: str
+
+
 def _validate_direct_dks_registry_pins(
     asset_map: Dict[str, str],
     *,
     reject_unpinned: bool = True,
-) -> Tuple[bool, Dict[str, Optional[str]], str, str]:
-    """Resolve and validate every pin in asset_map before acquisition or catalog writes."""
+) -> _DirectDksPinValidation:
+    """Unconditionally validate the authoritative core registry and every pin in asset_map
+    before any download_checks write, directory creation, or network acquisition."""
+    first_file = next(iter(asset_map), DIRECT_DKS_MODEL_FILENAME)
+    try:
+        catalog = _load_plus_model_catalog()
+        catalog.validate_registry()
+    except Exception as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        return _DirectDksPinValidation(False, {}, str(first_file), f"registry_unreadable:{detail}")
     expected_by_file: Dict[str, Optional[str]] = {}
     for filename in asset_map:
         try:
             expected = _expected_direct_dks_sha256(filename)
         except Exception as exc:
             detail = str(exc).strip() or type(exc).__name__
-            return False, {}, str(filename), f"registry_unreadable:{detail}"
+            return _DirectDksPinValidation(False, {}, str(filename), f"registry_unreadable:{detail}")
         if reject_unpinned and expected is not None and not _CHECKABLE_SHA256_RE.fullmatch(str(expected)):
-            return False, {}, str(filename), "unpinned"
+            return _DirectDksPinValidation(False, {}, str(filename), "unpinned")
         expected_by_file[filename] = expected
-    return True, expected_by_file, "", ""
+    return _DirectDksPinValidation(True, expected_by_file, "", "")
 
 
 def _direct_dks_asset_outcome(detail: str) -> str:
@@ -1939,14 +1955,12 @@ def _format_direct_dks_backend_limit_detail(payload: Dict[str, Any]) -> str:
 def _download_direct_dks_assets(model_cache_dir: Path, asset_map: Dict[str, str]) -> Tuple[bool, str]:
     # Resolve every required registry pin upfront before touching directories or the network so an
     # unreadable, incomplete, or unpinned registry fails closed with zero acquisition side effects.
-    pins_ok, expected_by_file, bad_file, pin_reason = _validate_direct_dks_registry_pins(
-        asset_map,
-        reject_unpinned=True,
-    )
-    if not pins_ok:
-        if pin_reason.startswith("registry_unreadable:"):
-            return False, f"registry_unreadable:{bad_file}:{pin_reason.split(':', 1)[1]}"
-        return False, f"{pin_reason}:{bad_file}"
+    validation = _validate_direct_dks_registry_pins(asset_map, reject_unpinned=True)
+    if not validation.ok:
+        if validation.reason.startswith("registry_unreadable:"):
+            return False, f"registry_unreadable:{validation.failed_file}:{validation.reason.split(':', 1)[1]}"
+        return False, f"{validation.reason}:{validation.failed_file}"
+    expected_by_file = validation.expected_by_file
     for filename, url in asset_map.items():
         target = model_cache_dir / filename
         if _evict_direct_dks_asset_if_hash_mismatched(target, str(filename)):
@@ -2010,21 +2024,23 @@ def _direct_dks_preflight_check(
     if str(os.environ.get("STEMWERK_PROCESSING_MAY_DOWNLOAD", "")).strip().lower() in {"0", "false", "no"}:
         allow_downloads = False
     print(f"processing_may_download={'yes' if allow_downloads else 'no'}", file=sys.stderr)
-    pins_ok, _expected_by_file, bad_file, pin_reason = _validate_direct_dks_registry_pins(
-        asset_map,
-        reject_unpinned=allow_downloads,
-    )
-    if not pins_ok:
+    validation = _validate_direct_dks_registry_pins(asset_map, reject_unpinned=allow_downloads)
+    if not validation.ok:
         if not allow_downloads:
             return (
                 False,
                 requested_model,
                 resolved_model,
-                f"processing_download_blocked:asset_ready_check_failed:{model_cache_dir / bad_file}:{pin_reason}",
+                f"processing_download_blocked:asset_ready_check_failed:{model_cache_dir / validation.failed_file}:{validation.reason}",
             )
-        if pin_reason.startswith("registry_unreadable:"):
-            return False, requested_model, resolved_model, f"registry_unreadable:{bad_file}:{pin_reason.split(':', 1)[1]}"
-        return False, requested_model, resolved_model, f"{pin_reason}:{bad_file}"
+        if validation.reason.startswith("registry_unreadable:"):
+            return (
+                False,
+                requested_model,
+                resolved_model,
+                f"registry_unreadable:{validation.failed_file}:{validation.reason.split(':', 1)[1]}",
+            )
+        return False, requested_model, resolved_model, f"{validation.reason}:{validation.failed_file}"
     if allow_downloads:
         ok, check_detail = _ensure_runtime_download_checks_has_drumsep(
             model_cache_dir,
