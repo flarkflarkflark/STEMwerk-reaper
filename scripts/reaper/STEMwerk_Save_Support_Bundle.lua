@@ -6851,7 +6851,9 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
 
         if not writeFile(helperPath, helperProgram, "wb") then
             os.remove(helperPath)
-            os.remove(scratchDir)
+            if not os.remove(scratchDir) and OS == "Windows" then
+                execCommand("cmd", {"/c", "rd", scratchDir}, 5000)
+            end
             return nil, "helper write failed"
         end
 
@@ -6886,7 +6888,9 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
 
         -- Reached on every outcome: success, non-zero exit and timeout.
         os.remove(helperPath)
-        os.remove(scratchDir)
+        if not os.remove(scratchDir) and OS == "Windows" then
+            execCommand("cmd", {"/c", "rd", scratchDir}, 5000)
+        end
         if reason ~= "" then
             return nil, reason
         end
