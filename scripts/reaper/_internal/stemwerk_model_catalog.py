@@ -146,6 +146,38 @@ REQUIRED_CORE_MODEL_IDS: Tuple[str, ...] = (
     "drumsep",
 )
 
+# Authoritative required core model primary assets and complete read-set membership
+# matching stemwerk_core_models.json. Enforced during core_models() loading so a
+# partially populated, substituted, duplicate, or unpinned core registry fails closed
+# rather than silently downgrading required assets to `unowned`.
+REQUIRED_CORE_MODEL_CONTRACT: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "normal.fast": (
+        "htdemucs.yaml",
+        ("htdemucs.yaml", "955717e8-8726e21a.th"),
+    ),
+    "normal.quality": (
+        "htdemucs_ft.yaml",
+        (
+            "htdemucs_ft.yaml",
+            "f7e0c4bc-ba3fe64a.th",
+            "d12395a8-e57c48e6.th",
+            "92cfc3b6-ef3bcb9c.th",
+            "04573f0d-f3cf25b2.th",
+        ),
+    ),
+    "normal.sixstem": (
+        "htdemucs_6s.yaml",
+        ("htdemucs_6s.yaml", "5c90dfd2-34c22ccb.th"),
+    ),
+    "drumsep": (
+        "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt",
+        (
+            "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt",
+            "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.yaml",
+        ),
+    ),
+}
+
 
 def _validate_core_models_structure(parsed: object) -> Dict[str, Dict]:
     if not isinstance(parsed, dict) or not parsed:
@@ -153,19 +185,36 @@ def _validate_core_models_structure(parsed: object) -> Dict[str, Dict]:
     for required_id in REQUIRED_CORE_MODEL_IDS:
         if required_id not in parsed:
             raise ValueError("model_registry_source_unreadable")
+    seen_files = set()
     for logical_id, entry in parsed.items():
         if not isinstance(logical_id, str) or not logical_id.strip():
             raise ValueError("model_registry_source_unreadable")
         if not isinstance(entry, dict):
             raise ValueError("model_registry_source_unreadable")
+        declared_id = entry.get("logical_id")
+        if declared_id is not None and declared_id != logical_id:
+            raise ValueError("model_registry_source_unreadable")
         assets = entry.get("assets")
         if not isinstance(assets, list) or not assets:
             raise ValueError("model_registry_source_unreadable")
+        model_files_seen = set()
         for asset in assets:
             if not isinstance(asset, dict):
                 raise ValueError("model_registry_source_unreadable")
             file_name = asset.get("file")
-            if not isinstance(file_name, str) or not file_name.strip():
+            if not isinstance(file_name, str) or not file_name.strip() or file_name != file_name.strip():
+                raise ValueError("model_registry_source_unreadable")
+            if file_name in seen_files:
+                raise ValueError("model_registry_source_unreadable")
+            if not _pin_is_checkable(asset):
+                raise ValueError("model_registry_source_unreadable")
+            seen_files.add(file_name)
+            model_files_seen.add(file_name)
+        if logical_id in REQUIRED_CORE_MODEL_CONTRACT:
+            expected_primary, expected_files = REQUIRED_CORE_MODEL_CONTRACT[logical_id]
+            if entry.get("primary_asset") != expected_primary:
+                raise ValueError("model_registry_source_unreadable")
+            if len(assets) != len(expected_files) or model_files_seen != set(expected_files):
                 raise ValueError("model_registry_source_unreadable")
     return parsed
 
