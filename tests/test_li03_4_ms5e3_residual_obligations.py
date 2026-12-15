@@ -97,12 +97,13 @@ def test_the_loader_read_descriptor_is_checked_before_the_stage_creates_a_worksp
     assert descriptor in err, "the missing loader-read descriptor is the condition, not the weights"
 
 
-def test_the_extract_route_creates_its_stage2_workspace_only_after_its_preflight():
-    """Structural: the extract-DKS branch is inline in ``main`` and has no runtime harness.
+def test_the_extract_route_creates_its_stage_workspaces_only_after_preflight():
+    """Structural ordering guard complementing the executed behavioral contract in
+    ``test_add_extract_dks_rejected_request_creates_no_stage_workspace``.
 
-    Stage 1 runs before stage 2's preflight, so its own workspace may exist first; stage 2's must not
-    exist until that preflight has accepted the request. The names are the ones
-    ``test_dependency_constraints.py`` already pins, so this asserts ordering, not new names.
+    Both ``stage1_root`` and ``stage2_root`` must be created only after
+    ``_direct_dks_preflight_check`` has accepted the request, so a rejected
+    extract-DKS run leaves neither stage workspace behind.
     """
     work = _load(PROCESS, "audio_separator_process_e3_extract")
     source = inspect.getsource(work.main)
