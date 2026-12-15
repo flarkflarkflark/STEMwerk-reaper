@@ -139,6 +139,37 @@ _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _B64_SHA256_RE = re.compile(r"\A[A-Za-z0-9_-]+={0,2}\Z")
 
 
+REQUIRED_CORE_MODEL_IDS: Tuple[str, ...] = (
+    "normal.fast",
+    "normal.quality",
+    "normal.sixstem",
+    "drumsep",
+)
+
+
+def _validate_core_models_structure(parsed: object) -> Dict[str, Dict]:
+    if not isinstance(parsed, dict) or not parsed:
+        raise ValueError("model_registry_source_unreadable")
+    for required_id in REQUIRED_CORE_MODEL_IDS:
+        if required_id not in parsed:
+            raise ValueError("model_registry_source_unreadable")
+    for logical_id, entry in parsed.items():
+        if not isinstance(logical_id, str) or not logical_id.strip():
+            raise ValueError("model_registry_source_unreadable")
+        if not isinstance(entry, dict):
+            raise ValueError("model_registry_source_unreadable")
+        assets = entry.get("assets")
+        if not isinstance(assets, list) or not assets:
+            raise ValueError("model_registry_source_unreadable")
+        for asset in assets:
+            if not isinstance(asset, dict):
+                raise ValueError("model_registry_source_unreadable")
+            file_name = asset.get("file")
+            if not isinstance(file_name, str) or not file_name.strip():
+                raise ValueError("model_registry_source_unreadable")
+    return parsed
+
+
 def core_models() -> Dict[str, Dict]:
     """The registry source, parsed once and cached. Entries are the parsed descriptors themselves."""
     global _CORE_MODELS
@@ -147,9 +178,7 @@ def core_models() -> Dict[str, Dict]:
             parsed = json.loads(REGISTRY_SOURCE_PATH.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ValueError("model_registry_source_unreadable") from exc
-        if not isinstance(parsed, dict):
-            raise ValueError("model_registry_source_unreadable")
-        _CORE_MODELS = parsed
+        _CORE_MODELS = _validate_core_models_structure(parsed)
     return _CORE_MODELS
 
 
