@@ -1,0 +1,152 @@
+"""Behavioral contracts for LI-03.4 MS6-R1 corrective slices (R1-B..D and findings)."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import socket
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+PROCESS = ROOT / "scripts" / "reaper" / "audio_separator_process.py"
+CATALOG_PATH = ROOT / "scripts" / "reaper" / "_internal" / "stemwerk_model_catalog.py"
+
+
+class NetworkAttempt(RuntimeError):
+    pass
+
+
+@pytest.fixture(autouse=True)
+def network_attempts(monkeypatch):
+    attempts = []
+
+    def refuse(name):
+        def _refuse(*args, **kwargs):
+            attempts.append((name, repr(args)[:200]))
+            raise NetworkAttempt(f"network attempt during verification: {name}")
+        return _refuse
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse("socket.getaddrinfo"))
+    monkeypatch.setattr(socket, "create_connection", refuse("socket.create_connection"))
+    monkeypatch.setattr(socket.socket, "connect", refuse("socket.socket.connect"))
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse("socket.socket.connect_ex"))
+    monkeypatch.setattr(urllib.request, "urlopen", refuse("urllib.request.urlopen"))
+    try:
+        import requests
+
+        monkeypatch.setattr(requests.Session, "request", refuse("requests.Session.request"))
+        monkeypatch.setattr(requests.Session, "send", refuse("requests.Session.send"))
+    except ImportError:
+        pass
+    yield attempts
+    assert attempts == [], f"unexpected network access: {attempts}"
+
+
+def _load(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# --- R1-B: registry unreadable must fail closed, distinct from confirmed unowned ---
+
+
+def test_r1b_unreadable_registry_fails_closed_without_deleting_or_passing_readiness(
+    tmp_path, monkeypatch, capsys
+):
+    work = _load(PROCESS, "audio_separator_process_r1b_unreadable")
+    cat = _load(CATALOG_PATH, "stemwerk_model_catalog_r1b_unreadable")
+    cat.REGISTRY_SOURCE_PATH = tmp_path / "missing_stemwerk_core_models.json"
+    monkeypatch.setattr(work, "_load_plus_model_catalog", lambda: cat)
+
+    name = "htdemucs.yaml"
+    original = b"present-but-unverifiable-without-registry"
+    models = tmp_path / "models"
+    models.mkdir()
+    target = models / name
+    target.write_bytes(original)
+
+    ok, detail = work._direct_dks_asset_hash_ok(target, name)
+    assert ok is False, f"unreadable registry passed asset check as {detail!r}"
+    assert not detail.startswith("unowned"), f"unreadable registry misclassified as unowned: {detail!r}"
+    assert "registry_unreadable" in detail, detail
+
+    ready, unready = work._direct_dks_assets_ready(models, {name: "https://example.invalid/htdemucs.yaml"})
+    err = capsys.readouterr().err
+    assert ready is False, "unreadable registry must not produce ready=True"
+    assert len(unready) == 1 and "registry_unreadable" in unready[0], unready
+    assert "drumsep_unowned_asset=" not in err, "unreadable registry must not log asset as confirmed unowned"
+    assert target.read_bytes() == original, "unreadable registry must not delete or modify files"
+    assert work._evict_direct_dks_asset_if_hash_mismatched(target, name) is False
+    assert target.read_bytes() == original
+
+    # Preflight with allow_downloads=False must fail closed with processing_download_blocked.
+    monkeypatch.setattr(work, "_find_repo_download_checks_path", lambda: None)
+    checks = {section: {} for section in work.AUDIO_SEPARATOR_REQUIRED_CATALOG_SECTIONS}
+    checks["other_network_list_new"] = {
+        work.DIRECT_DKS_MODEL_ENTRY_NAME: {name: "https://example.invalid/htdemucs.yaml"}
+    }
+    (models / "download_checks.json").write_text(json.dumps(checks), encoding="utf-8")
+    pf_ok, _, _, pf_detail = work._direct_dks_preflight_check(
+        work.DIRECT_DKS_MODEL_ALIAS, models, allow_downloads=False
+    )
+    assert pf_ok is False
+    assert str(pf_detail).startswith("processing_download_blocked:asset_ready_check_failed:"), pf_detail
+    assert "registry_unreadable" in str(pf_detail), pf_detail
+
+
+def test_r1b_catalog_loader_exception_also_fails_closed(tmp_path, monkeypatch):
+    work = _load(PROCESS, "audio_separator_process_r1b_loader_err")
+
+    def boom():
+        raise RuntimeError("catalog_import_broken")
+
+    monkeypatch.setattr(work, "_load_plus_model_catalog", boom)
+    target = tmp_path / "other_model.ckpt"
+    target.write_bytes(b"some bytes")
+
+    ok, detail = work._direct_dks_asset_hash_ok(target, "other_model.ckpt")
+    assert ok is False, f"broken catalog loader passed as {detail!r}"
+    assert "registry_unreadable" in detail, detail
+    assert target.read_bytes() == b"some bytes"
+
+
+def test_r1b_confirmed_unowned_and_required_managed_assets_keep_contract(tmp_path, monkeypatch, capsys):
+    work = _load(PROCESS, "audio_separator_process_r1b_owned")
+    cat = _load(CATALOG_PATH, "stemwerk_model_catalog_r1b_owned")
+    monkeypatch.setattr(work, "_load_plus_model_catalog", lambda: cat)
+
+    # Confirmed unowned from a readable registry is preserved and ignored by readiness.
+    unowned_name = "confirmed_unowned_note.bin"
+    unowned_target = tmp_path / unowned_name
+    unowned_target.write_bytes(b"user-note")
+    assert work._direct_dks_asset_hash_ok(unowned_target, unowned_name) == (True, "unowned")
+    ready, unready = work._direct_dks_assets_ready(tmp_path, {unowned_name: "https://example.invalid"})
+    err = capsys.readouterr().err
+    assert ready is True and unready == []
+    assert f"drumsep_unowned_asset={unowned_target}" in err
+    assert unowned_target.read_bytes() == b"user-note"
+
+    # Required managed assets still verify against checkable pins and reject mismatches.
+    managed_name = work.DIRECT_DKS_MODEL_YAML
+    managed_target = tmp_path / managed_name
+    payload = b"valid yaml bytes"
+    managed_target.write_bytes(payload)
+    monkeypatch.setattr(
+        work,
+        "DIRECT_DKS_MODEL_EXPECTED_SHA256",
+        {
+            work.DIRECT_DKS_MODEL_FILENAME: work.DIRECT_DKS_MODEL_CKPT_SHA256,
+            managed_name: hashlib.sha256(payload).hexdigest(),
+        },
+    )
+    assert work._direct_dks_asset_hash_ok(managed_target, managed_name) == (True, "ok")
+    managed_target.write_bytes(b"tampered")
+    bad_ok, bad_detail = work._direct_dks_asset_hash_ok(managed_target, managed_name)
+    assert bad_ok is False and bad_detail.startswith("invalid:asset_integrity_mismatch:"), bad_detail

@@ -1682,16 +1682,13 @@ def _expected_direct_dks_sha256(filename: str) -> Optional[str]:
     The managed pair is declared here and judged by this caller's own table (also the test-only injection
     point). Every other filename in the managed map is judged by the merged registry's pin, so a member the
     table does not re-declare is not passed unexamined; a filename no declared identity owns has no pin at
-    all and answers None. A registry that cannot be read fails closed: no answer, never a pass.
+    all and answers None. A registry that cannot be read fails closed by raising instead of returning None.
     """
     name = str(filename)
     if name in DIRECT_DKS_DECLARED_FILENAMES:
         return DIRECT_DKS_MODEL_EXPECTED_SHA256.get(name)
-    try:
-        catalog = _load_plus_model_catalog()
-        return catalog.expected_sha256(name)
-    except Exception:
-        return None
+    catalog = _load_plus_model_catalog()
+    return catalog.expected_sha256(name)
 
 
 # A pin this caller can judge is a lowercase 64-hex SHA-256, the same rule
@@ -1717,9 +1714,13 @@ def _direct_dks_asset_hash_ok(target: Path, filename: str) -> Tuple[bool, str]:
     source. A filename for which neither this caller's declared pair nor the merged registry declares a pin is
     ``unowned``: it is not judged, not removed and not required by readiness, which is the contract's answer for
     an unowned file. A pass is reserved for content that matches a checkable pin."""
-    expected = _expected_direct_dks_sha256(filename)
     if not target.exists():
         return False, "missing"
+    try:
+        expected = _expected_direct_dks_sha256(filename)
+    except Exception as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        return False, f"registry_unreadable:{detail}"
     if expected is None:
         return True, "unowned"
     if not _CHECKABLE_SHA256_RE.match(str(expected)):
@@ -1923,7 +1924,11 @@ def _download_direct_dks_assets(model_cache_dir: Path, asset_map: Dict[str, str]
             with urllib.request.urlopen(url, timeout=120) as response:
                 data = response.read()
             digest = hashlib.sha256(data).hexdigest()
-            expected = _expected_direct_dks_sha256(filename)
+            try:
+                expected = _expected_direct_dks_sha256(filename)
+            except Exception as exc:
+                detail = str(exc).strip() or type(exc).__name__
+                return False, f"registry_unreadable:{filename}:{detail}"
             if expected is not None and digest != expected:
                 print(
                     f"drumsep_cache_error={filename}|{url}|{DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON}: "
