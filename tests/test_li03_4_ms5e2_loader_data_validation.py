@@ -182,11 +182,21 @@ def test_the_shape_rule_binds_the_field_the_loader_consumes(tmp_path):
         work.DIRECT_DKS_MODEL_FILENAME, tmp_path)
     assert good_status == "ok" and good_assets == {work.DIRECT_DKS_MODEL_FILENAME: "https://example.invalid/model"}
 
-    for entry in ({}, {work.DIRECT_DKS_MODEL_FILENAME: ""}):
-        checks.write_text(json.dumps(_catalog(LOADER_FIELD, entry)), encoding="utf-8")
-        _, _, _, _, empty_status = work._resolve_direct_dks_model_catalog_entry(
+    checks.write_text(json.dumps(_catalog(LOADER_FIELD, {})), encoding="utf-8")
+    _, _, _, _, empty_status = work._resolve_direct_dks_model_catalog_entry(
+        work.DIRECT_DKS_MODEL_FILENAME, tmp_path)
+    assert empty_status == "catalog_entry_empty", f"emptiness is not content, and is not this condition: {empty_status}"
+
+    for bad_blank in (
+        {work.DIRECT_DKS_MODEL_FILENAME: ""},
+        {work.DIRECT_DKS_MODEL_FILENAME: "   "},
+        {"": "https://example.invalid/model"},
+    ):
+        checks.write_text(json.dumps(_catalog(LOADER_FIELD, bad_blank)), encoding="utf-8")
+        _, bad_assets, _, _, bad_status = work._resolve_direct_dks_model_catalog_entry(
             work.DIRECT_DKS_MODEL_FILENAME, tmp_path)
-        assert empty_status == "catalog_entry_empty", f"emptiness is not content, and is not this condition: {empty_status}"
+        assert bad_status == UNUSABLE, f"blank key/value must be unusable, got {bad_status}"
+        assert bad_assets == {}
 
     # The gate is shape-only over its seven named sections; the field the loader consumes is not one of
     # them, which is why the rule has to live at the consumption point.
@@ -221,8 +231,10 @@ def test_the_helper_reports_the_condition_for_the_entry_it_consumes(tmp_path):
     empty = tmp_path / "empty"
     empty.mkdir()
     assert helper._resolve_model_yaml_path(empty, "requested.model")[1] == "missing"
-    checks.write_text(json.dumps({HELPER_FIELD: {"Entry": {"": ""}}}), encoding="utf-8")
+    (empty / "download_checks.json").write_text(json.dumps({HELPER_FIELD: {"Entry": {}}}), encoding="utf-8")
     assert helper._resolve_model_yaml_path(empty, "requested.model")[1] == "missing"
+    (empty / "download_checks.json").write_text(json.dumps({HELPER_FIELD: {"Entry": {"": ""}}}), encoding="utf-8")
+    assert helper._resolve_model_yaml_path(empty, "requested.model") == (None, UNUSABLE)
 
 
 def test_the_two_consumers_apply_the_same_rule_to_the_same_entry(tmp_path):

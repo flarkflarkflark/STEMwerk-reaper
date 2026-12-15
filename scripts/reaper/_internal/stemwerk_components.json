@@ -796,7 +796,7 @@
       ]
     },
     "stemwerk_drumsep_process.py": {
-      "current_sha256": "7dd877c5054e509376613ac343acdeb01736bebf2de79e72e6e07421b1673c77",
+      "current_sha256": "d8d7fbd4e1908e319ad41493a53ba1ee332647ac45671e83c9bd2bf4b7169291",
       "baseline_sha256": "8d80aa2ac0d3c5483a7a944ff5e45eae2e6c0dc20642ffd72a74809075f722bb",
       "reverse_line_edits": [
         [
@@ -811,17 +811,22 @@
         ],
         [
           583,
-          588,
+          591,
           ""
         ],
         [
-          1014,
-          1018,
+          593,
+          594,
+          "                return model_dir / str(yaml_name), \"download_checks\"\n"
+        ],
+        [
+          1017,
+          1021,
           "        if model_resolution.action != \"none\":\n            _configure_managed_drumsep_checkpoint(sep, model_resolution)\n"
         ],
         [
-          1043,
           1046,
+          1049,
           "                \"drumsep_model_load_failed\",\n"
         ]
       ]
