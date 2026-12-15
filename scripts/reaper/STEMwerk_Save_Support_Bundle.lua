@@ -6941,24 +6941,70 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
             return nil, "private scratch folder unavailable", ""
         end
         local helperPath = joinPath(scratchDir, "model_ownership_probe.py")
-        local existingHelper = io.open(helperPath, "rb")
-        if existingHelper then
-            existingHelper:close()
-            return nil, "helper path already exists", ""
+
+        local function writeHelperExclusive(path, content)
+            if type(path) ~= "string" or path == "" or path:find("[\r\n]") then
+                return false, false, "invalid helper path"
+            end
+            -- Prefer C11 exclusive open when the Lua runtime supports "wxb" (e.g. LuaJIT).
+            local okCall, fh, openErr = pcall(io.open, path, "wxb")
+            if okCall then
+                if not fh then
+                    return false, false, tostring(openErr or "file exists")
+                end
+                local wrote = fh:write(content)
+                fh:close()
+                if not wrote then
+                    return false, true, "write failed"
+                end
+                return true, true, ""
+            end
+            -- Lua 5.4 rejects "x" in io.open(); use kernel-atomic exclusive file creation.
+            if OS == "Windows" and type(execPowerShell) == "function" then
+                local psPath = path:gsub("'", "''")
+                local psContent = content:gsub("'", "''")
+                local psScript = "$fs = [System.IO.File]::Open('" .. psPath .. "', "
+                    .. "[System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, "
+                    .. "[System.IO.FileShare]::None); "
+                    .. "try { $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes('" .. psContent .. "'); "
+                    .. "$fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }"
+                local psRc = execPowerShell(psScript, 5000)
+                if psRc == 0 then
+                    return true, true, ""
+                end
+                return false, false, "exclusive create failed"
+            end
+            local pipe, pipeErr = io.popen(
+                "sh -c 'set -C; IFS= read -r target; cat > \"$target\"' 2>/dev/null",
+                "w"
+            )
+            if not pipe then
+                return false, false, tostring(pipeErr or "exclusive create unavailable")
+            end
+            local wOk = pipe:write(path .. "\n" .. content)
+            local cOk, _, pRc = pipe:close()
+            local created = (wOk ~= nil) and ((cOk == true and pRc == 0) or (cOk == 0))
+            if created then
+                return true, true, ""
+            end
+            return false, false, "exclusive create failed"
         end
 
-        local function verifyScratchCleanup(rmHelperOk, rmDirOk)
+        local function verifyScratchCleanup(rmHelperOk, rmDirOk, helperOwned)
             local issues = {}
-            local helperCheck = io.open(helperPath, "rb")
-            if helperCheck then
-                helperCheck:close()
-                issues[#issues + 1] = "helper file still present"
-            elseif not rmHelperOk then
-                issues[#issues + 1] = "helper cleanup failed"
+            if helperOwned then
+                local helperCheck = io.open(helperPath, "rb")
+                if helperCheck then
+                    helperCheck:close()
+                    issues[#issues + 1] = "helper file still present"
+                elseif not rmHelperOk then
+                    issues[#issues + 1] = "helper cleanup failed"
+                end
             end
             local dirGone = rmDirOk and true or false
             if not dirGone and OS == "Windows" then
-                local rdRc = execCommand("cmd", {"/c", "rd", scratchDir, "/s", "/q"}, 5000)
+                local rdArgs = helperOwned and {"/c", "rd", scratchDir, "/s", "/q"} or {"/c", "rd", scratchDir}
+                local rdRc = execCommand("cmd", rdArgs, 5000)
                 dirGone = (rdRc == 0)
             end
             if type(getModelDirEntryStat) == "function" then
@@ -6992,14 +7038,19 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
             "",
         }, "\n")
 
-        if not writeFile(helperPath, helperProgram, "wb") then
-            local rmHelperOk = os.remove(helperPath)
-            local rmDirOk = os.remove(scratchDir)
-            local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk)
-            if cleanupNote ~= "" then
-                return nil, "helper write failed (cleanup incomplete: " .. cleanupNote .. ")", cleanupNote
+        local writeOk, helperOwned, writeErr = writeHelperExclusive(helperPath, helperProgram)
+        if not writeOk then
+            local rmHelperOk = true
+            if helperOwned then
+                rmHelperOk = os.remove(helperPath)
             end
-            return nil, "helper write failed", ""
+            local rmDirOk = os.remove(scratchDir)
+            local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk, helperOwned)
+            local failMsg = (writeErr ~= "" and ("helper create failed (" .. writeErr .. ")")) or "helper write failed"
+            if cleanupNote ~= "" then
+                return nil, failMsg .. " (cleanup incomplete: " .. cleanupNote .. ")", cleanupNote
+            end
+            return nil, failMsg, ""
         end
 
         local rc, out = execCommand(pythonPath, {helperPath, internalDir}, 15000)
@@ -7034,7 +7085,7 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
         -- Reached on every outcome: success, non-zero exit and timeout.
         local rmHelperOk = os.remove(helperPath)
         local rmDirOk = os.remove(scratchDir)
-        local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk)
+        local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk, true)
         if reason ~= "" then
             if cleanupNote ~= "" then
                 return nil, reason .. " (cleanup incomplete: " .. cleanupNote .. ")", cleanupNote
