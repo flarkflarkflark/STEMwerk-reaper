@@ -525,3 +525,72 @@ def test_r2c_consecutive_invocations_use_distinct_scratch_paths(tmp_path):
     assert list(scratch_base.iterdir()) == []
 
 
+# --- R2-D: EN/NL/DE localization for processing_download_blocked recovery ---
+
+
+def test_r2d_processing_download_blocked_recovery_localized_en_nl_de_across_platforms(tmp_path):
+    if not LUA:
+        pytest.skip("Lua interpreter unavailable")
+    assert I18N_MAIN.read_bytes() == I18N_MIRROR.read_bytes(), "language mirrors must stay byte-identical"
+
+    main_src = MAIN_LUA.read_text(encoding="utf-8")
+    tr_start = main_src.index("function trSafeValue(")
+    tr_end = main_src.index("\nend\n", tr_start) + len("\nend\n")
+    tr_chunk = main_src[tr_start:tr_end]
+
+    fn_start = main_src.index("local function buildKnownSeparationFailureMessage(")
+    fn_end = main_src.index("\nend\n", fn_start) + len("\nend\n")
+    fn_chunk = main_src[fn_start:fn_end]
+
+    i18n_mod = INTERNAL / "STEMwerk_I18N.lua"
+    expectations = {
+        "en": {
+            "headline": "A required model is not installed and processing is not allowed to download it.",
+            "Windows": ("Re-run the STEMwerk installer", "Repair"),
+            "Linux": ("Open STEMwerk Setup and run Repair", "installer"),
+            "macOS": ("Open STEMwerk Setup and run Repair", "installer"),
+        },
+        "nl": {
+            "headline": "Een vereist model is niet geïnstalleerd",
+            "Windows": ("STEMwerk-installer", "Herstel"),
+            "Linux": ("Herstel", "STEMwerk-installer"),
+            "macOS": ("Herstel", "STEMwerk-installer"),
+        },
+        "de": {
+            "headline": "Ein erforderliches Modell ist nicht installiert",
+            "Windows": ("STEMwerk-Installer", "Reparatur"),
+            "Linux": ("Reparatur", "STEMwerk-Installer"),
+            "macOS": ("Reparatur", "STEMwerk-Installer"),
+        },
+    }
+
+    for lang, spec in expectations.items():
+        for os_name in ("Windows", "Linux", "macOS"):
+            harness = (
+                f'OS = {json.dumps(os_name)}\n'
+                f'SCRIPT_DIR = {json.dumps(str(ROOT / "scripts" / "reaper"))}\n'
+                f'I18N = dofile({json.dumps(str(i18n_mod))})\n'
+                'I18N.loadLanguages(SCRIPT_DIR)\n'
+                f'I18N.setLanguage({json.dumps(lang)})\n'
+                'function T(k) return I18N.T(k) end\n'
+                'DKS_WORKFLOW = { DIRECT_DKS_MODEL = "model" }\n'
+                'SW_LOG = { getLogPath = function() return "debug.log" end }\n'
+                + tr_chunk
+                + "\n"
+                + fn_chunk
+                + '\nlocal msg = buildKnownSeparationFailureMessage("error_stage=stage2_separate\\nerror_reason=processing_download_blocked\\n", 1, "cmd", "log.txt", "debug.log", "")\n'
+                + 'io.write(tostring(msg))\n'
+            )
+            script = tmp_path / f"r2d_{lang}_{os_name}.lua"
+            script.write_text(harness, encoding="utf-8")
+            proc = subprocess.run([LUA, str(script)], capture_output=True, text=True, timeout=30)
+            assert proc.returncode == 0, f"{lang}/{os_name}: {proc.stderr}"
+            out = proc.stdout
+            assert "error_reason=processing_download_blocked" in out
+            assert spec["headline"] in out, f"{lang}/{os_name} missing localized headline: {out!r}"
+            want, forbid = spec[os_name]
+            assert want in out, f"{lang}/{os_name} missing expected route {want!r}: {out!r}"
+            assert forbid not in out, f"{lang}/{os_name} leaked forbidden route {forbid!r}: {out!r}"
+
+
+

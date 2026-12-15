@@ -1788,12 +1788,20 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
 
     if lowerLog:find("error_reason=processing_download_blocked", 1, true) then
         -- The worker or the DrumSep helper refused a processing-time acquisition. Keep the machine-readable
-        -- reason and resolve the platform guidance from OS (defined at chunk top), matching the B0 model
-        -- preflight wording without referencing a later-initialized B0 global.
-        local guidance = (OS == "Windows")
+        -- reason, localize the headline and platform recovery sentence via I18N.platformKey + trSafeValue,
+        -- and resolve the English fallback from OS without referencing a later-initialized B0 global.
+        local headline = trSafeValue(
+            "processing_download_blocked_headline",
+            "A required model is not installed and processing is not allowed to download it."
+        )
+        local recoveryKey = (type(I18N) == "table" and type(I18N.platformKey) == "function")
+            and I18N.platformKey("processing_download_blocked_recovery", OS)
+            or ((OS == "Windows") and "processing_download_blocked_recovery_windows" or "processing_download_blocked_recovery")
+        local fallbackGuidance = (OS == "Windows")
             and "The required model for this workflow is not installed. Re-run the STEMwerk installer to install the required models before processing."
             or "The required model for this workflow is not installed. Open STEMwerk Setup and run Repair to install the required models before processing."
-        local msg = "A required model is not installed and processing is not allowed to download it.\n"
+        local guidance = trSafeValue(recoveryKey, fallbackGuidance)
+        local msg = headline .. "\n"
             .. guidance
             .. "\nerror_reason=processing_download_blocked"
             .. "\n\nExit code: " .. tostring(exitCode or "unknown")
