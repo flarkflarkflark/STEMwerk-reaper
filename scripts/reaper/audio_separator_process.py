@@ -6315,7 +6315,6 @@ def main():
         output_root.mkdir(parents=True, exist_ok=True)
         stage1_root = output_root / "stage1_normal"
         stage2_root = output_root / "stage2_drumsep"
-        stage1_root.mkdir(parents=True, exist_ok=True)
         stage1_model = run_model
         stage1_requested, stage1_resolved, stage1_preview, live_device_ids = _resolve_normal_runtime_device(device_preference)
         stage1_preview_device, _sep, stage1_preview_name = stage1_preview.partition("|")
@@ -6414,8 +6413,9 @@ def main():
             return _finish_benchmark_run(benchmark_sampler, 1)
         requested_stage2_model = requested_model or requested_stage2_model
         run_model = resolved_model or run_model
-        # Stage 2's workspace is created only after its preflight accepted the request; a rejected request
-        # leaves no empty stage2 directory behind.
+        # Both stage workspaces are created only after runtime selection and preflight accept the request;
+        # a rejected request leaves no empty stage1 or stage2 directories behind.
+        stage1_root.mkdir(parents=True, exist_ok=True)
         stage2_root.mkdir(parents=True, exist_ok=True)
         stage1_fallback_reason = ""
         if _is_unexpected_cpu_downgrade(stage1_requested, stage1_preview_device):

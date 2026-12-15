@@ -108,8 +108,8 @@ def test_the_extract_route_creates_its_stage2_workspace_only_after_its_preflight
     source = inspect.getsource(work.main)
     branch = source[source.index("if _is_extract_dks_source("):]
     preflight = branch.index("_direct_dks_preflight_check(")
-    assert branch.index("stage1_root.mkdir(") < preflight, "stage 1's workspace precedes its own stage"
-    assert branch.index("stage2_root.mkdir(") > preflight, "stage 2's workspace precedes its own stage"
+    assert branch.index("stage1_root.mkdir(") > preflight, "stage 1's workspace must wait for preflight"
+    assert branch.index("stage2_root.mkdir(") > preflight, "stage 2's workspace must wait for preflight"
 
 
 # --- 2: DrumSep ownership ------------------------------------------------------------------------

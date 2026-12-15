@@ -248,3 +248,164 @@ def test_r1d_blocked_failure_message_is_self_contained_across_platforms(tmp_path
         subprocess.check_call([luac, "-p", str(main_lua)])
 
 
+# --- Additional findings: malformed digest, RECORD basename ambiguity, Win scratch cleanup, workspace order ---
+
+
+def test_add_record_digest_and_pin_reject_malformed_values():
+    cat = _load(CATALOG_PATH, "stemwerk_model_catalog_r1_digest")
+
+    assert cat._record_digest("") is None
+    assert cat._record_digest("sha256=") is None
+    assert cat._record_digest("sha256=AQID") is None  # 3 bytes != 32 bytes
+    assert cat._record_digest("sha512=" + ("a" * 64)) is None
+    assert cat._record_digest("md5=" + ("0" * 32)) is None
+    assert cat._record_digest("sha256=" + ("a" * 64) + "\n") is None
+    assert cat._record_digest(("a" * 64) + "\n") is None
+    assert cat._record_digest("sha256=not!valid@b64") is None
+
+    # Valid forms remain accepted: lowercase 64-hex and 32-byte urlsafe-base64 sha256=.
+    import base64
+
+    digest_bytes = bytes(range(32))
+    expected_hex = digest_bytes.hex()
+    b64_nopad = base64.urlsafe_b64encode(digest_bytes).decode("ascii").rstrip("=")
+    assert cat._record_digest(f"sha256={b64_nopad}") == expected_hex
+    assert cat._record_digest(expected_hex) == expected_hex
+
+    # _pin_is_checkable must reject bool size and newline-suffixed digests.
+    assert cat._pin_is_checkable({"size": True, "sha256": expected_hex}) is False
+    assert cat._pin_is_checkable({"size": 100, "sha256": expected_hex + "\n"}) is False
+    assert cat._pin_is_checkable({"size": 100, "sha256": expected_hex}) is True
+
+
+def test_add_manifest_row_rejects_ambiguous_basenames_and_mismatched_subdirs(monkeypatch):
+    cat = _load(CATALOG_PATH, "stemwerk_model_catalog_r1_manifest")
+    monkeypatch.setattr(
+        cat,
+        "manifest_rows",
+        lambda: {
+            "pkg_a/__init__.py": ("pkg_a/__init__.py", 10, "a" * 64),
+            "pkg_b/__init__.py": ("pkg_b/__init__.py", 20, "b" * 64),
+            "audio_separator/models.json": ("audio_separator/models.json", 30, "c" * 64),
+        },
+    )
+
+    assert cat.manifest_row("__init__.py") is None
+    assert cat.manifest_row("other_pkg/models.json") is None
+    assert cat.manifest_row("models.json") == ("audio_separator/models.json", 30, "c" * 64)
+    assert cat.manifest_row("audio_separator/models.json") == ("audio_separator/models.json", 30, "c" * 64)
+    assert cat.manifest_row("pkg_b/__init__.py") == ("pkg_b/__init__.py", 20, "b" * 64)
+
+
+def test_add_windows_scratch_dir_cleanup_falls_back_when_os_remove_fails(tmp_path):
+    import shutil
+    import subprocess
+
+    lua = shutil.which("lua5.4") or shutil.which("lua")
+    if not lua:
+        pytest.skip("Lua interpreter unavailable")
+
+    bundle = ROOT / "scripts" / "reaper" / "STEMwerk_Save_Support_Bundle.lua"
+    src = bundle.read_text(encoding="utf-8")
+    start = src.index("local function collectModelOwnershipNames(")
+    end = src.index("\n    local modelDir = resolveModelDir(", start)
+    fn_src = src[start:end]
+
+    # Simulate Windows where os.remove refuses directories (returns nil, "Permission denied").
+    harness = (
+        f'OS = "Windows"\n'
+        "local rd_calls = {}\n"
+        "local real_remove = os.remove\n"
+        "local sandbox = " + json.dumps(str(tmp_path)) + "\n"
+        "local seq = 0\n"
+        "function trim(s) return (tostring(s or ''):gsub('^%s+', ''):gsub('%s+$', '')) end\n"
+        "function joinPath(a, b) return a .. '/' .. b end\n"
+        "function getTempBase() return sandbox end\n"
+        "function writeFile(p, c, m) local f = io.open(p, m or 'wb'); if not f then return false end; f:write(c); f:close(); return true end\n"
+        "function ensureDir(p) return os.execute('mkdir -p ' .. string.format('%q', p)) == true end\n"
+        "function execCommand(cmd, args, _timeout)\n"
+        "  if cmd == 'cmd' and args[1] == '/c' and args[2] == 'rd' then\n"
+        "    rd_calls[#rd_calls + 1] = args[3]\n"
+        "    return 0, ''\n"
+        "  end\n"
+        "  return 0, 'source=model_registry\\nhtdemucs.yaml\\n'\n"
+        "end\n"
+        "local orig_remove = os.remove\n"
+        "function os.remove(p)\n"
+        "  if not tostring(p):match('%.py$') then return nil, 'Permission denied' end\n"
+        "  return orig_remove(p)\n"
+        "end\n"
+        + fn_src
+        + "\nlocal names, reason = collectModelOwnershipNames(sandbox .. '/python.exe', sandbox .. '/_internal')\n"
+        "assert(names and #names == 1 and names[1] == 'htdemucs.yaml', tostring(reason))\n"
+        "assert(#rd_calls == 1, 'expected Windows rd fallback once, got ' .. tostring(#rd_calls))\n"
+        "io.write('rd_target=' .. rd_calls[1] .. '\\n')\n"
+    )
+    script = tmp_path / "win_scratch_cleanup.lua"
+    script.write_text(harness, encoding="utf-8")
+    proc = subprocess.run([lua, str(script)], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "rd_target=" in proc.stdout
+
+
+def test_add_extract_dks_rejected_request_creates_no_stage_workspace(tmp_path, monkeypatch):
+    work = _load(PROCESS, "audio_separator_process_r1_extract_ws")
+    cat = _load(CATALOG_PATH, "stemwerk_model_catalog_r1_extract_ws")
+    monkeypatch.setattr(work, "_load_plus_model_catalog", lambda: cat)
+
+    wav = tmp_path / "input.wav"
+    wav.write_bytes(b"RIFF" + b"\x00" * 40)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    models = tmp_path / "models"
+    models.mkdir()
+    checks = {section: {} for section in work.AUDIO_SEPARATOR_REQUIRED_CATALOG_SECTIONS}
+    checks["other_network_list_new"] = {
+        work.DIRECT_DKS_MODEL_ENTRY_NAME: {
+            work.DIRECT_DKS_MODEL_FILENAME: "https://example.invalid/drumsep.ckpt",
+            work.DIRECT_DKS_MODEL_YAML: "https://example.invalid/drumsep.yaml",
+        }
+    }
+    (models / "download_checks.json").write_text(json.dumps(checks), encoding="utf-8")
+
+    monkeypatch.setenv("AUDIO_SEPARATOR_MODEL_DIR", str(models))
+    monkeypatch.setenv("STEMWERK_ALLOW_MODEL_DOWNLOADS", "0")
+    monkeypatch.setattr(work, "_find_repo_download_checks_path", lambda: None)
+    monkeypatch.setattr(work, "_require_core", lambda: None)
+    monkeypatch.setattr(work, "_emit_source_contamination_diagnostics", lambda: None)
+    monkeypatch.setattr(work, "_resolve_normal_runtime_device", lambda pref: ("cpu", "cpu", "cpu|CPU", []))
+    monkeypatch.setattr(
+        work,
+        "_select_drumsep_runtime",
+        lambda device_pref, model_cache=None: ("/usr/bin/python3", "cpu", {"versions": {}, "device_names": []}),
+    )
+    monkeypatch.setattr(
+        work,
+        "Separator",
+        lambda *a, **k: pytest.fail("must not instantiate Separator on blocked preflight"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "audio_separator_process.py",
+            str(wav),
+            str(out_dir),
+            "--model",
+            work.DIRECT_DKS_MODEL_ALIAS,
+            "--workflow-mode",
+            "drumkit",
+            "--workflow-source",
+            "dks_extract",
+            "--device",
+            "cpu",
+        ],
+    )
+
+    rc = work.main()
+    assert rc != 0
+    assert not (out_dir / "stage1_normal").exists(), "rejected extract-DKS created stage1_normal before preflight"
+    assert not (out_dir / "stage2_drumsep").exists(), "rejected extract-DKS created stage2_drumsep before preflight"
+
+
+
