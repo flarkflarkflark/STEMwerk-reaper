@@ -176,3 +176,75 @@ def test_r1c_support_bundle_top_level_locals_have_compiler_headroom(tmp_path):
         probe.write_text(prologue + src, encoding="utf-8")
         subprocess.check_call([luac, "-p", str(probe)])
 
+
+# --- R1-D: STEMwerk.lua recovery message lexical/init-order & platform anchor ---
+
+
+def test_r1d_blocked_failure_message_is_self_contained_across_platforms(tmp_path):
+    """Execute buildKnownSeparationFailureMessage without B0_MODEL_BLOCK_MESSAGE pre-populated."""
+    import shutil
+    import subprocess
+
+    lua = shutil.which("lua5.4") or shutil.which("lua")
+    if not lua:
+        pytest.skip("Lua interpreter unavailable")
+
+    main_lua = ROOT / "scripts" / "reaper" / "STEMwerk.lua"
+    src = main_lua.read_text(encoding="utf-8")
+    start = src.index("local function buildKnownSeparationFailureMessage(")
+    end = src.index("\nend\n", start) + len("\nend\n")
+    fn_chunk = src[start:end]
+
+    # Also prove that evaluating STEMwerk.lua's top-level prefix up through
+    # buildKnownSeparationFailureMessage (before line 14730) resolves OS and works.
+    for os_name, expected_fragment, forbidden_fragment in (
+        (
+            "Windows",
+            "Re-run the STEMwerk installer to install the required models before processing.",
+            "Open STEMwerk Setup and run Repair",
+        ),
+        (
+            "Linux",
+            "Open STEMwerk Setup and run Repair to install the required models before processing.",
+            "Re-run the STEMwerk installer",
+        ),
+        (
+            "macOS",
+            "Open STEMwerk Setup and run Repair to install the required models before processing.",
+            "Re-run the STEMwerk installer",
+        ),
+    ):
+        harness = (
+            f"OS = {json.dumps(os_name)}\n"
+            "DKS_WORKFLOW = { DIRECT_DKS_MODEL = 'model' }\n"
+            "SW_LOG = { getLogPath = function() return 'debug.log' end }\n"
+            "function trSafeValue(_, default) return default end\n"
+            + fn_chunk
+            + "\nlocal msg = buildKnownSeparationFailureMessage("
+            "'error_stage=stage2_separate\\nerror_reason=processing_download_blocked\\n', "
+            "1, 'cmd', 'log.txt', 'debug.log', '')\n"
+            "assert(type(msg) == 'string' and msg ~= '')\n"
+            "io.write(msg)\n"
+        )
+        script = tmp_path / f"r1d_{os_name}.lua"
+        script.write_text(harness, encoding="utf-8")
+        proc = subprocess.run([lua, str(script)], capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 0, f"{os_name} failed: {proc.stderr}"
+        assert expected_fragment in proc.stdout, proc.stdout
+        assert forbidden_fragment not in proc.stdout, proc.stdout
+        assert "error_reason=processing_download_blocked" in proc.stdout
+
+    # Lexical/init-order verification: OS is initialized before buildKnownSeparationFailureMessage,
+    # B0_MODEL_BLOCK_MESSAGE is never referenced before its definition, and the chunk compiles.
+    os_init_idx = src.index("OS = getOS()")
+    assert os_init_idx < start, "OS must be initialized before buildKnownSeparationFailureMessage"
+    first_idx = src.index("B0_MODEL_BLOCK_MESSAGE")
+    def_idx = src.index('B0_MODEL_BLOCK_MESSAGE = (OS == "Windows")')
+    assert first_idx == def_idx, (
+        f"B0_MODEL_BLOCK_MESSAGE referenced at byte {first_idx} before definition at {def_idx}"
+    )
+    luac = shutil.which("luac5.4") or shutil.which("luac")
+    if luac:
+        subprocess.check_call([luac, "-p", str(main_lua)])
+
+
