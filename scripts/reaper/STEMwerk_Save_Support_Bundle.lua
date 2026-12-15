@@ -343,16 +343,52 @@ local function classifyMediaArtifact(pathLower)
 end
 
 local function classifyHomeRoot(pathLower)
-    -- Home roots for Linux, macOS and Windows; the username segment belongs to
-    -- the root, so exported paths never carry user identities. Matched on the
-    -- lowercased path and on either separator.
+    -- Redact the active runtime home (HOME / USERPROFILE / HOMEDRIVE+HOMEPATH) as well as
+    -- recognized standard home roots across Linux, macOS and Windows. Matched on the
+    -- lowercased path with normalized separators and strict path-component boundaries so
+    -- custom roots (/root, /var/home/<user>, /srv/..., C:\Profiles\...) never leak while
+    -- sibling names (/rootkit, /srv/users/alice2) are not over-redacted.
+    local pathNorm = pathLower:gsub("\\", "/")
+    local runtimeHomes = {}
+    local function addHome(raw)
+        if type(raw) ~= "string" then return end
+        local trimmed = raw:gsub("^%s+", ""):gsub("%s+$", ""):gsub("[/\\]+$", "")
+        local norm = trimmed:lower():gsub("\\", "/")
+        if norm == "" or norm == "/" or norm == "/tmp" or norm:match("^[a-z]:$") then
+            return
+        end
+        runtimeHomes[#runtimeHomes + 1] = norm
+    end
+    addHome(os.getenv("HOME"))
+    addHome(os.getenv("USERPROFILE"))
+    local homeDrive = os.getenv("HOMEDRIVE")
+    local homePath = os.getenv("HOMEPATH")
+    if type(homeDrive) == "string" and homeDrive ~= "" and type(homePath) == "string" and homePath ~= "" then
+        addHome(homeDrive .. homePath)
+    end
+    local bestNorm = nil
+    for i = 1, #runtimeHomes do
+        local norm = runtimeHomes[i]
+        if pathNorm == norm or pathNorm:sub(1, #norm + 1) == norm .. "/" then
+            if not bestNorm or #norm > #bestNorm then
+                bestNorm = norm
+            end
+        end
+    end
+    if bestNorm then
+        return pathLower:sub(1, #bestNorm)
+    end
     for _, pattern in ipairs({
+        "^(/var/home/[^/\\]+)",
         "^(/home/[^/\\]+)",
         "^(/users/[^/\\]+)",
         "^([a-z]:[/\\]users[/\\][^/\\]+)"
     }) do
         local root = pathLower:match(pattern)
         if root then return root end
+    end
+    if pathNorm == "/root" or pathNorm:sub(1, 6) == "/root/" then
+        return pathLower:sub(1, 5)
     end
     return nil
 end
@@ -433,6 +469,51 @@ local function sanitizeTextContent(text)
     sanitized = sanitized:gsub("'(/[^'\r\n]+)'", function(path)
         return "'" .. sanitizeAbsolutePathToken(path) .. "'"
     end)
+    -- Handle unquoted occurrences of a runtime home root that contains whitespace
+    -- (for example "D:\Custom Profiles\Jane Doe\..."), which whitespace-delimited
+    -- token matching below would otherwise split before classifyHomeRoot sees it.
+    local spacedHomes = {}
+    local function addSpacedHome(raw)
+        if type(raw) ~= "string" then return end
+        local trimmed = raw:gsub("^%s+", ""):gsub("%s+$", ""):gsub("[/\\]+$", "")
+        local norm = trimmed:lower():gsub("\\", "/")
+        if norm == "" or norm == "/" or norm == "/tmp" or norm:match("^[a-z]:$") or not norm:find("%s") then
+            return
+        end
+        spacedHomes[#spacedHomes + 1] = norm
+    end
+    addSpacedHome(os.getenv("HOME"))
+    addSpacedHome(os.getenv("USERPROFILE"))
+    local hd, hp = os.getenv("HOMEDRIVE"), os.getenv("HOMEPATH")
+    if type(hd) == "string" and hd ~= "" and type(hp) == "string" and hp ~= "" then
+        addSpacedHome(hd .. hp)
+    end
+    for i = 1, #spacedHomes do
+        local target = spacedHomes[i]
+        local lowerNorm = sanitized:lower():gsub("\\", "/")
+        local outParts = {}
+        local cursor = 1
+        local tLen = #target
+        while cursor <= #sanitized do
+            local sPos = lowerNorm:find(target, cursor, true)
+            if not sPos then
+                outParts[#outParts + 1] = sanitized:sub(cursor)
+                break
+            end
+            local prevCh = sPos > 1 and sanitized:sub(sPos - 1, sPos - 1) or ""
+            local nextCh = sanitized:sub(sPos + tLen, sPos + tLen)
+            local validStart = prevCh == "" or prevCh:match("[%s=\"':,(%[]") ~= nil
+            local validEnd = nextCh == "" or nextCh == "/" or nextCh == "\\" or nextCh:match("[%s\"'<>%),%]}]") ~= nil
+            if validStart and validEnd then
+                outParts[#outParts + 1] = sanitized:sub(cursor, sPos - 1) .. "[HOME_DIR]"
+                cursor = sPos + tLen
+            else
+                outParts[#outParts + 1] = sanitized:sub(cursor, sPos)
+                cursor = sPos + 1
+            end
+        end
+        sanitized = table.concat(outParts)
+    end
     sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+)", sanitizeAbsolutePathToken)
     sanitized = sanitized:gsub("(/[^%s\"'<>]+)", sanitizeAbsolutePathToken)
     return sanitized
