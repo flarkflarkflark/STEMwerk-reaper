@@ -6911,6 +6911,7 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
             return nil, "private scratch folder unavailable", ""
         end
         local scratchDir = nil
+        local scratchTag = nil
         for attempt = 1, 32 do
             local tag = string.format(
                 "_stemwerk_model_ownership_%d_%d_%s_%d",
@@ -6926,6 +6927,7 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
                     local mkRc = execCommand("cmd", {"/c", "mkdir", candidate}, 5000)
                     if mkRc == 0 and ensureDir(candidate) then
                         scratchDir = candidate
+                        scratchTag = tag
                         break
                     end
                 end
@@ -6933,6 +6935,7 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
                 local mkRc = execCommand("mkdir", {candidate}, 5000)
                 if mkRc == 0 then
                     scratchDir = candidate
+                    scratchTag = tag
                     break
                 end
             end
@@ -6942,86 +6945,11 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
         end
         local helperPath = joinPath(scratchDir, "model_ownership_probe.py")
 
-        local function writeHelperExclusive(path, content)
-            if type(path) ~= "string" or path == "" or path:find("[\r\n]") then
-                return false, false, "invalid helper path"
-            end
-            -- Prefer C11 exclusive open when the Lua runtime supports "wxb" (e.g. LuaJIT).
-            local okCall, fh, openErr = pcall(io.open, path, "wxb")
-            if okCall then
-                if not fh then
-                    return false, false, tostring(openErr or "file exists")
-                end
-                local wrote = fh:write(content)
-                fh:close()
-                if not wrote then
-                    return false, true, "write failed"
-                end
-                return true, true, ""
-            end
-            -- Lua 5.4 rejects "x" in io.open(); use kernel-atomic exclusive file creation.
-            if OS == "Windows" and type(execPowerShell) == "function" then
-                local psPath = path:gsub("'", "''")
-                local psContent = content:gsub("'", "''")
-                local psScript = "$fs = [System.IO.File]::Open('" .. psPath .. "', "
-                    .. "[System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, "
-                    .. "[System.IO.FileShare]::None); "
-                    .. "try { $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes('" .. psContent .. "'); "
-                    .. "$fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }"
-                local psRc = execPowerShell(psScript, 5000)
-                if psRc == 0 then
-                    return true, true, ""
-                end
-                return false, false, "exclusive create failed"
-            end
-            local pipe, pipeErr = io.popen(
-                "sh -c 'set -C; IFS= read -r target; cat > \"$target\"' 2>/dev/null",
-                "w"
-            )
-            if not pipe then
-                return false, false, tostring(pipeErr or "exclusive create unavailable")
-            end
-            local wOk = pipe:write(path .. "\n" .. content)
-            local cOk, _, pRc = pipe:close()
-            local created = (wOk ~= nil) and ((cOk == true and pRc == 0) or (cOk == 0))
-            if created then
-                return true, true, ""
-            end
-            return false, false, "exclusive create failed"
-        end
-
-        local function verifyScratchCleanup(rmHelperOk, rmDirOk, helperOwned)
-            local issues = {}
-            if helperOwned then
-                local helperCheck = io.open(helperPath, "rb")
-                if helperCheck then
-                    helperCheck:close()
-                    issues[#issues + 1] = "helper file still present"
-                elseif not rmHelperOk then
-                    issues[#issues + 1] = "helper cleanup failed"
-                end
-            end
-            local dirGone = rmDirOk and true or false
-            if not dirGone and OS == "Windows" then
-                local rdArgs = helperOwned and {"/c", "rd", scratchDir, "/s", "/q"} or {"/c", "rd", scratchDir}
-                local rdRc = execCommand("cmd", rdArgs, 5000)
-                dirGone = (rdRc == 0)
-            end
-            if type(getModelDirEntryStat) == "function" then
-                local st = getModelDirEntryStat(scratchDir)
-                if st and st.ok then
-                    dirGone = false
-                end
-            end
-            if not dirGone then
-                issues[#issues + 1] = "scratch dir still present"
-            end
-            return table.concat(issues, "; ")
-        end
-
         -- Read-only, stdlib-only, no network, no filesystem writes, no bytecode: the helper imports
-        -- the canonical registry and prints only the asset names it declares.
+        -- the canonical registry and prints only the asset names it declares. The unique per-invocation
+        -- header binds the file bytes to this invocation for post-execution ownership verification.
         local helperProgram = table.concat({
+            "# stemwerk-ownership-probe=" .. tostring(scratchTag),
             "import sys",
             "",
             "sys.dont_write_bytecode = True",
@@ -7038,14 +6966,169 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
             "",
         }, "\n")
 
+        local function writeHelperExclusive(path, content)
+            if type(path) ~= "string" or path == "" or path:find("[\r\n]") then
+                return false, false, "invalid helper path"
+            end
+            -- Prefer C11 exclusive open when the Lua runtime supports "wxb" (e.g. LuaJIT).
+            local okCall, fh, openErr = pcall(io.open, path, "wxb")
+            if okCall then
+                if not fh then
+                    return false, false, tostring(openErr or "file exists")
+                end
+                local wrote = fh:write(content)
+                local closed = fh:close()
+                if not wrote or closed == false then
+                    return false, true, "partial write failed"
+                end
+                return true, true, ""
+            end
+            -- Lua 5.4 rejects "x" in io.open(); use kernel-atomic exclusive file creation that
+            -- distinguishes pre-existing collision (exit 73, not owned) from partial write after
+            -- successful exclusive creation (owned by this invocation).
+            if OS == "Windows" and type(execPowerShell) == "function" then
+                local psPath = path:gsub("'", "''")
+                local psContent = content:gsub("'", "''")
+                local psScript = "$created = $false; "
+                    .. "try { "
+                    .. "$fs = [System.IO.File]::Open('" .. psPath .. "', "
+                    .. "[System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, "
+                    .. "[System.IO.FileShare]::None); "
+                    .. "$created = $true; "
+                    .. "try { $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes('" .. psContent .. "'); "
+                    .. "$fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() } "
+                    .. "} catch { if ($created) { exit 74 } else { exit 73 } }"
+                local psRc = execPowerShell(psScript, 5000)
+                if psRc == 0 then
+                    return true, true, ""
+                end
+                if psRc == 74 then
+                    return false, true, "partial write failed"
+                end
+                return false, false, "exclusive create failed"
+            end
+            local pipe, pipeErr = io.popen(
+                "sh -c 'set -C; IFS= read -r target || exit 73; ( exec 3>\"$target\"; cat >&3 || exit 74 ) 2>/dev/null'",
+                "w"
+            )
+            if not pipe then
+                return false, false, tostring(pipeErr or "exclusive create unavailable")
+            end
+            local wOk = pipe:write(path .. "\n" .. content)
+            local cOk, _, pRc = pipe:close()
+            local created = (wOk ~= nil) and ((cOk == true and pRc == 0) or (cOk == 0))
+            if created then
+                return true, true, ""
+            end
+            if pRc == 74 or (wOk == nil and ((cOk == true and pRc == 0) or (cOk == 0))) then
+                return false, true, "partial write failed"
+            end
+            return false, false, "exclusive create failed"
+        end
+
+        local function isVerifiedOwnedHelper(requireFullMatch)
+            if OS == "Windows" then
+                if type(getModelDirEntryStat) == "function" then
+                    local st = getModelDirEntryStat(helperPath)
+                    if st and st.ok and st.kind ~= "file" then
+                        return false, "helper path is not a regular file (preserved)"
+                    end
+                end
+            else
+                local rc, out = execCommand("sh", {
+                    "-c",
+                    'cd "$1" 2>/dev/null || exit 2; '
+                    .. 'for e in * .[!.]* ..?*; do '
+                    .. '[ -e "$e" ] || [ -L "$e" ] || continue; '
+                    .. 'if [ -L "$e" ]; then printf "link\\t%s\\n" "$e"; '
+                    .. 'elif [ -f "$e" ]; then printf "file\\t%s\\n" "$e"; '
+                    .. 'elif [ -d "$e" ]; then printf "dir\\t%s\\n" "$e"; '
+                    .. 'else printf "other\\t%s\\n" "$e"; fi; done',
+                    "_",
+                    scratchDir,
+                }, 5000)
+                if rc ~= 0 then
+                    return false, "helper type verification failed (preserved)"
+                end
+                local helperName = basename(helperPath)
+                local foundKind = nil
+                for line in tostring(out or ""):gmatch("[^\r\n]+") do
+                    local kind, name = line:match("^([^\t]+)\t(.+)$")
+                    if name == helperName then
+                        foundKind = kind
+                        break
+                    end
+                end
+                if foundKind == nil then
+                    return false, "absent"
+                end
+                if foundKind ~= "file" then
+                    return false, "helper path is not a regular file (preserved)"
+                end
+            end
+            local f = io.open(helperPath, "rb")
+            if not f then
+                return false, "absent"
+            end
+            local actual = f:read("*a") or ""
+            f:close()
+            if requireFullMatch then
+                if actual == helperProgram then
+                    return true, ""
+                end
+                return false, "helper file unexpectedly modified (preserved)"
+            end
+            if #actual <= #helperProgram and helperProgram:sub(1, #actual) == actual then
+                return true, ""
+            end
+            return false, "helper file content not owned (preserved)"
+        end
+
+        local function verifyScratchCleanup(rmHelperOk, rmDirOk, helperOwned, ownWarn)
+            local issues = {}
+            if ownWarn and ownWarn ~= "" then
+                issues[#issues + 1] = ownWarn
+            elseif helperOwned then
+                local helperCheck = io.open(helperPath, "rb")
+                if helperCheck then
+                    helperCheck:close()
+                    issues[#issues + 1] = "helper file still present"
+                elseif not rmHelperOk then
+                    issues[#issues + 1] = "helper cleanup failed"
+                end
+            end
+            local dirGone = rmDirOk and true or false
+            if not dirGone and OS == "Windows" then
+                -- Never use recursive deletion: remove only if the scratch directory is empty.
+                local rdRc = execCommand("cmd", {"/c", "rd", scratchDir}, 5000)
+                dirGone = (rdRc == 0)
+            end
+            if type(getModelDirEntryStat) == "function" then
+                local st = getModelDirEntryStat(scratchDir)
+                if st and st.ok then
+                    dirGone = false
+                end
+            end
+            if not dirGone then
+                issues[#issues + 1] = "scratch dir still present"
+            end
+            return table.concat(issues, "; ")
+        end
+
         local writeOk, helperOwned, writeErr = writeHelperExclusive(helperPath, helperProgram)
         if not writeOk then
             local rmHelperOk = true
+            local ownWarn = ""
             if helperOwned then
-                rmHelperOk = os.remove(helperPath)
+                local verified, vErr = isVerifiedOwnedHelper(false)
+                if verified then
+                    rmHelperOk = os.remove(helperPath)
+                elseif vErr ~= "absent" then
+                    ownWarn = vErr
+                end
             end
             local rmDirOk = os.remove(scratchDir)
-            local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk, helperOwned)
+            local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk, helperOwned, ownWarn)
             local failMsg = (writeErr ~= "" and ("helper create failed (" .. writeErr .. ")")) or "helper write failed"
             if cleanupNote ~= "" then
                 return nil, failMsg .. " (cleanup incomplete: " .. cleanupNote .. ")", cleanupNote
@@ -7082,10 +7165,18 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
             end
         end
 
-        -- Reached on every outcome: success, non-zero exit and timeout.
-        local rmHelperOk = os.remove(helperPath)
+        -- Reached on every outcome: success, non-zero exit and timeout. Re-verify helper identity
+        -- before removal so replaced or swapped files are never deleted, and only remove empty dir.
+        local rmHelperOk = true
+        local ownWarn = ""
+        local verified, vErr = isVerifiedOwnedHelper(true)
+        if verified then
+            rmHelperOk = os.remove(helperPath)
+        elseif vErr ~= "absent" then
+            ownWarn = vErr
+        end
         local rmDirOk = os.remove(scratchDir)
-        local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk, true)
+        local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk, true, ownWarn)
         if reason ~= "" then
             if cleanupNote ~= "" then
                 return nil, reason .. " (cleanup incomplete: " .. cleanupNote .. ")", cleanupNote

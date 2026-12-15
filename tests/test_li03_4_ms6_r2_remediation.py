@@ -449,10 +449,12 @@ def test_r2c_windows_rd_cleanup_verifies_real_absence_and_discloses_failure(tmp_
         end
         if cmd == "powershell.exe" and args and args[3] and args[3]:find("CreateNew", 1, true) then
             local target = args[3]:match("File%]::Open%('([^']+)'")
-            if target then
+            local content = args[3]:match("GetBytes%('(.*)'%)")
+            if target and content then
+                content = content:gsub("''", "'")
                 local p = io.popen("sh -c 'set -C; IFS= read -r t; cat > \\"$t\\"' 2>/dev/null", "w")
                 if p then
-                    p:write(target .. "\\n# stubbed win helper\\n")
+                    p:write(target .. "\\n" .. content)
                     local cOk, _, rc = p:close()
                     return ((cOk == true and rc == 0) or cOk == 0) and 0 or 1, ""
                 end
