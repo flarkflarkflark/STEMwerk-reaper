@@ -794,6 +794,37 @@
           "        ok = ok and cuda_avail and cuda_cnt > 0\n"
         ]
       ]
+    },
+    "stemwerk_drumsep_process.py": {
+      "current_sha256": "7dd877c5054e509376613ac343acdeb01736bebf2de79e72e6e07421b1673c77",
+      "baseline_sha256": "8d80aa2ac0d3c5483a7a944ff5e45eae2e6c0dc20642ffd72a74809075f722bb",
+      "reverse_line_edits": [
+        [
+          98,
+          115,
+          "    original_download_model_files = separator.download_model_files\n"
+        ],
+        [
+          117,
+          124,
+          "        if Path(str(model_filename or \"\")).name not in {DRUMSEP_MODEL_ALIAS, DRUMSEP_MODEL_FILENAME}:\n            return original_download_model_files(model_filename)\n"
+        ],
+        [
+          583,
+          588,
+          ""
+        ],
+        [
+          1014,
+          1018,
+          "        if model_resolution.action != \"none\":\n            _configure_managed_drumsep_checkpoint(sep, model_resolution)\n"
+        ],
+        [
+          1043,
+          1046,
+          "                \"drumsep_model_load_failed\",\n"
+        ]
+      ]
     }
   }
 }
