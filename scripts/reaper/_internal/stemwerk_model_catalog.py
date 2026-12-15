@@ -135,7 +135,8 @@ _CORE_MODELS: Optional[Dict[str, Dict]] = None
 
 # The pin shape a check can actually be run against -- the same rule the provisioner applies in
 # `catalog_problems()`, so completeness and verification agree on an uncheckable pin.
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_B64_SHA256_RE = re.compile(r"\A[A-Za-z0-9_-]+={0,2}\Z")
 
 
 def core_models() -> Dict[str, Dict]:
@@ -165,9 +166,9 @@ def model_registry() -> Dict[str, Dict]:
 def _pin_is_checkable(asset: Dict) -> bool:
     """Whether a declared pin can be verified: a positive integer size and a lowercase 64-hex SHA-256."""
     size = asset.get("size")
-    if not isinstance(size, int) or size <= 0:
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
         return False
-    return bool(_SHA256_RE.match(str(asset.get("sha256") or "")))
+    return bool(_SHA256_RE.fullmatch(str(asset.get("sha256") or "")))
 
 
 # Ordered list of the optional 2.3.2.x model identities this slice provisions.
@@ -264,16 +265,25 @@ _MANIFEST_ROWS: Optional[Dict[str, Tuple[str, int, str]]] = None
 
 
 def _record_digest(value: str) -> Optional[str]:
-    """A declared digest as hex, decoded from the manifest's urlsafe-base64 form when it is not hex."""
+    """A declared SHA-256 digest as 64-char hex, decoded from urlsafe-base64 when not already hex."""
     text = str(value or "")
     if text.startswith("sha256="):
         text = text.split("=", 1)[1]
-    if _SHA256_RE.match(text):
+    elif "=" in text:
+        return None
+    if not text:
+        return None
+    if _SHA256_RE.fullmatch(text):
         return text
+    if not _B64_SHA256_RE.fullmatch(text):
+        return None
     try:
-        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).hex()
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
     except ValueError:
         return None
+    if len(raw) != 32:
+        return None
+    return raw.hex()
 
 
 def manifest_rows() -> Dict[str, Tuple[str, int, str]]:
@@ -306,21 +316,23 @@ def manifest_rows() -> Dict[str, Tuple[str, int, str]]:
 
 
 def manifest_row(filename: str) -> Optional[Tuple[str, int, str]]:
-    """The declared row for a package file, or None when the distribution does not declare it.
+    """The declared row for a package file, or None when absent, subpath-mismatched, or ambiguous.
 
-    Matched by the declared relative path, and by the final component as well, because a package route
-    reads its data file by a bare name.
+    Matched by the declared relative path, and by a bare filename only when no directory separator
+    was specified and the distribution declares a unique row with that basename.
     """
     name = str(filename or "").strip()
     if not name:
         return None
+    normalized = name.replace("\\", "/")
     rows = manifest_rows()
-    if name in rows:
-        return rows[name]
-    target = PurePosixPath(name.replace("\\", "/")).name
-    for key, row in rows.items():
-        if PurePosixPath(key).name == target:
-            return row
+    if normalized in rows:
+        return rows[normalized]
+    if "/" in normalized:
+        return None
+    matches = [row for key, row in rows.items() if PurePosixPath(key.replace("\\", "/")).name == normalized]
+    if len(matches) == 1:
+        return matches[0]
     return None
 
 
