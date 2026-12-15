@@ -6903,13 +6903,75 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
             return nil, "internal scripts folder not resolved"
         end
 
-        -- Private scratch folder, deliberately outside the exported bundle. The underscore prefix
-        -- keeps it out of the temp inventory, which only lists STEMwerk-prefixed folders.
-        local scratchDir = joinPath(getTempBase(), "_stemwerk_model_ownership")
-        if not ensureDir(scratchDir) then
-            return nil, "private scratch folder unavailable"
+        -- Private, invocation-owned scratch folder outside the exported bundle. The underscore
+        -- prefix keeps it out of the temp inventory (which lists STEMwerk-prefixed folders only),
+        -- and atomic unique directory creation prevents overwriting pre-existing state.
+        local tempBase = getTempBase()
+        if not ensureDir(tempBase) then
+            return nil, "private scratch folder unavailable", ""
+        end
+        local scratchDir = nil
+        for attempt = 1, 32 do
+            local tag = string.format(
+                "_stemwerk_model_ownership_%d_%d_%s_%d",
+                os.time(),
+                math.floor((os.clock() or 0) * 1000000),
+                tostring({}):gsub("[^0-9a-fA-F]", ""),
+                attempt
+            )
+            local candidate = joinPath(tempBase, tag)
+            if OS == "Windows" then
+                local existing = type(getModelDirEntryStat) == "function" and getModelDirEntryStat(candidate) or nil
+                if not (existing and existing.ok) then
+                    local mkRc = execCommand("cmd", {"/c", "mkdir", candidate}, 5000)
+                    if mkRc == 0 and ensureDir(candidate) then
+                        scratchDir = candidate
+                        break
+                    end
+                end
+            else
+                local mkRc = execCommand("mkdir", {candidate}, 5000)
+                if mkRc == 0 then
+                    scratchDir = candidate
+                    break
+                end
+            end
+        end
+        if not scratchDir then
+            return nil, "private scratch folder unavailable", ""
         end
         local helperPath = joinPath(scratchDir, "model_ownership_probe.py")
+        local existingHelper = io.open(helperPath, "rb")
+        if existingHelper then
+            existingHelper:close()
+            return nil, "helper path already exists", ""
+        end
+
+        local function verifyScratchCleanup(rmHelperOk, rmDirOk)
+            local issues = {}
+            local helperCheck = io.open(helperPath, "rb")
+            if helperCheck then
+                helperCheck:close()
+                issues[#issues + 1] = "helper file still present"
+            elseif not rmHelperOk then
+                issues[#issues + 1] = "helper cleanup failed"
+            end
+            local dirGone = rmDirOk and true or false
+            if not dirGone and OS == "Windows" then
+                local rdRc = execCommand("cmd", {"/c", "rd", scratchDir, "/s", "/q"}, 5000)
+                dirGone = (rdRc == 0)
+            end
+            if type(getModelDirEntryStat) == "function" then
+                local st = getModelDirEntryStat(scratchDir)
+                if st and st.ok then
+                    dirGone = false
+                end
+            end
+            if not dirGone then
+                issues[#issues + 1] = "scratch dir still present"
+            end
+            return table.concat(issues, "; ")
+        end
 
         -- Read-only, stdlib-only, no network, no filesystem writes, no bytecode: the helper imports
         -- the canonical registry and prints only the asset names it declares.
@@ -6931,11 +6993,13 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
         }, "\n")
 
         if not writeFile(helperPath, helperProgram, "wb") then
-            os.remove(helperPath)
-            if not os.remove(scratchDir) and OS == "Windows" then
-                execCommand("cmd", {"/c", "rd", scratchDir}, 5000)
+            local rmHelperOk = os.remove(helperPath)
+            local rmDirOk = os.remove(scratchDir)
+            local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk)
+            if cleanupNote ~= "" then
+                return nil, "helper write failed (cleanup incomplete: " .. cleanupNote .. ")", cleanupNote
             end
-            return nil, "helper write failed"
+            return nil, "helper write failed", ""
         end
 
         local rc, out = execCommand(pythonPath, {helperPath, internalDir}, 15000)
@@ -6968,14 +7032,19 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
         end
 
         -- Reached on every outcome: success, non-zero exit and timeout.
-        os.remove(helperPath)
-        if not os.remove(scratchDir) and OS == "Windows" then
-            execCommand("cmd", {"/c", "rd", scratchDir}, 5000)
-        end
+        local rmHelperOk = os.remove(helperPath)
+        local rmDirOk = os.remove(scratchDir)
+        local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk)
         if reason ~= "" then
-            return nil, reason
+            if cleanupNote ~= "" then
+                return nil, reason .. " (cleanup incomplete: " .. cleanupNote .. ")", cleanupNote
+            end
+            return nil, reason, ""
         end
-        return names, ""
+        if cleanupNote ~= "" then
+            return names, "cleanup incomplete: " .. cleanupNote, cleanupNote
+        end
+        return names, "", ""
     end
 
     local modelDir = resolveModelDir(readyState)
@@ -7000,7 +7069,7 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
     end
     appendLine(inventoryLines, "model dir state: " .. dirState)
 
-    local names, ownershipReason = collectModelOwnershipNames(pythonPath, internalDir)
+    local names, ownershipReason, cleanupWarning = collectModelOwnershipNames(pythonPath, internalDir)
     local ownershipSource
     if names then
         ownershipSource = "model_registry (" .. #names .. " declared asset names)"
@@ -7028,6 +7097,9 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
     local hitEntryLimit = false
 
     appendLine(inventoryLines, "ownership source: " .. ownershipSource)
+    if cleanupWarning and cleanupWarning ~= "" then
+        appendLine(inventoryLines, "ownership helper cleanup: incomplete (" .. cleanupWarning .. ")")
+    end
     if not names then
         appendLine(inventoryLines, "unowned entries: not classified without the ownership source")
     else
@@ -7084,6 +7156,9 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
     appendKey(diagnostics, "Model dir", sanitizePathValue(modelDir))
     appendKey(diagnostics, "Model dir state", dirState)
     appendKey(diagnostics, "Ownership source", names and ownershipSource or ("unavailable (" .. tostring(ownershipReason) .. ")"))
+    if cleanupWarning and cleanupWarning ~= "" then
+        appendKey(diagnostics, "Ownership helper cleanup", "incomplete (" .. cleanupWarning .. ")")
+    end
     appendKey(diagnostics, "Unowned entries reported", string.format("%d/%d", reported, maxEntries))
     appendLine(diagnostics, "")
 end

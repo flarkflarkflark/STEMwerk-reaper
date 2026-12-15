@@ -343,3 +343,185 @@ def test_r2b_loader_schema_rejects_blank_and_whitespace_keys_or_values(tmp_path)
         assert resolution == "catalog_entry_unusable", f"{bad_helper_entry!r} returned {(path, resolution)!r}"
         assert path is None
 
+
+# --- R2-C: Ownership-helper collision-safe scratch handling and observable cleanup ---
+
+
+def test_r2c_preexisting_scratch_files_are_preserved_and_unique_dir_is_cleaned(tmp_path):
+    scratch_base = tmp_path / "tmpbase"
+    legacy_dir = scratch_base / "_stemwerk_model_ownership"
+    legacy_dir.mkdir(parents=True)
+    sentinel_helper = legacy_dir / "model_ownership_probe.py"
+    sentinel_other = legacy_dir / "user_important.txt"
+    sentinel_helper.write_bytes(b"# pre-existing user file MUST NOT BE OVERWRITTEN\n")
+    sentinel_other.write_bytes(b"precious-data")
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    (model_dir / "unowned_note.txt").write_text("hello", encoding="utf-8")
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+
+    tail = f"""
+    reaper.EnumerateFiles = function(path, idx)
+        if path == {json.dumps(str(model_dir))} and idx == 0 then return "unowned_note.txt" end
+        return nil
+    end
+    local diagnostics = {{}}
+    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle_dir))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
+    print("DIAG=" .. table.concat(diagnostics, "\\n"))
+    """
+    proc = _run_full_support_bundle_lua(
+        tmp_path,
+        tail,
+        env_overrides={"TMPDIR": str(scratch_base), "AUDIO_SEPARATOR_MODEL_DIR": str(model_dir)},
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+    # Pre-existing files at the fixed legacy path must be completely untouched.
+    assert sentinel_helper.read_bytes() == b"# pre-existing user file MUST NOT BE OVERWRITTEN\n"
+    assert sentinel_other.read_bytes() == b"precious-data"
+    # No leftover invocation-owned scratch directories remain.
+    remaining = sorted(p.name for p in scratch_base.iterdir())
+    assert remaining == ["_stemwerk_model_ownership"], f"leaked invocation scratch dirs: {remaining}"
+    inv = (bundle_dir / "model_dir_inventory.txt").read_text(encoding="utf-8")
+    assert "unowned_note.txt" in inv, inv
+    assert "ownership helper cleanup:" not in inv.lower()
+
+
+def test_r2c_refused_cleanup_is_disclosed_in_inventory_and_diagnostics(tmp_path):
+    scratch_base = tmp_path / "tmpbase"
+    scratch_base.mkdir()
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    (model_dir / "extra.bin").write_bytes(b"123")
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+
+    tail = f"""
+    os.remove = function() return nil, "Permission denied" end
+    local diagnostics = {{}}
+    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle_dir))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
+    print("DIAG=" .. table.concat(diagnostics, "\\n"))
+    """
+    proc = _run_full_support_bundle_lua(
+        tmp_path,
+        tail,
+        env_overrides={"TMPDIR": str(scratch_base), "AUDIO_SEPARATOR_MODEL_DIR": str(model_dir)},
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+    inv = (bundle_dir / "model_dir_inventory.txt").read_text(encoding="utf-8")
+    assert "ownership helper cleanup:" in inv.lower(), f"cleanup failure was silent in inventory:\n{inv}"
+    assert "ownership helper cleanup:" in proc.stdout.lower(), f"cleanup failure was silent in diagnostics:\n{proc.stdout}"
+
+
+def test_r2c_windows_rd_cleanup_verifies_real_absence_and_discloses_failure(tmp_path):
+    scratch_base = tmp_path / "tmpbase"
+    scratch_base.mkdir()
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    (model_dir / "note.txt").write_text("x", encoding="utf-8")
+    bundle_ok = tmp_path / "bundle_ok"
+    bundle_ok.mkdir()
+    bundle_fail = tmp_path / "bundle_fail"
+    bundle_fail.mkdir()
+
+    # Case 1: Windows rd actually deletes the unique directory -> final absence verified, no cleanup warning.
+    tail_ok = f"""
+    OS = "Windows"
+    local orig_remove = os.remove
+    local orig_exec = execCommand
+    local rd_targets = {{}}
+    os.remove = function(p)
+        if not tostring(p):match("%.py$") then return nil, "Permission denied" end
+        return orig_remove(p)
+    end
+    execCommand = function(cmd, args, timeout)
+        if cmd == "cmd" and args[1] == "/c" and args[2] == "rd" then
+            rd_targets[#rd_targets + 1] = args[3]
+            os.execute("rm -rf " .. string.format("%q", args[3]))
+            return 0, ""
+        end
+        if cmd == "cmd" and args[1] == "/c" and args[2] == "mkdir" then
+            local ok = os.execute("mkdir " .. string.format("%q", args[3]))
+            return (ok == true or ok == 0) and 0 or 1, ""
+        end
+        if cmd == {json.dumps(sys.executable)} then
+            return 0, "source=model_registry\\nhtdemucs.yaml\\n"
+        end
+        return orig_exec(cmd, args, timeout)
+    end
+    getModelDirEntryStat = function(p)
+        local f = io.open(p, "rb")
+        if f then f:close(); return {{ ok = true, kind = "file", size = 1, epoch = 1 }} end
+        local ok = os.execute("test -d " .. string.format("%q", p))
+        if ok == true or ok == 0 then return {{ ok = true, kind = "dir", size = nil, epoch = 1 }} end
+        return {{ ok = false, kind = "unresolved" }}
+    end
+    local diagnostics = {{}}
+    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle_ok))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
+    assert(#rd_targets == 1, "expected 1 rd call, got " .. tostring(#rd_targets))
+    print("RD_TARGET=" .. rd_targets[1])
+    print("DIAG=" .. table.concat(diagnostics, "\\n"))
+    """
+    proc_ok = _run_full_support_bundle_lua(
+        tmp_path,
+        tail_ok,
+        env_overrides={"TMPDIR": str(scratch_base), "AUDIO_SEPARATOR_MODEL_DIR": str(model_dir)},
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr + proc_ok.stdout
+    assert list(scratch_base.iterdir()) == [], f"Windows scratch dir still exists: {list(scratch_base.iterdir())}"
+    assert "ownership helper cleanup:" not in (bundle_ok / "model_dir_inventory.txt").read_text(encoding="utf-8").lower()
+
+    # Case 2: Windows rd fails / leaves directory behind -> cleanup failure disclosed.
+    tail_fail = tail_ok.replace(
+        'os.execute("rm -rf " .. string.format("%q", args[3]))\n            return 0, ""',
+        'return 1, "Access is denied"',
+    ).replace(json.dumps(str(bundle_ok)), json.dumps(str(bundle_fail)))
+    proc_fail = _run_full_support_bundle_lua(
+        tmp_path,
+        tail_fail,
+        env_overrides={"TMPDIR": str(scratch_base), "AUDIO_SEPARATOR_MODEL_DIR": str(model_dir)},
+    )
+    assert proc_fail.returncode == 0, proc_fail.stderr + proc_fail.stdout
+    inv_fail = (bundle_fail / "model_dir_inventory.txt").read_text(encoding="utf-8")
+    assert "ownership helper cleanup:" in inv_fail.lower(), f"Windows rd failure was silent:\n{inv_fail}"
+    assert "ownership helper cleanup:" in proc_fail.stdout.lower(), f"Windows rd failure silent in diagnostics:\n{proc_fail.stdout}"
+
+
+def test_r2c_consecutive_invocations_use_distinct_scratch_paths(tmp_path):
+    scratch_base = tmp_path / "tmpbase"
+    scratch_base.mkdir()
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    bundle1 = tmp_path / "b1"
+    bundle2 = tmp_path / "b2"
+    bundle1.mkdir()
+    bundle2.mkdir()
+
+    tail = f"""
+    local seen = {{}}
+    local orig_exec = execCommand
+    execCommand = function(cmd, args, timeout)
+        if cmd == {json.dumps(sys.executable)} and args and args[1] then
+            seen[#seen + 1] = args[1]
+        end
+        return orig_exec(cmd, args, timeout)
+    end
+    appendModelDirInventorySection({{}}, {json.dumps(str(bundle1))}, {{}}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
+    appendModelDirInventorySection({{}}, {json.dumps(str(bundle2))}, {{}}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
+    assert(#seen == 2, "expected 2 probes")
+    assert(seen[1] ~= seen[2], "consecutive invocations reused same scratch path: " .. tostring(seen[1]))
+    print("SEEN_1=" .. seen[1])
+    print("SEEN_2=" .. seen[2])
+    """
+    proc = _run_full_support_bundle_lua(
+        tmp_path,
+        tail,
+        env_overrides={"TMPDIR": str(scratch_base), "AUDIO_SEPARATOR_MODEL_DIR": str(model_dir)},
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert list(scratch_base.iterdir()) == []
+
+
