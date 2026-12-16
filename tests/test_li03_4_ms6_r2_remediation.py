@@ -390,6 +390,8 @@ def test_r2c_preexisting_scratch_files_are_preserved_and_unique_dir_is_cleaned(t
 
 
 def test_r2c_refused_cleanup_is_disclosed_in_inventory_and_diagnostics(tmp_path):
+    """With every removal refused there used to be residue to disclose. Since MS6-R5 nothing is
+    created, so the truthful report is: no removal attempted, no residue, and no warning."""
     scratch_base = tmp_path / "tmpbase"
     scratch_base.mkdir()
     model_dir = tmp_path / "models"
@@ -399,7 +401,7 @@ def test_r2c_refused_cleanup_is_disclosed_in_inventory_and_diagnostics(tmp_path)
     bundle_dir.mkdir()
 
     tail = f"""
-    os.remove = function() return nil, "Permission denied" end
+    os.remove = function(p) print("REMOVE=" .. tostring(p)); return nil, "Permission denied" end
     local diagnostics = {{}}
     appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle_dir))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
     print("DIAG=" .. table.concat(diagnostics, "\\n"))
@@ -412,99 +414,57 @@ def test_r2c_refused_cleanup_is_disclosed_in_inventory_and_diagnostics(tmp_path)
     assert proc.returncode == 0, proc.stderr + proc.stdout
 
     inv = (bundle_dir / "model_dir_inventory.txt").read_text(encoding="utf-8")
-    assert "ownership helper cleanup:" in inv.lower(), f"cleanup failure was silent in inventory:\n{inv}"
-    assert "ownership helper cleanup:" in proc.stdout.lower(), f"cleanup failure was silent in diagnostics:\n{proc.stdout}"
+    assert "ownership source: model_registry (" in inv, inv
+    assert "REMOVE=" not in proc.stdout, proc.stdout
+    assert list(scratch_base.iterdir()) == [], f"undisclosed residue: {list(scratch_base.rglob('*'))}"
+    assert "ownership helper cleanup:" not in (inv + proc.stdout).lower(), "residue reported where there is none"
 
 
 def test_r2c_windows_rd_cleanup_verifies_real_absence_and_discloses_failure(tmp_path):
+    """Whether Windows `rd` would work or be denied no longer matters: since MS6-R5 the route issues
+    no mkdir, rd or file-creating command, resolves ownership, and leaves nothing to disclose."""
     scratch_base = tmp_path / "tmpbase"
     scratch_base.mkdir()
     model_dir = tmp_path / "models"
     model_dir.mkdir()
     (model_dir / "note.txt").write_text("x", encoding="utf-8")
-    bundle_ok = tmp_path / "bundle_ok"
-    bundle_ok.mkdir()
-    bundle_fail = tmp_path / "bundle_fail"
-    bundle_fail.mkdir()
 
-    # Case 1: Windows rd actually deletes the unique directory -> final absence verified, no cleanup warning.
-    tail_ok = f"""
-    OS = "Windows"
-    local orig_remove = os.remove
-    local orig_exec = execCommand
-    local rd_targets = {{}}
-    os.remove = function(p)
-        if not tostring(p):match("%.py$") then return nil, "Permission denied" end
-        return orig_remove(p)
-    end
-    execCommand = function(cmd, args, timeout)
-        if cmd == "cmd" and args[1] == "/c" and args[2] == "rd" then
-            rd_targets[#rd_targets + 1] = args[3]
-            os.execute("rm -rf " .. string.format("%q", args[3]))
-            return 0, ""
-        end
-        if cmd == "cmd" and args[1] == "/c" and args[2] == "mkdir" then
-            local ok = os.execute("mkdir " .. string.format("%q", args[3]))
-            return (ok == true or ok == 0) and 0 or 1, ""
-        end
-        if cmd == "powershell.exe" and args and args[3] and args[3]:find("CreateNew", 1, true) then
-            local target = args[3]:match("File%]::Open%('([^']+)'")
-            local content = args[3]:match("GetBytes%('(.*)'%)")
-            if target and content then
-                content = content:gsub("''", "'")
-                local p = io.popen("sh -c 'set -C; IFS= read -r t; cat > \\"$t\\"' 2>/dev/null", "w")
-                if p then
-                    p:write(target .. "\\n" .. content)
-                    local cOk, _, rc = p:close()
-                    return ((cOk == true and rc == 0) or cOk == 0) and 0 or 1, ""
-                end
+    for label, rd_rc in (("ok", 0), ("denied", 1)):
+        bundle = tmp_path / f"bundle_{label}"
+        bundle.mkdir()
+        tail = f"""
+        OS = "Windows"
+        os.remove = function(p) print("REMOVE=" .. tostring(p)); return nil, "Permission denied" end
+        execCommand = function(cmd, args, timeout)
+            print("EXEC=" .. cmd .. " " .. tostring(args[1]) .. " " .. tostring(args[2]):sub(1, 10))
+            if cmd == "cmd" then return {rd_rc}, "" end
+            if cmd == {json.dumps(sys.executable)} then
+                return 0, "source=model_registry\\r\\nhtdemucs.yaml\\r\\nend=model_registry\\r\\n"
             end
-            return 1, "CreateNew failed"
+            return 1, ""
         end
-        if cmd == {json.dumps(sys.executable)} then
-            return 0, "source=model_registry\\nhtdemucs.yaml\\n"
-        end
-        return orig_exec(cmd, args, timeout)
-    end
-    getModelDirEntryStat = function(p)
-        local f = io.open(p, "rb")
-        if f then f:close(); return {{ ok = true, kind = "file", size = 1, epoch = 1 }} end
-        local ok = os.execute("test -d " .. string.format("%q", p))
-        if ok == true or ok == 0 then return {{ ok = true, kind = "dir", size = nil, epoch = 1 }} end
-        return {{ ok = false, kind = "unresolved" }}
-    end
-    local diagnostics = {{}}
-    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle_ok))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    assert(#rd_targets == 1, "expected 1 rd call, got " .. tostring(#rd_targets))
-    print("RD_TARGET=" .. rd_targets[1])
-    print("DIAG=" .. table.concat(diagnostics, "\\n"))
-    """
-    proc_ok = _run_full_support_bundle_lua(
-        tmp_path,
-        tail_ok,
-        env_overrides={"TMPDIR": str(scratch_base), "AUDIO_SEPARATOR_MODEL_DIR": str(model_dir)},
-    )
-    assert proc_ok.returncode == 0, proc_ok.stderr + proc_ok.stdout
-    assert list(scratch_base.iterdir()) == [], f"Windows scratch dir still exists: {list(scratch_base.iterdir())}"
-    assert "ownership helper cleanup:" not in (bundle_ok / "model_dir_inventory.txt").read_text(encoding="utf-8").lower()
-
-    # Case 2: Windows rd fails / leaves directory behind -> cleanup failure disclosed.
-    tail_fail = tail_ok.replace(
-        'os.execute("rm -rf " .. string.format("%q", args[3]))\n            return 0, ""',
-        'return 1, "Access is denied"',
-    ).replace(json.dumps(str(bundle_ok)), json.dumps(str(bundle_fail)))
-    proc_fail = _run_full_support_bundle_lua(
-        tmp_path,
-        tail_fail,
-        env_overrides={"TMPDIR": str(scratch_base), "AUDIO_SEPARATOR_MODEL_DIR": str(model_dir)},
-    )
-    assert proc_fail.returncode == 0, proc_fail.stderr + proc_fail.stdout
-    inv_fail = (bundle_fail / "model_dir_inventory.txt").read_text(encoding="utf-8")
-    assert "ownership helper cleanup:" in inv_fail.lower(), f"Windows rd failure was silent:\n{inv_fail}"
-    assert "ownership helper cleanup:" in proc_fail.stdout.lower(), f"Windows rd failure silent in diagnostics:\n{proc_fail.stdout}"
+        getModelDirEntryStat = function(p) return {{ ok = true, kind = "dir", size = nil, epoch = 1 }} end
+        local diagnostics = {{}}
+        appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
+        print("DIAG=" .. table.concat(diagnostics, "\\n"))
+        """
+        proc = _run_full_support_bundle_lua(
+            tmp_path,
+            tail,
+            env_overrides={"TMPDIR": str(scratch_base), "TEMP": str(scratch_base), "TMP": str(scratch_base)},
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        commands = [line for line in proc.stdout.splitlines() if line.startswith(("EXEC=", "REMOVE="))]
+        assert commands == [f"EXEC={sys.executable} -c import sys"], commands
+        assert list(scratch_base.iterdir()) == [], f"Windows scratch state exists: {list(scratch_base.iterdir())}"
+        inv = (bundle / "model_dir_inventory.txt").read_text(encoding="utf-8")
+        assert "ownership source: model_registry (1 declared asset names)" in inv, inv
+        assert "ownership helper cleanup:" not in (inv + proc.stdout).lower()
 
 
 def test_r2c_consecutive_invocations_use_distinct_scratch_paths(tmp_path):
+    """Invocations must not be able to interfere through a shared path. Since MS6-R5 they share none:
+    each passes the same self-contained program and no argument or command names the temp folder."""
     scratch_base = tmp_path / "tmpbase"
     scratch_base.mkdir()
     model_dir = tmp_path / "models"
@@ -518,17 +478,19 @@ def test_r2c_consecutive_invocations_use_distinct_scratch_paths(tmp_path):
     local seen = {{}}
     local orig_exec = execCommand
     execCommand = function(cmd, args, timeout)
+        for _, value in ipairs(args or {{}}) do
+            assert(not tostring(value):find({json.dumps(str(scratch_base))}, 1, true), "temp path used: " .. tostring(value))
+        end
         if cmd == {json.dumps(sys.executable)} and args and args[1] then
-            seen[#seen + 1] = args[1]
+            assert(args[1] == "-c", "program file used: " .. tostring(args[1]))
+            seen[#seen + 1] = table.concat(args, "\\0")
         end
         return orig_exec(cmd, args, timeout)
     end
     appendModelDirInventorySection({{}}, {json.dumps(str(bundle1))}, {{}}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
     appendModelDirInventorySection({{}}, {json.dumps(str(bundle2))}, {{}}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
     assert(#seen == 2, "expected 2 probes")
-    assert(seen[1] ~= seen[2], "consecutive invocations reused same scratch path: " .. tostring(seen[1]))
-    print("SEEN_1=" .. seen[1])
-    print("SEEN_2=" .. seen[2])
+    assert(seen[1] == seen[2], "the lookup carries per-invocation state")
     """
     proc = _run_full_support_bundle_lua(
         tmp_path,
@@ -537,6 +499,8 @@ def test_r2c_consecutive_invocations_use_distinct_scratch_paths(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert list(scratch_base.iterdir()) == []
+    for bundle in (bundle1, bundle2):
+        assert "ownership source: model_registry (" in (bundle / "model_dir_inventory.txt").read_text(encoding="utf-8")
 
 
 # --- R2-D: EN/NL/DE localization for processing_download_blocked recovery ---

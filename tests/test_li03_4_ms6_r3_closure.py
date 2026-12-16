@@ -270,7 +270,7 @@ def test_r3a_unpinned_catalog_asset_never_reads_as_unowned_or_downloads(tmp_path
     assert not fresh_dir.exists()
 
 
-# --- R3-B (Finding 6): Atomic exclusive helper creation, explicit ownership, verified cleanup ---
+# --- R3-B (Finding 6): helper creation and cleanup races (no helper file since MS6-R5) ---
 
 
 def _run_full_support_bundle_lua(tmp_path: Path, tail_lua: str, env_overrides: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -298,96 +298,35 @@ def _run_full_support_bundle_lua(tmp_path: Path, tail_lua: str, env_overrides: d
 
 
 def test_r3b_concurrent_helper_insertion_preserves_sentinel_and_discloses_cleanup(tmp_path):
-    """Exact reproduction of Kimi R2 probes RACE_SENTINEL_OVERWRITTEN and EARLY_RETURN_SCRATCH_LEFT.
+    """Kimi R2 probes RACE_SENTINEL_OVERWRITTEN and EARLY_RETURN_SCRATCH_LEFT.
 
-    Case A: A sentinel is inserted at helperPath immediately after mkdir (collision before creation).
-    Case B: A sentinel is inserted via io.open/writeFile hook (TOCTOU race between any check and write).
-    In both cases:
-      - RACE_SENTINEL must NEVER be overwritten and NEVER be deleted (not owned by invocation).
-      - Ownership must fail closed (unavailable).
-      - Remaining scratch directory must be explicitly disclosed in both inventory and diagnostics.
+    Case A inserted a sentinel right after the scratch mkdir, case B from a writeFile hook. Both
+    hooks stay armed. Since MS6-R5 neither can fire, because no folder or program file is created:
+    there is no path to insert at, the lookup succeeds, and there is no residue to disclose.
     """
     model_dir = tmp_path / "models"
     model_dir.mkdir()
     (model_dir / "note.txt").write_text("x", encoding="utf-8")
-
-    # Case A: Pre-existing helper inserted immediately after mkdir
-    scratch_a = tmp_path / "scratch_a"
-    scratch_a.mkdir()
-    bundle_a = tmp_path / "bundle_a"
-    bundle_a.mkdir()
-    tail_a = f"""
-    local orig_exec = execCommand
-    local inserted_path = nil
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    tail = f"""
+    local orig_exec, orig_write = execCommand, writeFile
+    local function insert(path)
+        print("INSERTED=" .. path)
+        local f = io.open(path, "wb")
+        f:write("RACE_SENTINEL\\n")
+        f:close()
+    end
     execCommand = function(cmd, args, timeout)
         local rc, out = orig_exec(cmd, args, timeout)
-        if cmd == "mkdir" and rc == 0 and args and args[1] and args[1]:find("_stemwerk_model_ownership_", 1, true) then
-            inserted_path = args[1] .. "/model_ownership_probe.py"
-            local f = io.open(inserted_path, "wb")
-            f:write("RACE_SENTINEL_A\\n")
-            f:close()
-        end
+        if cmd == "mkdir" and rc == 0 then insert(args[1] .. "/model_ownership_probe.py") end
         return rc, out
     end
-    local diagnostics = {{}}
-    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle_a))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    assert(inserted_path ~= nil, "mkdir hook never fired")
-    print("INSERTED_PATH=" .. inserted_path)
-    print("DIAG=" .. table.concat(diagnostics, "\\n"))
-    """
-    proc_a = _run_full_support_bundle_lua(tmp_path, tail_a, env_overrides={"TMPDIR": str(scratch_a)})
-    assert proc_a.returncode == 0, proc_a.stderr + proc_a.stdout
-    inserted_a = Path(next(line.split("=", 1)[1] for line in proc_a.stdout.splitlines() if line.startswith("INSERTED_PATH=")))
-    assert inserted_a.exists(), "unowned pre-existing sentinel was deleted!"
-    assert inserted_a.read_text(encoding="utf-8") == "RACE_SENTINEL_A\n", "unowned pre-existing sentinel was overwritten!"
-    inv_a = (bundle_a / "model_dir_inventory.txt").read_text(encoding="utf-8")
-    assert "unavailable" in inv_a
-    assert "ownership helper cleanup: incomplete" in inv_a.lower(), f"early-return cleanup leak was silent:\n{inv_a}"
-    assert "ownership helper cleanup:" in proc_a.stdout.lower(), f"cleanup warning missing in diagnostics:\n{proc_a.stdout}"
-
-    # Case B: TOCTOU race hook on writeFile (if code still uses check-then-writeFile, sentinel gets overwritten)
-    scratch_b = tmp_path / "scratch_b"
-    scratch_b.mkdir()
-    bundle_b = tmp_path / "bundle_b"
-    bundle_b.mkdir()
-    tail_b = f"""
-    local orig_write = writeFile
-    local race_path = nil
     writeFile = function(path, content, mode)
-        if tostring(path):find("model_ownership_probe.py", 1, true) then
-            race_path = path
-            local f = io.open(path, "wb")
-            f:write("RACE_SENTINEL_B\\n")
-            f:close()
-        end
+        if tostring(path) ~= {json.dumps(str(bundle / "model_dir_inventory.txt"))} then insert(path) end
         return orig_write(path, content, mode)
-    end
-    local diagnostics = {{}}
-    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle_b))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    print("RACE_PATH=" .. tostring(race_path or "NONE"))
-    """
-    proc_b = _run_full_support_bundle_lua(tmp_path, tail_b, env_overrides={"TMPDIR": str(scratch_b)})
-    assert proc_b.returncode == 0, proc_b.stderr + proc_b.stdout
-    # Either writeFile is never called for helperPath (atomic exclusive creation used instead),
-    # OR if called it must never overwrite RACE_SENTINEL_B.
-    assert "RACE_PATH=NONE" in proc_b.stdout, f"helper creation still routed through non-exclusive writeFile: {proc_b.stdout}"
-
-
-def test_r3b_failed_helper_creation_without_collision_cleans_owned_scratch_dir(tmp_path):
-    scratch = tmp_path / "scratch_fail"
-    scratch.mkdir()
-    model_dir = tmp_path / "models"
-    model_dir.mkdir()
-    bundle = tmp_path / "bundle_fail"
-    bundle.mkdir()
-
-    tail = f"""
-    local orig_popen = io.popen
-    io.popen = function(cmd, mode)
-        if mode == "w" and tostring(cmd):find("set -C", 1, true) then
-            return nil, "simulated_excl_open_failure"
-        end
-        return orig_popen(cmd, mode)
     end
     local diagnostics = {{}}
     appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
@@ -395,14 +334,55 @@ def test_r3b_failed_helper_creation_without_collision_cleans_owned_scratch_dir(t
     """
     proc = _run_full_support_bundle_lua(tmp_path, tail, env_overrides={"TMPDIR": str(scratch)})
     assert proc.returncode == 0, proc.stderr + proc.stdout
-    assert list(scratch.iterdir()) == [], f"owned empty scratch dir leaked on creation failure: {list(scratch.iterdir())}"
+    assert "INSERTED=" not in proc.stdout, f"the lookup still creates something to race: {proc.stdout}"
+    assert list(scratch.iterdir()) == []
     inv = (bundle / "model_dir_inventory.txt").read_text(encoding="utf-8")
-    assert "unavailable" in inv
+    assert "ownership source: model_registry (" in inv, inv
+    assert "ownership helper cleanup:" not in (inv + proc.stdout).lower()
+
+
+def test_r3b_failed_helper_creation_without_collision_cleans_owned_scratch_dir(tmp_path):
+    """A failing file creation used to make ownership unavailable. Since MS6-R5 no file is created,
+    so with every file-creating primitive disabled the lookup succeeds and leaves nothing."""
+    scratch = tmp_path / "scratch_fail"
+    scratch.mkdir()
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    bundle = tmp_path / "bundle_fail"
+    bundle.mkdir()
+    inventory = bundle / "model_dir_inventory.txt"
+
+    tail = f"""
+    local orig_popen, orig_open = io.popen, io.open
+    io.popen = function(cmd, mode)
+        if mode == "w" then print("CREATE=" .. tostring(cmd)); return nil, "simulated_excl_open_failure" end
+        return orig_popen(cmd, mode)
+    end
+    io.open = function(path, mode)
+        if tostring(mode or "r"):find("[wa+x]") and path ~= {json.dumps(str(inventory))} then
+            print("CREATE=" .. tostring(path))
+            return nil, "simulated_open_failure"
+        end
+        return orig_open(path, mode)
+    end
+    local diagnostics = {{}}
+    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
+    print("DIAG=" .. table.concat(diagnostics, "\\n"))
+    """
+    proc = _run_full_support_bundle_lua(tmp_path, tail, env_overrides={"TMPDIR": str(scratch)})
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "CREATE=" not in proc.stdout, proc.stdout
+    assert list(scratch.iterdir()) == [], f"lookup left state behind: {list(scratch.iterdir())}"
+    assert "ownership source: model_registry (" in inventory.read_text(encoding="utf-8")
 
 
 def test_r3b_dir_collision_retries_and_preserves_colliding_directory(tmp_path):
+    """An unrelated folder in the temp base survives, and since MS6-R5 no folder name can collide:
+    with every mkdir failing the lookup still resolves ownership on its first attempt."""
     scratch = tmp_path / "scratch_collide"
-    scratch.mkdir()
+    collider = scratch / "_stemwerk_model_ownership_collider" / "keep_me.txt"
+    collider.parent.mkdir(parents=True)
+    collider.write_text("COLLIDER_DATA", encoding="utf-8")
     model_dir = tmp_path / "models"
     model_dir.mkdir()
     bundle = tmp_path / "bundle_collide"
@@ -410,32 +390,23 @@ def test_r3b_dir_collision_retries_and_preserves_colliding_directory(tmp_path):
 
     tail = f"""
     local orig_exec = execCommand
-    local mkdir_attempts = 0
-    local collider_file = nil
+    local mkdir_attempts, lookups = 0, 0
     execCommand = function(cmd, args, timeout)
-        if cmd == "mkdir" and args and args[1] and args[1]:find("_stemwerk_model_ownership_", 1, true) then
+        if cmd == "mkdir" then
             mkdir_attempts = mkdir_attempts + 1
-            if mkdir_attempts == 1 then
-                orig_exec("mkdir", {{args[1]}}, timeout)
-                collider_file = args[1] .. "/keep_me.txt"
-                local f = io.open(collider_file, "wb")
-                f:write("COLLIDER_DATA")
-                f:close()
-                return 1, "File exists"
-            end
+            return 1, "File exists"
         end
+        if cmd == {json.dumps(sys.executable)} then lookups = lookups + 1 end
         return orig_exec(cmd, args, timeout)
     end
     local diagnostics = {{}}
     appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    assert(mkdir_attempts == 2, "expected retry after mkdir collision, got " .. tostring(mkdir_attempts))
-    print("COLLIDER=" .. tostring(collider_file))
+    assert(mkdir_attempts == 0, "the lookup still creates a folder: " .. tostring(mkdir_attempts))
+    assert(lookups == 1, "expected one lookup, got " .. tostring(lookups))
     """
     proc = _run_full_support_bundle_lua(tmp_path, tail, env_overrides={"TMPDIR": str(scratch)})
     assert proc.returncode == 0, proc.stderr + proc.stdout
-    collider = Path(next(line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("COLLIDER=")))
     assert collider.read_text(encoding="utf-8") == "COLLIDER_DATA"
-    # Only the pre-existing colliding dir remains; our second invocation-owned dir was cleaned up.
     assert [p.name for p in scratch.iterdir()] == [collider.parent.name]
     inv = (bundle / "model_dir_inventory.txt").read_text(encoding="utf-8")
     assert "model_registry (" in inv
@@ -446,7 +417,8 @@ def test_r3b_ownership_helper_avoids_check_then_wb_and_keeps_local_headroom():
     start = src.index("local function collectModelOwnershipNames(")
     end = src.index("\n    local modelDir = resolveModelDir(", start)
     fn_src = src[start:end]
-    assert 'writeFile(helperPath' not in fn_src, "collectModelOwnershipNames must not use non-exclusive writeFile"
-    assert 'io.open(helperPath, "wb")' not in fn_src, "collectModelOwnershipNames must not use non-exclusive wb"
+    # Since MS6-R5 the lookup handles no file at all, so there is no check-then-write left to avoid.
+    for forbidden in ("writeFile(", "io.open(", "io.popen(", "ensureDir(", "getTempBase(", "os.remove(", '"mkdir"', '"rd"'):
+        assert forbidden not in fn_src, f"collectModelOwnershipNames must not use {forbidden}"
     top_locals = [line for line in src.splitlines() if line.startswith("local ") and not line.startswith("local --")]
     assert len(top_locals) <= 195, f"top-level local ceiling exceeded headroom: {len(top_locals)}"

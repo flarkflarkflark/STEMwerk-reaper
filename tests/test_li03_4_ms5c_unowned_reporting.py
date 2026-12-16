@@ -24,12 +24,12 @@ source text alone:
     stemwerk_model_catalog.model_registry() = stemwerk_core_models.json plus MODEL_CATALOG -- so
     no model filename is duplicated in the Lua and no second independent registry exists. The
     registry cannot be resolved in Lua (MODEL_CATALOG declares .ckpt/.yaml/.onnx names the Lua
-    extension rules would misclassify), so ownership is resolved by a generated read-only Python
-    helper through the canonical import. A static _internal/*.py helper was rejected: every such
+    extension rules would misclassify), so ownership is resolved by a read-only Python program
+    through the canonical import. A static _internal/*.py helper was rejected: every such
     file is allowlisted one by one in the macOS payload manifest, the Windows payload installer
-    and the package index, so a new one would be absent in a real install. The helper is
-    therefore generated into a private scratch folder outside the exported bundle, bytecode
-    writing is disabled, and it is removed on success, failure and timeout.
+    and the package index, so a new one would be absent in a real install. Since MS6-R5 the
+    program is a `python -c` argument instead of a generated file, so success, failure and
+    timeout all leave nothing behind; bytecode writing is disabled.
   - The category reports sanitized relative paths plus entry metadata only, keeps the MS1 export
     caps with truncation disclosure, keeps OD-13 home-path redaction, supports the Linux, Windows
     and macOS path conventions, describes links and Windows reparse points without following them,
@@ -64,8 +64,7 @@ LUA = (shutil.which("lua5.4") or shutil.which("lua5.3") or shutil.which("lua")
 requires_lua = pytest.mark.skipif(LUA is None, reason="no Lua interpreter available on this host")
 
 INVENTORY_FILE = "model_dir_inventory.txt"
-SCRATCH_NAME = "_stemwerk_model_ownership"
-HELPER_NAME = "model_ownership_probe.py"
+LOOKUP = "from stemwerk_model_catalog import model_registry"
 SECTION_HEADER = "Model Dir Inventory (Unowned Files)"
 MARKER = "MS5C-CONTENT-MARKER"
 
@@ -182,8 +181,7 @@ local realPopen = io.popen
 local canned = {{{canned_items}}}
 local execCanned = {_literal(exec_canned) if exec_canned is not None else "nil"}
 local recorded = {{}}
-local helperPaths = {{}}
-local helperContents = {{}}
+local helperRuns = {{}}
 
 local function fakeHandle(output)
     return setmetatable({{}}, {{__index = function(_, key)
@@ -193,25 +191,17 @@ local function fakeHandle(output)
     end}})
 end
 
-local function nthQuoted(cmd, idx)
-    local seen = 0
-    for token in cmd:gmatch("'([^']+)'") do
-        seen = seen + 1
-        if seen == idx then return token end
+-- Records the ownership lookup as the product hands it to the exec route, then lets it run.
+local realExecCommand = execCommand
+execCommand = function(exe, args, ms)
+    if tostring(args and args[2]):find({_literal(LOOKUP)}, 1, true) then
+        helperRuns[#helperRuns + 1] = table.concat({{ exe, #args, args[1], args[2], args[3] }}, "\\t")
     end
-    return nil
-end
-
-local function noteHelper(cmd)
-    if not cmd:find({_literal(HELPER_NAME)}, 1, true) then return end
-    local helperPath = nthQuoted(cmd, 2)
-    helperPaths[#helperPaths + 1] = helperPath
-    helperContents[#helperContents + 1] = readFile(helperPath, "rb") or "(unreadable during the run)"
+    return realExecCommand(exe, args, ms)
 end
 
 io.popen = function(cmd, mode)
     recorded[#recorded + 1] = cmd
-    noteHelper(cmd)
     for _, entry in ipairs(canned) do
         if cmd:find(entry[1], 1, true) then return fakeHandle(entry[2]) end
     end
@@ -238,7 +228,6 @@ end
 reaper = {{
     ExecProcess = function(cmd, ms)
         recorded[#recorded + 1] = cmd
-        noteHelper(cmd)
         if execCanned then return execCanned end
         return "0\\n"
     end,
@@ -269,9 +258,7 @@ print(table.concat(diagnostics, "\\n"))
 print("<<<EXEC>>>")
 for _, cmd in ipairs(recordExec()) do print(cmd) end
 print("<<<HELPER>>>")
-for i = 1, #helperPaths do
-    print(helperPaths[i] .. "\\t" .. (helperContents[i] or ""))
-end
+for _, run in ipairs(helperRuns) do print(run) end
 """
 
 
@@ -410,12 +397,17 @@ def _bundle_files(tmp_path: Path) -> list[str]:
     return sorted(p.name for p in (tmp_path / "bundle").rglob("*") if p.is_file())
 
 
-def _helper_record(report: dict[str, str]) -> tuple[str, str]:
-    """Each helper record is the path the product used, then the content the harness read during the run."""
-    seen = report["helper"]
-    assert seen, f"the generated helper did not run through the exec route: {report['exec']}"
-    path, _, text = seen.partition("\t")
-    return path, text
+def _helper_record(report: dict[str, str]) -> tuple[str, str, str]:
+    """The single lookup as the product launched it: interpreter, program text, internal folder."""
+    runs = report["helper"].splitlines()
+    assert len(runs) == 1, f"expected exactly one ownership lookup, got {runs}: {report['exec']}"
+    python, count, flag, program, internal = runs[0].split("\t")
+    assert (count, flag) == ("3", "-c"), f"the program must be an argument, not a file: {runs[0]}"
+    return python, program, internal
+
+
+def _assert_temp_unused(folder: Path) -> None:
+    assert not folder.exists(), f"the lookup used the temp folder: {list(folder.rglob('*'))}"
 
 
 UNOWNED = ("note.txt", "checks.json", "stray_model.onnx", "random.bin")
@@ -665,9 +657,9 @@ def test_generated_helper_names_equal_the_canonical_registry_and_stays_read_only
     _fixture(model_dir, "note.txt", "unowned content")
     report = _call(source, tmp_path, f"CORE_MODEL_CACHE_DIR = {_literal(str(model_dir))}")
 
-    _, helper_text = _helper_record(report)
-    for required in ("sys.dont_write_bytecode = True", "sys.path.insert(0, sys.argv[1])",
-                     "from stemwerk_model_catalog import model_registry"):
+    _, helper_text, _ = _helper_record(report)
+    for required in ("sys.dont_write_bytecode = True", "sys.path[:] = [sys.argv[1]] + [p for p in sys.path if p]",
+                     LOOKUP):
         assert required in helper_text, (
             f"helper must resolve ownership through the canonical import, missing {required}: {helper_text}"
         )
@@ -708,35 +700,20 @@ def test_helper_runs_once_outside_the_bundle_in_a_private_scratch_folder_and_is_
 
     report = _call(source, tmp_path, f"CORE_MODEL_CACHE_DIR = {_literal(str(model_dir))}",
                    env={"TMPDIR": str(scratch)})
-    commands = _exec_commands(report, HELPER_NAME)
+    commands = _exec_commands(report, LOOKUP)
     assert len(commands) == 1, f"expected exactly one ownership lookup, got: {commands}"
-    cmd = commands[0]
-    assert cmd.startswith("timeout 15s "), f"established route applies the timeout: {cmd}"
+    assert commands[0].startswith("timeout 15s "), f"established route applies the timeout: {commands[0]}"
 
-    tokens = re.findall(r"'([^']*)'", cmd)
-    assert tokens[0] == sys.executable, f"python path must be the detected python, got {tokens[0]}"
-    helper_path = tokens[1]
-    assert helper_path.endswith(HELPER_NAME), f"generated helper name: {helper_path}"
-    assert tokens[2] == str(INTERNAL), f"internal dir must come from the established scripts route: {tokens[2]}"
-    assert str(scratch) in helper_path, f"helper must live in a private scratch folder: {helper_path}"
-    assert SCRATCH_NAME in helper_path, f"scratch folder must stay out of the temp inventory: {helper_path}"
-    assert "bundle" not in helper_path, f"helper must be outside the exported bundle: {helper_path}"
+    python, program, internal = _helper_record(report)
+    assert python == sys.executable, f"python path must be the detected python, got {python}"
+    assert internal == str(INTERNAL), f"internal dir must come from the established scripts route: {internal}"
+    assert "model_registry" in program, "helper content during the run: " + program
 
-    # The temp inventory lists only STEMwerk-prefixed folders, so the scratch folder is never there.
-    gate = _run_plain(source, tmp_path, _preamble(source, "Linux") + (
-        f'assert(not startsWith({_literal(SCRATCH_NAME)}, "stemwerk"), "scratch folder would be listed by the temp inventory")\n'
-        'print("gate ok")\n'
-    ))
-    assert "gate ok" in gate, gate
-
-    seen_path, seen_text = _helper_record(report)
-    assert seen_path == helper_path, f"helper seen at {seen_path}, expected {helper_path}"
-    assert "model_registry" in seen_text, "helper content during the run: " + seen_text
-
-    assert not Path(helper_path).exists(), "generated helper left behind"
-    assert not Path(helper_path).parent.exists(), f"scratch folder left behind: {list(scratch.rglob('*'))}"
+    # Nothing is generated, so nothing can reach the temp inventory, the bundle or be left behind.
+    assert str(scratch) not in report["exec"], f"a command used the temp folder: {report['exec']}"
+    _assert_temp_unused(scratch)
     assert _bundle_files(tmp_path) == [INVENTORY_FILE], f"helper reached the bundle: {_bundle_files(tmp_path)}"
-    assert not list(scratch.rglob("*.pyc")), "bytecode reached the bundle"
+    assert not list(tmp_path.rglob("*.pyc")), "bytecode was written"
 
 
 @requires_lua
@@ -765,33 +742,34 @@ def test_helper_cleanup_and_unavailable_reporting_on_failure_and_timeout(tmp_pat
     assert _value_at(report["file"], "unowned entries:") is not None, report["file"]
     assert "not classified" in report["file"], report["file"]
     assert "unavailable (helper exited with code 3)" in (_diag_value(report, "Ownership source") or ""), report["diag"]
-    assert _helper_record(report)[1], "helper must exist during the call"
-    assert not (scratch / SCRATCH_NAME).exists(), "helper was not cleaned up after a failed helper run"
+    assert _helper_record(report)[0] == str(failure)
+    _assert_temp_unused(scratch)
 
-    # Timeout: the real route fires at 15s (rc 124) and the helper is still removed.
+    # Timeout: the real route fires at 15s (rc 124) and nothing is left behind.
     timeout_fixture = tmp_path / "timeout.sh"
     timeout_fixture.write_text("#!/bin/sh\necho 'slow' >&2\nsleep 20\nexit 0\n", encoding="utf-8")
     timeout_fixture.chmod(0o755)
     scratch2 = tmp_path / "scratch2"
     report2 = _call(source, tmp_path, f"CORE_MODEL_CACHE_DIR = {_literal(str(model_dir))}",
                     python_path=str(timeout_fixture), env={"TMPDIR": str(scratch2)})
-    commands2 = _exec_commands(report2, HELPER_NAME)
+    commands2 = _exec_commands(report2, LOOKUP)
     assert len(commands2) == 1 and commands2[0].startswith("timeout 15s "), report2["exec"]
     source_line2 = _value_at(report2["file"], "ownership source:")
     assert source_line2 is not None and "helper timed out" in source_line2, source_line2
     assert not _entry_lines(report2["file"]), "timed-out ownership must not classify entries"
-    assert not (scratch2 / SCRATCH_NAME).exists(), "helper was not cleaned up after a timeout"
+    _assert_temp_unused(scratch2)
 
     # No python path detected: no command is built at all, so an empty path cannot reach the route.
     scratch3 = tmp_path / "scratch3"
     report3 = _call(source, tmp_path, f"CORE_MODEL_CACHE_DIR = {_literal(str(model_dir))}",
                     python_path="", env={"TMPDIR": str(scratch3)})
-    assert not _exec_commands(report3, HELPER_NAME), (
+    assert not _exec_commands(report3, LOOKUP), (
         f"empty python path must not reach buildCommand: {report3['exec']}"
     )
     source_line3 = _value_at(report3["file"], "ownership source:")
     assert source_line3 is not None and "no Python path detected" in source_line3, source_line3
     assert not _entry_lines(report3["file"]), "missing ownership source must not classify entries"
+    _assert_temp_unused(scratch3)
 
     # Registry cannot be imported from the folder it was given: unavailable, not misclassified.
     scratch4 = tmp_path / "scratch4"
@@ -801,19 +779,19 @@ def test_helper_cleanup_and_unavailable_reporting_on_failure_and_timeout(tmp_pat
     assert source_line4 is not None and "unavailable" in source_line4, source_line4
     assert "helper" in source_line4, source_line4
     assert not _entry_lines(report4["file"]), "unresolved registry must not classify entries"
-    assert not (scratch4 / SCRATCH_NAME).exists(), "helper was not cleaned up after a failed helper run"
+    _assert_temp_unused(scratch4)
 
     # Output that does not report the registry source cannot classify anything: note.txt is
     # unowned in the fixture, so a parser that skipped the contract line would report it.
     scratch5 = tmp_path / "scratch5"
     report5 = _call(source, tmp_path, f"CORE_MODEL_CACHE_DIR = {_literal(str(model_dir))}",
-                    canned=[(HELPER_NAME, "0\nnot-the-registry-source\nnote.txt\n")],
+                    canned=[(LOOKUP, "0\nnot-the-registry-source\nnote.txt\n")],
                     env={"TMPDIR": str(scratch5)})
     source_line5 = _value_at(report5["file"], "ownership source:")
     assert source_line5 is not None and "unavailable" in source_line5, source_line5
     assert "did not report the registry source" in source_line5, source_line5
     assert not _entry_lines(report5["file"]), "non-conforming helper output must not classify entries"
-    assert not (scratch5 / SCRATCH_NAME).exists(), "helper was not cleaned up after non-conforming output"
+    _assert_temp_unused(scratch5)
 
 
 # --- 6. the MS1 export cap and its truncation disclosure -------------------------
@@ -964,11 +942,9 @@ def test_unowned_files_are_never_deleted_and_never_influence_a_decision(tmp_path
                       "unlink", "copySupportTextFile", "classifyFileForBundle", "loadfile", "dofile",
                       "require("):
         assert forbidden not in code, f"the unowned category must not use {forbidden}"
-    # The only removing primitive is the generated-helper cleanup, on its own paths.
-    removes = sorted(re.findall(r"os\.remove\(([^)]*)\)", code))
-    assert removes == sorted(["helperPath", "helperPath", "scratchDir", "scratchDir"]), (
-        f"removing primitive must target only the generated helper: {removes}"
-    )
+    # Nothing is generated, so there is no removing primitive at all.
+    removes = re.findall(r"os\.remove|tmpname", code)
+    assert removes == [], f"the unowned category must not remove anything: {removes}"
     assert "stemwerk_model_provision" not in blocks, "report-only category may not reach the provisioner"
     assert "import " not in code, "Lua must not read or evaluate Python source"
 
@@ -1026,7 +1002,9 @@ def test_existing_invariants_are_not_broken():
 
     # Ownership is read through the canonical import, so no packaged _internal/*.py may appear.
     assert "stemwerk_model_catalog" in blocks, "ownership must come from the canonical registry import"
-    assert "model_ownership_probe.py" in blocks, "the helper must be generated, not packaged"
+    assert not re.search(r"\w\.py\b", "\n".join(STRING.findall(blocks))), (
+        "the lookup must not depend on a generated or packaged helper file"
+    )
     assert not (INTERNAL / "stemwerk_model_ownership.py").exists(), (
         "the helper must not be a packaged _internal/*.py file"
     )

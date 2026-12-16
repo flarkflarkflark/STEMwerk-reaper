@@ -298,6 +298,8 @@ def test_add_manifest_row_rejects_ambiguous_basenames_and_mismatched_subdirs(mon
 
 
 def test_add_windows_scratch_dir_cleanup_falls_back_when_os_remove_fails(tmp_path):
+    """Windows where os.remove refuses directories. The original defect was a scratch folder left
+    behind; since MS6-R5 the lookup creates none, so it must neither need os.remove nor `cmd rd`."""
     import shutil
     import subprocess
 
@@ -311,41 +313,34 @@ def test_add_windows_scratch_dir_cleanup_falls_back_when_os_remove_fails(tmp_pat
     end = src.index("\n    local modelDir = resolveModelDir(", start)
     fn_src = src[start:end]
 
-    # Simulate Windows where os.remove refuses directories (returns nil, "Permission denied").
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
     harness = (
         f'OS = "Windows"\n'
-        "local rd_calls = {}\n"
-        "local real_remove = os.remove\n"
-        "local sandbox = " + json.dumps(str(tmp_path)) + "\n"
-        "local seq = 0\n"
+        "local calls = {}\n"
+        "local sandbox = " + json.dumps(str(sandbox)) + "\n"
         "function trim(s) return (tostring(s or ''):gsub('^%s+', ''):gsub('%s+$', '')) end\n"
         "function joinPath(a, b) return a .. '/' .. b end\n"
         "function getTempBase() return sandbox end\n"
-        "function writeFile(p, c, m) local f = io.open(p, m or 'wb'); if not f then return false end; f:write(c); f:close(); return true end\n"
-        "function ensureDir(p) return os.execute('mkdir -p ' .. string.format('%q', p)) == true end\n"
+        "function writeFile(p) error('file written: ' .. tostring(p)) end\n"
+        "function ensureDir(p) error('folder created: ' .. tostring(p)) end\n"
+        "function os.remove(p) error('removal attempted: ' .. tostring(p)) end\n"
         "function execCommand(cmd, args, _timeout)\n"
-        "  if cmd == 'cmd' and args[1] == '/c' and args[2] == 'rd' then\n"
-        "    rd_calls[#rd_calls + 1] = args[3]\n"
-        "    return 0, ''\n"
-        "  end\n"
-        "  return 0, 'source=model_registry\\nhtdemucs.yaml\\n'\n"
-        "end\n"
-        "local orig_remove = os.remove\n"
-        "function os.remove(p)\n"
-        "  if not tostring(p):match('%.py$') then return nil, 'Permission denied' end\n"
-        "  return orig_remove(p)\n"
+        "  calls[#calls + 1] = cmd .. ' ' .. tostring(args[1])\n"
+        "  return 0, 'source=model_registry\\r\\nhtdemucs.yaml\\r\\nend=model_registry\\r\\n'\n"
         "end\n"
         + fn_src
         + "\nlocal names, reason = collectModelOwnershipNames(sandbox .. '/python.exe', sandbox .. '/_internal')\n"
         "assert(names and #names == 1 and names[1] == 'htdemucs.yaml', tostring(reason))\n"
-        "assert(#rd_calls == 1, 'expected Windows rd fallback once, got ' .. tostring(#rd_calls))\n"
-        "io.write('rd_target=' .. rd_calls[1] .. '\\n')\n"
+        "assert(#calls == 1 and calls[1] == sandbox .. '/python.exe -c', table.concat(calls, ' | '))\n"
+        "io.write('lookup only\\n')\n"
     )
     script = tmp_path / "win_scratch_cleanup.lua"
     script.write_text(harness, encoding="utf-8")
     proc = subprocess.run([lua, str(script)], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr + proc.stdout
-    assert "rd_target=" in proc.stdout
+    assert "lookup only" in proc.stdout
+    assert list(sandbox.iterdir()) == [], f"lookup left state behind: {list(sandbox.rglob('*'))}"
 
 
 def test_add_extract_dks_rejected_request_creates_no_stage_workspace(tmp_path, monkeypatch):

@@ -193,257 +193,132 @@ def _run_full_support_bundle_lua(tmp_path: Path, tail_lua: str, env_overrides: d
 
 
 def test_r4b_partial_helper_write_cleans_up_owned_partial_file_and_scratch_dir(tmp_path):
-    """Reproduces Kimi R3 probe PARTIAL_WRITE_CONFIRMED_SCRATCH_LEFT=1 / HELPER_LEFT=True.
-    When exclusive creation succeeds and writing fails partway through, the invocation owns
-    that partial file and must remove both the partial file and its empty scratch directory."""
-    scratch = tmp_path / "scratch_partial"
-    scratch.mkdir()
+    """Kimi R3 probe PARTIAL_WRITE_CONFIRMED_SCRATCH_LEFT=1 / HELPER_LEFT=True.
+    Since MS6-R5 the program is never written, so it cannot be partial: no write route is used on
+    POSIX or Windows. What can still be cut short is the lookup's output, and that must make
+    ownership unavailable instead of classifying files against an incomplete list."""
     model_dir = tmp_path / "models"
     model_dir.mkdir()
-    bundle = tmp_path / "bundle_partial"
-    bundle.mkdir()
+    (model_dir / "note.txt").write_text("x", encoding="utf-8")
+    full = "source=model_registry\nhtdemucs.yaml\nend=model_registry\n"
 
-    tail = f"""
-    local orig_popen = io.popen
-    io.popen = function(cmd, mode)
-        if mode == "w" and tostring(cmd):find("set -C", 1, true) then
-            local buf = ""
-            return {{
-                write = function(_, data)
-                    buf = buf .. tostring(data or "")
-                    local target, body = buf:match("^([^\\n]+)\\n(.*)$")
-                    if target and body then
-                        -- Simulate atomic creation succeeding and writing only a partial prefix.
-                        local f = io.open(target, "wb")
-                        f:write(body:sub(1, 24))
-                        f:close()
-                    end
-                    return true
-                end,
-                close = function(_)
-                    return nil, "exit", 74
-                end,
-            }}
-        end
-        return orig_popen(cmd, mode)
-    end
-    local diagnostics = {{}}
-    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    print("DIAG=" .. table.concat(diagnostics, "\\n"))
-    """
-    proc = _run_full_support_bundle_lua(
-        tmp_path,
-        tail,
-        env_overrides={"TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch)},
-    )
-    assert proc.returncode == 0, proc.stderr + proc.stdout
-    assert list(scratch.iterdir()) == [], f"partial write left scratch behind: {list(scratch.rglob('*'))}"
-    inv = (bundle / "model_dir_inventory.txt").read_text(encoding="utf-8")
-    assert "unavailable" in inv
-
-    # Also test Windows PowerShell partial write (exit 74 after CreateNew) cleanup.
-    scratch_win = tmp_path / "scratch_partial_win"
-    scratch_win.mkdir()
-    bundle_win = tmp_path / "bundle_partial_win"
-    bundle_win.mkdir()
-    tail_win = f"""
-    OS = "Windows"
-    local orig_exec = execCommand
-    execCommand = function(cmd, args, timeout)
-        if cmd == "cmd" and args[1] == "/c" and args[2] == "mkdir" then
-            local ok = os.execute("mkdir " .. string.format("%q", args[3]))
-            return (ok == true or ok == 0) and 0 or 1, ""
-        end
-        if cmd == "powershell.exe" and args and args[3] and args[3]:find("CreateNew", 1, true) then
-            local target = args[3]:match("File%]::Open%('([^']+)'")
-            local content = args[3]:match("GetBytes%('(.*)'%)")
-            if target and content then
-                content = content:gsub("''", "'")
-                local f = io.open(target, "wb")
-                f:write(content:sub(1, 24))
-                f:close()
+    for os_name in ("Linux", "Windows"):
+        for label, output in (("complete", full), ("partial", full[:24]), ("no_end", full.rsplit("end=", 1)[0])):
+            scratch = tmp_path / f"scratch_{os_name}_{label}"
+            scratch.mkdir()
+            bundle = tmp_path / f"bundle_{os_name}_{label}"
+            bundle.mkdir()
+            tail = f"""
+            OS = "{os_name}"
+            local orig_popen = io.popen
+            io.popen = function(cmd, mode)
+                if mode == "w" then print("WRITE=" .. tostring(cmd)) end
+                return orig_popen(cmd, mode)
             end
-            return 74, "partial write"
-        end
-        if cmd == "cmd" and args[1] == "/c" and args[2] == "rd" then
-            local ok = os.execute("rmdir " .. string.format("%q", args[3]) .. " 2>/dev/null")
-            return (ok == true or ok == 0) and 0 or 1, ""
-        end
-        return orig_exec(cmd, args, timeout)
-    end
-    getModelDirEntryStat = function(p)
-        local ok_d = os.execute("test -d " .. string.format("%q", p))
-        if ok_d == true or ok_d == 0 then return {{ ok = true, kind = "dir", size = nil, epoch = 1 }} end
-        local f = io.open(p, "rb")
-        if f then f:close(); return {{ ok = true, kind = "file", size = 1, epoch = 1 }} end
-        return {{ ok = false, kind = "unresolved" }}
-    end
-    local diagnostics = {{}}
-    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle_win))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    """
-    proc_win = _run_full_support_bundle_lua(
-        tmp_path,
-        tail_win,
-        env_overrides={"TMPDIR": str(scratch_win), "TEMP": str(scratch_win), "TMP": str(scratch_win)},
-    )
-    assert proc_win.returncode == 0, proc_win.stderr + proc_win.stdout
-    assert list(scratch_win.iterdir()) == [], f"Windows partial write left scratch behind: {list(scratch_win.rglob('*'))}"
+            execCommand = function(cmd, args, timeout)
+                if cmd == {json.dumps(sys.executable)} then return 0, {json.dumps(output)} end
+                print("WRITE=" .. cmd .. " " .. table.concat(args, " "))
+                return 1, ""
+            end
+            getModelDirEntryStat = function(p) return {{ ok = true, kind = "dir", size = nil, epoch = 1 }} end
+            local diagnostics = {{}}
+            appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
+            """
+            proc = _run_full_support_bundle_lua(
+                tmp_path,
+                tail,
+                env_overrides={"TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch)},
+            )
+            assert proc.returncode == 0, proc.stderr + proc.stdout
+            assert "WRITE=" not in proc.stdout, f"{os_name}: {proc.stdout}"
+            assert list(scratch.iterdir()) == [], f"lookup left state behind: {list(scratch.rglob('*'))}"
+            inv = (bundle / "model_dir_inventory.txt").read_text(encoding="utf-8")
+            expected = "model_registry (1 declared" if label == "complete" else "unavailable (helper output was incomplete)"
+            assert f"ownership source: {expected}" in inv, f"{os_name}/{label}:\n{inv}"
 
 
 def test_r4b_posix_helper_replacement_and_symlink_swap_are_preserved_and_disclosed(tmp_path):
-    """Reproduces Kimi R3 probe REPLACEMENT_DELETED=True.
-    If helperPath is replaced with unrelated content (or swapped to a symlink) after creation,
-    cleanup must NEVER delete it, and must preserve and disclose the residual scratch directory."""
+    """Kimi R3 probe REPLACEMENT_DELETED=True.
+    The attack replaced the program file right after it ran, with unrelated content or with a
+    symlink. The hook stays armed for any file the interpreter is given; since MS6-R5 it is given
+    none, so nothing can be swapped in and nothing is deleted or left behind."""
     model_dir = tmp_path / "models"
     model_dir.mkdir()
-
-    # Case 1: Content replacement
-    scratch1 = tmp_path / "scratch_replace"
-    scratch1.mkdir()
-    bundle1 = tmp_path / "bundle_replace"
-    bundle1.mkdir()
-    tail1 = f"""
-    local orig_exec = execCommand
-    local helper_seen = nil
-    execCommand = function(cmd, args, timeout)
-        local rc, out = orig_exec(cmd, args, timeout)
-        if cmd == {json.dumps(sys.executable)} and args and args[1] then
-            helper_seen = args[1]
-            local f = io.open(helper_seen, "wb")
-            f:write("UNRELATED_REPLACEMENT\\n")
-            f:close()
-        end
-        return rc, out
-    end
-    local diagnostics = {{}}
-    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle1))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    print("HELPER_SEEN=" .. tostring(helper_seen))
-    print("DIAG=" .. table.concat(diagnostics, "\\n"))
-    """
-    proc1 = _run_full_support_bundle_lua(tmp_path, tail1, env_overrides={"TMPDIR": str(scratch1)})
-    assert proc1.returncode == 0, proc1.stderr + proc1.stdout
-    helper1 = Path(next(l.split("=", 1)[1] for l in proc1.stdout.splitlines() if l.startswith("HELPER_SEEN=")))
-    assert helper1.exists(), "replaced helper file was deleted!"
-    assert helper1.read_text(encoding="utf-8") == "UNRELATED_REPLACEMENT\n"
-    assert len(list(scratch1.iterdir())) == 1
-    inv1 = (bundle1 / "model_dir_inventory.txt").read_text(encoding="utf-8")
-    assert "ownership helper cleanup: incomplete" in inv1.lower(), inv1
-    assert "ownership helper cleanup:" in proc1.stdout.lower(), proc1.stdout
-
-    # Case 2: Symlink swap pointing to an external file with identical bytes
-    scratch2 = tmp_path / "scratch_sym"
-    scratch2.mkdir()
-    bundle2 = tmp_path / "bundle_sym"
-    bundle2.mkdir()
     external_target = tmp_path / "external_copy.py"
-    tail2 = f"""
-    local orig_exec = execCommand
-    local helper_seen = nil
-    execCommand = function(cmd, args, timeout)
-        local rc, out = orig_exec(cmd, args, timeout)
-        if cmd == {json.dumps(sys.executable)} and args and args[1] then
-            helper_seen = args[1]
-            local f = io.open(helper_seen, "rb")
-            local exact = f:read("*a")
-            f:close()
-            local ext = io.open({json.dumps(str(external_target))}, "wb")
-            ext:write(exact)
-            ext:close()
-            os.remove(helper_seen)
-            os.execute("ln -s " .. string.format("%q", {json.dumps(str(external_target))}) .. " " .. string.format("%q", helper_seen))
+    external_target.write_text("EXTERNAL_TARGET\n", encoding="utf-8")
+
+    attacks = {
+        "replace": 'echo UNRELATED_REPLACEMENT > "$1"',
+        "symlink": f'rm -f "$1"; ln -s {json.dumps(str(external_target))} "$1"',
+    }
+    for label, attack in attacks.items():
+        scratch = tmp_path / f"scratch_{label}"
+        scratch.mkdir()
+        bundle = tmp_path / f"bundle_{label}"
+        bundle.mkdir()
+        tail = f"""
+        local orig_exec, orig_remove = execCommand, os.remove
+        os.remove = function(p) print("REMOVE=" .. tostring(p)); return orig_remove(p) end
+        local launches = 0
+        execCommand = function(cmd, args, timeout)
+            local rc, out = orig_exec(cmd, args, timeout)
+            if cmd == {json.dumps(sys.executable)} then
+                launches = launches + 1
+                for _, value in ipairs(args) do
+                    local f = io.open(value .. "", "rb")
+                    if f and f:read(0) then
+                        f:close()
+                        print("SWAPPED=" .. value)
+                        os.execute("set -- " .. quoteArg(value) .. "; " .. {json.dumps(attack)})
+                    end
+                end
+            end
+            return rc, out
         end
-        return rc, out
-    end
-    local diagnostics = {{}}
-    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle2))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    print("HELPER_SEEN=" .. tostring(helper_seen))
-    print("DIAG=" .. table.concat(diagnostics, "\\n"))
-    """
-    proc2 = _run_full_support_bundle_lua(tmp_path, tail2, env_overrides={"TMPDIR": str(scratch2)})
-    assert proc2.returncode == 0, proc2.stderr + proc2.stdout
-    helper2 = Path(next(l.split("=", 1)[1] for l in proc2.stdout.splitlines() if l.startswith("HELPER_SEEN=")))
-    assert helper2.is_symlink(), "symlink swap at helperPath was deleted!"
-    assert external_target.exists(), "external symlink target was deleted!"
-    inv2 = (bundle2 / "model_dir_inventory.txt").read_text(encoding="utf-8")
-    assert "ownership helper cleanup: incomplete" in inv2.lower(), inv2
+        local diagnostics = {{}}
+        appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
+        assert(launches == 1, "expected one lookup, got " .. tostring(launches))
+        print("DIAG=" .. table.concat(diagnostics, "\\n"))
+        """
+        proc = _run_full_support_bundle_lua(tmp_path, tail, env_overrides={"TMPDIR": str(scratch)})
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        assert "SWAPPED=" not in proc.stdout and "REMOVE=" not in proc.stdout, proc.stdout
+        assert list(scratch.iterdir()) == []
+        assert external_target.read_text(encoding="utf-8") == "EXTERNAL_TARGET\n"
+        inv = (bundle / "model_dir_inventory.txt").read_text(encoding="utf-8")
+        assert "ownership source: model_registry (" in inv, inv
+        assert "ownership helper cleanup:" not in (inv + proc.stdout).lower(), inv
 
 
 def test_r4b_windows_unexpected_file_is_preserved_without_recursive_rd(tmp_path):
-    """Reproduces Kimi R3 probe WINDOWS_OTHER_DELETED=True.
-    On Windows, an unrelated file appearing inside the scratch dir must NEVER be deleted;
-    recursive rd (/s /q) must never be used, and residual scratch state must be disclosed."""
+    """Kimi R3 probe WINDOWS_OTHER_DELETED=True.
+    An unrelated file that appears in the temp folder while the lookup runs must survive. Since
+    MS6-R5 the Windows route issues no `rd` at all, recursive or not, and removes no file."""
     scratch = tmp_path / "scratch_win_other"
     scratch.mkdir()
     model_dir = tmp_path / "models"
     model_dir.mkdir()
     bundle = tmp_path / "bundle_win_other"
     bundle.mkdir()
+    other = scratch / "unrelated.txt"
 
     tail = f"""
     OS = "Windows"
-    local orig_remove = os.remove
-    local orig_exec = execCommand
-    local other_file = nil
-    local rd_saw_recursive = false
-    os.remove = function(p)
-        if not tostring(p):match("%.py$") then return nil, "Permission denied" end
-        return orig_remove(p)
-    end
+    os.remove = function(p) print("REMOVE=" .. tostring(p)); return nil, "Permission denied" end
     execCommand = function(cmd, args, timeout)
-        if cmd == "cmd" and args[1] == "/c" and args[2] == "mkdir" then
-            local ok = os.execute("mkdir " .. string.format("%q", args[3]))
-            return (ok == true or ok == 0) and 0 or 1, ""
-        end
-        if cmd == "powershell.exe" and args and args[3] and args[3]:find("CreateNew", 1, true) then
-            local target = args[3]:match("File%]::Open%('([^']+)'")
-            local content = args[3]:match("GetBytes%('(.*)'%)")
-            if target and content then
-                content = content:gsub("''", "'")
-                local p = io.popen("sh -c 'set -C; IFS= read -r t; cat > \\"$t\\"' 2>/dev/null", "w")
-                if p then
-                    p:write(target .. "\\n" .. content)
-                    local cOk, _, rc = p:close()
-                    return ((cOk == true and rc == 0) or cOk == 0) and 0 or 1, ""
-                end
-            end
-            return 1, "CreateNew failed"
-        end
-        if cmd == {json.dumps(sys.executable)} and args and args[1] then
-            local dir = args[1]:match("^(.*)[/\\\\][^/\\\\]+$")
-            other_file = dir .. "/unrelated.txt"
-            local f = io.open(other_file, "wb")
+        print("EXEC=" .. cmd .. " " .. tostring(args[1]))
+        if cmd == {json.dumps(sys.executable)} then
+            local f = io.open({json.dumps(str(other))}, "wb")
             f:write("DO_NOT_DELETE_WINDOWS\\n")
             f:close()
-            return 0, "source=model_registry\\nhtdemucs.yaml\\n"
+            return 0, "source=model_registry\\r\\nhtdemucs.yaml\\r\\nend=model_registry\\r\\n"
         end
-        if cmd == "cmd" and args[1] == "/c" and args[2] == "rd" then
-            for i = 3, #args do
-                local tok = tostring(args[i]):lower()
-                if tok == "/s" or tok == "/q" then rd_saw_recursive = true end
-            end
-            if rd_saw_recursive then
-                os.execute("rm -rf " .. string.format("%q", args[3]))
-                return 0, ""
-            end
-            -- Accurate non-recursive Windows rd: fails when directory is non-empty!
-            local ok = os.execute("rmdir " .. string.format("%q", args[3]) .. " 2>/dev/null")
-            return (ok == true or ok == 0) and 0 or 1, ""
-        end
-        return orig_exec(cmd, args, timeout)
+        if cmd == "cmd" then os.execute("rm -rf " .. string.format("%q", args[3])) end
+        return 0, ""
     end
-    getModelDirEntryStat = function(p)
-        local ok_l = os.execute("test -L " .. string.format("%q", p))
-        if ok_l == true or ok_l == 0 then return {{ ok = true, kind = "link", size = 0, epoch = 1 }} end
-        local ok_d = os.execute("test -d " .. string.format("%q", p))
-        if ok_d == true or ok_d == 0 then return {{ ok = true, kind = "dir", size = nil, epoch = 1 }} end
-        local f = io.open(p, "rb")
-        if f then f:close(); return {{ ok = true, kind = "file", size = 1, epoch = 1 }} end
-        return {{ ok = false, kind = "unresolved" }}
-    end
+    getModelDirEntryStat = function(p) return {{ ok = true, kind = "dir", size = nil, epoch = 1 }} end
     local diagnostics = {{}}
     appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    print("OTHER_FILE=" .. tostring(other_file))
-    print("RD_RECURSIVE=" .. tostring(rd_saw_recursive))
     print("DIAG=" .. table.concat(diagnostics, "\\n"))
     """
     proc = _run_full_support_bundle_lua(
@@ -452,91 +327,57 @@ def test_r4b_windows_unexpected_file_is_preserved_without_recursive_rd(tmp_path)
         env_overrides={"TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch)},
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
-    assert "RD_RECURSIVE=false" in proc.stdout, "recursive Windows rd (/s /q) must not be used!"
-    other = Path(next(l.split("=", 1)[1] for l in proc.stdout.splitlines() if l.startswith("OTHER_FILE=")))
-    assert other.exists(), "unrelated Windows file inside scratch dir was deleted!"
+    actions = [line for line in proc.stdout.splitlines() if line.startswith(("EXEC=", "REMOVE="))]
+    assert actions == [f"EXEC={sys.executable} -c"], actions
     assert other.read_text(encoding="utf-8") == "DO_NOT_DELETE_WINDOWS\n"
-    assert not (other.parent / "model_ownership_probe.py").exists(), "owned helper should still be removed"
+    assert list(scratch.iterdir()) == [other]
     inv = (bundle / "model_dir_inventory.txt").read_text(encoding="utf-8")
-    assert "ownership helper cleanup: incomplete" in inv.lower(), inv
-    assert "ownership helper cleanup:" in proc.stdout.lower(), proc.stdout
+    assert "ownership source: model_registry (1 declared asset names)" in inv, inv
+    assert "ownership helper cleanup:" not in (inv + proc.stdout).lower(), "residue reported that is not ours"
 
 
 def test_r4b_preexisting_symlink_at_helper_path_preserved_with_early_return_disclosure(tmp_path):
-    """Pre-creation symlink collision at helperPath preserves both symlink and external target
-    and discloses the residual scratch directory on early return."""
-    scratch = tmp_path / "scratch_presym"
-    scratch.mkdir()
+    """A symlink planted at the helper path the moment its folder exists, live or dangling, used to
+    abort the lookup. The hook stays armed; since MS6-R5 no folder is created for it to fire on, so
+    links at the former location are ignored, kept as they are, and the lookup succeeds."""
     model_dir = tmp_path / "models"
     model_dir.mkdir()
-    bundle = tmp_path / "bundle_presym"
-    bundle.mkdir()
     ext = tmp_path / "external_sentinel.txt"
     ext.write_text("EXTERNAL_TARGET\n", encoding="utf-8")
-
-    tail = f"""
-    local orig_exec = execCommand
-    local sym_path = nil
-    execCommand = function(cmd, args, timeout)
-        local rc, out = orig_exec(cmd, args, timeout)
-        if cmd == "mkdir" and rc == 0 and args and args[1] and args[1]:find("_stemwerk_model_ownership_", 1, true) then
-            sym_path = args[1] .. "/model_ownership_probe.py"
-            os.execute("ln -s " .. string.format("%q", {json.dumps(str(ext))}) .. " " .. string.format("%q", sym_path))
-        end
-        return rc, out
-    end
-    local diagnostics = {{}}
-    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    print("SYM_PATH=" .. tostring(sym_path))
-    print("DIAG=" .. table.concat(diagnostics, "\\n"))
-    """
-    proc = _run_full_support_bundle_lua(
-        tmp_path,
-        tail,
-        env_overrides={"TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch)},
-    )
-    assert proc.returncode == 0, proc.stderr + proc.stdout
-    sym = Path(next(l.split("=", 1)[1] for l in proc.stdout.splitlines() if l.startswith("SYM_PATH=")))
-    assert sym.is_symlink()
-    assert ext.read_text(encoding="utf-8") == "EXTERNAL_TARGET\n"
-    inv = (bundle / "model_dir_inventory.txt").read_text(encoding="utf-8")
-    assert "unavailable" in inv
-    assert "exclusive create failed" in inv
-    assert "ownership helper cleanup: incomplete" in inv.lower(), inv
-    assert "ownership helper cleanup:" in proc.stdout.lower(), proc.stdout
-
-    # Case 2: Dangling (broken) symlink pre-existing at helperPath must not be followed,
-    # must not create the missing target, and must be preserved with disclosure.
-    scratch_d = tmp_path / "scratch_dangling"
-    scratch_d.mkdir()
-    bundle_d = tmp_path / "bundle_dangling"
-    bundle_d.mkdir()
     missing_target = tmp_path / "must_never_be_created.txt"
-    tail_d = f"""
-    local orig_exec = execCommand
-    local sym_path = nil
-    execCommand = function(cmd, args, timeout)
-        local rc, out = orig_exec(cmd, args, timeout)
-        if cmd == "mkdir" and rc == 0 and args and args[1] and args[1]:find("_stemwerk_model_ownership_", 1, true) then
-            sym_path = args[1] .. "/model_ownership_probe.py"
-            os.execute("ln -s " .. string.format("%q", {json.dumps(str(missing_target))}) .. " " .. string.format("%q", sym_path))
+
+    for label, target in (("live", ext), ("dangling", missing_target)):
+        scratch = tmp_path / f"scratch_{label}"
+        existing = scratch / "_stemwerk_model_ownership" / "model_ownership_probe.py"
+        existing.parent.mkdir(parents=True)
+        existing.symlink_to(target)
+        bundle = tmp_path / f"bundle_{label}"
+        bundle.mkdir()
+        tail = f"""
+        local orig_exec = execCommand
+        execCommand = function(cmd, args, timeout)
+            local rc, out = orig_exec(cmd, args, timeout)
+            if cmd == "mkdir" and rc == 0 then
+                print("SYM_PATH=" .. args[1])
+                os.execute("ln -s " .. string.format("%q", {json.dumps(str(target))}) .. " " .. string.format("%q", args[1] .. "/model_ownership_probe.py"))
+            end
+            return rc, out
         end
-        return rc, out
-    end
-    local diagnostics = {{}}
-    appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle_d))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
-    print("SYM_PATH=" .. tostring(sym_path))
-    print("DIAG=" .. table.concat(diagnostics, "\\n"))
-    """
-    proc_d = _run_full_support_bundle_lua(
-        tmp_path,
-        tail_d,
-        env_overrides={"TMPDIR": str(scratch_d), "TEMP": str(scratch_d), "TMP": str(scratch_d)},
-    )
-    assert proc_d.returncode == 0, proc_d.stderr + proc_d.stdout
-    sym_d = Path(next(l.split("=", 1)[1] for l in proc_d.stdout.splitlines() if l.startswith("SYM_PATH=")))
-    assert sym_d.is_symlink(), "dangling symlink was removed!"
-    assert not missing_target.exists(), "dangling symlink target was created!"
-    inv_d = (bundle_d / "model_dir_inventory.txt").read_text(encoding="utf-8")
-    assert "exclusive create failed" in inv_d, inv_d
-    assert "ownership helper cleanup: incomplete" in inv_d.lower(), inv_d
+        local diagnostics = {{}}
+        appendModelDirInventorySection(diagnostics, {json.dumps(str(bundle))}, {{ CORE_MODEL_CACHE_DIR = {json.dumps(str(model_dir))} }}, {json.dumps(sys.executable)}, {json.dumps(str(INTERNAL))})
+        print("DIAG=" .. table.concat(diagnostics, "\\n"))
+        """
+        proc = _run_full_support_bundle_lua(
+            tmp_path,
+            tail,
+            env_overrides={"TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch)},
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        assert "SYM_PATH=" not in proc.stdout, proc.stdout
+        assert existing.is_symlink() and os.readlink(existing) == str(target)
+        assert [p.name for p in scratch.iterdir()] == [existing.parent.name]
+        assert ext.read_text(encoding="utf-8") == "EXTERNAL_TARGET\n"
+        assert not missing_target.exists(), "dangling symlink target was created!"
+        inv = (bundle / "model_dir_inventory.txt").read_text(encoding="utf-8")
+        assert "ownership source: model_registry (" in inv, inv
+        assert "ownership helper cleanup:" not in (inv + proc.stdout).lower(), inv

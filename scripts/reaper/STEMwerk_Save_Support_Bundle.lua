@@ -6798,15 +6798,13 @@ end
 -- owns are reported as their own category, kept separate from the declared-asset outcomes
 -- (missing/invalid/unpinned) that L3 verify_model_asset already checks. Ownership comes from
 -- the unified registry the tooling assembles (model_registry(): stemwerk_core_models.json plus
--- MODEL_CATALOG), never from model filenames duplicated in this script, so a read-only generated
--- helper resolves it through the canonical import. A new _internal/*.py could not be used here:
--- every such file is allowlisted one by one in the macOS payload manifest, the Windows payload
--- installer and index.xml, so the helper is generated into a private scratch folder outside the
--- exported bundle on the established exec route. It is stdlib-only, writes nothing and reaches no
--- network, bytecode writing is disabled, and it is removed on every outcome. Entries are path plus
--- metadata only: contents are never copied, links and Windows reparse points are described rather
--- than followed, top-level subdirectories are not traversed, and unowned entries never change
--- readiness or any removal decision.
+-- MODEL_CATALOG), never from model filenames duplicated in this script, so a read-only Python
+-- program resolves it through the canonical import. The program is an argument on the established
+-- exec route, not a file: it is stdlib-only, reaches no network, writes nothing (bytecode writing is
+-- disabled) and leaves nothing to clean up. Entries are path plus metadata only: contents are never
+-- copied, links and Windows reparse points are described rather than followed, top-level
+-- subdirectories are not traversed, and unowned entries never change readiness or any removal
+-- decision.
 local function getModelDirEntryStat(path)
     if not path or path == "" then
         return {
@@ -6903,290 +6901,54 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
             return nil, "internal scripts folder not resolved"
         end
 
-        -- Private, invocation-owned scratch folder outside the exported bundle. The underscore
-        -- prefix keeps it out of the temp inventory (which lists STEMwerk-prefixed folders only),
-        -- and atomic unique directory creation prevents overwriting pre-existing state.
-        local tempBase = getTempBase()
-        if not ensureDir(tempBase) then
-            return nil, "private scratch folder unavailable", ""
-        end
-        local scratchDir = nil
-        local scratchTag = nil
-        for attempt = 1, 32 do
-            local tag = string.format(
-                "_stemwerk_model_ownership_%d_%d_%s_%d",
-                os.time(),
-                math.floor((os.clock() or 0) * 1000000),
-                tostring({}):gsub("[^0-9a-fA-F]", ""),
-                attempt
-            )
-            local candidate = joinPath(tempBase, tag)
-            if OS == "Windows" then
-                local existing = type(getModelDirEntryStat) == "function" and getModelDirEntryStat(candidate) or nil
-                if not (existing and existing.ok) then
-                    local mkRc = execCommand("cmd", {"/c", "mkdir", candidate}, 5000)
-                    if mkRc == 0 and ensureDir(candidate) then
-                        scratchDir = candidate
-                        scratchTag = tag
-                        break
-                    end
-                end
-            else
-                local mkRc = execCommand("mkdir", {candidate}, 5000)
-                if mkRc == 0 then
-                    scratchDir = candidate
-                    scratchTag = tag
-                    break
-                end
-            end
-        end
-        if not scratchDir then
-            return nil, "private scratch folder unavailable", ""
-        end
-        local helperPath = joinPath(scratchDir, "model_ownership_probe.py")
-
-        -- Read-only, stdlib-only, no network, no filesystem writes, no bytecode: the helper imports
-        -- the canonical registry and prints only the asset names it declares. The unique per-invocation
-        -- header binds the file bytes to this invocation for post-execution ownership verification.
+        -- Passed as one argument, so there is no program file that could be truncated, replaced or
+        -- left behind. It has to stay a single line without double quotes, backslashes or percent
+        -- signs: quoteArg rejects line breaks on Windows. The working directory, which -c puts on
+        -- sys.path, is dropped before anything is imported. The deadline bounds the lookup where
+        -- the exec route has no timeout (macOS); elsewhere the shorter route timeout comes first.
         local helperProgram = table.concat({
-            "# stemwerk-ownership-probe=" .. tostring(scratchTag),
             "import sys",
-            "",
+            "sys.path[:] = [sys.argv[1]] + [p for p in sys.path if p]",
             "sys.dont_write_bytecode = True",
-            "sys.path.insert(0, sys.argv[1])",
-            "",
+            "import faulthandler",
+            "faulthandler.dump_traceback_later(20, exit=True, file=sys.stdout)",
             "from stemwerk_model_catalog import model_registry",
-            "",
-            'print("source=model_registry")',
-            "for entry in model_registry().values():",
-            "    for asset in entry.get('assets', []):",
-            "        name = asset.get('file')",
-            "        if name:",
-            "            print(name)",
-            "",
-        }, "\n")
+            "names = [a['file'] for m in model_registry().values() for a in m.get('assets', []) if a.get('file')]",
+            "print('source=model_registry', *names, 'end=model_registry', sep=chr(10))",
+        }, "; ")
 
-        local function writeHelperExclusive(path, content)
-            if type(path) ~= "string" or path == "" or path:find("[\r\n]") then
-                return false, false, "invalid helper path"
-            end
-            -- Prefer C11 exclusive open when the Lua runtime supports "wxb" (e.g. LuaJIT).
-            local okCall, fh, openErr = pcall(io.open, path, "wxb")
-            if okCall then
-                if not fh then
-                    return false, false, tostring(openErr or "file exists")
-                end
-                local wrote = fh:write(content)
-                local closed = fh:close()
-                if not wrote or closed == false then
-                    return false, true, "partial write failed"
-                end
-                return true, true, ""
-            end
-            -- Lua 5.4 rejects "x" in io.open(); use kernel-atomic exclusive file creation that
-            -- distinguishes pre-existing collision (exit 73, not owned) from partial write after
-            -- successful exclusive creation (owned by this invocation).
-            if OS == "Windows" and type(execPowerShell) == "function" then
-                local psPath = path:gsub("'", "''")
-                local psContent = content:gsub("'", "''")
-                local psScript = "$created = $false; "
-                    .. "try { "
-                    .. "$fs = [System.IO.File]::Open('" .. psPath .. "', "
-                    .. "[System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, "
-                    .. "[System.IO.FileShare]::None); "
-                    .. "$created = $true; "
-                    .. "try { $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes('" .. psContent .. "'); "
-                    .. "$fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() } "
-                    .. "} catch { if ($created) { exit 74 } else { exit 73 } }"
-                local psRc = execPowerShell(psScript, 5000)
-                if psRc == 0 then
-                    return true, true, ""
-                end
-                if psRc == 74 then
-                    return false, true, "partial write failed"
-                end
-                return false, false, "exclusive create failed"
-            end
-            local pipe, pipeErr = io.popen(
-                "sh -c 'set -C; IFS= read -r target || exit 73; ( exec 3>\"$target\"; cat >&3 || exit 74 ) 2>/dev/null'",
-                "w"
-            )
-            if not pipe then
-                return false, false, tostring(pipeErr or "exclusive create unavailable")
-            end
-            local wOk = pipe:write(path .. "\n" .. content)
-            local cOk, _, pRc = pipe:close()
-            local created = (wOk ~= nil) and ((cOk == true and pRc == 0) or (cOk == 0))
-            if created then
-                return true, true, ""
-            end
-            if pRc == 74 or (wOk == nil and ((cOk == true and pRc == 0) or (cOk == 0))) then
-                return false, true, "partial write failed"
-            end
-            return false, false, "exclusive create failed"
+        local rc, out = execCommand(pythonPath, {"-c", helperProgram, internalDir}, 15000)
+        if rc == 124 then
+            return nil, "helper timed out"
+        elseif rc ~= 0 then
+            return nil, "helper exited with code " .. tostring(rc)
         end
 
-        local function isVerifiedOwnedHelper(requireFullMatch)
-            if OS == "Windows" then
-                if type(getModelDirEntryStat) == "function" then
-                    local st = getModelDirEntryStat(helperPath)
-                    if st and st.ok and st.kind ~= "file" then
-                        return false, "helper path is not a regular file (preserved)"
-                    end
-                end
-            else
-                local rc, out = execCommand("sh", {
-                    "-c",
-                    'cd "$1" 2>/dev/null || exit 2; '
-                    .. 'for e in * .[!.]* ..?*; do '
-                    .. '[ -e "$e" ] || [ -L "$e" ] || continue; '
-                    .. 'if [ -L "$e" ]; then printf "link\\t%s\\n" "$e"; '
-                    .. 'elif [ -f "$e" ]; then printf "file\\t%s\\n" "$e"; '
-                    .. 'elif [ -d "$e" ]; then printf "dir\\t%s\\n" "$e"; '
-                    .. 'else printf "other\\t%s\\n" "$e"; fi; done',
-                    "_",
-                    scratchDir,
-                }, 5000)
-                if rc ~= 0 then
-                    return false, "helper type verification failed (preserved)"
-                end
-                local helperName = basename(helperPath)
-                local foundKind = nil
-                for line in tostring(out or ""):gmatch("[^\r\n]+") do
-                    local kind, name = line:match("^([^\t]+)\t(.+)$")
-                    if name == helperName then
-                        foundKind = kind
-                        break
-                    end
-                end
-                if foundKind == nil then
-                    return false, "absent"
-                end
-                if foundKind ~= "file" then
-                    return false, "helper path is not a regular file (preserved)"
-                end
-            end
-            local f = io.open(helperPath, "rb")
-            if not f then
-                return false, "absent"
-            end
-            local actual = f:read("*a") or ""
-            f:close()
-            if requireFullMatch then
-                if actual == helperProgram then
-                    return true, ""
-                end
-                return false, "helper file unexpectedly modified (preserved)"
-            end
-            if #actual <= #helperProgram and helperProgram:sub(1, #actual) == actual then
-                return true, ""
-            end
-            return false, "helper file content not owned (preserved)"
-        end
-
-        local function verifyScratchCleanup(rmHelperOk, rmDirOk, helperOwned, ownWarn)
-            local issues = {}
-            if ownWarn and ownWarn ~= "" then
-                issues[#issues + 1] = ownWarn
-            elseif helperOwned then
-                local helperCheck = io.open(helperPath, "rb")
-                if helperCheck then
-                    helperCheck:close()
-                    issues[#issues + 1] = "helper file still present"
-                elseif not rmHelperOk then
-                    issues[#issues + 1] = "helper cleanup failed"
-                end
-            end
-            local dirGone = rmDirOk and true or false
-            if not dirGone and OS == "Windows" then
-                -- Never use recursive deletion: remove only if the scratch directory is empty.
-                local rdRc = execCommand("cmd", {"/c", "rd", scratchDir}, 5000)
-                dirGone = (rdRc == 0)
-            end
-            if type(getModelDirEntryStat) == "function" then
-                local st = getModelDirEntryStat(scratchDir)
-                if st and st.ok then
-                    dirGone = false
-                end
-            end
-            if not dirGone then
-                issues[#issues + 1] = "scratch dir still present"
-            end
-            return table.concat(issues, "; ")
-        end
-
-        local writeOk, helperOwned, writeErr = writeHelperExclusive(helperPath, helperProgram)
-        if not writeOk then
-            local rmHelperOk = true
-            local ownWarn = ""
-            if helperOwned then
-                local verified, vErr = isVerifiedOwnedHelper(false)
-                if verified then
-                    rmHelperOk = os.remove(helperPath)
-                elseif vErr ~= "absent" then
-                    ownWarn = vErr
-                end
-            end
-            local rmDirOk = os.remove(scratchDir)
-            local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk, helperOwned, ownWarn)
-            local failMsg = (writeErr ~= "" and ("helper create failed (" .. writeErr .. ")")) or "helper write failed"
-            if cleanupNote ~= "" then
-                return nil, failMsg .. " (cleanup incomplete: " .. cleanupNote .. ")", cleanupNote
-            end
-            return nil, failMsg, ""
-        end
-
-        local rc, out = execCommand(pythonPath, {helperPath, internalDir}, 15000)
+        -- LuaJIT's io.popen does not report the exit status, so only the end line proves that the
+        -- list is complete. A partial list would report owned files as unowned.
         local names = {}
-        local reason = ""
-        if rc ~= 0 then
-            if rc == 124 then
-                reason = "helper timed out"
-            else
-                reason = "helper exited with code " .. tostring(rc)
-            end
-        else
-            local isFirstLine = true
-            for line in tostring(out or ""):gmatch("[^\r\n]+") do
-                local value = trim(line)
-                if value ~= "" then
-                    if isFirstLine then
-                        isFirstLine = false
-                        if value ~= "source=model_registry" then
-                            reason = "helper output did not report the registry source"
-                        end
-                    else
-                        names[#names + 1] = value
-                    end
-                end
-            end
-            if reason == "" and #names == 0 then
-                reason = "helper reported no declared asset names"
+        local started, complete = false, false
+        for line in tostring(out or ""):gmatch("[^\r\n]+") do
+            local value = trim(line)
+            if value == "end=model_registry" then
+                complete = started
+                break
+            elseif started then
+                names[#names + 1] = value
+            elseif value == "source=model_registry" then
+                started = true
+            elseif value ~= "" then
+                break
             end
         end
-
-        -- Reached on every outcome: success, non-zero exit and timeout. Re-verify helper identity
-        -- before removal so replaced or swapped files are never deleted, and only remove empty dir.
-        local rmHelperOk = true
-        local ownWarn = ""
-        local verified, vErr = isVerifiedOwnedHelper(true)
-        if verified then
-            rmHelperOk = os.remove(helperPath)
-        elseif vErr ~= "absent" then
-            ownWarn = vErr
+        if not started then
+            return nil, "helper output did not report the registry source"
+        elseif not complete then
+            return nil, "helper output was incomplete"
+        elseif #names == 0 then
+            return nil, "helper reported no declared asset names"
         end
-        local rmDirOk = os.remove(scratchDir)
-        local cleanupNote = verifyScratchCleanup(rmHelperOk, rmDirOk, true, ownWarn)
-        if reason ~= "" then
-            if cleanupNote ~= "" then
-                return nil, reason .. " (cleanup incomplete: " .. cleanupNote .. ")", cleanupNote
-            end
-            return nil, reason, ""
-        end
-        if cleanupNote ~= "" then
-            return names, "cleanup incomplete: " .. cleanupNote, cleanupNote
-        end
-        return names, "", ""
+        return names, ""
     end
 
     local modelDir = resolveModelDir(readyState)
@@ -7211,7 +6973,7 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
     end
     appendLine(inventoryLines, "model dir state: " .. dirState)
 
-    local names, ownershipReason, cleanupWarning = collectModelOwnershipNames(pythonPath, internalDir)
+    local names, ownershipReason = collectModelOwnershipNames(pythonPath, internalDir)
     local ownershipSource
     if names then
         ownershipSource = "model_registry (" .. #names .. " declared asset names)"
@@ -7239,9 +7001,6 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
     local hitEntryLimit = false
 
     appendLine(inventoryLines, "ownership source: " .. ownershipSource)
-    if cleanupWarning and cleanupWarning ~= "" then
-        appendLine(inventoryLines, "ownership helper cleanup: incomplete (" .. cleanupWarning .. ")")
-    end
     if not names then
         appendLine(inventoryLines, "unowned entries: not classified without the ownership source")
     else
@@ -7298,9 +7057,6 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
     appendKey(diagnostics, "Model dir", sanitizePathValue(modelDir))
     appendKey(diagnostics, "Model dir state", dirState)
     appendKey(diagnostics, "Ownership source", names and ownershipSource or ("unavailable (" .. tostring(ownershipReason) .. ")"))
-    if cleanupWarning and cleanupWarning ~= "" then
-        appendKey(diagnostics, "Ownership helper cleanup", "incomplete (" .. cleanupWarning .. ")")
-    end
     appendKey(diagnostics, "Unowned entries reported", string.format("%d/%d", reported, maxEntries))
     appendLine(diagnostics, "")
 end
