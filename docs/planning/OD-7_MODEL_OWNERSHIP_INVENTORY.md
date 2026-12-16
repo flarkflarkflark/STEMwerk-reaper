@@ -52,7 +52,11 @@ Tests:
 
 - [ ] The 51 test functions (154 cases) in `tests/od7_deferred_tests.json` are handled one by one: the test passes again, or its replacement is justified. Their files are unchanged since R6.
 - [ ] The reproductions of the R5 and R6 reviews are covered: invalid UTF-8, NUL, oversized responses, orphaned child, slow process list.
-- [ ] The list and the hook in `tests/conftest.py` are removed, and the notice tests in `tests/test_li03_4_ms6_r7_inventory_deferral.py` are replaced.
+- [ ] The list, `tests/od7_expected_failures.json`, `tests/od7_deferred_gate.py` and its tests are removed, and the notice tests in `tests/test_li03_4_ms6_r7_inventory_deferral.py` are replaced.
+
+Until then the 154 cases fail in every ordinary test run. `python tests/od7_deferred_gate.py` runs all LI-03.4 tests
+and passes only if each case fails exactly as recorded and nothing else fails. A few recorded failures contain text or
+line numbers of the support bundle script, so an edit there can require a new judgement of those cases.
 
 Native qualification, never done so far, only simulated:
 

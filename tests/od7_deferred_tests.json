@@ -1,5 +1,5 @@
 {
-  "about": "Tests of the deferred model-ownership inventory. tests/conftest.py marks each one as a strict expected failure, so it runs, is never counted as passed, and fails the suite as soon as it passes. Remove entries when the feature is restored.",
+  "about": "Tests of the deferred model-ownership inventory. They run and fail like any other test. tests/od7_deferred_gate.py checks that each case fails exactly as recorded in od7_expected_failures.json. Remove entries when the feature is restored.",
   "work_item": "docs/planning/OD-7_MODEL_OWNERSHIP_INVENTORY.md",
   "tests": {
     "test_li03_4_ms5c_unowned_reporting.py::test_unowned_model_files_are_reported_as_their_own_category": {
