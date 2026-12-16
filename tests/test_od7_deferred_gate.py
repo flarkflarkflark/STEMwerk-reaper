@@ -20,10 +20,12 @@ TESTS = Path(__file__).parent
 EXPECTED = json.loads(gate.CASES.read_text(encoding="utf-8"))["cases"]
 MISSING_FUNCTION = "tests/test_li03_4_ms5c_unowned_reporting.py::test_existing_invariants_are_not_broken"
 ASSERTION = "tests/test_li03_4_ms5c_unowned_reporting.py::test_readme_describes_the_new_category"
+REQUIRED_PASS = "tests/test_li03_4_ms6_r7_inventory_deferral.py::test_r7_no_dormant_code_of_the_inventory_remains"
 
 FAULTS = '''
 import os
 import pytest
+from _pytest.runner import runtestprotocol
 
 FAULT = os.environ["OD7_GATE_FAULT"]
 
@@ -33,6 +35,20 @@ def pytest_collection_modifyitems(items):
     if FAULT == "broad xfail mark":
         for item in items:
             item.add_marker(pytest.mark.xfail(strict=True))
+    if FAULT == "duplicate collection":
+        items.append(items[-1])
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
+    if FAULT == "missing teardown report" and item.name == "test_r7_no_dormant_code_of_the_inventory_remains":
+        for report in runtestprotocol(item, log=False, nextitem=nextitem):
+            if report.when != "teardown":
+                item.ihook.pytest_runtest_logreport(report=report)
+        return True
+
+def pytest_runtest_logfinish(nodeid):
+    if FAULT == "interrupted":
+        pytest.exit("unrelated interruption", returncode=1)
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item):
@@ -55,6 +71,8 @@ def pytest_runtest_call(item):
     assert FAULT != "assertion before the test body", "unrelated"
     if FAULT == "skipped":
         pytest.skip("unrelated")
+    if FAULT == "required pass skipped" and item.name == "test_r7_no_dormant_code_of_the_inventory_remains":
+        pytest.skip("unrelated")
     if FAULT == "test passes":
         item.obj = lambda **arguments: None
     try:
@@ -68,11 +86,12 @@ def pytest_runtest_call(item):
 '''
 
 
-def _gate(tmp_path: Path, nodeid: str, fault: str, *arguments: str) -> tuple[int, str]:
+def _gate(tmp_path: Path, nodeid: str, fault: str, *arguments: str,
+          required_passes: tuple[str, ...] = (), addopts: str = "") -> tuple[int, str]:
     (tmp_path / "od7_gate_faults.py").write_text(FAULTS, encoding="utf-8")
     cases = tmp_path / "cases.json"
-    cases.write_text(json.dumps({"cases": {nodeid: EXPECTED[nodeid]}}), encoding="utf-8")
-    env = {**os.environ, "OD7_GATE_FAULT": fault, "PYTHONPATH": str(tmp_path)}
+    cases.write_text(json.dumps({"cases": {nodeid: EXPECTED[nodeid]}, "required_passes": required_passes}), encoding="utf-8")
+    env = {**os.environ, "OD7_GATE_FAULT": fault, "PYTHONPATH": str(tmp_path), "PYTEST_ADDOPTS": addopts}
     proc = subprocess.run([sys.executable, "-B", gate.__file__, "--cases", str(cases), "-p", "od7_gate_faults", *(arguments or [nodeid])],
                           capture_output=True, text=True, timeout=120, env=env)
     return proc.returncode, proc.stdout + proc.stderr
@@ -81,7 +100,7 @@ def _gate(tmp_path: Path, nodeid: str, fault: str, *arguments: str) -> tuple[int
 @pytest.mark.parametrize("nodeid", [MISSING_FUNCTION, ASSERTION])
 def test_the_recorded_failure_is_accepted(tmp_path, nodeid):
     code, out = _gate(tmp_path, nodeid, "none")
-    assert code == 0 and "PASS -- 1 of 1" in out and "1 failed" in out, out
+    assert code == 0 and "OD-7 deferral control: PASS -- 1 of 1" in out and "1 failed" in out, out
 
 
 @pytest.mark.parametrize("fault, reported", [
@@ -105,9 +124,9 @@ def test_anything_else_fails_the_gate(tmp_path, fault, reported):
 
 
 def test_a_failure_outside_the_list_fails_the_gate(tmp_path):
-    code, out = _gate(tmp_path, ASSERTION, "none", ASSERTION, MISSING_FUNCTION)
+    code, out = _gate(tmp_path, ASSERTION, "none", ASSERTION, MISSING_FUNCTION, required_passes=(MISSING_FUNCTION,))
     assert code == 1 and "1 of 1 deferred cases" in out, out
-    assert f"GATE PROBLEM {MISSING_FUNCTION}: failed in call, and not a deferred case" in out, out
+    assert f"GATE PROBLEM {MISSING_FUNCTION}: required test did not pass all phases" in out, out
 
 
 def test_a_file_that_cannot_be_collected_fails_the_gate(tmp_path):
@@ -117,13 +136,45 @@ def test_a_file_that_cannot_be_collected_fails_the_gate(tmp_path):
     assert code == 1 and "collection failed" in out, out
 
 
+@pytest.mark.parametrize("fault, addopts, problem", [
+    ("none", "--maxfail=1", "did not run"),
+    ("required pass skipped", "", "required test did not pass all phases"),
+    ("missing teardown report", "", "required test did not pass all phases"),
+    ("none", "-k test_readme_describes_the_new_category", "was not collected"),
+])
+def test_a_required_pass_cannot_disappear_or_report_only_some_phases(tmp_path, fault, addopts, problem):
+    code, out = _gate(tmp_path, ASSERTION, fault, ASSERTION, REQUIRED_PASS,
+                      required_passes=(REQUIRED_PASS,), addopts=addopts)
+    assert code == 1 and "FAIL -- 1 of 1" in out, out
+    assert f"GATE PROBLEM {REQUIRED_PASS}: {problem}" in out, out
+
+
+def test_a_test_outside_the_selection_is_rejected_even_if_it_passes(tmp_path):
+    code, out = _gate(tmp_path, ASSERTION, "none", ASSERTION, REQUIRED_PASS)
+    assert code == 1 and "FAIL -- 1 of 1" in out, out
+    assert f"GATE PROBLEM {REQUIRED_PASS}: collected outside the expected selection" in out, out
+    assert f"GATE PROBLEM {REQUIRED_PASS}: ran outside the expected selection" in out, out
+
+
+def test_a_duplicate_collection_is_rejected(tmp_path):
+    code, out = _gate(tmp_path, ASSERTION, "duplicate collection")
+    assert code == 1 and "FAIL" in out, out
+    assert f"GATE PROBLEM {ASSERTION}: collected more than once" in out, out
+
+
+def test_an_interruption_is_rejected_even_if_its_exit_code_matches(tmp_path):
+    code, out = _gate(tmp_path, ASSERTION, "interrupted")
+    assert code == 1 and "FAIL -- 1 of 1" in out, out
+    assert "pytest interrupted: unrelated interruption" in out, out
+
+
 @pytest.mark.parametrize("field", gate.FIELDS)
 def test_every_recorded_field_is_compared(field):
     observed = {**EXPECTED[ASSERTION], "diagnostic": "text"}
     steps = lambda failure: {ASSERTION: [("setup", "passed", None), ("call", "failed", failure), ("teardown", "passed", None)]}
     expected = {ASSERTION: EXPECTED[ASSERTION]}
-    assert gate.evaluate(expected, steps(observed)) == ([ASSERTION], [])
-    matched, problems = gate.evaluate(expected, steps({**observed, field: "changed"}))
+    assert gate.evaluate(expected, steps(observed), set()) == ([ASSERTION], [])
+    matched, problems = gate.evaluate(expected, steps({**observed, field: "changed"}), set())
     assert not matched and len(problems) == 1 and f"than recorded ({field})" in problems[0], problems
 
 

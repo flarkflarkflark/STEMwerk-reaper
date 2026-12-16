@@ -2,12 +2,13 @@
 
     python tests/od7_deferred_gate.py [--report FILE] [tests ...]
 
-The deferred tests run like any other test and fail in every ordinary pytest run. This gate runs all
-LI-03.4 tests and compares each deferred case with its own entry in od7_expected_failures.json:
-node ID, phase, location, exception type and fingerprint of the normalized diagnostic.
+The default gate requires exactly the test IDs in od7_expected_failures.json and od7_required_passes.json.
+Every required case must be collected once and report setup, call and teardown. Deferred calls must fail
+with their recorded signature. All other phases, including every phase of every required passing test,
+must pass.
 
-It passes only if every listed case fails exactly as recorded and nothing else fails. A listed case that
-passes, is skipped, is missing, fails differently, or also fails in setup or teardown fails the gate.
+An alternate --cases file is for focused controls. Its cases and optional required_passes specify the
+entire expected selection for that control.
 There is deliberately no option that records new expectations: a changed failure has to be judged first.
 """
 
@@ -21,13 +22,17 @@ import re
 import shutil
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = Path(__file__).with_name("od7_expected_failures.json")
+REQUIRED_PASSES = Path(__file__).with_name("od7_required_passes.json")
 FIELDS = ("phase", "at", "exception", "diagnostic_sha256")
+PASS_PHASES = [("setup", "passed"), ("call", "passed"), ("teardown", "passed")]
+DEFERRED_PHASES = [("setup", "passed"), ("call", "failed"), ("teardown", "passed")]
 
 
 def normalize(text: str, scratch: str) -> str:
@@ -56,7 +61,13 @@ def describe(phase: str, excinfo, scratch: str) -> dict:
 
 class Recorder:
     def __init__(self, scratch: str):
-        self.scratch, self.reports, self.collection = scratch, {}, []
+        self.scratch = scratch
+        self.collected = []
+        self.reports = {}
+        self.problems = []
+
+    def pytest_collection_finish(self, session):
+        self.collected.extend(item.nodeid for item in session.items)
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_makereport(self, item, call):
@@ -69,45 +80,87 @@ class Recorder:
         self.reports.setdefault(report.nodeid, []).append((report.when, outcome, getattr(report, "od7_failure", None)))
 
     def pytest_collectreport(self, report):
-        if report.failed:
-            self.collection.append(f"{report.nodeid}: collection failed\n{report.longreprtext}")
+        if report.failed or report.skipped:
+            self.problems.append(f"{report.nodeid}: collection {report.outcome}\n{report.longreprtext}")
+
+    def pytest_keyboard_interrupt(self, excinfo):
+        self.problems.append(f"pytest interrupted: {excinfo.value}")
+
+    def pytest_sessionfinish(self, session):
+        if reason := session.shouldfail or session.shouldstop:
+            self.problems.append(f"pytest stopped before completing the run: {reason}")
 
 
-def evaluate(expected: dict, reports: dict) -> tuple[list[str], list[str]]:
-    """Return the cases that failed exactly as recorded, and every problem."""
+def check_collection(selection: set[str], collected: list[str]) -> list[str]:
+    counts = Counter(collected)
+    return (
+        [f"{nodeid}: was not collected" for nodeid in sorted(selection - counts.keys())]
+        + [f"{nodeid}: collected outside the expected selection" for nodeid in sorted(counts.keys() - selection)]
+        + [f"{nodeid}: collected more than once ({count})" for nodeid, count in sorted(counts.items()) if count > 1]
+    )
+
+
+def evaluate(expected: dict, reports: dict, required_passes: set[str]) -> tuple[list[str], list[str]]:
+    """Return matched deferred cases and problems for the entire expected selection."""
     matched, problems = [], []
-    for nodeid, entry in expected.items():
-        steps = reports.get(nodeid, [])
+    selection = expected.keys() | required_passes
+    for nodeid in sorted(selection - reports.keys()):
+        problems.append(f"{nodeid}: did not run")
+    for nodeid in sorted(reports.keys() - selection):
+        problems.append(f"{nodeid}: ran outside the expected selection")
+
+    for nodeid in sorted(required_passes & reports.keys()):
+        steps = reports[nodeid]
         outcomes = [(when, outcome) for when, outcome, _ in steps]
-        if not steps:
-            problems.append(f"{nodeid}: did not run")
-        elif outcomes == [("setup", "passed"), ("call", "passed"), ("teardown", "passed")]:
+        if outcomes != PASS_PHASES or any(failure for _, _, failure in steps):
+            problems.append(f"{nodeid}: required test did not pass all phases: {outcomes}")
+
+    for nodeid, entry in expected.items():
+        if nodeid not in reports:
+            continue
+        steps = reports[nodeid]
+        outcomes = [(when, outcome) for when, outcome, _ in steps]
+        if outcomes == PASS_PHASES:
             problems.append(f"{nodeid}: PASSED although its feature is deferred")
-        elif outcomes != [("setup", "passed"), ("call", "failed"), ("teardown", "passed")]:
+        elif outcomes != DEFERRED_PHASES or steps[0][2] or steps[2][2]:
             problems.append(f"{nodeid}: not a plain call failure: {outcomes}" + "".join(
                 f"\n  {failure['phase']}: {failure['exception']} at {failure['at']}\n  {failure['diagnostic']}" for *_, failure in steps if failure))
         else:
             failure = steps[1][2]
-            wrong = [field for field in FIELDS if failure[field] != entry[field]]
+            if not failure:
+                problems.append(f"{nodeid}: failed without a recorded diagnostic")
+                continue
+            observed = {field: failure.get(field) for field in FIELDS}
+            wrong = [field for field in FIELDS if observed[field] != entry[field]]
             if wrong:
                 problems.append(f"{nodeid}: failed in another way than recorded ({', '.join(wrong)})\n  expected: {entry}\n"
-                                f"  observed: { {field: failure[field] for field in FIELDS} }\n  {failure['diagnostic']}")
+                                f"  observed: {observed}\n  {failure.get('diagnostic', '')}")
             else:
                 matched.append(nodeid)
-    for nodeid in reports.keys() - expected.keys():
-        problems += [f"{nodeid}: {outcome} in {when}, and not a deferred case" + (f"\n  {failure['exception']}: {failure['diagnostic']}" if failure else "")
-                     for when, outcome, failure in reports[nodeid] if outcome not in ("passed", "skipped")]
     return matched, sorted(problems)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tests", nargs="*", help="what pytest runs; default: all LI-03.4 tests")
-    parser.add_argument("--cases", type=Path, default=CASES, help="list of expected failures")
-    parser.add_argument("--report", type=Path, help="write every observed result as JSON")
+    parser.add_argument("--cases", type=Path, help="alternate selection for a focused control")
+    parser.add_argument("--report", type=Path, help="write the selection, collection and results as JSON")
     parser.add_argument("-p", dest="plugins", action="append", default=[], help="pytest plugin, used by the gate's own controls")
     options = parser.parse_args(argv)
-    expected = json.loads(options.cases.read_text(encoding="utf-8"))["cases"]
+    config = json.loads((options.cases or CASES).read_text(encoding="utf-8"))
+    expected = config["cases"]
+    if options.cases is None:
+        passing_ids = json.loads(REQUIRED_PASSES.read_text(encoding="utf-8"))["required_passes"]
+    else:
+        passing_ids = config.get("required_passes", [])
+    if not isinstance(passing_ids, list) or not all(isinstance(nodeid, str) and nodeid for nodeid in passing_ids):
+        parser.error("required_passes must be a list of test IDs")
+    required_passes = set(passing_ids)
+    if len(required_passes) != len(passing_ids) or expected.keys() & required_passes:
+        parser.error("expected test IDs must be unique across deferred and passing cases")
+    selection = expected.keys() | required_passes
+    if not selection:
+        parser.error("the expected test selection is empty")
     tests = options.tests or sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").glob("test_li03_4*.py"))
     os.chdir(ROOT)
     with tempfile.TemporaryDirectory(prefix="od7-gate-", ignore_cleanup_errors=True) as scratch:
@@ -116,16 +169,24 @@ def main(argv=None) -> int:
         # Full diagnostics: pytest otherwise shortens them depending on path lengths and the CI variable.
         code = pytest.main(["-q", "--tb=no", "-rN", "-o", "verbosity_assertions=2", "-p", "no:cacheprovider", "--basetemp", f"{scratch}/pytest",
                             *(arg for plugin in options.plugins for arg in ("-p", plugin)), *tests], plugins=[recorder])
-    matched, problems = evaluate(expected, recorder.reports)
-    problems = recorder.collection + problems
+    matched, problems = evaluate(expected, recorder.reports, required_passes)
+    problems = recorder.problems + check_collection(selection, recorder.collected) + problems
     if code != (pytest.ExitCode.TESTS_FAILED if expected else pytest.ExitCode.OK):
         problems.insert(0, f"pytest ended with exit code {int(code)}")
     if options.report:
-        options.report.write_text(json.dumps({"pytest_exit_code": int(code), "matched": matched, "problems": problems, "reports": recorder.reports},
-                                             indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        options.report.write_text(json.dumps({
+            "scope": "gate" if options.cases is None else "control",
+            "expected_test_ids": sorted(selection),
+            "collected_test_ids": recorder.collected,
+            "pytest_exit_code": int(code),
+            "matched": matched,
+            "problems": problems,
+            "reports": recorder.reports,
+        }, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     for problem in problems:
         print("GATE PROBLEM", problem)
-    print(f"OD-7 deferral gate: {'FAIL' if problems else 'PASS'} -- {len(matched)} of {len(expected)} deferred cases failed exactly as recorded, "
+    label = "gate" if options.cases is None else "control"
+    print(f"OD-7 deferral {label}: {'FAIL' if problems else 'PASS'} -- {len(matched)} of {len(expected)} deferred cases failed exactly as recorded, "
           f"{len(problems)} problem(s)")
     return 1 if problems else 0
 
