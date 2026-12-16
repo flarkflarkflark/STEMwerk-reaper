@@ -6913,8 +6913,9 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
             "import faulthandler",
             "faulthandler.dump_traceback_later(20, exit=True, file=sys.stdout)",
             "from stemwerk_model_catalog import model_registry",
-            "names = [a['file'] for m in model_registry().values() for a in m.get('assets', []) if a.get('file')]",
-            "print('source=model_registry', *names, 'end=model_registry', sep=chr(10))",
+            "names = [a['file'].encode().hex() for m in model_registry().values() for a in m.get('assets', []) if a.get('file')]",
+            "body = ','.join(names)",
+            "print('source=model_registry', 'count=' + str(len(names)), 'length=' + str(len(body)), 'names=' + body, 'end')",
         }, "; ")
 
         local rc, out = execCommand(pythonPath, {"-c", helperProgram, internalDir}, 15000)
@@ -6924,29 +6925,30 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
             return nil, "helper exited with code " .. tostring(rc)
         end
 
-        -- LuaJIT's io.popen does not report the exit status, so only the end line proves that the
-        -- list is complete. A partial list would report owned files as unowned.
-        local names = {}
-        local started, complete = false, false
-        for line in tostring(out or ""):gmatch("[^\r\n]+") do
-            local value = trim(line)
-            if value == "end=model_registry" then
-                complete = started
-                break
-            elseif started then
-                names[#names + 1] = value
-            elseif value == "source=model_registry" then
-                started = true
-            elseif value ~= "" then
-                break
-            end
-        end
-        if not started then
+        -- The whole response has to be one frame that agrees with its own name count and length. A
+        -- partial or disturbed list would report owned files as unowned. Names are hex-encoded, so
+        -- no name can look like a part of the frame. Only a final line end may follow it.
+        local response = tostring(out or "")
+        if response:sub(1, 21) ~= "source=model_registry" then
             return nil, "helper output did not report the registry source"
-        elseif not complete then
-            return nil, "helper output was incomplete"
-        elseif #names == 0 then
+        end
+        local count, length, body =
+            response:match("^source=model_registry count=(%d+) length=(%d+) names=([0-9a-f,]*) end\r?\n?$")
+        if not body then
+            local ended = response:find(" end", 1, true)
+            return nil, ended and "helper output was malformed" or "helper output was incomplete"
+        elseif body == "" then
             return nil, "helper reported no declared asset names"
+        end
+        local names = {}
+        for encoded in (body .. ","):gmatch("([^,]*),") do
+            if encoded == "" or #encoded % 2 ~= 0 then
+                return nil, "helper output was malformed"
+            end
+            names[#names + 1] = encoded:gsub("%x%x", function(byte) return string.char(tonumber(byte, 16)) end)
+        end
+        if tonumber(count) ~= #names or tonumber(length) ~= #body then
+            return nil, "helper output was malformed"
         end
         return names, ""
     end

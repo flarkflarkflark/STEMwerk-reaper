@@ -327,7 +327,7 @@ def test_add_windows_scratch_dir_cleanup_falls_back_when_os_remove_fails(tmp_pat
         "function os.remove(p) error('removal attempted: ' .. tostring(p)) end\n"
         "function execCommand(cmd, args, _timeout)\n"
         "  calls[#calls + 1] = cmd .. ' ' .. tostring(args[1])\n"
-        "  return 0, 'source=model_registry\\r\\nhtdemucs.yaml\\r\\nend=model_registry\\r\\n'\n"
+        "  return 0, 'source=model_registry count=1 length=26 names=687464656d7563732e79616d6c end\\r\\n'\n"
         "end\n"
         + fn_src
         + "\nlocal names, reason = collectModelOwnershipNames(sandbox .. '/python.exe', sandbox .. '/_internal')\n"

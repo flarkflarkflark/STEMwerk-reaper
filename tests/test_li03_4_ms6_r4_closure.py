@@ -200,10 +200,10 @@ def test_r4b_partial_helper_write_cleans_up_owned_partial_file_and_scratch_dir(t
     model_dir = tmp_path / "models"
     model_dir.mkdir()
     (model_dir / "note.txt").write_text("x", encoding="utf-8")
-    full = "source=model_registry\nhtdemucs.yaml\nend=model_registry\n"
+    full = "source=model_registry count=1 length=26 names=687464656d7563732e79616d6c end\n"
 
     for os_name in ("Linux", "Windows"):
-        for label, output in (("complete", full), ("partial", full[:24]), ("no_end", full.rsplit("end=", 1)[0])):
+        for label, output in (("complete", full), ("partial", full[:24]), ("no_end", full.rsplit(" end", 1)[0])):
             scratch = tmp_path / f"scratch_{os_name}_{label}"
             scratch.mkdir()
             bundle = tmp_path / f"bundle_{os_name}_{label}"
@@ -311,7 +311,7 @@ def test_r4b_windows_unexpected_file_is_preserved_without_recursive_rd(tmp_path)
             local f = io.open({json.dumps(str(other))}, "wb")
             f:write("DO_NOT_DELETE_WINDOWS\\n")
             f:close()
-            return 0, "source=model_registry\\r\\nhtdemucs.yaml\\r\\nend=model_registry\\r\\n"
+            return 0, "source=model_registry count=1 length=26 names=687464656d7563732e79616d6c end\\r\\n"
         end
         if cmd == "cmd" then os.execute("rm -rf " .. string.format("%q", args[3])) end
         return 0, ""

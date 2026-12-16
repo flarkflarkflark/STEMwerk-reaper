@@ -439,7 +439,7 @@ def test_r2c_windows_rd_cleanup_verifies_real_absence_and_discloses_failure(tmp_
             print("EXEC=" .. cmd .. " " .. tostring(args[1]) .. " " .. tostring(args[2]):sub(1, 10))
             if cmd == "cmd" then return {rd_rc}, "" end
             if cmd == {json.dumps(sys.executable)} then
-                return 0, "source=model_registry\\r\\nhtdemucs.yaml\\r\\nend=model_registry\\r\\n"
+                return 0, "source=model_registry count=1 length=26 names=687464656d7563732e79616d6c end\\r\\n"
             end
             return 1, ""
         end
