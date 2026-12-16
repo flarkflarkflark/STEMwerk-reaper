@@ -5,6 +5,10 @@
         registry declares were reported as unowned. The response is now a single frame with its
         own name count and length, and the names hex-encoded, so no name can look like part of it.
         The whole response has to match before any file is classified.
+  R6-B  The deadline did not cover an interpreter that never gets as far as running the program.
+        GNU timeout only sent TERM, which a launcher can ignore, and the macOS route had no limit
+        outside the program. A shell now ends the launch from outside on both, and reports the exit
+        status in the output, because LuaJIT's io.popen does not expose it.
 
 Windows and macOS behaviour is simulated on this host; the Linux cases execute for real.
 """
@@ -12,8 +16,11 @@ Windows and macOS behaviour is simulated on this host; the Linux cases execute f
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import signal
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -164,3 +171,156 @@ def test_r6a_text_mixed_into_a_real_response_makes_ownership_unavailable(tmp_pat
         result = _collect(lua, tmp_path, python=python, temp=_empty_temp(tmp_path))
         result.assert_unavailable()
         assert "noise" not in result.inventory + result.diagnostics
+
+
+# --- R6-B: the deadline also covers the launch -----------------------------------------------------
+
+
+MACOS = 'getModelDirEntryStat = function() return { ok = true, kind = "dir", epoch = 1 } end\n'  # no BSD stat here
+# REAPER always offers ExecProcess. After a timeout the lookup must not be repeated through it.
+REAPER_API = 'reaper.ExecProcess = function(cmd) print("REPEATED=" .. cmd); return "-1005\\n" end\n'
+
+
+def _launch(lua, base: Path, name: str, script: str, os_name="Linux", path=None):
+    """Run the lookup with a shell script as the interpreter; also return what it left running."""
+    base = base / name
+    base.mkdir()
+    _models(base)
+    python = base / "python"
+    python.write_text("#!/bin/sh\n" + script + "\n", encoding="utf-8")
+    python.chmod(0o700)
+    env = {"R6_RUN": str(base), **({"PATH": str(path)} if path else {})}
+    result = _collect(lua, base, os_name=os_name, python=python, temp=_empty_temp(base), env=env,
+                      tail=REAPER_API + (MACOS if os_name == "macOS" else ""))
+    return result, _running(f"R6_RUN={base}")
+
+
+def _running(marker: str) -> dict[int, str]:
+    found = {}
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if marker.encode() in (proc / "environ").read_bytes().split(b"\0"):
+                found[int(proc.name)] = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode()
+        except OSError:
+            pass
+    return found
+
+
+def _assert_timed_out(result) -> None:
+    result.assert_unavailable()
+    assert "helper timed out" in result.source, result.source
+    assert "REPEATED=" not in result.stdout, "the timed-out lookup was started a second time"
+    result.assert_nothing_mutated_outside_the_report()
+
+
+STALLED = {
+    "ignores_term": "trap '' TERM; exec sleep 40",
+    "child_ignores_term": "trap '' TERM; sleep 40; exit 0",
+    "nested_children": "trap '' TERM; (trap '' TERM; (sleep 40; :); :); exit 0",
+    "stopped": "kill -STOP $$",
+    "starts_printing_then_stalls": "printf 'source=model_registry count=1 '; trap '' TERM; exec sleep 40",
+    "complete_response_then_stalls": f"echo '{GOOD}'; trap '' TERM; exec sleep 40",
+}
+# Its parent is gone, so it cannot be traced back to the lookup and is not ended, only not waited for.
+DETACHED = f"echo '{GOOD}'; setsid sleep 40 & exit 0"
+
+
+@both_runtimes
+@pytest.mark.parametrize("os_name", ["Linux", "macOS"])
+def test_r6b_stalled_launch_ends_on_time_and_leaves_nothing_running(tmp_path, lua, os_name):
+    with ThreadPoolExecutor(len(STALLED) + 1) as pool:
+        runs = {name: pool.submit(_launch, lua, tmp_path, name, script, os_name) for name, script in STALLED.items()}
+        detached = pool.submit(_launch, lua, tmp_path, "detached", DETACHED, os_name)
+    for pid in detached.result()[1]:
+        os.kill(pid, signal.SIGKILL)
+    for name, run in {**runs, "detached": detached}.items():
+        result, left = run.result()
+        _assert_timed_out(result)
+        assert 13 < result.elapsed < 17, f"{name}: {result.elapsed:.1f}s"
+        assert name == "detached" or left == {}, f"{name}: {left}"
+
+
+@both_runtimes
+def test_r6b_deadline_does_not_depend_on_tools_the_system_may_lack(tmp_path, lua):
+    """Without ps the children cannot be found, but the export still continues on time."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("timeout", "sleep", "stat", "find", "sort", "mkdir"):
+        (tools / name).symlink_to(shutil.which(name))
+    result, left = _launch(lua, tmp_path, "no-ps", STALLED["child_ignores_term"], path=tools)
+    for pid in left:
+        os.kill(pid, signal.SIGKILL)
+    _assert_timed_out(result)
+    assert 13 < result.elapsed < 17, result.elapsed
+
+
+@both_runtimes
+def test_r6b_ended_from_outside_is_reported_as_a_timeout(tmp_path, lua):
+    """If the outer `timeout` ends the lookup first, that is a timeout too, not a finished run."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "timeout").write_text(f'#!/bin/sh\nshift; exec {shutil.which("timeout")} 2 "$@"\n', encoding="utf-8")
+    (tools / "timeout").chmod(0o700)
+    result, left = _launch(lua, tmp_path, "outer", STALLED["child_ignores_term"], path=f"{tools}:{os.environ['PATH']}")
+    _assert_timed_out(result)
+    assert 1 < result.elapsed < 6, result.elapsed
+    assert left == {}
+
+
+@both_runtimes
+@pytest.mark.parametrize("os_name", ["Linux", "macOS"])
+def test_r6b_exit_status_is_reported_on_both_runtimes(tmp_path, lua, os_name):
+    run = f'"{sys.executable}" "$@"'
+    for name, script, reason in (
+        ("failed-after-complete-response", f"{run}; exit 3", "helper exited with code 3"),
+        ("failed-silently", "exit 7", "helper exited with code 7"),
+        ("killed", f"{run}; kill -KILL $$", "helper exited with code 137"),
+        ("not-a-program", "exec /nonexistent/python", "helper exited with code 127"),
+    ):
+        result, left = _launch(lua, tmp_path, name, script, os_name)
+        result.assert_unavailable()
+        assert reason in result.source, f"{name}: {result.source}"
+        assert "REPEATED=" not in result.stdout, name
+        assert left == {} and result.elapsed < 5, f"{name}: {result.elapsed:.1f}s {left}"
+
+
+@both_runtimes
+@pytest.mark.parametrize("os_name", ["Linux", "macOS"])
+def test_r6b_normal_and_slow_launches_succeed_without_waiting_for_the_deadline(tmp_path, lua, os_name):
+    # Signals a parent ignores stay ignored in its children, so the host must not be able to disturb this.
+    ignoring = tmp_path / "lua"
+    ignoring.write_text(f"#!/bin/sh\ntrap '' TERM HUP INT\nexec {lua} \"$@\"\n", encoding="utf-8")
+    ignoring.chmod(0o700)
+    for name, delay, host in (("normal", 0, lua), ("slow", 3, lua), ("host-ignores-signals", 0, str(ignoring))):
+        result, left = _launch(host, tmp_path, name, f'sleep {delay}; exec "{sys.executable}" "$@"', os_name)
+        result.assert_classified("stray.bin")
+        assert delay <= result.elapsed < delay + 4, result.elapsed
+        assert left == {}, f"the deadline timer or the interpreter is still running: {left}"
+
+
+@both_runtimes
+def test_r6b_response_without_an_exit_status_is_not_a_success(tmp_path, lua):
+    """Everything arrived, but the line that reports how the program ended did not."""
+    _models(tmp_path)
+    tail = ("local original = io.popen\nio.popen = function(cmd, mode)\n"
+            "    if not cmd:find('import sys', 1, true) then return original(cmd, mode) end\n"
+            f"    return original(\"echo '{GOOD}'\", mode) end\n")
+    result = _collect(lua, tmp_path, temp=_empty_temp(tmp_path), tail=REAPER_API + tail)
+    result.assert_unavailable()
+    assert "helper exited with code -1" in result.source, result.source
+    assert "REPEATED=" not in result.stdout
+
+
+@both_runtimes
+def test_r6b_windows_route_passes_the_limit_to_reaper_and_names_its_timeout(tmp_path, lua):
+    """Simulated: REAPER ends the process itself and returns -1005. The command stays the interpreter."""
+    _models(tmp_path)
+    tail = ('local emulated = reaper.ExecProcess\nreaper.ExecProcess = function(cmd, ms)\n'
+            '    if not cmd:find(" \\"-c\\" ", 1, true) then return emulated(cmd, ms) end\n'
+            '    print("LOOKUP=" .. ms .. " " .. cmd); return "-1005\\r\\n" end\n')
+    result = _collect(lua, tmp_path, os_name="Windows", python="C:\\Python\\python.exe", tail=tail,
+                      temp=_empty_temp(tmp_path), emulate=True)
+    lookups = [line for line in result.stdout.splitlines() if line.startswith("LOOKUP=")]
+    assert len(lookups) == 1 and lookups[0].startswith('LOOKUP=15000 "C:\\Python\\python.exe" "-c" "import sys'), lookups
+    result.assert_unavailable()
+    assert "helper timed out" in result.source, result.source

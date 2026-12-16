@@ -262,8 +262,27 @@ local function execCapture(cmd, timeoutMs)
     return execCapturePipe(cmd)
 end
 
-local function buildShellCommand(cmd, timeoutMs)
+local function buildShellCommand(cmd, timeoutMs, enforced)
     local shellCmd = tostring(cmd or "")
+    if enforced then
+        -- `timeout` sends TERM, which a program can ignore, and macOS has no `timeout`. This shell
+        -- ends the command and its descendants itself, one second before `timeout` would. The output
+        -- passes through a reader that can always be ended, so a process that keeps the pipe open
+        -- cannot hold up the caller. The last line reports the exit status, or that time ran out.
+        local watchdog = table.concat({
+            "exec 2>/dev/null </dev/null; limit=$1; shift; late=; trap 'late=1' TERM",
+            "sleep \"$limit\" >/dev/null & timer=$!",
+            "{ trap : TERM; \"$@\" 2>&1; printf '\\nSTEMWERK_EXEC_RC=%s\\n' \"$?\"; } | "
+                .. "{ while IFS= read -r line; do printf '%s\\n' \"$line\"; done; kill -KILL \"$timer\"; } & reader=$!",
+            "wait \"$timer\"; [ \"$?\" -gt 128 ] && [ -z \"$late\" ] && exit 0",
+            "kill -KILL \"$reader\"; printf '\\nSTEMWERK_EXEC_RC=timeout\\n'",
+            "kill -KILL $(ps -A -o pid= -o ppid= | awk -v top=$$ '{ parent[$1] = $2 } END { for (pid in parent) { "
+                .. "p = pid; n = 0; while (p != top && (p in parent) && n++ < 99) p = parent[p]; "
+                .. "if (p == top && pid != top) print pid } }')",
+        }, "; ")
+        local limit = math.max(1, math.ceil((tonumber(timeoutMs) or 0) / 1000) - 1)
+        shellCmd = "/bin/sh -c " .. quoteArg(watchdog) .. " sh " .. limit .. " " .. shellCmd
+    end
     if OS == "Linux" and timeoutMs and timeoutMs > 0 then
         local seconds = math.max(1, math.ceil((tonumber(timeoutMs) or 0) / 1000))
         shellCmd = "timeout " .. tostring(seconds) .. "s " .. shellCmd
@@ -271,12 +290,21 @@ local function buildShellCommand(cmd, timeoutMs)
     return shellCmd
 end
 
-local function execCommand(exe, args, timeoutMs)
+-- With `enforced`, the time limit holds whatever the command does, and the exit status is known on
+-- LuaJIT too, whose io.popen does not report it.
+local function execCommand(exe, args, timeoutMs, enforced)
     local cmd, commandError = buildCommand(exe, args or {})
     if not cmd then return -1, commandError or "invalid process command" end
     if OS ~= "Windows" then
-        local shellCmd = buildShellCommand(cmd, timeoutMs)
+        local shellCmd = buildShellCommand(cmd, timeoutMs, enforced)
         local rc, out = execCapturePipe(shellCmd)
+        if enforced then
+            if out:find("\nSTEMWERK_EXEC_RC=timeout\n", 1, true) then return 124, "" end
+            local body, status = out:match("^(.*)\nSTEMWERK_EXEC_RC=(%d+)\n$")
+            if body then return tonumber(status), body end
+            -- Not finished as far as known. No second attempt below: it would take the limit again.
+            return rc ~= 0 and rc or -1, out
+        end
         if rc == 0 or trim(out) ~= "" then
             return rc, out
         end
@@ -6904,8 +6932,8 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
         -- Passed as one argument, so there is no program file that could be truncated, replaced or
         -- left behind. It has to stay a single line without double quotes, backslashes or percent
         -- signs: quoteArg rejects line breaks on Windows. The working directory, which -c puts on
-        -- sys.path, is dropped before anything is imported. The deadline bounds the lookup where
-        -- the exec route has no timeout (macOS); elsewhere the shorter route timeout comes first.
+        -- sys.path, is dropped before anything is imported. The time limit of execCommand applies;
+        -- the program's own, later deadline only ends an interpreter that outlived it.
         local helperProgram = table.concat({
             "import sys",
             "sys.path[:] = [sys.argv[1]] + [p for p in sys.path if p]",
@@ -6918,8 +6946,8 @@ local function appendModelDirInventorySection(diagnostics, bundleDir, readyState
             "print('source=model_registry', 'count=' + str(len(names)), 'length=' + str(len(body)), 'names=' + body, 'end')",
         }, "; ")
 
-        local rc, out = execCommand(pythonPath, {"-c", helperProgram, internalDir}, 15000)
-        if rc == 124 then
+        local rc, out = execCommand(pythonPath, {"-c", helperProgram, internalDir}, 15000, true)
+        if rc == 124 or rc == -1005 then  -- -1005: REAPER's ExecProcess ended it at the limit
             return nil, "helper timed out"
         elseif rc ~= 0 then
             return nil, "helper exited with code " .. tostring(rc)
