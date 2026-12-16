@@ -1,0 +1,319 @@
+{
+  "about": "Tests of the deferred model-ownership inventory. tests/conftest.py marks each one as a strict expected failure, so it runs, is never counted as passed, and fails the suite as soon as it passes. Remove entries when the feature is restored.",
+  "work_item": "docs/planning/OD-7_MODEL_OWNERSHIP_INVENTORY.md",
+  "tests": {
+    "test_li03_4_ms5c_unowned_reporting.py::test_unowned_model_files_are_reported_as_their_own_category": {
+      "reason": "Requires entry rows for unowned files. The deferred section lists no files at all.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_entry_metadata_is_the_entries_own_and_no_content_is_exported": {
+      "reason": "Requires size, time and kind of a listed entry. No entry is inspected any more; that no content is exported is still checked.",
+      "still_checked_by": [
+        "test_r7_complete_bundle_is_produced_without_touching_the_models"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_symlink_entries_are_described_and_not_followed": {
+      "reason": "Requires links to be listed as links. No link is listed, and none is followed.",
+      "still_checked_by": [
+        "test_r7_complete_bundle_is_produced_without_touching_the_models"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_windows_and_macos_entry_probes_use_their_own_platform_routes": {
+      "reason": "Calls the per-platform entry probe directly. Only the inventory used that function, so it was removed.",
+      "still_checked_by": [
+        "test_r7_no_dormant_code_of_the_inventory_remains"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_model_directory_itself_is_not_traversed_when_it_is_a_link": {
+      "reason": "Requires the state of the model folder to be reported as a link. The section no longer looks at the folder.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_top_level_subdirectories_are_recorded_without_traversal": {
+      "reason": "Requires a row for each subfolder. No subfolder is listed or entered.",
+      "still_checked_by": [
+        "test_r7_complete_bundle_is_produced_without_touching_the_models"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_generated_helper_names_equal_the_canonical_registry_and_stays_read_only": {
+      "reason": "Inspects the program that asks the registry for declared names. There is no such program while the feature is off.",
+      "still_checked_by": [
+        "test_r7_no_dormant_code_of_the_inventory_remains"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_helper_runs_once_outside_the_bundle_in_a_private_scratch_folder_and_is_cleaned_up": {
+      "reason": "Requires exactly one lookup launch. The deferral requires zero launches.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_helper_cleanup_and_unavailable_reporting_on_failure_and_timeout": {
+      "reason": "Requires a separate reason for each way the lookup can fail. Without a lookup there is one fixed reason.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_entry_cap_and_truncation_disclosure": {
+      "reason": "Requires 64 rows and a limit notice for the inventory. It has no rows; the caps of the other sections have their own active tests.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_model_dir_resolution_is_shared_and_keeps_od13_home_redaction": {
+      "reason": "Its harness extracts the removed inventory functions. The folder resolution and redaction it checks are still in use and are tested directly.",
+      "still_checked_by": [
+        "test_r7_model_folder_resolution_and_home_redaction_still_hold"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_generated_category_keeps_the_od13_home_root_redacted": {
+      "reason": "Requires a redacted model path inside the section. The section contains no path any more; redaction itself is still tested.",
+      "still_checked_by": [
+        "test_r7_model_folder_resolution_and_home_redaction_still_hold",
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_unowned_files_are_never_deleted_and_never_influence_a_decision": {
+      "reason": "Requires rows marked report-only. That files survive an export is still tested on a complete bundle.",
+      "still_checked_by": [
+        "test_r7_complete_bundle_is_produced_without_touching_the_models"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_category_is_written_by_the_bundle_assembly_with_the_detected_python": {
+      "reason": "Requires the assembly to pass a Python path and the registry folder. Passing neither is the point of the deferral; its other assembly rules are still tested.",
+      "still_checked_by": [
+        "test_r7_support_bundle_invariants_that_shared_a_test_with_the_inventory"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_readme_describes_the_new_category": {
+      "reason": "Requires the bundle README to announce unowned files. The README now says that the inventory is unavailable.",
+      "still_checked_by": [
+        "test_r7_complete_bundle_is_produced_without_touching_the_models",
+        "test_r7_support_bundle_invariants_that_shared_a_test_with_the_inventory"
+      ]
+    },
+    "test_li03_4_ms5c_unowned_reporting.py::test_existing_invariants_are_not_broken": {
+      "reason": "Requires the registry import inside the section. The export skip list, packaging and Lua local limit it also guards are tested separately.",
+      "still_checked_by": [
+        "test_r7_support_bundle_invariants_that_shared_a_test_with_the_inventory"
+      ]
+    },
+    "test_li03_4_ms6_r1_corrective.py::test_add_windows_scratch_dir_cleanup_falls_back_when_os_remove_fails": {
+      "reason": "Extracts the lookup function and requires its result on Windows. The function is gone, and no scratch state can be created.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice",
+        "test_r7_no_dormant_code_of_the_inventory_remains"
+      ]
+    },
+    "test_li03_4_ms6_r2_remediation.py::test_r2c_preexisting_scratch_files_are_preserved_and_unique_dir_is_cleaned": {
+      "reason": "Requires a successful lookup next to existing scratch files. Their survival is still tested on a complete bundle.",
+      "still_checked_by": [
+        "test_r7_complete_bundle_is_produced_without_touching_the_models"
+      ]
+    },
+    "test_li03_4_ms6_r2_remediation.py::test_r2c_refused_cleanup_is_disclosed_in_inventory_and_diagnostics": {
+      "reason": "Requires a successful lookup while removal is refused. Nothing is created, so nothing is removed.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r2_remediation.py::test_r2c_windows_rd_cleanup_verifies_real_absence_and_discloses_failure": {
+      "reason": "Requires the lookup to be the only Windows command of the section. Now there is no command at all.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r2_remediation.py::test_r2c_consecutive_invocations_use_distinct_scratch_paths": {
+      "reason": "Requires two lookups that share no path. There are no lookups to compare.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r3_closure.py::test_r3b_concurrent_helper_insertion_preserves_sentinel_and_discloses_cleanup": {
+      "reason": "Requires a successful lookup while a file is inserted concurrently. No path is used that could be raced.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r3_closure.py::test_r3b_failed_helper_creation_without_collision_cleans_owned_scratch_dir": {
+      "reason": "Requires a successful lookup while file creation fails. Only the report file is created now.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r3_closure.py::test_r3b_dir_collision_retries_and_preserves_colliding_directory": {
+      "reason": "Requires one lookup while folder creation fails. The section creates no folder.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r3_closure.py::test_r3b_ownership_helper_avoids_check_then_wb_and_keeps_local_headroom": {
+      "reason": "Inspects the source of the removed lookup function. Its second half, at most 195 top-level locals, is still tested.",
+      "still_checked_by": [
+        "test_r7_support_bundle_invariants_that_shared_a_test_with_the_inventory",
+        "test_r7_no_dormant_code_of_the_inventory_remains"
+      ]
+    },
+    "test_li03_4_ms6_r4_closure.py::test_r4b_partial_helper_write_cleans_up_owned_partial_file_and_scratch_dir": {
+      "reason": "Requires complete and cut-off lookup responses to be told apart. No response is read.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r4_closure.py::test_r4b_posix_helper_replacement_and_symlink_swap_are_preserved_and_disclosed": {
+      "reason": "Requires a successful lookup while a swap hook is armed. There is no program file or launch to hook into.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r4_closure.py::test_r4b_windows_unexpected_file_is_preserved_without_recursive_rd": {
+      "reason": "Creates its unrelated file from inside the simulated lookup, which never runs now.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r4_closure.py::test_r4b_preexisting_symlink_at_helper_path_preserved_with_early_return_disclosure": {
+      "reason": "Requires a successful lookup with a link at the former helper path. A FIFO at that path is part of the complete-bundle test.",
+      "still_checked_by": [
+        "test_r7_complete_bundle_is_produced_without_touching_the_models"
+      ]
+    },
+    "test_li03_4_ms6_r5_closure.py::test_r5_6a_windows_route_resolves_ownership_through_the_real_quoting_layer": {
+      "reason": "Requires ownership to be resolved through a Windows command line. No command line is built.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r5_closure.py::test_r5_6a_windows_command_line_round_trips_real_windows_paths": {
+      "reason": "Requires Windows paths to reach the interpreter unchanged. The interpreter is not started.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r5_closure.py::test_r5_6bde_temp_state_neither_affects_nor_is_affected_by_the_lookup": {
+      "reason": "Requires a correct classification in 15 hostile temp states. Nothing is classified, and the temp folder is not used.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice",
+        "test_r7_complete_bundle_is_produced_without_touching_the_models"
+      ]
+    },
+    "test_li03_4_ms6_r5_closure.py::test_r5_6be_there_is_no_temp_path_left_to_race": {
+      "reason": "Requires a correct classification during 14 replacement races. Nothing is classified, and there is no path to replace.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r5_closure.py::test_r5_posix_route_runs_one_read_only_program_with_hostile_paths": {
+      "reason": "Requires one read-only program on the POSIX route. No program runs.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r5_closure.py::test_r5_working_directory_cannot_supply_the_imported_modules": {
+      "reason": "Requires the program to ignore modules in the working folder. No program imports anything.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r5_closure.py::test_r5_6c_failed_or_incomplete_lookup_is_unavailable_never_partial": {
+      "reason": "Requires the former wording for ten kinds of failed lookup. The result is the same for users: unavailable, nothing classified.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r5_closure.py::test_r5_6c_failing_exit_status_is_reported_even_after_complete_output": {
+      "reason": "Requires the exit code of the lookup in the report. There is no process that could exit.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r5_closure.py::test_r5_registry_failure_is_unavailable_and_exports_no_local_detail": {
+      "reason": "Requires the former wording for a broken registry. The registry is not read; the fixed notice is checked to contain no local detail.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r5_closure.py::test_r5_6e_blocked_lookup_ends_by_itself_and_is_reported": {
+      "reason": "Requires a blocked registry read to end after at least ten seconds. The registry is not read, so nothing blocks.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice",
+        "test_r7_complete_bundle_is_produced_without_touching_the_models"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6a_declared_names_are_never_read_as_framing": {
+      "reason": "Requires files with colliding names to be recognised as declared. Such a file is present in the complete-bundle test and is not mentioned.",
+      "still_checked_by": [
+        "test_r7_complete_bundle_is_produced_without_touching_the_models"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6a_malformed_responses_classify_nothing": {
+      "reason": "Feeds 24 malformed responses to the lookup. The section reads no response. R6-A was not accepted and stays open.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6a_response_cut_short_at_any_byte_classifies_nothing": {
+      "reason": "Feeds every cut-off response to the lookup. The section reads no response, whole or partial.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6a_complete_response_classifies_with_or_without_a_line_end_added_by_the_transport": {
+      "reason": "Requires classification from a complete response. Classification is exactly what is switched off.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6a_text_mixed_into_a_real_response_makes_ownership_unavailable": {
+      "reason": "Requires the former wording when an interpreter prints extra text. No interpreter output is read.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6b_stalled_launch_ends_on_time_and_leaves_nothing_running": {
+      "reason": "Requires a timeout report for stalled launches. Nothing is launched. R6-B was not accepted and stays open.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice",
+        "test_r7_complete_bundle_is_produced_without_touching_the_models"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6b_deadline_does_not_depend_on_tools_the_system_may_lack": {
+      "reason": "Requires the deadline to hold without ps and awk. The watchdog was removed.",
+      "still_checked_by": [
+        "test_r7_no_dormant_code_of_the_inventory_remains"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6b_ended_from_outside_is_reported_as_a_timeout": {
+      "reason": "Requires the outer time limit to be reported as a timeout. There is nothing left to limit in this section.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6b_exit_status_is_reported_on_both_runtimes": {
+      "reason": "Requires the exit status the watchdog passed on. The execution helpers are back to their LI-03.3 text, without a watchdog.",
+      "still_checked_by": [
+        "test_r7_no_dormant_code_of_the_inventory_remains"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6b_normal_and_slow_launches_succeed_without_waiting_for_the_deadline": {
+      "reason": "Requires a classification after a normal and a slow launch. Neither launch happens.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6b_response_without_an_exit_status_is_not_a_success": {
+      "reason": "Requires a missing exit status to count as a failure. No status is read.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    },
+    "test_li03_4_ms6_r6_closure.py::test_r6b_windows_route_passes_the_limit_to_reaper_and_names_its_timeout": {
+      "reason": "Requires the 15-second limit in the call to REAPER's ExecProcess. That call is not made.",
+      "still_checked_by": [
+        "test_r7_section_only_writes_its_notice"
+      ]
+    }
+  }
+}

@@ -262,27 +262,8 @@ local function execCapture(cmd, timeoutMs)
     return execCapturePipe(cmd)
 end
 
-local function buildShellCommand(cmd, timeoutMs, enforced)
+local function buildShellCommand(cmd, timeoutMs)
     local shellCmd = tostring(cmd or "")
-    if enforced then
-        -- `timeout` sends TERM, which a program can ignore, and macOS has no `timeout`. This shell
-        -- ends the command and its descendants itself, one second before `timeout` would. The output
-        -- passes through a reader that can always be ended, so a process that keeps the pipe open
-        -- cannot hold up the caller. The last line reports the exit status, or that time ran out.
-        local watchdog = table.concat({
-            "exec 2>/dev/null </dev/null; limit=$1; shift; late=; trap 'late=1' TERM",
-            "sleep \"$limit\" >/dev/null & timer=$!",
-            "{ trap : TERM; \"$@\" 2>&1; printf '\\nSTEMWERK_EXEC_RC=%s\\n' \"$?\"; } | "
-                .. "{ while IFS= read -r line; do printf '%s\\n' \"$line\"; done; kill -KILL \"$timer\"; } & reader=$!",
-            "wait \"$timer\"; [ \"$?\" -gt 128 ] && [ -z \"$late\" ] && exit 0",
-            "kill -KILL \"$reader\"; printf '\\nSTEMWERK_EXEC_RC=timeout\\n'",
-            "kill -KILL $(ps -A -o pid= -o ppid= | awk -v top=$$ '{ parent[$1] = $2 } END { for (pid in parent) { "
-                .. "p = pid; n = 0; while (p != top && (p in parent) && n++ < 99) p = parent[p]; "
-                .. "if (p == top && pid != top) print pid } }')",
-        }, "; ")
-        local limit = math.max(1, math.ceil((tonumber(timeoutMs) or 0) / 1000) - 1)
-        shellCmd = "/bin/sh -c " .. quoteArg(watchdog) .. " sh " .. limit .. " " .. shellCmd
-    end
     if OS == "Linux" and timeoutMs and timeoutMs > 0 then
         local seconds = math.max(1, math.ceil((tonumber(timeoutMs) or 0) / 1000))
         shellCmd = "timeout " .. tostring(seconds) .. "s " .. shellCmd
@@ -290,21 +271,12 @@ local function buildShellCommand(cmd, timeoutMs, enforced)
     return shellCmd
 end
 
--- With `enforced`, the time limit holds whatever the command does, and the exit status is known on
--- LuaJIT too, whose io.popen does not report it.
-local function execCommand(exe, args, timeoutMs, enforced)
+local function execCommand(exe, args, timeoutMs)
     local cmd, commandError = buildCommand(exe, args or {})
     if not cmd then return -1, commandError or "invalid process command" end
     if OS ~= "Windows" then
-        local shellCmd = buildShellCommand(cmd, timeoutMs, enforced)
+        local shellCmd = buildShellCommand(cmd, timeoutMs)
         local rc, out = execCapturePipe(shellCmd)
-        if enforced then
-            if out:find("\nSTEMWERK_EXEC_RC=timeout\n", 1, true) then return 124, "" end
-            local body, status = out:match("^(.*)\nSTEMWERK_EXEC_RC=(%d+)\n$")
-            if body then return tonumber(status), body end
-            -- Not finished as far as known. No second attempt below: it would take the limit again.
-            return rc ~= 0 and rc or -1, out
-        end
         if rc == 0 or trim(out) ~= "" then
             return rc, out
         end
@@ -749,9 +721,7 @@ local function getModelCacheDir()
     end
 end
 
--- Model-dir resolution shared by the runtime diagnostics and the unowned category
--- (MS5C, decision register OD-7): the value ready_to_go.env published, else the
--- platform default. One route, so the two views of the model folder cannot disagree.
+-- The model folder: the value ready_to_go.env published, else the platform default.
 local function resolveModelDir(readyState)
     local modelDir = trim((readyState and readyState.CORE_MODEL_CACHE_DIR) or "")
     if modelDir == "" then
@@ -6822,272 +6792,20 @@ local function collectTempInventory(bundleDir, copiedFiles)
     }
 end
 
--- MS5C (decision register OD-7): files in the model directory that no registry identity
--- owns are reported as their own category, kept separate from the declared-asset outcomes
--- (missing/invalid/unpinned) that L3 verify_model_asset already checks. Ownership comes from
--- the unified registry the tooling assembles (model_registry(): stemwerk_core_models.json plus
--- MODEL_CATALOG), never from model filenames duplicated in this script, so a read-only Python
--- program resolves it through the canonical import. The program is an argument on the established
--- exec route, not a file: it is stdlib-only, reaches no network, writes nothing (bytecode writing is
--- disabled) and leaves nothing to clean up. Entries are path plus metadata only: contents are never
--- copied, links and Windows reparse points are described rather than followed, top-level
--- subdirectories are not traversed, and unowned entries never change readiness or any removal
--- decision.
-local function getModelDirEntryStat(path)
-    if not path or path == "" then
-        return {
-            ok = false,
-            epoch = 0,
-            size = nil,
-            sizeLabel = "unavailable (missing path)",
-            mtime = "unavailable (missing path)",
-            kind = "missing",
-            reason = "missing path",
-        }
-    end
-
-    -- The kind must come from the entry itself. getPathStat cannot be reused here: its kind
-    -- comes from io.open and os.rename, which follow a link to the target, so a link or a
-    -- junction would read as a regular file and the size would be the target size.
-    local rc, out
-    if OS == "Windows" then
-        local literal = tostring(path):gsub("'", "''")
-        rc, out = execPowerShell(
-            "$item = Get-Item -LiteralPath '" .. literal .. "' -Force -ErrorAction Stop; " ..
-            "if ($item.Attributes -band 1024) { Write-Output 'link' } " ..
-            "elseif ($item.PSIsContainer) { Write-Output 'dir' } else { Write-Output 'file' }; " ..
-            "Write-Output ([DateTimeOffset]$item.LastWriteTime).ToUnixTimeSeconds(); " ..
-            "if ($item.PSIsContainer) { Write-Output 0 } else { Write-Output $item.Length }",
-            5000
-        )
-    elseif OS == "macOS" then
-        rc, out = execCommand("stat", {"-f", "%HT\n%m\n%z", path}, 5000)
-    else
-        rc, out = execCommand("stat", {"-c", "%F\n%Y\n%s", path}, 5000)
-    end
-
-    local probeLines = {}
-    for line in tostring(out or ""):gmatch("[^\r\n]+") do
-        probeLines[#probeLines + 1] = trim(line)
-    end
-    if rc ~= 0 or #probeLines == 0 then
-        local reason = "entry metadata unavailable (stat failed)"
-        if rc == 124 then
-            reason = "entry metadata unavailable (stat timed out)"
-        elseif rc ~= 0 then
-            reason = "entry metadata unavailable (stat exit " .. tostring(rc) .. ")"
-        end
-        return {
-            ok = false,
-            epoch = 0,
-            size = nil,
-            sizeLabel = "unavailable (" .. reason .. ")",
-            mtime = "unavailable (" .. reason .. ")",
-            kind = "unresolved",
-            reason = reason,
-        }
-    end
-
-    local raw = probeLines[1]:lower()
-    local kind
-    if raw:find("link", 1, true) or raw == "reparse point" then
-        kind = "link"
-    elseif raw == "dir" or raw == "directory" then
-        kind = "dir"
-    else
-        kind = "file"
-    end
-    local epoch = tonumber(probeLines[2]) or 0
-    local size = tonumber(probeLines[3])
-    if kind == "dir" then
-        size = nil
-    end
-    return {
-        ok = true,
-        epoch = epoch,
-        size = size,
-        sizeLabel = (kind == "dir") and "-" or (size and humanBytes(size) or "unavailable (size probe failed)"),
-        mtime = (epoch > 0) and os.date("%Y-%m-%d %H:%M:%S", epoch) or "unavailable (invalid timestamp)",
-        kind = kind,
-        reason = "",
-    }
-end
-
-local function appendModelDirInventorySection(diagnostics, bundleDir, readyState, pythonPath, internalDir)
-    local maxEntries = 64
-    local inventoryLines = {}
-
-    local function displayModelDirPath(relPath)
-        return "[MODEL_DIR]/" .. tostring(relPath or ""):gsub("\\", "/")
-    end
-
-    local function collectModelOwnershipNames(pythonPath, internalDir)
-        if trim(pythonPath) == "" then
-            return nil, "no Python path detected"
-        end
-        if trim(internalDir) == "" then
-            return nil, "internal scripts folder not resolved"
-        end
-
-        -- Passed as one argument, so there is no program file that could be truncated, replaced or
-        -- left behind. It has to stay a single line without double quotes, backslashes or percent
-        -- signs: quoteArg rejects line breaks on Windows. The working directory, which -c puts on
-        -- sys.path, is dropped before anything is imported. The time limit of execCommand applies;
-        -- the program's own, later deadline only ends an interpreter that outlived it.
-        local helperProgram = table.concat({
-            "import sys",
-            "sys.path[:] = [sys.argv[1]] + [p for p in sys.path if p]",
-            "sys.dont_write_bytecode = True",
-            "import faulthandler",
-            "faulthandler.dump_traceback_later(20, exit=True, file=sys.stdout)",
-            "from stemwerk_model_catalog import model_registry",
-            "names = [a['file'].encode().hex() for m in model_registry().values() for a in m.get('assets', []) if a.get('file')]",
-            "body = ','.join(names)",
-            "print('source=model_registry', 'count=' + str(len(names)), 'length=' + str(len(body)), 'names=' + body, 'end')",
-        }, "; ")
-
-        local rc, out = execCommand(pythonPath, {"-c", helperProgram, internalDir}, 15000, true)
-        if rc == 124 or rc == -1005 then  -- -1005: REAPER's ExecProcess ended it at the limit
-            return nil, "helper timed out"
-        elseif rc ~= 0 then
-            return nil, "helper exited with code " .. tostring(rc)
-        end
-
-        -- The whole response has to be one frame that agrees with its own name count and length. A
-        -- partial or disturbed list would report owned files as unowned. Names are hex-encoded, so
-        -- no name can look like a part of the frame. Only a final line end may follow it.
-        local response = tostring(out or "")
-        if response:sub(1, 21) ~= "source=model_registry" then
-            return nil, "helper output did not report the registry source"
-        end
-        local count, length, body =
-            response:match("^source=model_registry count=(%d+) length=(%d+) names=([0-9a-f,]*) end\r?\n?$")
-        if not body then
-            local ended = response:find(" end", 1, true)
-            return nil, ended and "helper output was malformed" or "helper output was incomplete"
-        elseif body == "" then
-            return nil, "helper reported no declared asset names"
-        end
-        local names = {}
-        for encoded in (body .. ","):gmatch("([^,]*),") do
-            if encoded == "" or #encoded % 2 ~= 0 then
-                return nil, "helper output was malformed"
-            end
-            names[#names + 1] = encoded:gsub("%x%x", function(byte) return string.char(tonumber(byte, 16)) end)
-        end
-        if tonumber(count) ~= #names or tonumber(length) ~= #body then
-            return nil, "helper output was malformed"
-        end
-        return names, ""
-    end
-
-    local modelDir = resolveModelDir(readyState)
-    appendLine(
-        inventoryLines,
-        "category: unowned model-dir entries | reported separately from the declared-asset "
-        .. "outcomes missing, invalid and unpinned that L3 verify_model_asset checks | entry "
-        .. "contents are never copied | readiness and removal decisions are not affected"
+-- The model-ownership inventory (decision register OD-7) is deferred and has to be restored before
+-- release; see docs/planning/OD-7_MODEL_OWNERSHIP_INVENTORY.md. Until then the bundle only says so.
+-- Nothing is launched, the model folder is not read, and no file is called owned or unowned.
+local function appendModelDirInventorySection(diagnostics, bundleDir)
+    local status = "temporarily unavailable (deferred)"
+    local detail = "No model file was inspected or classified. This does not indicate a problem with the installed models."
+    writeFile(
+        joinPath(bundleDir, "model_dir_inventory.txt"),
+        "Model-ownership inventory: " .. status .. "\n" .. detail .. "\n",
+        "wb"
     )
-    appendLine(inventoryLines, "model dir: " .. sanitizePathValue(modelDir))
-
-    local dirStat = getModelDirEntryStat(modelDir)
-    local dirState
-    if dirStat.kind == "missing" then
-        dirState = "missing"
-    elseif dirStat.kind == "link" then
-        dirState = "link (entry not followed)"
-    elseif dirStat.kind == "dir" then
-        dirState = "ok"
-    else
-        dirState = "unresolved (" .. tostring(dirStat.reason) .. ")"
-    end
-    appendLine(inventoryLines, "model dir state: " .. dirState)
-
-    local names, ownershipReason = collectModelOwnershipNames(pythonPath, internalDir)
-    local ownershipSource
-    if names then
-        ownershipSource = "model_registry (" .. #names .. " declared asset names)"
-    else
-        ownershipSource = "unavailable (" .. tostring(ownershipReason) .. ")"
-    end
-    local owned = {}
-    for _, name in ipairs(names or {}) do
-        owned[tostring(name)] = true
-    end
-
-    local entries = {}
-    if names and dirStat.kind == "dir" then
-        for _, name in ipairs(enumerateFiles(modelDir)) do
-            entries[#entries + 1] = tostring(name)
-        end
-        for _, name in ipairs(enumerateSubdirs(modelDir)) do
-            entries[#entries + 1] = tostring(name)
-        end
-        table.sort(entries)
-    end
-
-    local reported = 0
-    local ownedSeen = 0
-    local hitEntryLimit = false
-
-    appendLine(inventoryLines, "ownership source: " .. ownershipSource)
-    if not names then
-        appendLine(inventoryLines, "unowned entries: not classified without the ownership source")
-    else
-        appendLine(inventoryLines, "")
-        for _, name in ipairs(entries) do
-            if owned[name] then
-                ownedSeen = ownedSeen + 1
-            else
-                if reported >= maxEntries then
-                    hitEntryLimit = true
-                    break
-                end
-                reported = reported + 1
-                local stat = getModelDirEntryStat(joinPath(modelDir, name))
-                local note = "unowned"
-                if stat.kind == "dir" then
-                    note = "unowned; subdir-not-traversed"
-                elseif stat.kind == "link" then
-                    note = "unowned; entry-not-followed"
-                end
-                appendLine(
-                    inventoryLines,
-                    string.format(
-                        "%s | %s | %s | report | %s | %s",
-                        stat.mtime or "unavailable",
-                        stat.sizeLabel or "unavailable",
-                        stat.kind or "file",
-                        displayModelDirPath(name),
-                        note
-                    )
-                )
-            end
-        end
-        if hitEntryLimit then
-            appendLine(inventoryLines, string.format("limit: max model-dir entries reached (%d)", maxEntries))
-        end
-    end
-
-    appendLine(
-        inventoryLines,
-        string.format(
-            "summary | entries=%d/%d unowned=%d owned=%d",
-            reported,
-            maxEntries,
-            reported,
-            ownedSeen
-        )
-    )
-
-    writeFile(joinPath(bundleDir, "model_dir_inventory.txt"), table.concat(inventoryLines, "\n"), "wb")
-
-    appendLine(diagnostics, "Model Dir Inventory (Unowned Files)")
-    appendKey(diagnostics, "Model dir inventory file", "model_dir_inventory.txt")
-    appendKey(diagnostics, "Model dir", sanitizePathValue(modelDir))
-    appendKey(diagnostics, "Model dir state", dirState)
-    appendKey(diagnostics, "Ownership source", names and ownershipSource or ("unavailable (" .. tostring(ownershipReason) .. ")"))
-    appendKey(diagnostics, "Unowned entries reported", string.format("%d/%d", reported, maxEntries))
+    appendLine(diagnostics, "Model Ownership Inventory")
+    appendKey(diagnostics, "Status", status)
+    appendLine(diagnostics, detail)
     appendLine(diagnostics, "")
 end
 
@@ -7495,15 +7213,7 @@ local function performBundleCollection()
     appendKey(diagnostics, "Recent stderr.txt", tempSummary.stderr and "present" or "missing")
     appendLine(diagnostics, "")
 
-    local modelInventoryStartedAt = phaseStart("collect_model_dir_inventory")
-    appendModelDirInventorySection(
-        diagnostics,
-        bundleDir,
-        readEnvFile(joinPath(runtimePaths.runtimeState, "ready_to_go.env")),
-        detectedPythonPath,
-        joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "_internal")
-    )
-    phaseDone("collect_model_dir_inventory", modelInventoryStartedAt)
+    appendModelDirInventorySection(diagnostics, bundleDir)
 
     appendLine(diagnostics, "Collected Files")
     if #copiedFiles == 0 then
@@ -7536,7 +7246,7 @@ local function performBundleCollection()
         "- support_evidence_manifest.txt and semantic current-session evidence when supplied",
         "- processing_summary.txt with recent processing speed/results",
         "- minimal temp_inventory.txt from recent STEMwerk temp folders",
-        "- model_dir_inventory.txt with unowned model-dir files (paths and metadata only, contents never copied)",
+        "- model_dir_inventory.txt, stating that the model-ownership inventory is temporarily unavailable",
         "- support_bundle_timings.txt with phase timing checkpoints",
         "- platform_details.txt with platform probe output",
         "- python_diagnostics.txt with dependency probe output when available",

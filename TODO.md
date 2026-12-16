@@ -4,6 +4,10 @@ This file is intentionally tracked in git so "what's next" survives VS Code / Co
 
 ## Current / Next
 
+- [ ] **Release blocker:** restore the model-ownership inventory of the support bundle (OD-7)
+  - Switched off in LI-03.4 MS6-R7; the bundle reports it as temporarily unavailable
+  - Work item with requirements, findings and open qualification: `docs/planning/OD-7_MODEL_OWNERSHIP_INVENTORY.md`
+
 - [ ] Final UI smoke-test after Native polish
   - EN / NL / DE
   - REAPER Native dark
