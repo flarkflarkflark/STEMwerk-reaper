@@ -65,6 +65,16 @@ VARIANT_SPECS = {
         "allowlist": ("htdemucs", "htdemucs_ft", "htdemucs_6s"),
         "include_drumsep": True,
     },
+    # For GPUs that Setup gives the ROCm 7.0 profile. Setup refuses a bundle
+    # with another profile than it selects, so each profile has its own bundle.
+    "offline-bundled-rocm7-allmodels": {
+        "backend": "rocm",
+        "rocm_profile": "rocm7.0",
+        "runtime": "main",
+        "models": FAST_MODEL_FILES + QUALITY_MODEL_FILES + SIXSTEM_MODEL_FILES,
+        "allowlist": ("htdemucs", "htdemucs_ft", "htdemucs_6s"),
+        "include_drumsep": True,
+    },
 }
 
 
@@ -118,18 +128,18 @@ def drumsep_backend_for(main_backend: str) -> str:
     return "rocm" if main_backend == "rocm" else "cpu"
 
 
-def wheelhouse_torch_slug(repo_root: Path, runtime: str, backend: str) -> str | None:
+def wheelhouse_torch_slug(repo_root: Path, runtime: str, backend: str, rocm_profile: str | None = None) -> str | None:
     """The managed-cache bucket slug the bootstrap selects for this wheelhouse's torch.
 
-    None when the wheelhouse deliberately ships no torch family (the ROCm main
-    runtime selects its torch stack at install time).
+    None when the wheelhouse deliberately ships no torch family (the generic
+    ROCm main runtime selects its torch stack at install time).
     """
     sys.path.insert(0, str(repo_root / "tools"))
     sys.path.insert(0, str(repo_root / "scripts" / "reaper" / "_internal"))
     import build_linux_wheelhouse as wheelhouse
     import stemwerk_wheel_cache as wheel_cache
 
-    spec = wheelhouse.SPECS[(runtime, backend)]
+    spec = wheelhouse.wheelhouse_spec(repo_root, runtime, backend, rocm_profile)
     names = {wheelhouse.requirement_name(req) for req in spec.requirements}
     if "torch" not in names:
         return None
@@ -142,7 +152,7 @@ def write_bundle_identity(path: Path, repo_root: Path, variant: str, spec: dict)
         "wheels/main": {
             "runtime": "main",
             "backend": spec["backend"],
-            "torch_slug": wheelhouse_torch_slug(repo_root, "main", spec["backend"]),
+            "torch_slug": wheelhouse_torch_slug(repo_root, "main", spec["backend"], spec.get("rocm_profile")),
         },
     }
     if spec["include_drumsep"]:
@@ -150,13 +160,14 @@ def write_bundle_identity(path: Path, repo_root: Path, variant: str, spec: dict)
         houses["drumsep-wheels"] = {
             "runtime": "drumsep",
             "backend": drumsep_backend,
-            "torch_slug": wheelhouse_torch_slug(repo_root, "drumsep", drumsep_backend),
+            "torch_slug": wheelhouse_torch_slug(repo_root, "drumsep", drumsep_backend, spec.get("rocm_profile")),
         }
     payload = {"schema": "stemwerk.linux_bundle_identity.v1", "variant": variant, "wheelhouses": houses}
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def build_wheelhouse(repo_root: Path, runtime: str, backend: str, output_dir: Path) -> None:
+def build_wheelhouse(repo_root: Path, runtime: str, backend: str, output_dir: Path,
+                     rocm_profile: str | None = None) -> None:
     cmd = [
         sys.executable,
         str(repo_root / "tools" / "build_linux_wheelhouse.py"),
@@ -169,6 +180,8 @@ def build_wheelhouse(repo_root: Path, runtime: str, backend: str, output_dir: Pa
         "--extra-wheel-dir",
         str(repo_root / "installer" / "linux" / "payload" / "wheels" / "linux-x86_64-cp312"),
     ]
+    if rocm_profile:
+        cmd += ["--rocm-profile", rocm_profile]
     subprocess.run(cmd, check=True)
 
 
@@ -185,11 +198,13 @@ def main() -> int:
 
     write_allowlist(output_dir / "model_allowlist.txt", spec["allowlist"])
     copy_required_files(model_cache, output_dir / "models", spec["models"])
-    build_wheelhouse(repo_root, spec["runtime"], spec["backend"], output_dir / "wheels" / "main")
+    build_wheelhouse(repo_root, spec["runtime"], spec["backend"], output_dir / "wheels" / "main",
+                     spec.get("rocm_profile"))
 
     if spec["include_drumsep"]:
         copy_required_files(model_cache, output_dir / "drumsep-models", DRUMSEP_MODEL_FILES)
-        build_wheelhouse(repo_root, "drumsep", drumsep_backend_for(spec["backend"]), output_dir / "drumsep-wheels")
+        build_wheelhouse(repo_root, "drumsep", drumsep_backend_for(spec["backend"]), output_dir / "drumsep-wheels",
+                         spec.get("rocm_profile"))
 
     write_bundle_identity(output_dir / "bundle-identity.json", repo_root, args.variant, spec)
     write_manifest(output_dir / "payload-manifest.txt", output_dir)

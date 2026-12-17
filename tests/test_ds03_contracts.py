@@ -249,7 +249,7 @@ def test_linux_variant_builder_declares_authenticated_bundle_identity(tmp_path):
         identity = json.loads((out / "bundle-identity.json").read_text())
         houses = identity["wheelhouses"]
         if spec["include_drumsep"]:
-            expected = "rocm6.4" if spec["backend"] == "rocm" else "cpu"
+            expected = spec.get("rocm_profile", "rocm6.4") if spec["backend"] == "rocm" else "cpu"
             assert houses["drumsep-wheels"]["torch_slug"] == expected
         (out / "drumsep-wheels").mkdir(exist_ok=True)
         (out / "wheels/main").mkdir(parents=True, exist_ok=True)
