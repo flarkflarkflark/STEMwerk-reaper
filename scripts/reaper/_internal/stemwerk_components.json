@@ -200,7 +200,7 @@
   },
   "nvidia_provisioning_identity": {
     "STEMwerk_Bootstrap_Linux.sh": {
-      "current_sha256": "e6d6a5363c580e292004ecf5c6c75065f7e741d0536575824eee502e207c931a",
+      "current_sha256": "cb6cd6d65e6e0016ea203b2cd2d8edf4b0fd53c75f233c856db353e652b8cf24",
       "baseline_sha256": "15acceaf0421aa574029c0a055800e71806c87955719aa495349a453496a29ee",
       "reverse_line_edits": [
         [

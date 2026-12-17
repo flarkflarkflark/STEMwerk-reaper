@@ -296,20 +296,20 @@ prepare_drumsep_torch_wheelcache() {
   _wc_helper="${SCRIPT_DIR}/_internal/stemwerk_wheel_cache.py"
   _pd_out=""
   _pd_rc=0
+  set --
+  if [ -d "${BUNDLED_PAYLOAD_DIR}/drumsep-wheels" ]; then
+    set -- --find-links "${BUNDLED_PAYLOAD_DIR}/drumsep-wheels"
+  fi
   if [ "${_pd_mode}" = "rocm" ]; then
     _pd_idx="${_pd_idx:-${DRUMSEP_ACTIVE_ROCM_TORCH_INDEX_URL}}"
     _pd_t="torch==${DRUMSEP_ACTIVE_ROCM_TORCH_VERSION}"
     _pd_v="torchvision==${DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION}"
     _pd_a="torchaudio==${DRUMSEP_ACTIVE_ROCM_TORCHAUDIO_VERSION}"
-    _pd_out="$("${_pd_py}" -B "${_wc_helper}" pip-install --prepare-only --python "${_pd_py}" --cache-dir "${_wc_dir}" --backend rocm -- --index-url "${_pd_idx}" "${_pd_t}" "${_pd_v}" "${_pd_a}" 2>>"${_drumsep_log:-${LOG_FILE}}")" || _pd_rc=$?
+    _pd_out="$("${_pd_py}" -B "${_wc_helper}" pip-install --prepare-only --python "${_pd_py}" --cache-dir "${_wc_dir}" --backend rocm -- "$@" --index-url "${_pd_idx}" "${_pd_t}" "${_pd_v}" "${_pd_a}" 2>>"${_drumsep_log:-${LOG_FILE}}")" || _pd_rc=$?
   else
     _pd_idx="${_pd_idx:-${DRUMSEP_CPU_TORCH_INDEX_URL}}"
     _pd_t="torch==${DRUMSEP_TORCH_VERSION}+cpu"
     _pd_v="torchvision==${DRUMSEP_TORCHVISION_VERSION}+cpu"
-    set --
-    if [ -d "${BUNDLED_PAYLOAD_DIR}/drumsep-wheels" ]; then
-      set -- --find-links "${BUNDLED_PAYLOAD_DIR}/drumsep-wheels"
-    fi
     _pd_out="$("${_pd_py}" -B "${_wc_helper}" pip-install --prepare-only --python "${_pd_py}" --cache-dir "${_wc_dir}" --backend cpu -- "$@" --index-url "${_pd_idx}" "${_pd_t}" "${_pd_v}" 2>>"${_drumsep_log:-${LOG_FILE}}")" || _pd_rc=$?
   fi
   if [ "${_pd_rc}" -ne 0 ] || [ -z "${_pd_out}" ] || [ ! -d "${_pd_out}" ]; then

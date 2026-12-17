@@ -148,3 +148,31 @@ def test_rebuild_script_knows_every_variant_and_skips_the_deb_for_rocm():
     assert len(set(suffixes)) == len(matrix)
     for name in rocm_variants():
         assert f'"$variant" == "{name}" ]]; then\n    skip_deb=1' in script
+
+
+@pytest.mark.parametrize("bundled", [True, False])
+@pytest.mark.parametrize("mode", ["rocm", "cpu"])
+def test_drumsep_torch_step_uses_the_bundle_for_every_backend(tmp_path, mode, bundled):
+    boot = (ROOT / "scripts/reaper/STEMwerk_Bootstrap_Linux.sh").read_text()
+    body = re.search(r"^prepare_drumsep_torch_wheelcache\(\) \{.*?^\}", boot, re.M | re.S).group()
+    house = tmp_path / "bundle/drumsep-wheels"
+    if bundled:
+        house.mkdir(parents=True)
+    python = tmp_path / "python"
+    python.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{tmp_path}/args"\necho "{tmp_path}"\n')
+    python.chmod(0o755)
+    script = f"""set -eu
+wheelcache_pip_available() {{ true; }}
+stemwerk_wheelcache_dir() {{ echo cache; }}
+log_step() {{ :; }}
+SCRIPT_DIR=scripts; LOG_FILE={tmp_path}/log; BUNDLED_PAYLOAD_DIR={tmp_path}/bundle
+DRUMSEP_ACTIVE_ROCM_TORCH_VERSION=1; DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION=2; DRUMSEP_ACTIVE_ROCM_TORCHAUDIO_VERSION=3
+DRUMSEP_TORCH_VERSION=1; DRUMSEP_TORCHVISION_VERSION=2
+{body}
+prepare_drumsep_torch_wheelcache {mode} {python} https://example.invalid/whl
+"""
+    subprocess.run(["sh", "-c", script], check=True)
+    args = (tmp_path / "args").read_text().splitlines()
+    pip_args = args[args.index("--") + 1:]
+    expected = ["--find-links", str(house)] if bundled else []
+    assert pip_args[:pip_args.index("--index-url")] == expected
