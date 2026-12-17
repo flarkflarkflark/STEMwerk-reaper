@@ -186,6 +186,12 @@ jobs:
       # the repo, so nothing regenerates it; the committed files are used as-is
       # by both the standard and bundled builds below.
 
+      - name: Record the source commit
+        shell: powershell
+        run: |
+          python tools\generate_build_info.py --require-commit --output installer\windows\payload\BUILD_INFO
+          if ($LASTEXITCODE -ne 0) { throw "Could not record the source commit" }
+
       - name: Build .exe (Inno Setup)
         shell: powershell
         run: |

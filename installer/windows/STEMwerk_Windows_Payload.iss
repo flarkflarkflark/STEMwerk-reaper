@@ -1,6 +1,8 @@
 ; Explicit Windows installer payload contract for normal online and bundled builds.
 ; Keep every source file explicit so new cross-platform files cannot enter by recursion.
 
+Source: "..\..\VERSION"; DestDir: "{app}"; Flags: ignoreversion
+
 ; Public REAPER actions shared by Windows.
 Source: "..\..\scripts\reaper\STEMwerk-SETUP.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk.lua"; DestDir: "{app}"; Flags: ignoreversion

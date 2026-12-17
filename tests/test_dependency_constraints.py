@@ -5098,7 +5098,9 @@ def test_windows_installers_remove_stemwerk_owned_runtime_and_reaper_scripts_on_
 
 
 def test_shipped_windows_docs_and_dialogs_do_not_advertise_stale_release_version():
-    target_version = Path("VERSION").read_text(encoding="utf-8").strip()
+    from tools.version_contract import read_versions
+
+    target_version = read_versions(Path.cwd())[1]
     setup_guide = Path("installer/windows/STEMwerk_Windows_Setup_Guide.md").read_text(encoding="utf-8")
     setup_guide_de = Path("installer/windows/STEMwerk_Windows_Setup_Guide.de.md").read_text(encoding="utf-8")
     setup_guide_nl = Path("installer/windows/STEMwerk_Windows_Setup_Guide.nl.md").read_text(encoding="utf-8")
@@ -5381,9 +5383,10 @@ def _assert_readme_release_contract(readme, target_version):
 
 
 def test_shipped_readme_identifies_current_public_2311_release_and_assets():
-    repository_version = Path("VERSION").read_text(encoding="utf-8").strip()
-    assert repository_version == "2.3.1.3"
-    target_version = repository_version
+    from tools.version_contract import read_versions
+
+    target_version = read_versions(Path.cwd())[1]
+    assert target_version == "2.3.1.3"
 
     readme = Path("README.md").read_text(encoding="utf-8")
     _assert_readme_release_contract(readme, target_version)
@@ -5398,8 +5401,10 @@ def test_shipped_readme_release_contract_rejects_stale_mutations():
     deliberately-unpublished Linux native packages or the separate-channel
     offline/allmodels pkg advertised as release assets, and dropped published
     rows."""
-    assert Path("VERSION").read_text(encoding="utf-8").strip() == "2.3.1.3"
-    target_version = Path("VERSION").read_text(encoding="utf-8").strip()
+    from tools.version_contract import read_versions
+
+    target_version = read_versions(Path.cwd())[1]
+    assert target_version == "2.3.1.3"
     real_readme = Path("README.md").read_text(encoding="utf-8")
 
     def mutate(anchor, inserted_line):
@@ -8715,7 +8720,9 @@ def test_windows_capabilities_write_failure_clears_stale_state_and_fails_bootstr
 
 
 def test_windows_installer_license_text_matches_23_release():
-    target_version = Path("VERSION").read_text(encoding="utf-8").strip()
+    from tools.version_contract import read_versions
+
+    target_version = read_versions(Path.cwd())[1]
     text = Path("installer/windows/STEMwerk_License_Agreement.txt").read_text(encoding="utf-8")
 
     assert f"Version: {target_version}" in text

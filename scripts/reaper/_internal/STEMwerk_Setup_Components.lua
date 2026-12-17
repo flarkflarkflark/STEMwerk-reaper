@@ -302,7 +302,7 @@ end
 
 local function deviceTooltip(device, tr)
     if device.backend == "cuda" then
-        return tostring(device.name or device.label) .. "\nNVIDIA CUDA · " .. tostring(device.compute_capability or "?")
+        return tr("components_backend_cuda_device_tooltip"):format(tostring(device.name or device.label), tostring(device.compute_capability or "?"))
     end
     local lines = {}
     local title = device.marketing_name and tostring(device.marketing_name) or deviceDisplayName(device)
@@ -493,7 +493,7 @@ function M.open(ctx)
     local function backendDisplayName(code)
         if code == "auto" then return tr("components_runtime_auto") end
         if code == "rocm" then return tr("components_runtime_rocm") end
-        if code == "cuda" then return "NVIDIA CUDA" end
+        if code == "cuda" then return tr("components_backend_cuda_label") end
         return tr("components_runtime_cpu")
     end
 
@@ -1494,7 +1494,7 @@ function M.open(ctx)
             doc[#doc + 1] = { kv = true, label = "CPU", value = cpuLine, labelColor = faint, valueColor = fg, font = FONT.small }
             if contains(supportedBackends(), "cuda") then
                 local cudaLine = backendStateText(row, "cuda")
-                doc[#doc + 1] = { kv = true, label = "NVIDIA CUDA", value = cudaLine, labelColor = faint, valueColor = fg, font = FONT.small }
+                doc[#doc + 1] = { kv = true, label = tr("components_backend_cuda_label"), value = cudaLine, labelColor = faint, valueColor = fg, font = FONT.small }
             end
             if contains(supportedBackends(), "rocm") then
                 local gpuLine = backendStateText(row, "rocm")
@@ -1844,8 +1844,8 @@ function M.open(ctx)
                     optLabel = tr("components_runtime_auto")
                     optTip = tr("components_tooltip_runtime_auto") .. "\n" .. tr("components_recommended") .. ": " .. recText
                 elseif mode == "cuda" then
-                    optLabel = "NVIDIA CUDA"
-                    optTip = "NVIDIA CUDA"
+                    optLabel = tr("components_backend_cuda_label")
+                    optTip = tr("components_backend_cuda_tooltip")
                     for _, dev in ipairs(view and view.hardware or {}) do
                         if dev.cuda_qualified then
                             optTip = deviceTooltip(dev, tr)

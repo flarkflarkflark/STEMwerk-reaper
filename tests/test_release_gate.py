@@ -120,6 +120,68 @@ def test_valid_fixture_passes(tmp_path: Path) -> None:
     assert all(s.status in {"PASS", "WARN"} for s in sections)
 
 
+def test_published_audit_checks_its_own_version_header_and_refs(tmp_path: Path) -> None:
+    _write(tmp_path / "VERSION", "2.4.0.0\n")
+    _write(tmp_path / "PUBLISHED_VERSION", "2.3.1.3\n")
+    _seed_required_top_level(tmp_path, "2.3.1.3")
+    index = tmp_path / "index.xml"
+    original = _mk_index("2.3.1.3", ["STEMwerk.lua"])
+    _write(index, original)
+
+    published, _ = release_gate.run_check(tmp_path, published=True)
+    strict, _ = release_gate.run_check(tmp_path)
+    assert published[0].status == "PASS"
+    assert strict[0].status == "FAIL"
+    assert any("differs from PUBLISHED_VERSION" in line for line in strict[0].messages)
+
+    # Keep the published version elsewhere in the XML to catch substring checks.
+    _write(index, original.replace('name="2.3.1.3"', 'name="2.4.0.0"', 1))
+    wrong_index, _ = release_gate.run_check(tmp_path, published=True)
+    assert wrong_index[0].status == "FAIL"
+
+    _write(index, original.replace("/v2.3.1.3/", "/v2.4.0.0/"))
+    wrong_ref, _ = release_gate.run_check(tmp_path, published=True)
+    assert next(section for section in wrong_ref if section.name.startswith("G.")).status == "FAIL"
+
+    _write(index, original)
+    main = tmp_path / "scripts/reaper/STEMwerk.lua"
+    _write(main, main.read_text().replace("-- @version 2.3.1.3", "-- @version 2.4.0.0"))
+    wrong_header, _ = release_gate.run_check(tmp_path, published=True)
+    assert wrong_header[0].status == "FAIL"
+
+
+def test_only_the_published_audit_defers_development_modules(tmp_path: Path) -> None:
+    module = "scripts/reaper/_internal/STEMwerk_Unreleased.lua"
+    _write(tmp_path / "VERSION", "2.3.1.3\n")
+    _seed_required_top_level(tmp_path, "2.3.1.3")
+    _write(tmp_path / "index.xml", _mk_index("2.3.1.3", ["STEMwerk.lua", "_internal/STEMwerk_Timing.lua"]))
+    _write(tmp_path / "scripts/reaper/_internal/STEMwerk_Timing.lua", "-- timing\n")
+    _write(tmp_path / module, "return {}\n")
+    _write(tmp_path / "tools/build_modular_setup_resources.py", 'DEVELOPMENT_PAYLOAD = ("STEMwerk_Unreleased.lua",)\n')
+    main = tmp_path / "scripts/reaper/STEMwerk.lua"
+    _write(main, main.read_text() + '\ndofile(script_path .. "_internal/STEMwerk_Unreleased.lua")\n')
+
+    def runtime_section(**options):
+        sections, _ = release_gate.run_check(tmp_path, **options)
+        return next(section for section in sections if section.name.startswith("C."))
+
+    assert runtime_section(published=True).status != "FAIL"
+    # Equal runtime and published versions must not carry the exception into a release check.
+    strict = runtime_section()
+    assert strict.status == "FAIL"
+    assert module in "\n".join(strict.messages)
+
+
+def test_alternate_index_version_mismatch_is_a_warning(tmp_path: Path) -> None:
+    _write(tmp_path / "VERSION", "2.4.0.0\n")
+    _seed_required_top_level(tmp_path, "2.4.0.0")
+    alternate = tmp_path / "alternate.xml"
+    for version, status in (("2.3.1.3", "WARN"), ("2.4.0.0", "PASS")):
+        _write(alternate, _mk_index(version, ["STEMwerk.lua"]))
+        sections, _ = release_gate.run_check(tmp_path, index_path=alternate)
+        assert sections[0].status == status, sections[0].messages
+
+
 def test_samplerate_guard_referenced_by_bootstrap_must_be_in_payload(tmp_path: Path) -> None:
     version = "2.2.2.2.2"
     _write(tmp_path / "VERSION", version + "\n")

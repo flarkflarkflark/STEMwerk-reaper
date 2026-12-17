@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Keep all version references in sync with the repo VERSION file.
-Use --check in CI and --write when bumping versions locally.
+Synchronize release metadata. Use --published to work on the checked-in
+publication independently of a development runtime version.
 """
 from __future__ import annotations
 
@@ -10,9 +10,13 @@ import re
 import sys
 from pathlib import Path
 
+if __package__:
+    from .version_contract import read_versions
+else:
+    from version_contract import read_versions
+
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION_FILE = ROOT / "VERSION"
 
 WINDOWS_CURRENT_VERSION_FIELDS = (
     (
@@ -149,16 +153,18 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Validate only (default).")
     mode.add_argument("--write", action="store_true", help="Write changes to disk.")
+    parser.add_argument("--published", action="store_true", help="Use PUBLISHED_VERSION for checked-in metadata.")
     args = parser.parse_args()
 
-    if not VERSION_FILE.exists():
-        print("ERROR: VERSION file not found.", file=sys.stderr)
+    try:
+        runtime, published = read_versions(ROOT)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-
-    version = VERSION_FILE.read_text(encoding="utf-8").strip()
-    if not version:
-        print("ERROR: VERSION file is empty.", file=sys.stderr)
-        return 2
+    if not args.published and runtime != published:
+        print(f"ERROR: Runtime VERSION {runtime} differs from PUBLISHED_VERSION {published}.", file=sys.stderr)
+        return 1
+    version = published if args.published else runtime
 
     write_changes = args.write
     changes: list[str] = []
@@ -232,7 +238,8 @@ def main() -> int:
         print("Version mismatch detected:")
         for item in changes:
             print(f" - {item}")
-        print("Run: python tools/version_sync.py --write", file=sys.stderr)
+        repair = " --published" if args.published else ""
+        print(f"Run: python tools/version_sync.py --write{repair}", file=sys.stderr)
         return 1
 
     # Phase 2: commit validated changes. This guarantees validation atomicity

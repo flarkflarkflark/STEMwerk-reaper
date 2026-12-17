@@ -240,6 +240,23 @@ function M.resolveVersion(scriptDir)
     return M.readVersionHeader(M.joinPath(sep, mainDir, "STEMwerk.lua"))
 end
 
+-- Local development build metadata (key=value lines in the install-root BUILD_INFO file). Optional and read-only:
+-- a missing file yields an empty table and changes nothing. Never used for compatibility or update decisions.
+function M.readBuildInfo(scriptDir)
+    local osName = M.getOS()
+    local sep = M.pathSep(osName)
+    local root = M.deriveInstallRootFromScriptDir(scriptDir, osName, sep)
+    local info = {}
+    local file = io.open(M.joinPath(sep, root, "BUILD_INFO"), "r")
+    if not file then return info end
+    for line in file:lines() do
+        local key, value = line:match("^%s*([%w_%.]+)%s*=%s*(.-)%s*$")
+        if key and value ~= "" then info[key] = value end
+    end
+    file:close()
+    return info
+end
+
 function M.versionedTitle(title, version)
     if not version or version == "" then return title end
     return title .. " (v" .. version .. ")"

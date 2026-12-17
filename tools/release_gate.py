@@ -12,9 +12,13 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable
 from urllib.parse import urlparse
 
+if __package__:
+    from .version_contract import read_versions
+else:
+    from version_contract import read_versions
+
 ROOT = Path(__file__).resolve().parents[1]
 INDEX_XML = ROOT / "index.xml"
-VERSION_FILE = ROOT / "VERSION"
 PRODUCTION_PAYLOAD_CONTRACT = ROOT / "tools" / "production_payload_contract.txt"
 CONTRACT_PLATFORMS = ("common", "linux", "macos", "windows")
 CONTRACT_REQUIREMENT_CLASSES = ("required", "optional")
@@ -349,33 +353,32 @@ def extract_internal_deps(root: Path, lua_path: Path, text: str) -> tuple[set[st
     return deps, warnings
 
 
-def check_xml_and_version(root: Path, tree: ET.ElementTree | None, index_raw: str) -> Section:
+def check_xml_and_version(
+    root: Path, tree: ET.ElementTree | None, version: str | None, *, is_custom_index: bool
+) -> Section:
     section = Section("A. XML/index sanity")
     if tree is None:
         section.fail("index.xml missing or invalid XML")
         return section
 
-    if not VERSION_FILE.exists():
-        section.fail("VERSION file is missing")
-        return section
-
-    version = VERSION_FILE.read_text(encoding="utf-8").strip()
-    if not version:
-        section.fail("VERSION file is empty")
-        return section
-
-    if version in index_raw:
-        section.note(f"VERSION value '{version}' found in index.xml")
-    else:
-        section.warn(f"VERSION value '{version}' not found in index.xml text")
+    versions = [entry.get("name") for entry in tree.findall("./category/reapack/version")]
+    if not versions or any(not name for name in versions):
+        section.fail("index.xml has no named ReaPack version")
+    elif version is not None and not is_custom_index:
+        if set(versions) != {version}:
+            section.fail(f"index.xml declares {versions!r}, expected release version {version}")
+        else:
+            section.note(f"index.xml declares release version {version}")
+    elif version is not None and version not in versions:
+        section.warn(f"alternate index declares {versions!r}, not runtime version {version}")
 
     main_lua = root / "scripts/reaper/STEMwerk.lua"
-    if main_lua.exists():
-        lua_raw = read_text(main_lua)
-        if version not in lua_raw:
-            section.warn(f"VERSION value '{version}' not found in scripts/reaper/STEMwerk.lua")
-    else:
+    if not main_lua.exists():
         section.fail("scripts/reaper/STEMwerk.lua missing")
+    elif version is not None and not is_custom_index:
+        headers = re.findall(r"^--\s*@version\s+(\S+)", read_text(main_lua), re.M)
+        if headers != [version]:
+            section.fail(f"scripts/reaper/STEMwerk.lua @version is {headers!r}, expected {version}")
 
     return section
 
@@ -421,18 +424,13 @@ def check_payload_completeness(root: Path, sources: list[SourceEntry], source_wa
 
 
 def load_deferred_development_payload(
-    root: Path, tree: ET.ElementTree | None, is_custom_index: bool = False
+    root: Path, tree: ET.ElementTree | None, version: str | None, is_custom_index: bool = False
 ) -> set[str]:
     """Defer unreleased 2.3.2 development modules only while checked-in index.xml
-    is still pinned to released 2.3.1.3 and VERSION == '2.3.1.3'. Custom --index
+    is still audited as the 2.3.1.3 publication. Custom --index
     snapshots and any post-2.3.1.3 release bump enforce strict parity with zero exemptions.
     """
-    if is_custom_index or tree is None:
-        return set()
-    version_path = root / "VERSION"
-    if not version_path.exists():
-        return set()
-    if version_path.read_text(encoding="utf-8").strip() != "2.3.1.3":
+    if is_custom_index or tree is None or version != "2.3.1.3":
         return set()
     ver_el = tree.find("./category/reapack/version")
     if ver_el is None or (ver_el.get("name") or "").strip() != "2.3.1.3":
@@ -626,7 +624,9 @@ def extract_source_ref(url: str) -> str | None:
     return None
 
 
-def check_immutable_payload_refs(root: Path, sources: list[SourceEntry], network: bool = False) -> Section:
+def check_immutable_payload_refs(
+    sources: list[SourceEntry], version: str | None, network: bool = False
+) -> Section:
     """Fail-closed gate: every ReaPack <source> payload URL must resolve its
     bytes from an immutable git ref (the exact release tag or a full commit
     SHA), never a moving branch/alias -- a floating ref means the bytes a
@@ -647,8 +647,6 @@ def check_immutable_payload_refs(root: Path, sources: list[SourceEntry], network
     for post-tag verification, not the ordinary offline release gate.
     """
     section = Section("G. Immutable payload ref gate")
-    version_file = root / "VERSION"
-    version = version_file.read_text(encoding="utf-8").strip() if version_file.exists() else ""
     expected_tag = f"v{version}" if version else None
 
     checked = 0
@@ -829,14 +827,29 @@ def check_shell_payload(root: Path, payload_dir: Path | None = None) -> Section:
 
 
 def run_check(
-    root: Path, network: bool = False, index_path: Path | None = None
+    root: Path, network: bool = False, index_path: Path | None = None, *, published: bool = False
 ) -> tuple[list[Section], int]:
     sections: list[Section] = []
     target_index = index_path if index_path is not None else (root / "index.xml")
     is_custom_index = index_path is not None and index_path.resolve() != (root / "index.xml").resolve()
-    tree, index_raw, parse_errors = parse_index(target_index)
+    if published and index_path is not None:
+        raise ValueError("the published audit uses the checked-in index.xml")
+    tree, _, parse_errors = parse_index(target_index)
+    version = None
+    version_error = None
+    try:
+        runtime_version, published_version = read_versions(root)
+        version = published_version if published else runtime_version
+        if not (published or is_custom_index) and runtime_version != published_version:
+            version_error = (
+                f"Runtime VERSION {runtime_version} differs from PUBLISHED_VERSION {published_version}."
+            )
+    except (OSError, ValueError) as exc:
+        version_error = str(exc)
 
-    sanity = check_xml_and_version(root, tree, index_raw)
+    sanity = check_xml_and_version(root, tree, version, is_custom_index=is_custom_index)
+    if version_error:
+        sanity.fail(version_error)
     for err in parse_errors:
         sanity.fail(err)
     sections.append(sanity)
@@ -855,12 +868,13 @@ def run_check(
             payload_section.fail(message)
     sections.append(payload_section)
 
-    deferred = load_deferred_development_payload(root, tree, is_custom_index=is_custom_index)
+    # Only the CI audit of the checked-in publication may defer modules. Release checks never do.
+    deferred = load_deferred_development_payload(root, tree, version, is_custom_index) if published else set()
     runtime_section = check_runtime_dependencies(root, payload_paths, deferred=deferred)
     sections.append(runtime_section)
     sections.append(check_bootstrap_guard_payload(root, payload_paths))
     sections.append(check_vendor_wheel_index_parity(root, sources, network=network))
-    sections.append(check_immutable_payload_refs(root, sources, network=network))
+    sections.append(check_immutable_payload_refs(sources, version, network=network))
     sections.append(check_production_payload_contract(root, payload_paths, deferred=deferred))
 
     fail_count = sum(1 for s in sections if s.status == "FAIL")
@@ -887,7 +901,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="STEMwerk release gate / ReaPack payload audit")
     parser.add_argument("--check", action="store_true", help="Run release gate checks")
     parser.add_argument("--network", action="store_true", help="Also verify wheel <source> URLs hash-match the repo files")
-    parser.add_argument("--index", type=Path, default=None, help="Audit an alternate ReaPack index (strict mode, no dev exemptions)")
+    index_mode = parser.add_mutually_exclusive_group()
+    index_mode.add_argument("--index", type=Path, help="Audit an alternate ReaPack index (strict mode, no dev exemptions)")
+    index_mode.add_argument("--published", action="store_true", help="Audit the checked-in publication using PUBLISHED_VERSION")
     parser.add_argument("--shell-payload-dir", type=Path, help="Check shell bytes in a staged package directory")
     args = parser.parse_args(argv)
 
@@ -900,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.check:
         parser.error("use --check or --shell-payload-dir")
 
-    sections, fail_count = run_check(ROOT, network=args.network, index_path=args.index)
+    sections, fail_count = run_check(ROOT, network=args.network, index_path=args.index, published=args.published)
     print_report(sections, fail_count)
     return 1 if fail_count else 0
 

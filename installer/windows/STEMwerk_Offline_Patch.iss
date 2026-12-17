@@ -51,6 +51,12 @@ DirExistsWarning=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
+Source: "..\..\VERSION"; DestDir: "{app}"; Flags: ignoreversion
+#if FileExists('payload\BUILD_INFO')
+Source: "payload\BUILD_INFO"; DestDir: "{app}"; Flags: ignoreversion
+#else
+#pragma warning "payload\BUILD_INFO is missing. Run tools/generate_build_info.py first."
+#endif
 Source: "..\..\scripts\reaper\*"; DestDir: "{app}"; Excludes: "*.bak,*.bak2,*.pyc,.DS_Store,._*,__MACOSX\*,sync_to_reaper.sh,STEMwerk_Enable_Debug.lua,STEMwerk_Disable_Debug.lua,STEMwerk_Set_FFmpegPath.lua,STEMwerk_Set_PythonPath.lua,STEMwerk_separate.lua,__pycache__\*,themes\*,assets\toolbar_icons\stemwerk_*.png,vendor\stemwerk-core\build\*,vendor\stemwerk-core\src\*.egg-info\*"; Flags: recursesubdirs createallsubdirs ignoreversion
 Source: "..\..\i18n\*"; DestDir: "{app}\i18n"; Flags: recursesubdirs createallsubdirs ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

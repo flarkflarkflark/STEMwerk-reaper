@@ -24,6 +24,8 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from tools.version_contract import read_versions
+
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "scripts" / "reaper" / "_internal" / "stemwerk_model_catalog.py"
 
@@ -247,17 +249,16 @@ def test_reapack_index_ships_catalog_on_immutable_ref():
     )
     assert match, url
     ref = match[1]
-    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    version = read_versions(ROOT)[1]
     assert ref != "v2.3.1.3", url
     assert re.fullmatch(r"[0-9a-fA-F]{40}", ref) or ref == f"v{version}", url
 
 
 def test_release_gate_passes_on_patched_tree():
-    # Exercises the exact release-gate CLI (offline; no --network) the
-    # release process runs: python tools/release_gate.py --check.
+    # Audit the checked-in public ReaPack catalog through the offline CLI.
     import subprocess
     proc = subprocess.run(
-        [sys.executable, str(ROOT / "tools" / "release_gate.py"), "--check"],
+        [sys.executable, str(ROOT / "tools" / "release_gate.py"), "--check", "--published"],
         capture_output=True, text=True, cwd=str(ROOT), timeout=120,
     )
     assert proc.returncode == 0, (

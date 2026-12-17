@@ -6942,6 +6942,15 @@ local function performBundleCollection()
     local diagnostics = {}
     appendLine(diagnostics, "=== COPY/PASTE VERSION AND PLATFORM SUMMARY ===")
     appendKey(diagnostics, "STEMwerk package version", packageVersion ~= "" and packageVersion or "missing")
+    do
+        -- Local development build provenance (BUILD_INFO). The display version above comes from the VERSION file;
+        -- the script headers below keep their historical @version values on purpose.
+        local bi = (PATH_HELPER and PATH_HELPER.readBuildInfo and PATH_HELPER.readBuildInfo(SCRIPT_DIR)) or {}
+        appendKey(diagnostics, "Build channel", bi.channel == "development" and "development" or "release/unknown")
+        for _, k in ipairs({ "source_revision", "candidate_tree", "amd_parent", "nvidia_parent" }) do
+            if bi[k] and #bi[k] == 40 and bi[k]:match("^%x+$") then appendKey(diagnostics, "Build " .. k, bi[k]) end
+        end
+    end
     appendKey(diagnostics, "ReaPack version", reapackVersion)
     appendKey(diagnostics, "Main script @version", mainHeaderVersion ~= "" and mainHeaderVersion or "missing")
     appendKey(diagnostics, "OS", platform.osName)

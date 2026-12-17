@@ -5875,6 +5875,15 @@ local function drawUtilityNativeHelpWindow()
                     addHead(l, "STEMwerk")
                     addLine(l, "  " .. tr("help_native_welcome_sub", "Stem separation workflow utility for REAPER"))
                     addLine(l, "  " .. tr("about_version","Version") .. ": " .. tostring(APP_VERSION or ""))
+                    do
+                        local bi = PATH_STATE.helper.readBuildInfo and PATH_STATE.helper.readBuildInfo(script_path) or {}
+                        if bi.channel == "development" then
+                            addLine(l, "  " .. tr("about_build", "Build") .. ": " .. tr("about_build_development", "Development build (not a public release)"))
+                            if bi.source_revision then
+                                addLine(l, "  " .. tr("about_revision", "Revision") .. ": " .. bi.source_revision:sub(1, 12))
+                            end
+                        end
+                    end
                     addLine(l, "")
                     addHead(l, tr("help_native_separation", "Separation"))
                     addLine(l, "  " .. tr("help_native_about_4stem", "4-stem: Vocals, Drums, Bass, Other"))
@@ -8026,6 +8035,18 @@ local function drawArtGallery()
         gfx.x = centerX - subW / 2
         gfx.y = contentY
         gfx.drawstr(subtitle)
+        do
+            -- Version (and development-build marker) line under the subtitle, inside the existing spacing gap.
+            local bi = PATH_STATE.helper.readBuildInfo and PATH_STATE.helper.readBuildInfo(script_path) or {}
+            local verLine = (T("about_version") or "Version") .. " " .. tostring(APP_VERSION or "")
+            if bi.channel == "development" then verLine = verLine .. "  ·  " .. (T("about_build_development") or "Development build (not a public release)") end
+            gfx.setfont(1, "Arial", PS(math.max(8, (aboutFonts.subtitle or 12) - 3)))
+            gfx.set(THEME.textHint[1], THEME.textHint[2], THEME.textHint[3], 1)
+            local verW = gfx.measurestr(verLine)
+            gfx.x = centerX - verW / 2
+            gfx.y = contentY + PS(15)
+            gfx.drawstr(verLine)
+        end
 
         contentY = contentY + PS(aboutSpacing.subtitleToFeaturesGap or 24)
         -- Give the tab title/subtitle area a bit more breathing room before "Features".

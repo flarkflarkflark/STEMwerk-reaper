@@ -30,6 +30,7 @@ scripts/reaper/i18n/stemwerk_language_wrapper.lua	i18n/stemwerk_language_wrapper
 installer/assets/stemwerk.svg	stemwerk.svg
 README.md	README.md
 LICENSE	LICENSE
+VERSION	VERSION
 THIRD_PARTY_NOTICES.md	THIRD_PARTY_NOTICES.md
 scripts/reaper/_internal/STEMwerk_Dereverb_Import.lua	_internal/STEMwerk_Dereverb_Import.lua
 scripts/reaper/_internal/STEMwerk_Dereverb_Workflow.lua	_internal/STEMwerk_Dereverb_Workflow.lua

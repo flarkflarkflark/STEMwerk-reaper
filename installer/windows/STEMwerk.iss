@@ -144,6 +144,11 @@ Type: filesandordirs; Name: "{app}\*"
 [Files]
 ; Platform-aware allowlist for the normal Windows payload.
 #include "STEMwerk_Windows_Payload.iss"
+#if FileExists('payload\BUILD_INFO')
+Source: "payload\BUILD_INFO"; DestDir: "{app}"; Flags: ignoreversion
+#else
+#pragma warning "payload\BUILD_INFO is missing. Run tools/generate_build_info.py first."
+#endif
 
 #if BundleRuntime == "1"
   #if FileExists('payload\python\python-3.11.8-amd64.exe')

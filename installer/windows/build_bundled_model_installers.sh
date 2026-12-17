@@ -122,6 +122,8 @@ copy_variant_files "$ALL_DIR" \
 
 python3 "$DRUMSEP_PREP_SCRIPT" --payload-root "$ROOT_DIR/payload" --model-src "$MODEL_CACHE_DIR"
 
+python3 "$REPO_DIR/tools/generate_build_info.py" --output "$ROOT_DIR/payload/BUILD_INFO"
+
 warn_if_non_allmodels_requested
 
 build_flavor "nvidia" "wheels-nvidia" "drumsep-wheels-nvidia" "offline-bundled-nvidia-gpu" "1" "0"

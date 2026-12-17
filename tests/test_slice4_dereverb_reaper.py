@@ -249,7 +249,7 @@ def test_multi_item_rejection_present():
 
 def test_release_gate_passes_all_sections_without_warnings():
     proc = subprocess.run(
-        [sys.executable, "-B", str(ROOT / "tools" / "release_gate.py"), "--check"],
+        [sys.executable, "-B", str(ROOT / "tools" / "release_gate.py"), "--check", "--published"],
         capture_output=True,
         text=True,
         cwd=str(ROOT),

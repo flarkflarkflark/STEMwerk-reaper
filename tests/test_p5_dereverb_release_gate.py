@@ -5,6 +5,8 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
+from tools.version_contract import read_versions
+
 from tools import release_gate
 
 
@@ -24,7 +26,7 @@ def test_p5_reapack_has_one_version_and_no_duplicate_sources() -> None:
     tree = ET.parse(ROOT / "index.xml")
     versions = tree.findall(".//version")
     assert len(versions) == 1
-    assert versions[0].get("name") == (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    assert versions[0].get("name") == read_versions(ROOT)[1]
     assert versions[0].findall("source") == tree.findall(".//source")
 
     sources, warnings = release_gate.collect_sources(tree)
@@ -44,7 +46,7 @@ def test_p5_reapack_registers_all_six_files_with_immutable_refs() -> None:
     missing = sorted(expected - sources.keys())
     assert not missing, f"missing ReaPack sources: {missing}"
 
-    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    version = read_versions(ROOT)[1]
     for path in PAYLOAD:
         source = sources[f"../{path}"]
         url = (source.text or "").strip()

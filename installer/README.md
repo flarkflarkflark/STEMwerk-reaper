@@ -31,7 +31,12 @@ retired for the `2.3.x` line, which requires full runtime migration (main venv
 The canonical release version is stored in the repo root `VERSION` file.
 The release workflow enforces: tag `vX.Y.Z` must match `VERSION`, and the
 checked-out commit must resolve to that exact tag before any build starts.
-Keep ReaPack metadata and script headers in sync with `VERSION` by running `python tools/version_sync.py --write` before tagging.
+During development `VERSION` may be ahead of `PUBLISHED_VERSION`, the release that the checked-in index and documents describe.
+Before tagging, set `PUBLISHED_VERSION` to the same value as `VERSION`, then run `python tools/version_sync.py --write`
+to synchronize ReaPack metadata and script headers. The release checks fail while the two files differ.
+
+Every package contains a generated `BUILD_INFO` with the commit and tree it was built from. Do not commit that file.
+A package built from a modified checkout, or without Git, gets a `BUILD_INFO` without a revision.
 
 ## CI builds (GitHub Actions)
 
@@ -70,6 +75,7 @@ The REAPER Lua scripts live under `scripts/reaper/` inside the installed folder.
 
 ### Windows
 - Install Inno Setup (ISCC)
+- Run `python tools/generate_build_info.py --output installer/windows/payload/BUILD_INFO` from a clean checkout of the commit to package
 - Run ISCC on `installer/windows/STEMwerk.iss`
 
 ### macOS

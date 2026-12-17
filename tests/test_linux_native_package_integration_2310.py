@@ -2,6 +2,7 @@ import hashlib
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -54,6 +55,25 @@ def _tree_manifest(root: Path) -> dict[str, str]:
     }
 
 
+def _assert_installed_version(target: Path) -> None:
+    entry = "STEMwerk-SETUP.lua"
+    assert (target / entry).read_bytes() == (ROOT / "scripts/reaper" / entry).read_bytes()
+    assert (target / "VERSION").read_bytes() == (ROOT / "VERSION").read_bytes()
+    version_line = f"display_version={(ROOT / 'VERSION').read_text(encoding='utf-8').strip()}"
+    assert version_line in (target / "BUILD_INFO").read_text(encoding="utf-8").splitlines()
+
+    lua = shutil.which("lua") or shutil.which("luajit")
+    if lua:
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        subprocess.run(
+            [lua, "-", target, version],
+            input='local paths = dofile(arg[1] .. "/_internal/STEMwerk_Path_Helper.lua")\n'
+                  'assert(paths.resolveVersion(arg[1]) == arg[2])\n',
+            text=True,
+            check=True,
+        )
+
+
 def test_fresh_user_gets_complete_clean_linux_payload(tmp_path):
     from tools import release_gate
 
@@ -66,9 +86,7 @@ def test_fresh_user_gets_complete_clean_linux_payload(tmp_path):
 
     assert result.returncode == 0, result.stderr
     target = resource / "Scripts/STEMwerk-reaper"
-    setup = (target / "STEMwerk-SETUP.lua").read_text(encoding="utf-8")
-    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert f"-- @version {version}" in setup
+    _assert_installed_version(target)
 
     contract = release_gate.parse_production_payload_contract(release_gate.PRODUCTION_PAYLOAD_CONTRACT)
     required = release_gate.required_files_for_platform(contract, "linux")
@@ -121,8 +139,7 @@ def test_existing_install_is_replaced_without_touching_runtime_or_models(tmp_pat
     result = _run_helper(source, resource, home)
 
     assert result.returncode == 0, result.stderr
-    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert f"-- @version {version}" in target.joinpath("STEMwerk-SETUP.lua").read_text()
+    _assert_installed_version(target)
     assert not target.joinpath("stale-package-owned.lua").exists()
     assert _tree_manifest(runtime) == runtime_before
 

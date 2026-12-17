@@ -34,9 +34,11 @@ copy_linux_payload() {
     "$root_dir/installer/assets/stemwerk.svg" \
     "$root_dir/installer/assets/stemwerk.png" \
     "$root_dir/README.md" \
+    "$root_dir/VERSION" \
     "$root_dir/LICENSE" \
     "$dest_dir/"
 
+  python3 "$root_dir/tools/generate_build_info.py" --output "$dest_dir/BUILD_INFO" || return 1
   python3 "$root_dir/tools/release_gate.py" --shell-payload-dir "$dest_dir" || return 1
 
   local variant="${STEMWERK_LINUX_VARIANT:-online-minimal}"

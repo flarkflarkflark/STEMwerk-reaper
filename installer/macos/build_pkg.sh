@@ -142,6 +142,7 @@ while IFS=$'\t' read -r source destination; do
   mkdir -p "$(dirname "$PAYLOAD_ROOT/$destination")"
   cp -p "$ROOT_DIR/$source" "$PAYLOAD_ROOT/$destination"
 done < "$PAYLOAD_MANIFEST"
+python3 "$ROOT_DIR/tools/generate_build_info.py" --output "$PAYLOAD_ROOT/BUILD_INFO"
 
 case "$VARIANT" in
   online)
