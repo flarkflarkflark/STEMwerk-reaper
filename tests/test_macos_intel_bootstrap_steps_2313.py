@@ -7,6 +7,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 
 BOOTSTRAP = Path("scripts/reaper/STEMwerk_Bootstrap_macOS.sh")
 
@@ -55,7 +57,19 @@ def test_bootstrap_declares_four_intel_steps_and_keeps_five_for_arm64() -> None:
     assert 'if [ "${MAC_ARCH}" != "x86_64" ]; then\n  set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"\nfi' in text
 
 
-def test_real_intel_bootstrap_tail_has_no_dks_work_and_still_verifies_main_runtime(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("macos_version", "onnxruntime_version", "policy_onnx"),
+    (
+        ("15.7.9", "1.23.2", ""),
+        ("12.7.6", "1.19.2", ";onnx=1.20.1"),
+    ),
+)
+def test_real_intel_bootstrap_tail_has_no_dks_work_and_still_verifies_main_runtime(
+    tmp_path: Path,
+    macos_version: str,
+    onnxruntime_version: str,
+    policy_onnx: str,
+) -> None:
     script_dir = tmp_path / "reaper"
     script_dir.mkdir()
     shutil.copy2(BOOTSTRAP, script_dir / BOOTSTRAP.name)
@@ -69,7 +83,7 @@ def test_real_intel_bootstrap_tail_has_no_dks_work_and_still_verifies_main_runti
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     _write_executable(fake_bin / "uname", "#!/bin/sh\nprintf 'x86_64\\n'\n")
-    _write_executable(fake_bin / "sw_vers", "#!/bin/sh\nprintf '15.7.9\\n'\n")
+    _write_executable(fake_bin / "sw_vers", "#!/bin/sh\nprintf '%s\\n' \"${FAKE_MACOS_VERSION}\"\n")
     for tool in ("ffmpeg", "ffprobe"):
         _write_executable(fake_bin / tool, f"#!/bin/sh\nprintf '%s\\n' '{tool} version fixture'\n")
     for tool in ("curl", "wget"):
@@ -88,7 +102,7 @@ case "${1:-}" in
       *sys.version_info*) printf '%s\n' '3.12.13' ;;
       *'import numba'*) printf '%s\n' IMPORT_NUMBA >> "${PY_CALL_MARKER}" ;;
       *'import audio_separator'*) printf '%s\n' IMPORT_AUDIO_SEPARATOR >> "${PY_CALL_MARKER}" ;;
-      *'import onnxruntime; print'*) printf '%s\n' '1.23.2' ;;
+      *'import onnxruntime; print'*) printf '%s\n' "${FAKE_ONNXRUNTIME_VERSION}" ;;
       *'import onnxruntime'*) printf '%s\n' IMPORT_ONNXRUNTIME >> "${PY_CALL_MARKER}" ;;
       *'import stemwerk_core'*) printf '%s\n' IMPORT_STEMWERK_CORE >> "${PY_CALL_MARKER}" ;;
     esac
@@ -98,7 +112,7 @@ esac
 body=$(cat)
 case "$body" in
   *'summary = ";".join'*)
-    printf '%s\n' 'match|python=3.12;architecture=x86_64;audio-separator=0.23.0;numpy=1.26.4;numba=0.59.1;llvmlite=0.42.0;torch=2.2.2;torchaudio=2.2.2;samplerate=0.1.0'
+    printf '%s\n' "match|python=3.12;architecture=x86_64;audio-separator=0.23.0;numpy=1.26.4;numba=0.59.1;llvmlite=0.42.0;torch=2.2.2;torchaudio=2.2.2;samplerate=0.1.0${FAKE_POLICY_ONNX}"
     ;;
   *'expected_numpy = '*)
     printf '%s\n' ASSERT_PINNED_TORCH >> "${PY_CALL_MARKER}"
@@ -114,6 +128,8 @@ case "$body" in
 esac
 """,
     )
+    venv_sentinel = runtime / ".venv/HEALTHY_RUNTIME_MUST_SURVIVE_REPAIR"
+    venv_sentinel.write_text("healthy\n", encoding="utf-8")
 
     home = tmp_path / "home"
     home.mkdir()
@@ -130,6 +146,9 @@ esac
             "HOME": str(home),
             "PY_CALL_MARKER": str(py_calls),
             "NETWORK_MARKER": str(network),
+            "FAKE_MACOS_VERSION": macos_version,
+            "FAKE_ONNXRUNTIME_VERSION": onnxruntime_version,
+            "FAKE_POLICY_ONNX": policy_onnx,
         }
     )
     result = subprocess.run(
@@ -178,6 +197,7 @@ esac
     assert ready_fields["DRUMSEP_STATUS"] == "unsupported_mac_intel"
     assert ready_fields["DKS_SUPPORTED"] == "false"
     assert ready_fields["READY_TO_GO_DETAIL"] == "unsupported_mac_intel"
+    assert venv_sentinel.read_text(encoding="utf-8") == "healthy\n"
     assert not network.exists()
 
 

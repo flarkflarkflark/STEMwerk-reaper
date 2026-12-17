@@ -14815,8 +14815,15 @@ function B0_readSimpleEnvFile(path)
     if not path or path == "" then return out end
     local f = io.open(path, "r")
     if not f then return out end
+    local firstLine = true
     for line in f:lines() do
-        local k, v = tostring(line or ""):match("^([A-Z0-9_]+)=(.*)$")
+        local content = line
+        if firstLine then
+            content = content:gsub("^\239\187\191", "") -- UTF-8 BOM from older state writers
+            firstLine = false
+        end
+        content = content:gsub("\r$", "") -- accept CRLF as well as LF
+        local k, v = content:match("^([A-Z0-9_]+)=(.*)$")
         if k then out[k] = v or "" end
     end
     f:close()
