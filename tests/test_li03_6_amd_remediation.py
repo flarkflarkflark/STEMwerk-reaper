@@ -9,6 +9,7 @@ imported into a folder named "Direct Kit".
 """
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -272,3 +273,30 @@ def test_every_generated_report_goes_through_the_redaction():
                  "python_diagnostics.txt", "diagnostics.txt", "drumsep_runtime_status.txt", "support_bundle_result.txt"):
         assert f'joinPath(bundleDir, "{name}")' in assembly
     assert 'writeFile(evidenceManifest, readFile(evidenceManifest), "wb")' in assembly
+
+
+@pytest.mark.parametrize("onnxruntime, early, final", [(False, True, False), (True, True, True)])
+def test_audio_separator_is_accepted_before_onnxruntime_is_installed(tmp_path, onnxruntime, early, final):
+    """The installer checks audio-separator first and adds onnxruntime after that check passes."""
+    names = {"audio_separator", "stemwerk_core", *setup.AUDIO_SEPARATOR_RUNTIME_IMPORTS, *setup.MAIN_RUNTIME_IMPORTS}
+    for name in names - {"onnxruntime"} | ({"onnxruntime"} if onnxruntime else set()):
+        package = tmp_path / name.replace(".", "/")
+        package.mkdir(parents=True, exist_ok=True)
+        for folder in (package, *package.parents):
+            if folder == tmp_path:
+                break
+            (folder / "__init__.py").touch()
+    # As in audio-separator 0.23.0, where separator.py starts with this import.
+    (tmp_path / "audio_separator/separator/__init__.py").write_text("import onnxruntime\n")
+    for name, version in {"audio-separator": "0.23.0", "numpy": "1.26.4", "onnx2torch": "1.5.15"}.items():
+        info = tmp_path / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+    code = ("import json, sys; sys.path[:0] = sys.argv[1:]; import stemwerk_component_setup as s; r = {}\n"
+            "for scope in ('audio_separator', 'main'):\n"
+            "    d = s.evaluate_main_runtime_dependencies(scope=scope, check_metadata=False)\n"
+            "    r[scope] = d['ok'] and all(g['ok'] for g in d['component_dependencies'].values())\n"
+            "print(json.dumps(r))")
+    out = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(tmp_path), str(REAPER / "_internal")],
+                         capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == {"audio_separator": early, "main": final}

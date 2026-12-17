@@ -653,6 +653,10 @@ def evaluate_main_runtime_dependencies(
         for group, contract in MAIN_COMPONENT_GROUPS.items():
             group_report = component_dependencies[group]
             for mod_name in contract["imports"]:
+                if scope == "audio_separator" and mod_name not in AUDIO_SEPARATOR_RUNTIME_IMPORTS:
+                    # The Demucs module imports onnxruntime, which the installer only adds
+                    # after this check. The "main" scope covers both.
+                    continue
                 try:
                     importlib.import_module(mod_name)
                 except Exception as exc:
