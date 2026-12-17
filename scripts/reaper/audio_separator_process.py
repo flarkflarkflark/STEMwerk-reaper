@@ -2646,6 +2646,12 @@ def _select_modular_drumsep_runtime(base, cache, request, explicit_cuda, explici
             python = setup.drum_python(base, source)
             vendor = Path(__file__).resolve().parent / "vendor/stemwerk-core/src"
             probe = setup.run_probe(python, setup.DRUM_PROBE, str(vendor), source)
+            if probe.get("probe_timeout"):
+                # Same verdict as _verify_drumsep_runtime: inconclusive, not broken.
+                detail = f"{DRUMSEP_RUNTIME_VERIFY_TIMEOUT_DETAIL_PREFIX}{setup.PROBE_TIMEOUT_SECONDS}s"
+                failures[backend + "_detail"] = detail
+                failures[backend + "_attempts"] = [{"python": str(python), "detail": detail}]
+                continue
             if not probe.get("drum", {}).get(backend):
                 failures[backend + "_detail"] = "backend_unverified"
                 continue

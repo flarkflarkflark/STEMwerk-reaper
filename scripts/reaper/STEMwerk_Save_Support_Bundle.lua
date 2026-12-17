@@ -437,6 +437,42 @@ local function sanitizeUserFolder(path)
     return basename(sanitizeAbsolutePathToken(value)) .. " (sanitized)"
 end
 
+-- Generated reports are written from live paths, so they need the same protection as
+-- copied logs. Only the home root and the computer name are replaced: media names,
+-- relative bundle paths and the rest of the report stay readable. A home root also
+-- counts in the middle of a token, as in PATH lists, file:// URLs and C:\\ escapes.
+local function redactIdentity(text)
+    local result = tostring(text or "")
+    local function replaceHome(pattern)
+        result = result:gsub("()(" .. pattern .. ")()", function(first, found, last)
+            local before, after = result:sub(first - 1, first - 1), result:sub(last, last)
+            if (first > 1 and before:match("[%w._%-]")) or after:match("[%w_%-]")
+                or (after == "." and result:sub(last + 1, last + 1):match("[%w_%-]")) then
+                return nil
+            end
+            return "[HOME_DIR]"
+        end)
+    end
+    local homes = { os.getenv("HOME"), os.getenv("USERPROFILE") }
+    if os.getenv("HOMEPATH") then homes[#homes + 1] = (os.getenv("HOMEDRIVE") or "") .. os.getenv("HOMEPATH") end
+    for _, name in pairs(homes) do
+        local home = trim(name):gsub("[/\\]+$", "")
+        if #home > 1 and home ~= "/tmp" and not home:match("^%a:$") then
+            -- One leading separator only, so file:///home keeps its own two.
+            replaceHome((home:gsub("[^%w/\\]", "%%%0"):gsub("([^/\\])[/\\]+", "%1[/\\]+")))
+        end
+    end
+    replaceHome("/var/home/[^/\\%s\"'<>:;,]+")
+    replaceHome("/home/[^/\\%s\"'<>:;,]+")
+    replaceHome("/Users/[^/\\%s\"'<>:;,]+")
+    replaceHome("%a:[/\\]+[Uu]sers[/\\]+[^/\\%s\"'<>:;,]+")
+    -- The computer name as printed by `uname -a` and by audio-separator's platform line.
+    result = result:gsub("(System: %S+ Node: )%S+( Release: )", "%1[HOST_NAME]%2")
+    result = result:gsub("(Linux )%S+( %d+%.%d+%S* #)", "%1[HOST_NAME]%2")
+    result = result:gsub("(Darwin )%S+( %d+%.%d+%S* Darwin Kernel)", "%1[HOST_NAME]%2")
+    return result
+end
+
 local function sanitizeTextContent(text)
     local sanitized = tostring(text or "")
     sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Ww][Aa][Vv])", sanitizeAbsolutePathToken)
@@ -516,7 +552,7 @@ local function sanitizeTextContent(text)
     end
     sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+)", sanitizeAbsolutePathToken)
     sanitized = sanitized:gsub("(/[^%s\"'<>]+)", sanitizeAbsolutePathToken)
-    return sanitized
+    return redactIdentity(sanitized)
 end
 
 local function humanBytes(bytes)
@@ -6810,6 +6846,8 @@ local function appendModelDirInventorySection(diagnostics, bundleDir)
 end
 
 local function performBundleCollection()
+    -- Every report written here comes from live paths, so all of them are redacted.
+    local writeFile = function(path, data, mode) return writeFile(path, redactIdentity(data), mode) end
     local resourcePath = getResourcePath()
     local _, bundleSuffix = timestampParts(os.time())
     local bundleName = "STEMwerk-support-bundle-" .. bundleSuffix
@@ -7121,6 +7159,8 @@ local function performBundleCollection()
     )) do
         appendLine(diagnostics, line)
     end
+    local evidenceManifest = joinPath(bundleDir, "support_evidence_manifest.txt")
+    writeFile(evidenceManifest, readFile(evidenceManifest), "wb")
     appendLine(diagnostics, "")
 
     local drumsepDiagnosticsStartedAt = phaseStart("collect_drumsep_runtime")

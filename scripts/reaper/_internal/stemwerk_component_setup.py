@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1144,6 +1145,18 @@ def drum_readiness(base, cache, probes, state, backend):
     return bool(probes.get("drum_sources", {}).get(source, {}).get(backend)), None
 
 
+def component_dependency_reason(runtime, probes):
+    """Name the component's own dependency problem, e.g. component_dependency_missing:roformer:<dist>."""
+    groups = probes.get("component_dependency_consistency", {})
+    for name, group in (("main", "demucs"), ("viperx", "roformer"), ("foxjoy", "foxjoy")):
+        errors = groups.get(group, {}).get("errors") if name in runtime else None
+        if errors:
+            # An absent distribution explains the import failures that follow from it.
+            missing = [error for error in errors if error.startswith("component_dependency_missing:")]
+            return _sanitize_failure_detail((missing or errors)[0])
+    return ""
+
+
 def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None):
     main_present = base is not None and (base / ".venv/bin/python").is_file()
     drum_present = {
@@ -1188,8 +1201,11 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
                     dependency = probes.get("drum_dependency_consistency", {}).get(receipt_src, {})
                     if dependency.get("legacy_julius_candidate"):
                         row.setdefault("dependency_status", {})[backend] = "legacy_julius_0.2.7"
+                receipt_src = (state or {}).get("drum_verification", {}).get(backend, {}).get("source", backend)
                 if reason:
                     row.setdefault("runtime_details", {})[backend] = reason
+                elif not drum_ok and receipt_src in probes.get("drum_timeouts", ()):
+                    row.setdefault("runtime_details", {})[backend] = PROBE_TIMEOUT_REASON
                 elif not drum_ok and base is not None:
                     drum_dep_map = probes.get("drum_dependency_consistency", {})
                     receipt_src = (state or {}).get("drum_verification", {}).get(backend, {}).get("source")
@@ -1213,6 +1229,10 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
                 dep_check = probes.get("dependency_consistency")
                 if isinstance(dep_check, dict) and dep_check.get("ok") is False and "main" in runtime:
                     row.setdefault("runtime_details", {}).setdefault(backend, "dependency_consistency_failed")
+                elif "main" in runtime:
+                    detail = PROBE_TIMEOUT_REASON if probes.get("probe_timeout") else component_dependency_reason(runtime, probes)
+                    if detail:
+                        row.setdefault("runtime_details", {}).setdefault(backend, detail)
         comp_ver_entry = (state or {}).get("component_verification", {}).get(cid, {})
         if comp_ver_entry.get("status") == "failed":
             failed_backend = comp_ver_entry.get("backend")
@@ -1462,16 +1482,25 @@ print(json.dumps({
 """
 
 
+# A cold start on a busy disk can take well over 25 seconds. Giving up early
+# reports an intact environment as broken.
+PROBE_TIMEOUT_SECONDS = 120
+# Inconclusive: the check did not finish. Never evidence that a runtime is broken.
+PROBE_TIMEOUT_REASON = "runtime_check_timeout"
+
+
 def run_probe(python, code, *args):
     if not python.is_file():
         return {}
     env = {**os.environ, "STEMWERK_PROCESSING_MAY_DOWNLOAD": "no"}
     try:
         result = subprocess.run([str(python), "-I", "-B", "-c", code, *args],
-                                env=env, capture_output=True, text=True, timeout=25)
+                                env=env, capture_output=True, text=True, timeout=PROBE_TIMEOUT_SECONDS)
         if result.returncode == 0:
             return json.loads(result.stdout.splitlines()[-1])
-    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+    except subprocess.TimeoutExpired:
+        return {"probe_timeout": True}
+    except (OSError, ValueError, IndexError):
         pass
     return {}
 
@@ -1480,11 +1509,18 @@ def runtime_probes(base, system):
     if system != "Linux":
         return {}
     vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
-    probes = run_probe(base / ".venv/bin/python", MAIN_PROBE, vendor_core, str(HERE))
+    # Each probe imports torch in its own environment. Run them side by side.
+    with ThreadPoolExecutor() as pool:
+        main = pool.submit(run_probe, base / ".venv/bin/python", MAIN_PROBE, vendor_core, str(HERE))
+        drums = {source: pool.submit(run_probe, drum_python(base, source), DRUM_PROBE, vendor_core, source, str(HERE))
+                 for source in DRUM_VENVS}
+    probes = main.result()
     # The drum bootstraps use a separate dependency set. Read their own envs
     # independently, even when the main env can execute both CPU and ROCm.
     for source in DRUM_VENVS:
-        result = run_probe(drum_python(base, source), DRUM_PROBE, vendor_core, source, str(HERE))
+        result = drums[source].result()
+        if result.get("probe_timeout"):
+            probes.setdefault("drum_timeouts", []).append(source)
         if "drum" in result:
             probes.setdefault("drum_sources", {})[source] = result["drum"]
         if "dependency_consistency" in result:
@@ -2337,7 +2373,7 @@ def can_verify_drum_only(plan, state, readiness_map, backend):
     target = component_backend("drum_separation", backend)
     drum_row = readiness_map.get("drum_separation", {})
     detail = (drum_row.get("runtime_details") or {}).get(target, "")
-    if drum_row.get("verification_failed") or (detail and detail not in {"receipt_missing", "runtime_changed"}):
+    if drum_row.get("verification_failed") or (detail and detail not in {"receipt_missing", "runtime_changed", PROBE_TIMEOUT_REASON}):
         return False
     return (
         set(plan["components"]) == set(state["selected"])
@@ -2471,11 +2507,14 @@ def main():
         stage_emit({"event": "stage", "stage": "hardware_detect"})
         hardware = detected_amd() + detected_cuda()
         stage_emit({"event": "stage", "stage": "runtime_check"})
-        probes = runtime_probes(args.base, system)
-        stage_emit({"event": "stage", "stage": "model_check"})
-        plan = make_plan(desired, args.models, system, machine, status_cache=asset_cache)
         available = [entry["id"] for entry in REGISTRY["components"] if supported(entry, system, machine)]
-        inventory = make_plan(available, args.models, system, machine, status_cache=asset_cache)
+        # Hash the model files while the runtime probes run. Every later plan reuses these results.
+        with ThreadPoolExecutor(1) as pool:
+            hashed = pool.submit(make_plan, available, args.models, system, machine, status_cache=asset_cache)
+            probes = runtime_probes(args.base, system)
+            stage_emit({"event": "stage", "stage": "model_check"})
+            inventory = hashed.result()
+        plan = make_plan(desired, args.models, system, machine, status_cache=asset_cache)
         estimates = {}
         for cid in available:
             missing = [asset for asset in inventory["assets"].values()

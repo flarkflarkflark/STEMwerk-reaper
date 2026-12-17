@@ -1494,6 +1494,7 @@ function M.open(ctx)
             doc[#doc + 1] = { kv = true, label = "CPU", value = cpuLine, labelColor = faint, valueColor = fg, font = FONT.small }
             if contains(supportedBackends(), "cuda") then
                 local cudaLine = backendStateText(row, "cuda")
+                if runtimeDetails.cuda then cudaLine = cudaLine .. " (" .. tostring(runtimeDetails.cuda) .. ")" end
                 doc[#doc + 1] = { kv = true, label = tr("components_backend_cuda_label"), value = cudaLine, labelColor = faint, valueColor = fg, font = FONT.small }
             end
             if contains(supportedBackends(), "rocm") then
@@ -1929,6 +1930,12 @@ function M.open(ctx)
                     parts[#parts + 1] = formatSize(est.local_bytes, tr) .. " " .. tr("components_local_bytes"):lower()
                 elseif est and (est.download_bytes or 0) > 0 then
                     parts[#parts + 1] = formatSize(est.download_bytes, tr) .. " " .. tr("components_download"):lower()
+                end
+                -- Name what blocks the component here: the Details page needs scrolling to show it.
+                local reason = verdict.class == "unverified" and rowState.runtime_details
+                    and rowState.runtime_details[model.componentBackend(view, id, effectiveBackend())]
+                if reason and (reason:find("^component_") or reason == "runtime_check_timeout") then
+                    parts[#parts + 1] = reason
                 end
                 subStatus = table.concat(parts, " · ")
             elseif job then

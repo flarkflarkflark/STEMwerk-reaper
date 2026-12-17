@@ -16424,7 +16424,7 @@ function activeDrumKitWorkflowTitle()
 end
 
 function activeDrumKitFolderSuffix()
-    if isExtractDrumKitWorkflowActive() then
+    if tostring(progressState.workflowSource or "") == DKS_WORKFLOW.SOURCE_EXTRACT then
         return trSafeValue("drum_kit_split_folder_suffix", "Kit Split")
     end
     return trSafeValue("direct_drum_kit_folder_suffix", "Direct Kit")
@@ -25354,7 +25354,7 @@ _sep.processAllStemsResult = function()
             insertedTrackCount = insertedTrackCount + 1
             local folderTrack = reaper.GetTrack(0, trackIdx)
             targets.folderTrack = folderTrack
-            local folderLabel = isDrumKitWorkflowActive() and activeDrumKitFolderSuffix() or "Stems"
+            local folderLabel = (multiTrackQueue.isDrumKitWorkflow or isDrumKitWorkflowActive()) and activeDrumKitFolderSuffix() or "Stems"
             reaper.GetSetMediaTrackInfo_String(folderTrack, "P_NAME", sourceTrackName .. " - " .. folderLabel, true)
             reaper.SetMediaTrackInfo_Value(folderTrack, "I_FOLDERDEPTH", 1)
             HELPERS.applyTrackColorIfEnabled(folderTrack, rgbToReaperColor(180, 140, 200))

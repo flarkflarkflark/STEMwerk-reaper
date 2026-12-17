@@ -40,7 +40,31 @@ pip_install_with_scope main {str(fake)!r} -c constraints audio-separator==0.23.0
         assert '--index-url' not in line and 'rocm' not in line and '/cpu' not in line
     boot = (ROOT / 'scripts/reaper/STEMwerk_Bootstrap_Linux.sh').read_text()
     cuda = boot[boot.index('prepare_main_torch_wheelcache "cuda"'):boot.index('if [ "${BACKEND}" = "rocm" ]; then', boot.index('prepare_main_torch_wheelcache "cuda"'))]
-    assert 'if [ "${COMPONENT_BACKEND}" != "cuda" ]; then' in cuda
+    assert 'STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""' not in cuda
+
+
+def test_every_backend_keeps_its_torch_bucket_for_downstream_installs():
+    """R13 on an RX 9070: without it the resolver takes the CUDA torch from PyPI."""
+    boot = (ROOT / 'scripts/reaper/STEMwerk_Bootstrap_Linux.sh').read_text()
+    for start, end in (('install_linux_torch_stack "cpu" || {', 'log_nvidia_packages "CPU torch install"'),
+                       ('install_linux_torch_stack "cuda" || {', 'log_nvidia_packages "CUDA torch install"')):
+        block = boot[boot.index(start):boot.index(end)]
+        assert 'STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""' not in block
+    rocm = boot[boot.index('ROCm torch pip install failed for'):boot.index('log_nvidia_packages "ROCm torch install"')]
+    assert rocm.count('STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""') == 0
+    fallback = boot[boot.index('ROCm torch install/probe failed; falling back to CPU'):]
+    assert 'prepare_main_torch_wheelcache "cpu"' in fallback[:fallback.index('install_linux_torch_stack "cpu"')]
+
+
+@pytest.mark.parametrize('slug', ['rocm7.0', 'cpu'])
+def test_only_the_complete_local_version_admits_the_torch_bucket(tmp_path, slug):
+    bucket = tmp_path / slug
+    bucket.mkdir()
+    wheel = bucket / f'torch-2.10.0+{slug}-cp312-cp312-manylinux_2_28_x86_64.whl'
+    wheel.write_bytes(b'')
+    check = lambda pin: wheels._wheel_candidate_rejection(wheel, 'cp312', 'linux_x86_64', slug, {'torch': pin})
+    assert check('2.10.0') == 'constraint_mismatch'
+    assert check(f'2.10.0+{slug}') is None
 
 
 def _pip_emulator(commands, wheel_dir_factory):

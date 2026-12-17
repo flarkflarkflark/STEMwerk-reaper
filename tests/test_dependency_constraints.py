@@ -2173,12 +2173,12 @@ def test_linux_torch_stack_verify_helper_checks_backend_and_all_three_packages()
     assert 'log_step "torch_stack_verify_after_install=failed context=${_label} detail=${_probe}"' in script
 
 
-def test_linux_constraints_use_public_torch_versions_and_runtime_pins():
+def test_linux_constraints_use_installed_torch_versions_and_runtime_pins():
     script = Path("scripts/reaper/STEMwerk_Bootstrap_Linux.sh").read_text()
 
     assert 'ver = str(getattr(m, "__version__", ""))' in script
-    assert 'if os.environ.get("STEMWERK_COMPONENT_BACKEND") != "cuda":' in script
-    assert 'ver = ver.split("+", 1)[0]' in script
+    # The local version (+rocm7.0, +cpu, +cu128) stays: the wheel cache compares pins exactly.
+    assert 'ver = ver.split("+", 1)[0]' not in script
     assert 'echo "numpy==${PINNED_NUMPY_VERSION}"' in script
     assert 'echo "llvmlite==${PINNED_LLVM_VERSION}"' in script
     assert 'echo "numba==${PINNED_NUMBA_VERSION}"' in script

@@ -200,7 +200,7 @@
   },
   "nvidia_provisioning_identity": {
     "STEMwerk_Bootstrap_Linux.sh": {
-      "current_sha256": "56d6d4c936071609dcaa77b5b1e93fea0c3614917abc7c7807c084ee49de8e8c",
+      "current_sha256": "e6d6a5363c580e292004ecf5c6c75065f7e741d0536575824eee502e207c931a",
       "baseline_sha256": "15acceaf0421aa574029c0a055800e71806c87955719aa495349a453496a29ee",
       "reverse_line_edits": [
         [
@@ -681,116 +681,111 @@
         [
           3284,
           3289,
-          "      install_linux_torch_stack \"cpu\" || set_status \"deps_failed\" \"torch_cpu_install_failed\"\n"
+          "      install_linux_torch_stack \"cpu\" || set_status \"deps_failed\" \"torch_cpu_install_failed\"\n      STEMWERK_ACTIVE_MAIN_TORCH_CACHE=\"\"\n"
         ],
         [
-          3295,
-          3307,
+          3294,
+          3305,
           "      prepare_main_torch_wheelcache \"cuda\"\n      install_linux_torch_stack \"cuda\" || set_status \"deps_failed\" \"torch_cuda_install_failed\"\n      STEMWERK_ACTIVE_MAIN_TORCH_CACHE=\"\"\n"
         ],
         [
-          3393,
-          3400,
+          3391,
+          3398,
           "        if ! install_linux_torch_stack \"rocm\" \"${idx}\"; then\n"
         ],
         [
-          3516,
-          3520,
+          3403,
+          3403,
+          "        STEMWERK_ACTIVE_MAIN_TORCH_CACHE=\"\"\n"
+        ],
+        [
+          3513,
+          3518,
           "        install_linux_torch_stack \"cpu\" || true\n"
         ],
         [
-          3540,
-          3548,
+          3538,
+          3546,
           ""
         ],
         [
-          3550,
-          3551,
+          3548,
+          3549,
           "          if [ \"${COMPONENT_BACKEND}\" = \"rocm\" ]; then\n"
         ],
         [
-          3558,
-          3559,
-          "        \"${VENV_PY}\" - <<'PY' 2>/dev/null\n"
-        ],
-        [
-          3560,
           3561,
-          ""
-        ],
-        [
           3564,
-          3567,
           "        ver = str(getattr(m, \"__version__\", \"\")).split(\"+\", 1)[0]\n"
         ],
         [
-          3630,
-          3631,
+          3627,
+          3628,
           ""
         ],
         [
-          3661,
-          3666,
+          3658,
+          3663,
           "    if [ \"${audio_install_rc}\" -ne 0 ] && [ \"${PACKAGE}\" != \"audio-separator==0.23.0\" ]; then\n"
         ],
         [
-          3688,
-          3689,
+          3685,
+          3686,
           "    if [ \"${audio_install_rc}\" -ne 0 ] && [ \"${managed_diffq_required}\" -eq 0 ]; then\n"
         ],
         [
-          3701,
-          3702,
+          3698,
+          3699,
           "    if [ \"${audio_install_rc}\" -ne 0 ]; then\n"
         ],
         [
-          3735,
-          3790,
+          3732,
+          3787,
           ""
         ],
         [
-          3836,
-          3848,
+          3833,
+          3845,
           "      if ! \"${VENV_PY}\" -c \"import onnxruntime\" >/dev/null 2>&1; then\n"
+        ],
+        [
+          3903,
+          3904,
+          "  RUNTIME_VERIFY_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
         ],
         [
           3906,
           3907,
-          "  RUNTIME_VERIFY_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
+          ""
         ],
         [
           3909,
-          3910,
+          3915,
           ""
         ],
         [
-          3912,
-          3918,
-          ""
-        ],
-        [
-          3924,
-          3934,
+          3921,
+          3931,
           "try:\n    import numba  # noqa: F401\nexcept Exception as exc:\n    errors.append(\"numba_import_failed:\" + str(exc))\ntry:\n    import audio_separator  # noqa: F401\nexcept Exception as exc:\n    errors.append(\"audio_separator_import_failed:\" + str(exc))\nfor mod_name in (\n    \"beartype\",\n    \"diffq\",\n    \"einops\",\n    \"julius\",\n    \"librosa\",\n    \"llvmlite\",\n    \"ml_collections\",\n    \"onnx\",\n    \"onnx2torch\",\n    \"pydub\",\n    \"requests\",\n    \"resampy\",\n    \"rotary_embedding_torch\",\n    \"samplerate\",\n    \"scipy\",\n    \"six\",\n    \"tqdm\",\n    \"yaml\",\n):\n    try:\n        __import__(mod_name)\n    except Exception as exc:\n        errors.append(\"audio_separator_dep_import_failed:\" + mod_name + \":\" + str(exc))\nfor mod_name in (\"onnxruntime\", \"stemwerk_core\"):\n    try:\n        __import__(mod_name)\n    except Exception as exc:\n        errors.append(mod_name + \"_import_failed:\" + str(exc))\n"
         ],
         [
-          3960,
-          3968,
+          3957,
+          3965,
           "    if (major > 2 or (major == 2 and minor >= 6)) and not allow_rocm7_gfx1201:\n"
         ],
         [
-          4017,
-          4018,
+          4014,
+          4015,
           "  VENV_TORCH_PROBE=$(STEMWERK_BACKEND=\"${BACKEND}\" \"${VENV_PY}\" - <<'PY'\n"
         ],
         [
-          4047,
-          4054,
+          4044,
+          4051,
           "    ok = ((major, minor) < (2, 6)) or allow_rocm7_gfx1201\n"
         ],
         [
-          4063,
-          4064,
+          4060,
+          4061,
           "        ok = ok and cuda_avail and cuda_cnt > 0\n"
         ]
       ]

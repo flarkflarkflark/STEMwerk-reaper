@@ -91,6 +91,7 @@ DEPS = (
     "sanitizeAbsolutePathToken",
     "sanitizePathValue",
     "sanitizeUserFolder",
+    "redactIdentity",
     "sanitizeTextContent",
     "copySupportTextFile",
     "appendLine",

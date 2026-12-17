@@ -3287,7 +3287,6 @@ else
         set_status "deps_failed" "torch_cpu_install_failed"
         [ "${_torch_rc}" -ne 3 ] || exit 1
       }
-      STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
       log_nvidia_packages "CPU torch install"
       PACKAGE="audio-separator==0.23.0"
       CORE_EXTRA=""
@@ -3302,9 +3301,8 @@ else
       # NV-02A: the pinned local-version wheels must remain visible to the
       # downstream download resolver, including dependency repair. PyPI stays
       # the general index; only the selected backend bucket is added as links.
-      if [ "${COMPONENT_BACKEND}" != "cuda" ]; then
-        STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
-      fi
+      # The same holds for the CPU and ROCm stacks: without their bucket the
+      # resolver takes the CUDA build of torch from PyPI.
       log_nvidia_packages "CUDA torch install"
     fi
 
@@ -3403,7 +3401,6 @@ if [ "${BACKEND}" = "rocm" ]; then
           rocm_fail_reason="rocm_wheel_not_found"
           continue
         fi
-        STEMWERK_ACTIVE_MAIN_TORCH_CACHE=""
         log_nvidia_packages "ROCm torch install"
 
         probe_line="$("${VENV_PY}" - <<'PY' 2>&1
@@ -3514,6 +3511,7 @@ EOF
         ACTIVE_TORCH_VERSION="${PINNED_TORCH_VERSION}"
         ACTIVE_TORCHVISION_VERSION="${PINNED_TORCHVISION_VERSION}"
         ACTIVE_TORCHAUDIO_VERSION="${PINNED_TORCHAUDIO_VERSION}"
+        prepare_main_torch_wheelcache "cpu"
         install_linux_torch_stack "cpu" || {
           _torch_rc=$?
           [ "${_torch_rc}" -ne 3 ] || exit 1
@@ -3556,15 +3554,14 @@ PYCUDAPINS
         echo "llvmlite==${PINNED_LLVM_VERSION}"
         echo "numba==${PINNED_NUMBA_VERSION}"
         echo "librosa==0.11.0"
-        STEMWERK_COMPONENT_BACKEND="${COMPONENT_BACKEND}" "${VENV_PY}" - <<'PY' 2>/dev/null
+        "${VENV_PY}" - <<'PY' 2>/dev/null
 import importlib
-import os
 for name in ("torch","torchvision","torchaudio"):
     try:
         m = importlib.import_module(name)
+        # Keep the local version (+rocm7.0, +cpu, +cu128): the wheel cache
+        # compares pins exactly and would reject the installed build without it.
         ver = str(getattr(m, "__version__", ""))
-        if os.environ.get("STEMWERK_COMPONENT_BACKEND") != "cuda":
-            ver = ver.split("+", 1)[0]
         if ver:
             print(f"{name}=={ver}")
     except Exception:
