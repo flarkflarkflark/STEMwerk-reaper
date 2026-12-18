@@ -517,3 +517,179 @@ def test_a_pypi_index_step_under_the_lock_passes_its_target_to_acquisition(tmp_p
         wc.cache_and_install(sys.executable, tmp_path / "cache", ["audio-separator==0.23.0"], backend="cuda",
                              torch_bucket="cu128", prepare_only=True, runtime_lock="cu128")
     assert seen == {"index": "https://pypi.org/simple", "runtime_lock": _lock(), "target": TARGET, "locked": None}
+
+
+# ---------------------------------------------------------------------------
+# F1d: every resolution under the lock holds each governed distribution, the
+# transitive ones included, to its locked version. The R13 attempt of 86d33b94
+# was refused because cuda-bindings asks for cuda-pathfinder~=1.1 and PyPI's
+# newest release (1.10.0) was planned instead of the locked 1.6.0.
+# ---------------------------------------------------------------------------
+
+def test_lock_constraints_hold_every_governed_distribution_to_its_locked_version():
+    lines = wc.runtime_lock_constraints(_lock()).splitlines()
+    governed = {(e["name"], e["version"]) for e in _lock().values() if wc._runtime_lock_governs(e["name"])}
+    assert sorted(lines) == lines and {tuple(line.split("==")) for line in lines} == governed
+    assert len(lines) == 21
+    assert {"cuda-pathfinder==1.6.0", "cuda-bindings==12.9.4", "triton==3.6.0", "torch==2.10.0+cu128",
+            "torchvision==0.25.0+cu128", "torchaudio==2.10.0+cu128"} <= set(lines)
+    assert not any(line.split("==")[0] in {"numpy", "sympy", "filelock", "setuptools"} for line in lines)
+
+
+def test_a_lock_with_two_versions_of_a_governed_name_is_invalid():
+    lock = {k: dict(v) for k, v in _lock().items()}
+    lock["cuda_pathfinder-1.10.0-py3-none-any.whl"] = {**lock["cuda_pathfinder-1.6.0-py3-none-any.whl"],
+                                                       "version": "1.10.0",
+                                                       "file": "cuda_pathfinder-1.10.0-py3-none-any.whl"}
+    with pytest.raises(ValueError, match="wheelcache_lock_invalid:cuda-pathfinder"):
+        wc.runtime_lock_constraints(lock)
+
+
+def test_online_resolution_under_the_lock_is_constrained_to_the_locked_versions(tmp_path, monkeypatch, target_tags):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    sha = _wheel(stage / TRITON_FILE)
+    seen = []
+
+    def fake_run_pip(command, *, cwd, capture=False, guard=None):
+        if "--dry-run" in command:
+            assert command.count("-c") == 1
+            seen.append(Path(command[command.index("-c") + 1]).read_text(encoding="utf-8"))
+            _pypi_plan(command)
+        else:
+            (Path(command[command.index("--dest") + 1]) / "audio_separator-0.23.0-py3-none-any.whl").write_bytes(b"as")
+        return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+    lock = _lock_with_triton(sha)
+    monkeypatch.setattr(wc, "_run_pip", fake_run_pip)
+    monkeypatch.setattr(wc, "_pypi_published_sha256", lambda guard, name, filename: hashlib.sha256(b"as").hexdigest())
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    audit = []
+    wc._acquire_online(sys.executable, stage, dest, "https://pypi.org/simple", [], ["audio-separator==0.23.0"],
+                       no_deps=False, audit=audit, runtime_lock=lock, target=TARGET)
+    assert seen == [wc.runtime_lock_constraints(lock)]
+    assert audit[0]["lock_constraints"] == wc.runtime_lock_constraints(lock).splitlines()
+
+
+def test_without_a_lock_the_resolution_carries_no_lock_constraints(tmp_path, monkeypatch):
+    commands = []
+
+    def fake_run_pip(command, *, cwd, capture=False, guard=None):
+        commands.append(command)
+        _fake_report(Path(command[command.index("--report") + 1]), [])
+        return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+    monkeypatch.setattr(wc, "_run_pip", fake_run_pip)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    audit = []
+    assert wc._acquire_online(sys.executable, tmp_path, dest, "https://pypi.org/simple", [], ["six"],
+                              no_deps=False, audit=audit) == []
+    assert "-c" not in commands[0] and audit[0]["lock_constraints"] == []
+
+
+def _plain_wheel(directory: Path, name: str, version: str, requires=(), salt=b"") -> tuple[str, str]:
+    """A minimal pure-Python wheel; returns (file name, sha256)."""
+    import zipfile
+    dist = f"{name.replace('-', '_')}-{version}"
+    path = directory / f"{dist}-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(f"{name.replace('-', '_')}/__init__.py", salt)
+        zf.writestr(f"{dist}.dist-info/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+                    + "".join(f"Requires-Dist: {req}\n" for req in requires))
+        zf.writestr(f"{dist}.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+    return path.name, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _simple_index(root: Path, wheels: dict[str, list[tuple[Path, str]]]) -> str:
+    """A PEP 503 file index: {canonical name: [(wheel path, sha256)]}; returns its URL."""
+    for name, files in wheels.items():
+        page = root / "simple" / name
+        page.mkdir(parents=True)
+        page.joinpath("index.html").write_text("".join(
+            f'<a href="{path.as_uri()}#sha256={sha}">{path.name}</a>\n' for path, sha in files), encoding="utf-8")
+    return (root / "simple").as_uri() + "/"
+
+
+def _synthetic_lock(stage: Path, files: dict[str, str]) -> dict:
+    return {f: {"name": wc._canonicalize_name(f.split("-")[0]), "version": f.split("-")[1], "file": f, "sha256": sha,
+                "url": f"https://files.pythonhosted.org/p/{f}", "host": "files.pythonhosted.org", "slug": "cu128"}
+            for f, sha in files.items()}
+
+
+needs_pip = pytest.mark.skipif(
+    subprocess.run([sys.executable, "-m", "pip", "--version"], capture_output=True).returncode != 0, reason="needs pip")
+
+
+@needs_pip
+def test_a_governed_dependency_resolved_by_range_takes_the_locked_version_when_an_index_offers_a_newer_one(tmp_path):
+    # Real pip, offline: the index offers cuda-pathfinder 1.10.0; the stage holds the locked cuda-bindings 12.9.4
+    # (requires cuda-pathfinder~=1.1) and the locked cuda-pathfinder 1.6.0. (Same-named index bytes of a locked
+    # version are the F1c case above: an https plan item replaced by the stage copy.)
+    stage, offered = tmp_path / "stage", tmp_path / "offered"
+    stage.mkdir()
+    offered.mkdir()
+    bindings = _plain_wheel(stage, "cuda-bindings", "12.9.4", ["cuda-pathfinder~=1.1"])
+    pathfinder = _plain_wheel(stage, "cuda-pathfinder", "1.6.0")
+    _plain_wheel(stage, "consumer", "1.0", ["cuda-bindings"])
+    newer = _plain_wheel(offered, "cuda-pathfinder", "1.10.0")
+    index = _simple_index(tmp_path / "index", {"cuda-pathfinder": [(offered / newer[0], newer[1])]})
+    lock = _synthetic_lock(stage, dict([bindings, pathfinder]))
+
+    # Without the lock constraints pip plans the index's newest cuda-pathfinder (what refused R13 of 86d33b94).
+    report = tmp_path / "unconstrained.json"
+    subprocess.run(wc._pip(sys.executable, "install", "--dry-run", "--ignore-installed", "--no-cache-dir",
+                           "--only-binary=:all:", "--report", str(report), "--find-links", str(stage),
+                           "--index-url", index, "consumer==1.0"), check=True, capture_output=True)
+    plan = {i["metadata"]["name"]: i["metadata"]["version"] for i in json.loads(report.read_text())["install"]}
+    assert plan["cuda-pathfinder"] == "1.10.0"
+
+    # With the lock, the real acquisition plans only stage artifacts: nothing is downloaded.
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    audit = []
+    assert wc._acquire_online(sys.executable, stage, dest, index, [], ["consumer==1.0"], no_deps=False,
+                              audit=audit, runtime_lock=lock, target=TARGET) == []
+    assert list(dest.iterdir()) == [] and audit[0]["lock_constraints"] == [
+        "cuda-bindings==12.9.4", "cuda-pathfinder==1.6.0"]
+
+
+@needs_pip
+def test_a_locked_version_that_is_not_available_fails_closed_instead_of_taking_another(tmp_path):
+    stage, offered = tmp_path / "stage", tmp_path / "offered"
+    stage.mkdir()
+    offered.mkdir()
+    bindings = _plain_wheel(stage, "cuda-bindings", "12.9.4", ["cuda-pathfinder~=1.1"])
+    _plain_wheel(stage, "consumer", "1.0", ["cuda-bindings"])
+    newer = _plain_wheel(offered, "cuda-pathfinder", "1.10.0")
+    index = _simple_index(tmp_path / "index", {"cuda-pathfinder": [(offered / newer[0], newer[1])]})
+    lock = _synthetic_lock(stage, dict([bindings, ("cuda_pathfinder-1.6.0-py3-none-any.whl", "0" * 64)]))
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with pytest.raises(ValueError, match="wheelcache_download_failed"):
+        wc._acquire_online(sys.executable, stage, dest, index, [], ["consumer==1.0"], no_deps=False,
+                           runtime_lock=lock, target=TARGET)
+    assert list(dest.iterdir()) == []
+
+
+@needs_pip
+def test_offline_resolution_under_the_lock_is_held_to_the_locked_versions(tmp_path):
+    # A cache that still holds another version of a governed distribution: offline, only the locked one counts.
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    files = {name: _plain_wheel(stage, *args) for name, args in {
+        "consumer": ("consumer", "1.0", ["cuda-bindings"]),
+        "bindings": ("cuda-bindings", "12.9.4", ["cuda-pathfinder~=1.1"]),
+        "old": ("cuda-pathfinder", "1.6.0"),
+        "new": ("cuda-pathfinder", "1.10.0")}.items()}
+    local = {"conflicts": {}, "wheels": {
+        f: {"pkg": wc._canonicalize_name(f.split("-")[0]), "version": f.split("-")[1], "path": stage / f, "sha256": sha,
+            "from_cache": True} for f, sha in files.values()}}
+    args = (sys.executable, ["consumer==1.0"], local, [], None)
+    wc._preflight_offline_closure(*args, ignore_installed=True)
+    wc._preflight_offline_closure(*args, ignore_installed=True,
+                                  runtime_lock=_synthetic_lock(stage, dict([files["bindings"], files["old"]])))
+    missing = dict([files["bindings"], ("cuda_pathfinder-1.7.0-py3-none-any.whl", "0" * 64)])
+    with pytest.raises(ValueError, match="wheelcache_offline_miss"):
+        wc._preflight_offline_closure(*args, ignore_installed=True, runtime_lock=_synthetic_lock(stage, missing))

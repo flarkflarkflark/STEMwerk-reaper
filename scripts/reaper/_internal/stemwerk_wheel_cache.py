@@ -1324,6 +1324,33 @@ def check_runtime_lock(items, lock: dict[str, dict], where: str) -> None:
                 raise ValueError(f"wheelcache_lock_violation:{where}:{item['file']}")
 
 
+def runtime_lock_constraints(lock: dict[str, dict]) -> str:
+    """pip constraints that hold every governed distribution to its locked version.
+
+    One name==version line for each governed distribution of the lock, the
+    transitive ones included (cuda-pathfinder is reached only through
+    cuda-bindings' range ~=1.1). Every resolution under the lock gets these,
+    so a resolver never plans another version of a protected distribution
+    because an index offers a newer one. The locked bytes themselves are
+    still enforced separately (use_locked_artifacts, check_runtime_lock).
+    A lock with two versions of one governed name is invalid.
+    """
+    pins: dict[str, str] = {}
+    for entry in lock.values():
+        if not _runtime_lock_governs(entry["name"]):
+            continue
+        if pins.setdefault(entry["name"], entry["version"]) != entry["version"]:
+            raise ValueError(f"wheelcache_lock_invalid:{entry['name']}")
+    return "".join(f"{name}=={version}\n" for name, version in sorted(pins.items()))
+
+
+def _write_lock_constraints(lock: dict[str, dict], directory: Path) -> Path:
+    staged = directory / ".runtime-lock-constraints.txt"
+    staged.write_text(runtime_lock_constraints(lock), encoding="utf-8")
+    os.chmod(staged, 0o400)
+    return staged
+
+
 def use_locked_artifacts(
     wanted: list[dict], lock: dict[str, dict], stage: Path, target: tuple[str, str] | None,
 ) -> tuple[list[dict], list[dict]]:
@@ -2120,7 +2147,7 @@ def _online_resolution_specs(specs: list[str], staged_wheels: dict) -> tuple[lis
 
 def _preflight_offline_closure(
     python_exe: str, specs: list[str], local: dict, pip_flags: list[str], constraint_bytes: bytes | None,
-    *, ignore_installed: bool,
+    *, ignore_installed: bool, runtime_lock: dict[str, dict] | None = None,
 ) -> None:
     """Resolve a hash-bound catalog before creating a cache lock or staging wheels."""
     missing, _ = _online_resolution_specs(specs, local["wheels"])
@@ -2141,6 +2168,8 @@ def _preflight_offline_closure(
         flags = [*pip_flags, "--no-cache-dir"]
         if constraint_bytes is not None:
             flags.extend(("-c", str(_write_constraints(constraint_bytes, scratch))))
+        if runtime_lock is not None:
+            flags.extend(("-c", str(_write_lock_constraints(runtime_lock, scratch))))
         report, failure = _resolve_in_stage(
             python_exe, scratch, flags, specs, ignore_installed=ignore_installed, catalog=catalog,
         )
@@ -2474,11 +2503,12 @@ def _acquire_online(
     Each record keeps apart the requested source, the effective hosts
     admitted while it was downloaded, the published checksum and its
     authority, and the locally computed digest.
-    With runtime_lock, no governed distribution in the resolved plan is
-    downloaded: each must name a locked artifact exactly, and the verified
-    copy of that artifact in the stage is used instead (use_locked_artifacts,
-    target = (py_abi, platform)). Anything else is refused before a byte is
-    downloaded.
+    With runtime_lock, the resolution is constrained to the locked version of
+    every governed distribution (runtime_lock_constraints), and no governed
+    distribution in the resolved plan is downloaded: each must name a locked
+    artifact exactly, and the verified copy of that artifact in the stage is
+    used instead (use_locked_artifacts, target = (py_abi, platform)).
+    Anything else is refused before a byte is downloaded.
     With locked (entries of a runtime lock), nothing is resolved: exactly
     those files are downloaded from their locked URLs under their locked
     digests, and each URL host must be allowed for the index.
@@ -2488,6 +2518,7 @@ def _acquire_online(
     allowed = _allowed_artifact_hosts(index_url)
     phases: dict[str, dict] = {}
     lock_artifacts_used: list[dict] = []
+    lock_constraints: list[str] = []
 
     def _close_phase(guard: _OriginGuard, phase: str) -> list[str]:
         refused = guard.hosts(phase, admitted=False)
@@ -2512,6 +2543,10 @@ def _acquire_online(
                 report_path = scratch / "report.json"
                 common = ["--only-binary=:all:", "--find-links", str(vstage), "--index-url", index_url,
                           "--cache-dir", str(scratch / "http")]
+                if runtime_lock is not None:
+                    lock_file = _write_lock_constraints(runtime_lock, scratch)
+                    lock_constraints = lock_file.read_text(encoding="utf-8").splitlines()
+                    common += ["-c", str(lock_file)]
                 cmd = _pip(python_exe, "install", "--dry-run", "--ignore-installed", "--report", str(report_path),
                            *common, *resolution_flags, *specs, *local_specs)
                 guard.phase = "resolution"
@@ -2609,7 +2644,7 @@ def _acquire_online(
     finally:
         if audit is not None:
             audit.append({"index_url": index_url, "allowed_hosts": sorted(allowed), "phases": phases,
-                          "lock_artifacts_used": lock_artifacts_used})
+                          "lock_constraints": lock_constraints, "lock_artifacts_used": lock_artifacts_used})
         shutil.rmtree(scratch, ignore_errors=True)
 
 
@@ -2712,7 +2747,7 @@ def cache_and_install(
         )
         _preflight_offline_closure(
             python_exe, [e["spec"] for e in entries], local, pip_flags, constraint_bytes,
-            ignore_installed=prepare_only,
+            ignore_installed=prepare_only, runtime_lock=lock_entries,
         )
 
     with _bucket_locks(bucket, shared):
@@ -2722,6 +2757,11 @@ def cache_and_install(
             os.chmod(vstage, 0o700)
             if constraint_bytes is not None:
                 pip_flags.extend(("-c", str(_write_constraints(constraint_bytes, vstage))))
+            stage_flags = list(pip_flags)
+            if lock_entries is not None:
+                # F1d: every resolution under the lock, from the stage or
+                # online, holds each governed distribution to its locked version.
+                stage_flags.extend(("-c", str(_write_lock_constraints(lock_entries, vstage))))
 
             staged = _stage_verified_sources(
                 vstage, bucket, extra_links, py_abi, plat, idx_slug,
@@ -2853,7 +2893,7 @@ def cache_and_install(
             failure = "roots_missing"
             if not missing_specs:
                 report, failure = _resolve_in_stage(
-                    python_exe, vstage, pip_flags, resolved_specs or specs, ignore_installed=prepare_only
+                    python_exe, vstage, stage_flags, resolved_specs or specs, ignore_installed=prepare_only
                 )
             cache_hit = report is not None
             if not cache_hit:
@@ -2879,7 +2919,7 @@ def cache_and_install(
                 if missing_specs:
                     raise _conflict_or(f"wheelcache_resolution_failed:{','.join(missing_specs)}")
                 report, failure = _resolve_in_stage(
-                    python_exe, vstage, pip_flags, resolved_specs, ignore_installed=prepare_only
+                    python_exe, vstage, stage_flags, resolved_specs, ignore_installed=prepare_only
                 )
                 if report is None:
                     raise _conflict_or(f"wheelcache_resolution_failed:{failure}")

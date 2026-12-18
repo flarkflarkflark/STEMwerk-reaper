@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -100,18 +103,24 @@ SPECS: Dict[tuple[str, str], WheelhouseSpec] = {
         ),
         index_url="https://download.pytorch.org/whl/cpu",
     ),
+    # F9: the NVIDIA main wheelhouse follows the runtime contract
+    # (stemwerk_components.json "cuda_profile") and the verified runtime lock of
+    # its torch profile, exactly as the online installer does; see
+    # main_cuda_pins(). These literals only document that contract: the build
+    # stops if they ever differ from it.
     ("main", "cuda"): WheelhouseSpec(
         requirements=(
-            "audio-separator[gpu]==0.23.0",
+            "audio-separator==0.23.0",
             "numpy==1.26.4",
-            "numba==0.59.1",
-            "llvmlite==0.42.0",
+            "numba==0.68.1",
+            "llvmlite==0.50.0",
             "scipy==1.17.1",
-            "onnxruntime",
-            "torch==2.5.1",
-            "torchvision==0.20.1",
-            "torchaudio==2.5.1",
+            "onnxruntime==1.29.0",
+            "torch==2.10.0+cu128",
+            "torchvision==0.25.0+cu128",
+            "torchaudio==2.10.0+cu128",
         ),
+        index_url="https://download.pytorch.org/whl/cu128",
     ),
     ("main", "rocm"): WheelhouseSpec(
         requirements=(
@@ -320,9 +329,78 @@ def main_rocm_pins(repo_root: Path, rocm_profile: Optional[str]) -> Dict[str, st
     return pins
 
 
+def wheel_cache_module(repo_root: Path):
+    sys.path.insert(0, str(repo_root / "scripts" / "reaper" / "_internal"))
+    import stemwerk_wheel_cache as wheel_cache
+
+    return wheel_cache
+
+
+def cuda_profile_contract(repo_root: Path) -> dict:
+    """The NVIDIA runtime contract the bootstrap and Component Setup install and verify."""
+    path = repo_root / "scripts" / "reaper" / "_internal" / "stemwerk_components.json"
+    return json.loads(path.read_text(encoding="utf-8"))["cuda_profile"]
+
+
+def main_cuda_lock(repo_root: Path) -> tuple[str, Dict[str, dict]]:
+    """The verified runtime lock the online installer applies to the main CUDA runtime.
+
+    The bootstrap selects the lock by the profile index (cu128) for the
+    managed CPython 3.12 on linux_x86_64; a bundle is for that target only.
+    """
+    profile = cuda_profile_contract(repo_root)
+    slug = profile["index_url"].rstrip("/").rsplit("/", 1)[-1]
+    try:
+        lock = wheel_cache_module(repo_root).load_runtime_lock(slug, "cp312", "linux_x86_64")
+    except ValueError as exc:
+        raise SystemExit(f"no verified runtime lock for the CUDA profile: {exc}") from None
+    locked = {entry["name"]: entry["version"] for entry in lock.values()}
+    for name in TORCH_REQUIREMENTS:
+        if locked.get(name) != profile[name]:
+            raise SystemExit(f"the {slug} runtime lock does not carry the contract's {name}=={profile[name]}")
+    return slug, lock
+
+
+def main_cuda_pins(repo_root: Path) -> Dict[str, str]:
+    """Exact main pins of the NVIDIA wheelhouse: the runtime contract plus the lock.
+
+    The contract's torch stack and non-torch pins, the bootstrap's
+    imageio-ffmpeg pin, and the locked version of every governed (protected
+    CUDA) distribution, the transitive ones included. Any disagreement
+    between these sources, or with SPECS, stops the build.
+    """
+    profile = cuda_profile_contract(repo_root)
+    pins = {name: profile[name] for name in TORCH_REQUIREMENTS}
+    pins.update({canonicalize_name(name): version for name, version
+                 in component_setup(repo_root)._expected_main_pins("cuda").items()})
+    text = (repo_root / "scripts" / "reaper" / "STEMwerk_Bootstrap_Linux.sh").read_text(encoding="utf-8")
+    shell = dict(re.findall(r'^([A-Z0-9_]+)="([^"$]*)"$', text, re.M))
+    pins["imageio-ffmpeg"] = shell.get("PINNED_IMAGEIO_FFMPEG_VERSION", "")
+    _, lock = main_cuda_lock(repo_root)
+    for line in wheel_cache_module(repo_root).runtime_lock_constraints(lock).splitlines():
+        name, _, version = line.partition("==")
+        if pins.setdefault(name, version) != version:
+            raise SystemExit(f"the runtime contract pins {name}=={pins[name]}, the lock {version}")
+    for requirement in SPECS[("main", "cuda")].requirements:
+        name, _, version = requirement.partition("==")
+        if pins.get(canonicalize_name(name)) != version:
+            raise SystemExit(f"SPECS main/cuda {requirement} differs from the runtime contract")
+    required = {*TORCH_REQUIREMENTS, "audio-separator", "imageio-ffmpeg", "librosa", "llvmlite", "numba", "numpy",
+                "onnx", "onnx2torch", "onnxruntime", "triton", "cuda-pathfinder"}
+    if not required <= pins.keys() or not all(re.fullmatch(r"\d[\w.+]*", v) for v in pins.values()):
+        raise SystemExit("cannot read the main CUDA pins from the runtime contract and lock")
+    return pins
+
+
 def wheelhouse_spec(repo_root: Path, runtime: str, backend: str, rocm_profile: Optional[str] = None) -> WheelhouseSpec:
     """The specification for one wheelhouse. Only ROCm has more than one profile."""
     spec = SPECS[(runtime, backend)]
+    if (runtime, backend) == ("main", "cuda"):
+        if rocm_profile:
+            raise SystemExit("--rocm-profile needs --backend rocm")
+        pins = main_cuda_pins(repo_root)
+        return WheelhouseSpec(requirements=tuple(f"{name}=={version}" for name, version in pins.items()),
+                              index_url=cuda_profile_contract(repo_root)["index_url"])
     if backend != "rocm":
         if rocm_profile:
             raise SystemExit("--rocm-profile needs --backend rocm")
@@ -437,6 +515,146 @@ def download_main_rocm(out_dir: Path, spec: WheelhouseSpec, pins: Dict[str, str]
         constraints.unlink(missing_ok=True)
 
 
+def lock_platform_args(lock: Dict[str, dict]) -> List[str]:
+    """--platform arguments for every platform tag the locked files carry.
+
+    pip does not widen an explicit --platform to older glibc tags, and some
+    locked NVIDIA wheels are manylinux_2_27 only; without their own tags the
+    resolver could not see them.
+    """
+    tags = set()
+    for entry in lock.values():
+        tags.update(entry["file"][:-4].split("-")[-1].split("."))
+    tags.discard("any")
+    args: List[str] = []
+    for tag in sorted(tags):
+        args += ["--platform", tag]
+    return args
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def fetch_locked_wheels(out_dir: Path, lock: Dict[str, dict], allowed_hosts: Set[str]) -> None:
+    """Every file of the runtime lock, with its locked SHA-256, from its locked URL only.
+
+    A file already in the house (from --extra-wheel-dir) is kept only when it
+    has the locked digest. No resolver ever chooses these files.
+    """
+    for entry in sorted(lock.values(), key=lambda e: e["file"]):
+        path = out_dir / entry["file"]
+        if path.exists():
+            if path.is_symlink() or not path.is_file() or sha256_file(path) != entry["sha256"]:
+                raise SystemExit(f"{entry['file']} in the wheelhouse is not the locked artifact")
+            continue
+        if entry["host"] not in allowed_hosts:
+            raise SystemExit(f"locked URL of {entry['file']} is not on an approved host: {entry['host']}")
+        partial = out_dir / f".{entry['file']}.part"
+        with urllib.request.urlopen(entry["url"], timeout=120) as response, partial.open("wb") as handle:
+            shutil.copyfileobj(response, handle, 1 << 20)
+        if sha256_file(partial) != entry["sha256"]:
+            partial.unlink()
+            raise SystemExit(f"{entry['file']} from its locked URL does not have the locked SHA-256")
+        partial.rename(path)
+
+
+def download_main_cuda(out_dir: Path, pins: Dict[str, str], lock: Dict[str, dict], governs) -> None:
+    """Fill the main NVIDIA wheelhouse as the online installer resolves it.
+
+    The locked files come from the lock alone (fetch_locked_wheels). pip
+    resolves the rest against PyPI with the house as find-links and every
+    pin, the governed lock versions included, as constraints. A governed
+    item of that plan is never downloaded: it must be a locked version, and
+    the locked file already in the house is used. Only the other items are
+    downloaded, each checked against the digest PyPI published for it.
+    """
+    if sys.version_info[:2] != (3, 12):
+        raise SystemExit("the main CUDA wheelhouse must be built with CPython 3.12, the version it is for")
+    locked = {(entry["name"], entry["version"]) for entry in lock.values()}
+    platform_args = [*TARGET_PLATFORM_ARGS, *TORCH_PLATFORM_ARGS, *lock_platform_args(lock)]
+    constraints = out_dir.parent / f".{out_dir.name}-constraints.txt"
+    report = out_dir.parent / f".{out_dir.name}-report.json"
+    constraints.write_text("".join(f"{n}=={v}\n" for n, v in pins.items()), encoding="utf-8")
+    roots = [f"{name}=={version}" for name, version in pins.items() if not governs(name)]
+    roots += [f"{name}=={pins[name]}" for name in TORCH_REQUIREMENTS]
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--dry-run", "--ignore-installed", "--report",
+                        str(report), "--target", str(out_dir.parent / ".resolver-check"), *platform_args,
+                        "--find-links", str(out_dir), "-c", str(constraints),
+                        *roots, "soundfile", "setuptools>=68", "wheel"], check=True)
+        plan = json.loads(report.read_text(encoding="utf-8")).get("install", [])
+        for item in plan:
+            name = canonicalize_name(item["metadata"]["name"])
+            version = item["metadata"]["version"]
+            if governs(name):
+                if (name, version) not in locked:
+                    raise SystemExit(f"the resolver planned {name}=={version}, which is not in the runtime lock")
+                continue
+            filename = Path(urllib.request.url2pathname(item["download_info"]["url"].split("/")[-1])).name
+            if (out_dir / filename).exists():
+                continue
+            subprocess.run([sys.executable, "-m", "pip", "download", "--dest", str(out_dir), "--no-deps",
+                            *platform_args, f"{name}=={version}"], check=True)
+            if not (out_dir / filename).is_file():
+                raise SystemExit(f"pip did not fetch the planned file {filename}")
+            published = ((item["download_info"].get("archive_info") or {}).get("hashes") or {}).get("sha256")
+            if published and sha256_file(out_dir / filename) != published:
+                raise SystemExit(f"{filename} does not have the SHA-256 its index published")
+    finally:
+        constraints.unlink(missing_ok=True)
+        report.unlink(missing_ok=True)
+        shutil.rmtree(out_dir.parent / ".resolver-check", ignore_errors=True)
+
+
+def check_main_cuda_house(out_dir: Path, lock: Dict[str, dict], governs) -> None:
+    """Every governed wheel of the house is a locked file with its locked digest, and every locked file is there."""
+    by_file = {entry["file"]: entry for entry in lock.values()}
+    for wheel in sorted(out_dir.glob("*.whl")):
+        ident = wheel_identity(wheel)
+        entry = by_file.get(wheel.name)
+        if entry is not None:
+            if sha256_file(wheel) != entry["sha256"]:
+                raise SystemExit(f"{wheel.name} in the wheelhouse is not the locked artifact")
+        elif ident is None or governs(ident[0]):
+            raise SystemExit(f"{wheel.name} is a protected CUDA distribution outside the runtime lock")
+    missing = sorted(f for f in by_file if not (out_dir / f).is_file())
+    if missing:
+        raise SystemExit(f"locked files missing from the wheelhouse: {', '.join(missing)}")
+
+
+def verify_main_cuda_steps(out_dir: Path, pins: Dict[str, str], lock: Dict[str, dict]) -> None:
+    """Resolve each main NVIDIA bootstrap step offline against the house, held to the contract and lock."""
+    def pinned(*names: str) -> List[str]:
+        return [f"{name}=={pins[name]}" for name in names]
+
+    verify_steps(out_dir, pins, platform_args=lock_platform_args(lock), steps=lambda c: (
+        ("bootstrap tools", ["pip", "setuptools", "wheel"], []),
+        ("torch stack", pinned(*TORCH_REQUIREMENTS), []),
+        ("torch stack and runtime pins", pinned(*TORCH_REQUIREMENTS, "numpy", "llvmlite", "numba", "librosa"), c),
+        ("stemwerk-core", ["soundfile", "setuptools>=68", "wheel"], c),
+        ("audio-separator", pinned("audio-separator"), c),
+        ("ONNX Runtime and FFmpeg", pinned("onnxruntime", "imageio-ffmpeg"), c),
+    ))
+
+
+def build_main_cuda(out_dir: Path, repo_root: Path) -> None:
+    pins = main_cuda_pins(repo_root)
+    slug, lock = main_cuda_lock(repo_root)
+    wheel_cache = wheel_cache_module(repo_root)
+    governs = wheel_cache._runtime_lock_governs
+    allowed = set(wheel_cache._allowed_artifact_hosts(cuda_profile_contract(repo_root)["index_url"]))
+    fetch_locked_wheels(out_dir, lock, allowed)
+    download_main_cuda(out_dir, pins, lock, governs)
+    check_main_cuda_house(out_dir, lock, governs)
+    verify_main_cuda_steps(out_dir, pins, lock)
+    print(f"main CUDA wheelhouse follows the {slug} runtime lock: {len(lock)} locked files")
+
+
 def verify_main_rocm_steps(out_dir: Path, pins: Dict[str, str]) -> None:
     """Resolve each main bootstrap step offline against the house."""
     def pinned(*names: str) -> List[str]:
@@ -465,7 +683,7 @@ def verify_drumsep_steps(out_dir: Path, pins: Dict[str, str]) -> None:
     ))
 
 
-def verify_steps(out_dir: Path, pins: Dict[str, str], steps) -> None:
+def verify_steps(out_dir: Path, pins: Dict[str, str], steps, platform_args: Optional[List[str]] = None) -> None:
     constraints = out_dir.parent / f".{out_dir.name}-constraints.txt"
     constraints.write_text("".join(f"{n}=={v}\n" for n, v in pins.items()), encoding="utf-8")
     try:
@@ -473,7 +691,7 @@ def verify_steps(out_dir: Path, pins: Dict[str, str], steps) -> None:
             cmd = [sys.executable, "-m", "pip", "install", "--isolated", "--disable-pip-version-check",
                    "--dry-run", "--ignore-installed", "--no-index", "--find-links", str(out_dir),
                    "--target", str(out_dir.parent / ".resolver-check"), *TARGET_PLATFORM_ARGS,
-                   *TORCH_PLATFORM_ARGS, *extra, *step_roots]
+                   *TORCH_PLATFORM_ARGS, *(platform_args or []), *extra, *step_roots]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode != 0:
                 raise SystemExit(f"wheelhouse does not resolve the {label} step offline:\n{proc.stderr[-2000:]}")
@@ -502,6 +720,8 @@ def main() -> int:
     if main_rocm:
         download_main_rocm(out_dir, spec, main_rocm)
         verify_main_rocm_steps(out_dir, main_rocm)
+    elif (args.runtime, args.backend) == ("main", "cuda"):
+        build_main_cuda(out_dir, repo_root)
     else:
         build_closure(out_dir, spec, roots, pins, skipped)
     if pins:
