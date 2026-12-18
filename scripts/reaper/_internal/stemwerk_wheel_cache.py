@@ -1302,7 +1302,7 @@ def load_runtime_lock(slug: str, py_abi: str, plat: str) -> dict[str, dict]:
         if parsed is None or not _SHA256_RE.fullmatch(sha256) or urlsplit(url).scheme != "https":
             raise ValueError(f"wheelcache_lock_invalid:{filename}")
         entries[filename] = {"name": parsed[0], "version": parsed[1], "file": filename,
-                             "sha256": sha256, "url": url, "host": urlsplit(url).netloc}
+                             "sha256": sha256, "url": url, "host": urlsplit(url).netloc, "slug": slug}
     return entries
 
 
@@ -1322,6 +1322,63 @@ def check_runtime_lock(items, lock: dict[str, dict], where: str) -> None:
             digest = item.get(key)
             if digest is not None and digest != entry["sha256"]:
                 raise ValueError(f"wheelcache_lock_violation:{where}:{item['file']}")
+
+
+def use_locked_artifacts(
+    wanted: list[dict], lock: dict[str, dict], stage: Path, target: tuple[str, str] | None,
+) -> tuple[list[dict], list[dict]]:
+    """Split a resolver plan into what may be acquired and the locked artifacts used in its place.
+
+    A governed distribution is never acquired from the resolver's URL. The
+    plan item must name a locked artifact exactly (canonical name, version
+    and file name); otherwise it is refused. In its place the verified copy
+    of that locked artifact already in the stage is used, after checking
+    again that its bytes have the locked SHA-256, that the wheel inside is
+    that distribution and version with tags equal to its file name, that it
+    is compatible with the target, and that its dependencies are allowed
+    for the lock's profile. A file name alone never qualifies: an index can
+    serve other bytes under the locked name (triton 3.6.0 on PyPI), and
+    those are never downloaded. A missing or different stage copy is refused.
+    """
+    _, _, _, Version, InvalidVersion = _packaging()
+
+    def same_version(a: str, b: str) -> bool:
+        try:
+            return Version(a) == Version(b)
+        except InvalidVersion:
+            return False
+
+    acquire, used = [], []
+    for item in wanted:
+        if not _runtime_lock_governs(item.get("name", "")):
+            acquire.append(item)
+            continue
+        entry = lock.get(item.get("file", ""))
+        if (entry is None or entry["name"] != _canonicalize_name(item["name"])
+                or not same_version(entry["version"], str(item.get("version", "")))):
+            raise ValueError(f"wheelcache_lock_violation:plan:{item.get('file', item['name'])}")
+        if target is None:
+            raise ValueError(f"wheelcache_lock_target_unknown:{entry['file']}")
+        abi, plat = target
+        path = stage / entry["file"]
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"wheelcache_lock_artifact_unavailable:{entry['file']}")
+        if _sha256_file(path) != entry["sha256"]:
+            raise ValueError(f"wheelcache_lock_violation:stage:{entry['file']}")
+        info = _verify_zip_wheel(path, expected_abi=abi, expected_platform=plat)
+        if (info is None or _canonicalize_name(info["name"]) != entry["name"]
+                or not same_version(info["version"], entry["version"])):
+            raise ValueError(f"wheelcache_lock_violation:identity:{entry['file']}")
+        if not wheel_matches_target(entry["file"], abi, plat) or not _requires_dist_compatible(
+                info["requires_dist"], entry["slug"], plat, expected_abi=abi):
+            raise ValueError(f"wheelcache_lock_violation:target:{entry['file']}")
+        used.append({"name": entry["name"], "version": entry["version"], "file": entry["file"],
+                     "sha256": entry["sha256"], "source": "stage:runtime_lock",
+                     "offered_url": item.get("url"), "offered_host": item.get("host"),
+                     "offered_sha256": item.get("published_sha256")})
+        print(f"wheelcache_lock_artifact_used:{entry['file']}:offered={item.get('host')}:"
+              f"{item.get('published_sha256') or 'unpublished'}", file=sys.stderr)
+    return acquire, used
 
 
 _BUNDLE_MANIFEST = "payload-manifest.txt"
@@ -2393,6 +2450,7 @@ def _acquire_online(
     local_specs: tuple[str, ...] = (),
     runtime_lock: dict[str, dict] | None = None,
     locked: list[dict] | None = None,
+    target: tuple[str, str] | None = None,
 ) -> list[dict]:
     """Origin-enforced, checksum-verified acquisition of exactly the resolved closure.
 
@@ -2416,8 +2474,11 @@ def _acquire_online(
     Each record keeps apart the requested source, the effective hosts
     admitted while it was downloaded, the published checksum and its
     authority, and the locally computed digest.
-    With runtime_lock, every governed distribution in the resolved plan must
-    be exactly a locked file; the check runs before a byte is downloaded.
+    With runtime_lock, no governed distribution in the resolved plan is
+    downloaded: each must name a locked artifact exactly, and the verified
+    copy of that artifact in the stage is used instead (use_locked_artifacts,
+    target = (py_abi, platform)). Anything else is refused before a byte is
+    downloaded.
     With locked (entries of a runtime lock), nothing is resolved: exactly
     those files are downloaded from their locked URLs under their locked
     digests, and each URL host must be allowed for the index.
@@ -2426,6 +2487,7 @@ def _acquire_online(
     scratch.mkdir(mode=0o700)
     allowed = _allowed_artifact_hosts(index_url)
     phases: dict[str, dict] = {}
+    lock_artifacts_used: list[dict] = []
 
     def _close_phase(guard: _OriginGuard, phase: str) -> list[str]:
         refused = guard.hosts(phase, admitted=False)
@@ -2488,7 +2550,7 @@ def _acquire_online(
                                    "hash_authority": urlsplit(index_url).netloc if published else None,
                                    "trust_on_first_use": False, "resolution_hosts": resolution_hosts})
                 if runtime_lock is not None:
-                    check_runtime_lock(wanted, runtime_lock, "plan")
+                    wanted, lock_artifacts_used = use_locked_artifacts(wanted, runtime_lock, vstage, target)
             if not wanted:
                 return []
             unhashed = [w for w in wanted if w["hash_source"] == "computed"]
@@ -2546,7 +2608,8 @@ def _acquire_online(
         return wanted
     finally:
         if audit is not None:
-            audit.append({"index_url": index_url, "allowed_hosts": sorted(allowed), "phases": phases})
+            audit.append({"index_url": index_url, "allowed_hosts": sorted(allowed), "phases": phases,
+                          "lock_artifacts_used": lock_artifacts_used})
         shutil.rmtree(scratch, ignore_errors=True)
 
 
@@ -2679,7 +2742,7 @@ def cache_and_install(
                         python_exe, vstage, tmp_path, index_url or _DEFAULT_INDEX_URL, flags, acquire_specs,
                         no_deps=deps_off, audit=origin_audit,
                         **({"local_specs": local_specs} if local_specs else {}),
-                        runtime_lock=lock_entries, locked=locked,
+                        runtime_lock=lock_entries, locked=locked, target=(py_abi, plat),
                     )
                     promoted = promote_downloaded_wheels(
                         tmp_path, bucket, py_abi, plat, idx_slug,

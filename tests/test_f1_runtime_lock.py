@@ -336,3 +336,184 @@ def test_cuda_prepare_step_fills_the_profile_bucket_from_the_lock():
     assert '_pm_lock="${_pm_idx##*/}"' in fn
     idx_call = fn.split('if [ -n "${_pm_idx}" ]; then', 1)[1].split("\n  elif", 1)[0]
     assert '${_pm_lock:+--runtime-lock "${_pm_lock}"}' in idx_call
+
+
+# ---------------------------------------------------------------------------
+# F1c: a lock-governed resolution never downloads a governed distribution
+# ---------------------------------------------------------------------------
+# R13 on bd4ab14e: the audio-separator step resolves against PyPI. pip prefers
+# the index candidate over the identical-version file already in the verified
+# stage, so the plan offered PyPI's triton-3.6.0 file: the locked file name,
+# other bytes. Governed plan items are now satisfied only by the verified
+# locked artifact in the stage; nothing governed is downloaded from the plan.
+
+TRITON_FILE = "triton-3.6.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+TRITON_PYPI_SHA256 = "74caf5e34b66d9f3a429af689c1c7128daba1d8208df60e81106b115c00d6fca"
+TARGET = ("cp312", "linux_x86_64")
+
+
+def _wheel(path: Path, *, dist: str = "triton", version: str = "3.6.0", meta_name: str | None = None,
+           meta_version: str | None = None, salt: bytes = b"pytorch build", requires=()) -> str:
+    """A minimal valid wheel; returns its sha256."""
+    import zipfile
+    tags = ("cp312-cp312-manylinux_2_27_x86_64", "cp312-cp312-manylinux_2_28_x86_64")
+    di = f"{dist}-{version}.dist-info"
+    meta = (f"Metadata-Version: 2.1\nName: {meta_name or dist}\nVersion: {meta_version or version}\n"
+            + "".join(f"Requires-Dist: {r}\n" for r in requires))
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(f"{dist}/__init__.py", salt)
+        zf.writestr(f"{di}/METADATA", meta)
+        zf.writestr(f"{di}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: false\n" + "".join(f"Tag: {t}\n" for t in tags))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.fixture
+def target_tags(monkeypatch):
+    monkeypatch.setattr(wc, "_TARGET_TAGS", {TARGET: frozenset(
+        {"cp312-cp312-manylinux_2_27_x86_64", "cp312-cp312-manylinux_2_28_x86_64", "py3-none-any"})})
+
+
+def _lock_with_triton(sha256: str) -> dict:
+    lock = {k: dict(v) for k, v in _lock().items()}
+    lock[TRITON_FILE]["sha256"] = sha256
+    return lock
+
+
+def _pypi_plan(command):
+    # As pip reports it: PyPI publishes triton's own digest with the link.
+    Path(command[command.index("--report") + 1]).write_text(json.dumps({"install": [
+        {"download_info": {"url": "https://files.pythonhosted.org/p/audio_separator-0.23.0-py3-none-any.whl"},
+         "metadata": {"name": "audio-separator", "version": "0.23.0"}},
+        {"download_info": {"url": f"https://files.pythonhosted.org/p/{TRITON_FILE}",
+                           "archive_info": {"hashes": {"sha256": TRITON_PYPI_SHA256}}},
+         "metadata": {"name": "triton", "version": "3.6.0"}},
+    ]}), encoding="utf-8")
+
+
+def _acquire_audio_separator(tmp_path, monkeypatch, lock, *, target=TARGET):
+    calls = []
+
+    def fake_run_pip(command, *, cwd, capture=False, guard=None):
+        calls.append(command)
+        if "--dry-run" in command:
+            _pypi_plan(command)
+        else:
+            req = Path(command[command.index("-r") + 1]).read_text(encoding="utf-8") if "-r" in command else ""
+            assert TRITON_FILE not in " ".join(command) and "triton" not in req, \
+                "a governed distribution was downloaded from the plan"
+            (Path(command[command.index("--dest") + 1]) / "audio_separator-0.23.0-py3-none-any.whl").write_bytes(b"as")
+        return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+    monkeypatch.setattr(wc, "_run_pip", fake_run_pip)
+    monkeypatch.setattr(wc, "_pypi_published_sha256", lambda guard, name, filename: hashlib.sha256(b"as").hexdigest())
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    audit = []
+    records = wc._acquire_online(sys.executable, tmp_path / "stage", dest, "https://pypi.org/simple", [],
+                                 ["audio-separator==0.23.0"], no_deps=False, audit=audit, runtime_lock=lock,
+                                 target=target)
+    return records, audit, calls, dest
+
+
+def test_same_named_triton_with_other_bytes_is_never_downloaded_and_the_locked_artifact_is_used(
+        tmp_path, monkeypatch, target_tags):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    locked_sha = _wheel(stage / TRITON_FILE)
+    records, audit, calls, dest = _acquire_audio_separator(tmp_path, monkeypatch, _lock_with_triton(locked_sha))
+    assert [r["file"] for r in records] == ["audio_separator-0.23.0-py3-none-any.whl"]
+    assert sorted(p.name for p in dest.iterdir()) == ["audio_separator-0.23.0-py3-none-any.whl"]
+    used = audit[0]["lock_artifacts_used"]
+    assert [(u["file"], u["sha256"], u["offered_sha256"], u["source"]) for u in used] == [
+        (TRITON_FILE, locked_sha, TRITON_PYPI_SHA256, "stage:runtime_lock")]
+    assert all(TRITON_FILE not in " ".join(c) for c in calls if "--dry-run" not in c)
+
+
+def test_the_real_lock_refuses_pypi_triton_bytes_in_the_stage(tmp_path, monkeypatch, target_tags):
+    # The same file name with PyPI's bytes is not the locked artifact: refused, never installed.
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    assert _wheel(stage / TRITON_FILE, salt=b"pypi build") != TRITON_PYTORCH_SHA256
+    with pytest.raises(ValueError, match=f"wheelcache_lock_violation:stage:{TRITON_FILE}"):
+        _acquire_audio_separator(tmp_path, monkeypatch, _lock())
+
+
+def test_a_missing_locked_artifact_is_refused_not_downloaded(tmp_path, monkeypatch, target_tags):
+    (tmp_path / "stage").mkdir()
+    with pytest.raises(ValueError, match=f"wheelcache_lock_artifact_unavailable:{TRITON_FILE}"):
+        _acquire_audio_separator(tmp_path, monkeypatch, _lock())
+
+
+@pytest.mark.parametrize("wheel_kwargs", [
+    {"meta_name": "not-triton"},          # file name and digest right, distribution wrong
+    {"meta_version": "3.6.1"},            # file name and digest right, version wrong
+])
+def test_file_name_and_digest_alone_do_not_qualify_a_locked_artifact(tmp_path, monkeypatch, target_tags, wheel_kwargs):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    sha = _wheel(stage / TRITON_FILE, **wheel_kwargs)
+    with pytest.raises(ValueError, match=f"wheelcache_lock_violation:identity:{TRITON_FILE}"):
+        _acquire_audio_separator(tmp_path, monkeypatch, _lock_with_triton(sha))
+
+
+def test_a_locked_artifact_incompatible_with_the_target_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(wc, "_TARGET_TAGS", {TARGET: frozenset({"cp312-cp312-manylinux_2_17_x86_64"})})
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    sha = _wheel(stage / TRITON_FILE)
+    with pytest.raises(ValueError, match=f"wheelcache_lock_violation:(identity|target):{TRITON_FILE}"):
+        _acquire_audio_separator(tmp_path, monkeypatch, _lock_with_triton(sha))
+
+
+def test_a_locked_artifact_with_dependencies_outside_its_profile_is_refused(tmp_path, monkeypatch, target_tags):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    sha = _wheel(stage / TRITON_FILE, requires=("torch-directml",))
+    with pytest.raises(ValueError, match=f"wheelcache_lock_violation:target:{TRITON_FILE}"):
+        _acquire_audio_separator(tmp_path, monkeypatch, _lock_with_triton(sha))
+
+
+def test_a_governed_plan_item_with_another_version_under_the_locked_name_is_refused(tmp_path, monkeypatch, target_tags):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    sha = _wheel(stage / TRITON_FILE)
+
+    def fake_run_pip(command, *, cwd, capture=False, guard=None):
+        assert "--dry-run" in command
+        _fake_report(Path(command[command.index("--report") + 1]), [
+            ("triton", "3.6.1", f"https://files.pythonhosted.org/p/{TRITON_FILE}")])
+        return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+    monkeypatch.setattr(wc, "_run_pip", fake_run_pip)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with pytest.raises(ValueError, match=f"wheelcache_lock_violation:plan:{TRITON_FILE}"):
+        wc._acquire_online(sys.executable, stage, dest, "https://pypi.org/simple", [], ["triton"], no_deps=False,
+                           runtime_lock=_lock_with_triton(sha), target=TARGET)
+
+
+def test_without_a_known_target_a_governed_plan_item_is_refused(tmp_path, monkeypatch, target_tags):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    sha = _wheel(stage / TRITON_FILE)
+    with pytest.raises(ValueError, match=f"wheelcache_lock_target_unknown:{TRITON_FILE}"):
+        _acquire_audio_separator(tmp_path, monkeypatch, _lock_with_triton(sha), target=None)
+
+
+def test_a_pypi_index_step_under_the_lock_passes_its_target_to_acquisition(tmp_path, monkeypatch):
+    target = wc.python_target_info(sys.executable)
+    if (target["abi"], wc.normalize_platform(target["system"], target["machine"])) != TARGET:
+        pytest.skip("the cu128 lock is verified for cp312 linux_x86_64 only")
+    seen = {}
+
+    def fake_acquire_online(*args, **kwargs):
+        seen.update(index=args[3], runtime_lock=kwargs.get("runtime_lock"), target=kwargs.get("target"),
+                    locked=kwargs.get("locked"))
+        raise ValueError("stop_after_acquisition_plan")
+
+    monkeypatch.setattr(wc, "_acquire_online", fake_acquire_online)
+    monkeypatch.setattr(wc, "is_offline_env", lambda: False)
+    with pytest.raises(ValueError, match="stop_after_acquisition_plan"):
+        wc.cache_and_install(sys.executable, tmp_path / "cache", ["audio-separator==0.23.0"], backend="cuda",
+                             torch_bucket="cu128", prepare_only=True, runtime_lock="cu128")
+    assert seen == {"index": "https://pypi.org/simple", "runtime_lock": _lock(), "target": TARGET, "locked": None}
