@@ -27184,6 +27184,18 @@ function checkQuickPreset()
         local preset = reaper.GetExtState(EXT_SECTION, "quick_preset")
         reaper.DeleteExtState(EXT_SECTION, "quick_preset", false)
 
+        -- F5: a toolbar action selects its own workflow. Start from the
+        -- Normal Stems state (as the dialog's preset shortcuts do), so a
+        -- workflow restored from the persisted or session state (e.g. a Plus
+        -- workflow) never carries over into this run.
+        clearDialogWorkflowSelection()
+        local function selectQuickWorkflow(mode, source)
+            SETTINGS.workflowMode = mode
+            SETTINGS.workflowSource = source
+            reaper.SetExtState(EXT_SECTION, "active_workflow_mode", mode, false)
+            reaper.SetExtState(EXT_SECTION, "active_workflow_source", source, false)
+        end
+
         if preset == "karaoke" or preset == "instrumental" then
             applyPresetKaraoke()
         elseif preset == "vocals" then
@@ -27198,14 +27210,11 @@ function checkQuickPreset()
         elseif preset == "all" then
             applyPresetAll()
         elseif preset == DKS_WORKFLOW.SOURCE_EXTRACT then
-            reaper.SetExtState(EXT_SECTION, "active_workflow_mode", DKS_WORKFLOW.WORKFLOW_DRUMKIT, false)
-            reaper.SetExtState(EXT_SECTION, "active_workflow_source", DKS_WORKFLOW.SOURCE_EXTRACT, false)
+            selectQuickWorkflow(DKS_WORKFLOW.WORKFLOW_DRUMKIT, DKS_WORKFLOW.SOURCE_EXTRACT)
         elseif preset == DKS_WORKFLOW.WORKFLOW_DRUMKIT or DKS_WORKFLOW.isDirectPreset(preset) then
-            reaper.SetExtState(EXT_SECTION, "active_workflow_mode", DKS_WORKFLOW.WORKFLOW_DRUMKIT, false)
-            reaper.SetExtState(EXT_SECTION, "active_workflow_source", DKS_WORKFLOW.SOURCE_DIRECT, false)
+            selectQuickWorkflow(DKS_WORKFLOW.WORKFLOW_DRUMKIT, DKS_WORKFLOW.SOURCE_DIRECT)
         elseif preset == DEREVERB_WORKFLOW.WORKFLOW_DEREVERB then
-            reaper.SetExtState(EXT_SECTION, "active_workflow_mode", DEREVERB_WORKFLOW.WORKFLOW_DEREVERB, false)
-            reaper.SetExtState(EXT_SECTION, "active_workflow_source", DEREVERB_WORKFLOW.SOURCE_NORMAL, false)
+            selectQuickWorkflow(DEREVERB_WORKFLOW.WORKFLOW_DEREVERB, DEREVERB_WORKFLOW.SOURCE_NORMAL)
         end
 
         return true  -- Quick mode, skip dialog

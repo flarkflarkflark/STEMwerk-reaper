@@ -274,8 +274,14 @@ prepare_main_torch_wheelcache() {
   if [ -d "${BUNDLED_PAYLOAD_DIR}/wheels/main" ]; then
     set -- --find-links "${BUNDLED_PAYLOAD_DIR}/wheels/main"
   fi
+  # F1: the CUDA profile bucket is filled from its verified runtime lock only.
+  _pm_lock=""
+  if [ "${_pm_mode}" = "cuda" ] && [ -n "${_pm_idx}" ] \
+      && command -v is_managed_python_312_linux_x86_64 >/dev/null 2>&1 && is_managed_python_312_linux_x86_64; then
+    _pm_lock="${_pm_idx##*/}"
+  fi
   if [ -n "${_pm_idx}" ]; then
-    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- "$@" --index-url "${_pm_idx}" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
+    STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only ${_pm_lock:+--runtime-lock "${_pm_lock}"} --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend "${_pm_mode}" -- "$@" --index-url "${_pm_idx}" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
   elif [ "${_pm_mode}" = "cpu" ]; then
     STEMWERK_ACTIVE_MAIN_TORCH_CACHE="$("${VENV_PY}" -B "${_wc_helper}" pip-install --prepare-only --python "${VENV_PY}" --cache-dir "${_wc_dir}" --backend cpu -- "$@" --index-url "https://download.pytorch.org/whl/cpu" "${_pm_t}" "${_pm_v}" "${_pm_a}" 2>>"${LOG_FILE}" || true)"
   elif [ "${_pm_mode}" = "cuda" ]; then
@@ -407,8 +413,23 @@ pip_install_with_scope() {
     if [ "${STEMWERK_WHEELCACHE_PREFLIGHT:-}" = "1" ]; then
       set -- --prepare-only "$@"
     fi
-    "${_py}" -B "${_wc_helper}" pip-install --python "${_py}" --cache-dir "${_wc_dir}" --backend "${BACKEND:-${COMPONENT_BACKEND:-}}" "$@"
-    return $?
+    # F1: the main CUDA runtime is governed by the verified runtime lock of its
+    # torch profile. Every torch-family or CUDA distribution must be a locked
+    # file from its locked origin; the helper refuses any other.
+    if [ "${_scope}" = "main" ] && [ "${BACKEND:-${COMPONENT_BACKEND:-}}" = "cuda" ] && [ -n "${SELECTED_TORCH_INDEX:-}" ] \
+        && command -v is_managed_python_312_linux_x86_64 >/dev/null 2>&1 && is_managed_python_312_linux_x86_64; then
+      set -- --runtime-lock "${SELECTED_TORCH_INDEX##*/}" "$@"
+    fi
+    _wc_rc=0
+    "${_py}" -B "${_wc_helper}" pip-install --python "${_py}" --cache-dir "${_wc_dir}" --backend "${BACKEND:-${COMPONENT_BACKEND:-}}" "$@" || _wc_rc=$?
+    # Status 4 is a policy refusal (unapproved origin, wrong backend artifact,
+    # runtime lock violation). It is never retried another way.
+    if [ "${_wc_rc}" -eq 4 ]; then
+      log_step "wheelcache_policy_refusal: ${_scope} provisioning stopped; no fallback is attempted"
+      set_status "deps_failed" "wheelcache_policy_refusal"
+      exit 1
+    fi
+    return "${_wc_rc}"
   fi
   if [ -n "${_dir}" ]; then
     log_step "wheelcache_bundle_integrity: verified wheelcache helper unavailable"
@@ -3294,9 +3315,10 @@ else
       log_stage "Installing CUDA torch"
       prepare_main_torch_wheelcache "cuda" "${SELECTED_TORCH_INDEX}"
       install_linux_torch_stack "cuda" || {
-        _torch_rc=$?
+        # F1: without the pinned CUDA torch stack nothing downstream may be
+        # resolved; a later step would otherwise pull an unpinned torch.
         set_status "deps_failed" "torch_cuda_install_failed"
-        [ "${_torch_rc}" -ne 3 ] || exit 1
+        exit 1
       }
       # NV-02A: the pinned local-version wheels must remain visible to the
       # downstream download resolver, including dependency repair. PyPI stays
@@ -3569,6 +3591,13 @@ for name in ("torch","torchvision","torchaudio"):
 PY
       } > "${CONSTRAINTS_FILE}"
       log_step "CUDA/NVIDIA package overrides blocked via constraints"
+    else
+      # F1: without an importable pinned torch there is nothing to constrain
+      # the downstream resolution to; audio-separator and the core would pull
+      # an unpinned torch and CUDA runtime. Stop instead.
+      log_step "torch_missing_before_downstream: no pinned torch stack in the runtime; downstream installs refused"
+      set_status "deps_failed" "torch_missing_before_downstream"
+      exit 1
     fi
 
     enforce_runtime_python_pins || set_status "deps_failed" "runtime_python_pins_failed"

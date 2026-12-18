@@ -1136,6 +1136,194 @@ def is_offline_env() -> bool:
 _TRUSTED_VENDOR_WHEELS = {
     "diffq-0.2.4-cp312-cp312-linux_x86_64.whl": "b829202cba2df9883815f95323f1d40294d657dd9c7a7d1c9706b57932d0a203",
 }
+# Verified runtime locks. A lock names, for one torch profile bucket, every
+# artifact of the pinned torch stack closure with its SHA-256 and the exact
+# approved-origin URL it is acquired from. With --runtime-lock, the profile
+# bucket is filled from these URLs only (no live index resolution), and in
+# every operation each torch-family or accelerator distribution that would be
+# downloaded or installed must be exactly a locked file. Provenance of the
+# cu128 lock: each digest equals the digest the named origin publishes for that
+# file (PyTorch index for torch/torchvision/torchaudio/triton, PyPI for the
+# rest) and the digest of the closure verified on 2026-12-02.
+_RUNTIME_LOCKS = {
+    "cu128": {
+        "py_abi": "cp312",
+        "platform": "linux_x86_64",
+        "files": {
+        "cuda_bindings-12.9.4-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl": (
+            "fda147a344e8eaeca0c6ff113d2851ffca8f7dfc0a6c932374ee5c47caa649c8",
+            "https://files.pythonhosted.org/packages/a9/c1/dabe88f52c3e3760d861401bb994df08f672ec893b8f7592dc91626adcf3/cuda_bindings-12.9.4-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+        ),
+        "cuda_pathfinder-1.6.0-py3-none-any.whl": (
+            "1503af579d8379c24bdd65528379bc57039b0455be9f5f9686cf8e473a1fce51",
+            "https://files.pythonhosted.org/packages/fc/b4/d088047afe39827556df21118cac9ffd20cc3f968c99a7681494d1eb333c/cuda_pathfinder-1.6.0-py3-none-any.whl",
+        ),
+        "filelock-4.2.4-py3-none-any.whl": (
+            "301241438c57936ef93f4243a94f2559022268bfcf9b375a9a72eb0f8db8358e",
+            "https://files.pythonhosted.org/packages/e0/1b/5e74289a1878e666bb4b65fe5805a04cafcac2aa5f519ef1ead67ef91c56/filelock-4.2.4-py3-none-any.whl",
+        ),
+        "fsspec-2026.9.0-py3-none-any.whl": (
+            "8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f",
+            "https://files.pythonhosted.org/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl",
+        ),
+        "jinja2-3.1.6-py3-none-any.whl": (
+            "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67",
+            "https://files.pythonhosted.org/packages/62/a1/3d680cbfd5f4b8f15abc1d571870c5fc3e594bb582bc3b64ea099db13e56/jinja2-3.1.6-py3-none-any.whl",
+        ),
+        "markupsafe-3.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl": (
+            "d6dd0be5b5b189d31db7cda48b91d7e0a9795f31430b7f271219ab30f1d3ac9d",
+            "https://files.pythonhosted.org/packages/3c/2e/8d0c2ab90a8c1d9a24f0399058ab8519a3279d1bd4289511d74e909f060e/markupsafe-3.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+        ),
+        "mpmath-1.3.0-py3-none-any.whl": (
+            "a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c",
+            "https://files.pythonhosted.org/packages/43/e3/7d92a15f894aa0c9c4b49b8ee9ac9850d6e63b03c9c32c0367a13ae62209/mpmath-1.3.0-py3-none-any.whl",
+        ),
+        "networkx-3.7-py3-none-any.whl": (
+            "e3fd2c13a7814cee3746340d8d7f8598a67f16a58bf47fb7f8793fab6efca1b0",
+            "https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl",
+        ),
+        "numpy-2.5.4-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl": (
+            "fbde6962867ee75b48b0ee29b2b9372ec5d617799dbaf38e82dc0596f2f7738a",
+            "https://files.pythonhosted.org/packages/43/a3/c799c62e19c337e6d3770b08e475887fb30ce8477d3c09efca6b2f0228a6/numpy-2.5.4-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+        ),
+        "nvidia_cublas_cu12-12.8.4.1-py3-none-manylinux_2_27_x86_64.whl": (
+            "8ac4e771d5a348c551b2a426eda6193c19aa630236b418086020df5ba9667142",
+            "https://files.pythonhosted.org/packages/dc/61/e24b560ab2e2eaeb3c839129175fb330dfcfc29e5203196e5541a4c44682/nvidia_cublas_cu12-12.8.4.1-py3-none-manylinux_2_27_x86_64.whl",
+        ),
+        "nvidia_cuda_cupti_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+            "ea0cb07ebda26bb9b29ba82cda34849e73c166c18162d3913575b0c9db9a6182",
+            "https://files.pythonhosted.org/packages/f8/02/2adcaa145158bf1a8295d83591d22e4103dbfd821bcaf6f3f53151ca4ffa/nvidia_cuda_cupti_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        ),
+        "nvidia_cuda_nvrtc_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl": (
+            "a7756528852ef889772a84c6cd89d41dfa74667e24cca16bb31f8f061e3e9994",
+            "https://files.pythonhosted.org/packages/05/6b/32f747947df2da6994e999492ab306a903659555dddc0fbdeb9d71f75e52/nvidia_cuda_nvrtc_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+        ),
+        "nvidia_cuda_runtime_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+            "adade8dcbd0edf427b7204d480d6066d33902cab2a4707dcfc48a2d0fd44ab90",
+            "https://files.pythonhosted.org/packages/0d/9b/a997b638fcd068ad6e4d53b8551a7d30fe8b404d6f1804abf1df69838932/nvidia_cuda_runtime_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        ),
+        "nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl": (
+            "949452be657fa16687d0930933f032835951ef0892b37d2d53824d1a84dc97a8",
+            "https://files.pythonhosted.org/packages/ba/51/e123d997aa098c61d029f76663dedbfb9bc8dcf8c60cbd6adbe42f76d049/nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl",
+        ),
+        "nvidia_cufft_cu12-11.3.3.83-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+            "4d2dd21ec0b88cf61b62e6b43564355e5222e4a3fb394cac0db101f2dd0d4f74",
+            "https://files.pythonhosted.org/packages/1f/13/ee4e00f30e676b66ae65b4f08cb5bcbb8392c03f54f2d5413ea99a5d1c80/nvidia_cufft_cu12-11.3.3.83-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        ),
+        "nvidia_cufile_cu12-1.13.1.3-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+            "1d069003be650e131b21c932ec3d8969c1715379251f8d23a1860554b1cb24fc",
+            "https://files.pythonhosted.org/packages/bb/fe/1bcba1dfbfb8d01be8d93f07bfc502c93fa23afa6fd5ab3fc7c1df71038a/nvidia_cufile_cu12-1.13.1.3-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        ),
+        "nvidia_curand_cu12-10.3.9.90-py3-none-manylinux_2_27_x86_64.whl": (
+            "b32331d4f4df5d6eefa0554c565b626c7216f87a06a4f56fab27c3b68a830ec9",
+            "https://files.pythonhosted.org/packages/fb/aa/6584b56dc84ebe9cf93226a5cde4d99080c8e90ab40f0c27bda7a0f29aa1/nvidia_curand_cu12-10.3.9.90-py3-none-manylinux_2_27_x86_64.whl",
+        ),
+        "nvidia_cusolver_cu12-11.7.3.90-py3-none-manylinux_2_27_x86_64.whl": (
+            "4376c11ad263152bd50ea295c05370360776f8c3427b30991df774f9fb26c450",
+            "https://files.pythonhosted.org/packages/85/48/9a13d2975803e8cf2777d5ed57b87a0b6ca2cc795f9a4f59796a910bfb80/nvidia_cusolver_cu12-11.7.3.90-py3-none-manylinux_2_27_x86_64.whl",
+        ),
+        "nvidia_cusparse_cu12-12.5.8.93-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+            "1ec05d76bbbd8b61b06a80e1eaf8cf4959c3d4ce8e711b65ebd0443bb0ebb13b",
+            "https://files.pythonhosted.org/packages/c2/f5/e1854cb2f2bcd4280c44736c93550cc300ff4b8c95ebe370d0aa7d2b473d/nvidia_cusparse_cu12-12.5.8.93-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        ),
+        "nvidia_cusparselt_cu12-0.7.1-py3-none-manylinux2014_x86_64.whl": (
+            "f1bb701d6b930d5a7cea44c19ceb973311500847f81b634d802b7b539dc55623",
+            "https://files.pythonhosted.org/packages/56/79/12978b96bd44274fe38b5dde5cfb660b1d114f70a65ef962bcbbed99b549/nvidia_cusparselt_cu12-0.7.1-py3-none-manylinux2014_x86_64.whl",
+        ),
+        "nvidia_nccl_cu12-2.27.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+            "ad730cf15cb5d25fe849c6e6ca9eb5b76db16a80f13f425ac68d8e2e55624457",
+            "https://files.pythonhosted.org/packages/6e/89/f7a07dc961b60645dbbf42e80f2bc85ade7feb9a491b11a1e973aa00071f/nvidia_nccl_cu12-2.27.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        ),
+        "nvidia_nvjitlink_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl": (
+            "81ff63371a7ebd6e6451970684f916be2eab07321b73c9d244dc2b4da7f73b88",
+            "https://files.pythonhosted.org/packages/f6/74/86a07f1d0f42998ca31312f998bd3b9a7eff7f52378f4f270c8679c77fb9/nvidia_nvjitlink_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+        ),
+        "nvidia_nvshmem_cu12-3.4.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+            "042f2500f24c021db8a06c5eec2539027d57460e1c1a762055a6554f72c369bd",
+            "https://files.pythonhosted.org/packages/b5/09/6ea3ea725f82e1e76684f0708bbedd871fc96da89945adeba65c3835a64c/nvidia_nvshmem_cu12-3.4.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        ),
+        "nvidia_nvtx_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+            "5b17e2001cc0d751a5bc2c6ec6d26ad95913324a4adb86788c944f8ce9ba441f",
+            "https://files.pythonhosted.org/packages/a2/eb/86626c1bbc2edb86323022371c39aa48df6fd8b0a1647bc274577f72e90b/nvidia_nvtx_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        ),
+        "pillow-13.0.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl": (
+            "42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca",
+            "https://files.pythonhosted.org/packages/e6/99/fdf65cc539e266ab93546c261bdf98411fe165c6e4e13f9dbf597097192b/pillow-13.0.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+        ),
+        "setuptools-84.2.1-py3-none-any.whl": (
+            "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2",
+            "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl",
+        ),
+        "sympy-1.14.0-py3-none-any.whl": (
+            "e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5",
+            "https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl",
+        ),
+        "torch-2.10.0+cu128-cp312-cp312-manylinux_2_28_x86_64.whl": (
+            "628e89bd5110ced7debee2a57c69959725b7fbc64eab81a39dd70e46c7e28ba5",
+            "https://download-r2.pytorch.org/whl/cu128/torch-2.10.0%2Bcu128-cp312-cp312-manylinux_2_28_x86_64.whl",
+        ),
+        "torchaudio-2.10.0+cu128-cp312-cp312-manylinux_2_28_x86_64.whl": (
+            "d26b91a173cee6db9abff68b48d64236950ffc5628d06448ecdd7ac56841e10a",
+            "https://download-r2.pytorch.org/whl/cu128/torchaudio-2.10.0%2Bcu128-cp312-cp312-manylinux_2_28_x86_64.whl",
+        ),
+        "torchvision-0.25.0+cu128-cp312-cp312-manylinux_2_28_x86_64.whl": (
+            "1255a0ca2bf987acf9f103b96c5c4cfe3415fc4a1eef17fa08af527a04a4f573",
+            "https://download-r2.pytorch.org/whl/cu128/torchvision-0.25.0%2Bcu128-cp312-cp312-manylinux_2_28_x86_64.whl",
+        ),
+        "triton-3.6.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl": (
+            "6f5928e6d44c34a97bbe164cceddc0ef2007121c89ebcfba5415cf452de7ee9f",
+            "https://download-r2.pytorch.org/whl/triton-3.6.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+        ),
+        "typing_extensions-4.16.0-py3-none-any.whl": (
+            "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+            "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+        ),
+        },
+    },
+}
+
+
+def _runtime_lock_governs(name: str) -> bool:
+    """Torch-family and accelerator distributions may only ever come from the lock."""
+    pkg = _canonicalize_name(name)
+    return pkg in _TORCH_CORE_PACKAGES or _is_accelerator_dependency(pkg) is not None
+
+
+def load_runtime_lock(slug: str, py_abi: str, plat: str) -> dict[str, dict]:
+    """Lock entries by filename; refuses an unknown lock or a target it was not verified for."""
+    lock = _RUNTIME_LOCKS.get(slug)
+    if lock is None:
+        raise ValueError(f"wheelcache_lock_unknown:{slug}")
+    if lock["py_abi"] != py_abi or lock["platform"] != plat:
+        raise ValueError(f"wheelcache_lock_target_mismatch:{slug}:{py_abi}-{plat}")
+    entries = {}
+    for filename, (sha256, url) in lock["files"].items():
+        parsed = parse_wheel_filename(filename)
+        if parsed is None or not _SHA256_RE.fullmatch(sha256) or urlsplit(url).scheme != "https":
+            raise ValueError(f"wheelcache_lock_invalid:{filename}")
+        entries[filename] = {"name": parsed[0], "version": parsed[1], "file": filename,
+                             "sha256": sha256, "url": url, "host": urlsplit(url).netloc}
+    return entries
+
+
+def check_runtime_lock(items, lock: dict[str, dict], where: str) -> None:
+    """Refuse any governed distribution that is not exactly a locked file.
+
+    items: dicts with "name" and "file" and, where known, "sha256" (a digest
+    that will be or was installed) or "published_sha256" (an index digest).
+    """
+    for item in items:
+        if not _runtime_lock_governs(item.get("name", "")):
+            continue
+        entry = lock.get(item.get("file", ""))
+        if entry is None or entry["name"] != _canonicalize_name(item["name"]):
+            raise ValueError(f"wheelcache_lock_violation:{where}:{item.get('file', item['name'])}")
+        for key in ("sha256", "published_sha256"):
+            digest = item.get(key)
+            if digest is not None and digest != entry["sha256"]:
+                raise ValueError(f"wheelcache_lock_violation:{where}:{item['file']}")
+
+
 _BUNDLE_MANIFEST = "payload-manifest.txt"
 _BUNDLE_IDENTITY = "bundle-identity.json"
 
@@ -2203,6 +2391,8 @@ def _acquire_online(
     no_deps: bool,
     audit: list[dict] | None = None,
     local_specs: tuple[str, ...] = (),
+    runtime_lock: dict[str, dict] | None = None,
+    locked: list[dict] | None = None,
 ) -> list[dict]:
     """Origin-enforced, checksum-verified acquisition of exactly the resolved closure.
 
@@ -2226,6 +2416,11 @@ def _acquire_online(
     Each record keeps apart the requested source, the effective hosts
     admitted while it was downloaded, the published checksum and its
     authority, and the locally computed digest.
+    With runtime_lock, every governed distribution in the resolved plan must
+    be exactly a locked file; the check runs before a byte is downloaded.
+    With locked (entries of a runtime lock), nothing is resolved: exactly
+    those files are downloaded from their locked URLs under their locked
+    digests, and each URL host must be allowed for the index.
     """
     scratch = dest.parent / f"{dest.name}.resolve"
     scratch.mkdir(mode=0o700)
@@ -2242,46 +2437,58 @@ def _acquire_online(
 
     try:
         with _OriginGuard(allowed) as guard:
-            report_path = scratch / "report.json"
-            common = ["--only-binary=:all:", "--find-links", str(vstage), "--index-url", index_url,
-                      "--cache-dir", str(scratch / "http")]
-            cmd = _pip(python_exe, "install", "--dry-run", "--ignore-installed", "--report", str(report_path),
-                       *common, *resolution_flags, *specs, *local_specs)
-            guard.phase = "resolution"
-            proc = _run_pip(cmd, cwd=scratch, capture=True, guard=guard)
-            resolution_hosts = _close_phase(guard, "resolution")
-            if proc.returncode != 0:
-                lines = [line for line in (proc.stderr or "").splitlines() if line.strip()]
-                print(f"wheelcache_online_resolution:{lines[-1].strip() if lines else proc.returncode}", file=sys.stderr)
-                raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-            stage_root = vstage.resolve()
-            local_urls = {spec.rsplit(" @ ", 1)[1] for spec in local_specs}
-            wanted: list[dict] = []
-            for item in report.get("install", []):
-                info = item.get("download_info") or {}
-                url = urlsplit(str(info.get("url", "")))
-                name = _canonicalize_name((item.get("metadata") or {}).get("name", ""))
-                version = str((item.get("metadata") or {}).get("version", ""))
-                if item.get("is_direct") and url.geturl() not in local_urls:
-                    raise ValueError(f"wheelcache_direct_reference_rejected:{name}")
-                if url.scheme == "file" and not url.netloc:
-                    path = Path(unquote(url.path))
-                    if path.parent.resolve() != stage_root or not path.is_file():
+            if locked is not None:
+                wanted = []
+                for entry in locked:
+                    if urlsplit(entry["url"]).scheme != "https" or entry["host"] not in allowed:
+                        raise ValueError(f"wheelcache_unauthorized_origin:{entry['name']}:{entry['host']}")
+                    wanted.append({"name": entry["name"], "version": entry["version"], "url": entry["url"],
+                                   "host": entry["host"], "file": entry["file"], "hash_source": "runtime_lock",
+                                   "published_sha256": entry["sha256"], "hash_authority": "runtime_lock",
+                                   "trust_on_first_use": False, "resolution_hosts": []})
+            else:
+                report_path = scratch / "report.json"
+                common = ["--only-binary=:all:", "--find-links", str(vstage), "--index-url", index_url,
+                          "--cache-dir", str(scratch / "http")]
+                cmd = _pip(python_exe, "install", "--dry-run", "--ignore-installed", "--report", str(report_path),
+                           *common, *resolution_flags, *specs, *local_specs)
+                guard.phase = "resolution"
+                proc = _run_pip(cmd, cwd=scratch, capture=True, guard=guard)
+                resolution_hosts = _close_phase(guard, "resolution")
+                if proc.returncode != 0:
+                    lines = [line for line in (proc.stderr or "").splitlines() if line.strip()]
+                    print(f"wheelcache_online_resolution:{lines[-1].strip() if lines else proc.returncode}", file=sys.stderr)
+                    raise ValueError(f"wheelcache_download_failed:{proc.returncode}")
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                stage_root = vstage.resolve()
+                local_urls = {spec.rsplit(" @ ", 1)[1] for spec in local_specs}
+                wanted: list[dict] = []
+                for item in report.get("install", []):
+                    info = item.get("download_info") or {}
+                    url = urlsplit(str(info.get("url", "")))
+                    name = _canonicalize_name((item.get("metadata") or {}).get("name", ""))
+                    version = str((item.get("metadata") or {}).get("version", ""))
+                    if item.get("is_direct") and url.geturl() not in local_urls:
+                        raise ValueError(f"wheelcache_direct_reference_rejected:{name}")
+                    if url.scheme == "file" and not url.netloc:
+                        path = Path(unquote(url.path))
+                        if path.parent.resolve() != stage_root or not path.is_file():
+                            raise ValueError(f"wheelcache_unverified_source:{name}")
+                        continue
+                    if url.scheme != "https" or url.netloc not in allowed:
+                        raise ValueError(f"wheelcache_unauthorized_origin:{name}:{url.scheme}://{url.netloc}")
+                    digest = ((info.get("archive_info") or {}).get("hashes") or {}).get("sha256")
+                    published = isinstance(digest, str) and bool(_SHA256_RE.fullmatch(digest))
+                    if not Path(unquote(url.path)).name.endswith(".whl"):
                         raise ValueError(f"wheelcache_unverified_source:{name}")
-                    continue
-                if url.scheme != "https" or url.netloc not in allowed:
-                    raise ValueError(f"wheelcache_unauthorized_origin:{name}:{url.scheme}://{url.netloc}")
-                digest = ((info.get("archive_info") or {}).get("hashes") or {}).get("sha256")
-                published = isinstance(digest, str) and bool(_SHA256_RE.fullmatch(digest))
-                if not Path(unquote(url.path)).name.endswith(".whl"):
-                    raise ValueError(f"wheelcache_unverified_source:{name}")
-                wanted.append({"name": name, "version": version, "url": url._replace(fragment="").geturl(),
-                               "host": url.netloc, "file": Path(unquote(url.path)).name,
-                               "hash_source": "index" if published else "computed",
-                               "published_sha256": digest if published else None,
-                               "hash_authority": urlsplit(index_url).netloc if published else None,
-                               "trust_on_first_use": False, "resolution_hosts": resolution_hosts})
+                    wanted.append({"name": name, "version": version, "url": url._replace(fragment="").geturl(),
+                                   "host": url.netloc, "file": Path(unquote(url.path)).name,
+                                   "hash_source": "index" if published else "computed",
+                                   "published_sha256": digest if published else None,
+                                   "hash_authority": urlsplit(index_url).netloc if published else None,
+                                   "trust_on_first_use": False, "resolution_hosts": resolution_hosts})
+                if runtime_lock is not None:
+                    check_runtime_lock(wanted, runtime_lock, "plan")
             if not wanted:
                 return []
             unhashed = [w for w in wanted if w["hash_source"] == "computed"]
@@ -2363,6 +2570,7 @@ def cache_and_install(
     binary_flags: list[str] | None = None,
     torch_bucket: str | None = None,
     constraints_sha256: str | None = None,
+    runtime_lock: str | None = None,
 ) -> dict:
     try:
         target = python_target_info(python_exe)
@@ -2379,6 +2587,11 @@ def cache_and_install(
     if target_env is None:
         target_env = _marker_environment_for(py_abi, plat)
     idx_slug = normalize_index_slug(index_url, backend)
+    lock_entries = None
+    if runtime_lock is not None:
+        lock_entries = load_runtime_lock(runtime_lock, py_abi, plat)
+        if idx_slug not in {runtime_lock, "pypi"}:
+            raise ValueError(f"wheelcache_lock_target_mismatch:{runtime_lock}:{idx_slug}")
     if torch_bucket is not None:
         torch_bucket = torch_bucket.strip()
         if not re.fullmatch(r"[A-Za-z0-9._-]+", torch_bucket) or not _torch_profile_slug(torch_bucket):
@@ -2459,13 +2672,14 @@ def cache_and_install(
             downloaded: list[str] = []
 
             def _acquire(acquire_specs: list[str], flags: list[str], *, deps_off: bool,
-                         local_specs: tuple[str, ...] = ()) -> None:
+                         local_specs: tuple[str, ...] = (), locked: list[dict] | None = None) -> None:
                 with tempfile.TemporaryDirectory(prefix=".tmp-dl-", dir=bucket) as tmp:
                     tmp_path = Path(tmp)
                     records = _acquire_online(
                         python_exe, vstage, tmp_path, index_url or _DEFAULT_INDEX_URL, flags, acquire_specs,
                         no_deps=deps_off, audit=origin_audit,
                         **({"local_specs": local_specs} if local_specs else {}),
+                        runtime_lock=lock_entries, locked=locked,
                     )
                     promoted = promote_downloaded_wheels(
                         tmp_path, bucket, py_abi, plat, idx_slug,
@@ -2587,10 +2801,17 @@ def cache_and_install(
                     print(f"wheelcache_offline_resolution:{failure}", file=sys.stderr)
                     raise _conflict_or(f"wheelcache_offline_miss:{detail}")
                 resolution_flags = [f for f in pip_flags if f not in {"--upgrade", "--force-reinstall"}]
-                missing, local = _online_resolution_specs(resolved_specs, staged_wheels)
-                if missing or (local and not no_deps):
-                    _acquire(missing, resolution_flags, deps_off=no_deps,
-                             local_specs=tuple(local) if not no_deps else ())
+                if lock_entries is not None and idx_slug == runtime_lock:
+                    # The profile bucket is filled from the lock only: no live
+                    # index resolution, so index link changes cannot alter it.
+                    locked = [e for e in lock_entries.values() if e["file"] not in staged_wheels]
+                    if locked:
+                        _acquire([], [], deps_off=True, locked=locked)
+                else:
+                    missing, local = _online_resolution_specs(resolved_specs, staged_wheels)
+                    if missing or (local and not no_deps):
+                        _acquire(missing, resolution_flags, deps_off=no_deps,
+                                 local_specs=tuple(local) if not no_deps else ())
                 missing_specs = _roots_staged()
                 if missing_specs:
                     raise _conflict_or(f"wheelcache_resolution_failed:{','.join(missing_specs)}")
@@ -2604,6 +2825,8 @@ def cache_and_install(
                 report, vstage, staged_wheels,
                 expected_abi=py_abi, expected_platform=plat, target_env=target_env, conflicts=conflicts,
             )
+            if lock_entries is not None:
+                check_runtime_lock(closure, lock_entries, "closure")
             print(
                 f"wheelcache_staged_bytes={accounting.get('staged_bytes', 0)} "
                 f"wheelcache_reflinked_bytes={accounting.get('reflinked_bytes', 0)} "
@@ -2773,6 +2996,13 @@ def _write_audit_record(record: dict) -> None:
         pass
 
 
+_POLICY_REFUSALS = (
+    "wheelcache_unauthorized_origin",
+    "wheelcache_incompatible_backend_wheel:",
+    "wheelcache_lock_",
+)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="STEMwerk shared managed wheelcache")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2786,6 +3016,8 @@ def main(argv=None) -> int:
                       help="torch-profile bucket slug this operation selected; authorizes that sibling only")
     inst.add_argument("--constraints-sha256", default=None,
                       help="required SHA-256 of the constraints file bytes")
+    inst.add_argument("--runtime-lock", default=None,
+                      help="verified runtime lock (torch profile slug) that governs this operation")
     inst.add_argument("pip_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
 
@@ -2871,6 +3103,7 @@ def main(argv=None) -> int:
                 binary_flags=binary_flags,
                 torch_bucket=args.torch_bucket or None,
                 constraints_sha256=args.constraints_sha256 or None,
+                runtime_lock=args.runtime_lock or None,
             )
             if args.prepare_only:
                 print(outcome["bucket"])
@@ -2885,6 +3118,10 @@ def main(argv=None) -> int:
             elif error.startswith(("wheelcache_bundle_integrity:", "wheelcache_bundle_identity_untrusted:",
                                    "wheelcache_artifact_conflict:")):
                 status = 3
+            elif error.startswith(_POLICY_REFUSALS):
+                # A refused origin, a wrong backend artifact or a lock violation
+                # is never retried another way: callers stop provisioning.
+                status = 4
             _write_audit_record({**audit, "status": status, "error": str(exc)})
             return status
         except OSError as exc:
