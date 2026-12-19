@@ -1,7 +1,8 @@
 -- Exercise the real Setup view, shared STEMwerk UI modules, async probe lifecycle,
 -- Auto/CPU/ROCm runtime selection, RX 9070 labelling, and localized theme names.
 local root, lang, theme, dark, output, scenario = table.unpack(arg)
-local cudaScenario = scenario == "apply_cuda" or scenario == "apply_cuda_partial"
+local toggleScenario = scenario == "cuda_drum_toggle"
+local cudaScenario = scenario == "apply_cuda" or scenario == "apply_cuda_partial" or toggleScenario
 local partialScenario = scenario == "apply_partial" or scenario == "apply_cuda_partial"
 local provFailScenario = scenario == "apply_provisioning_failed"
 local replanScenario = scenario == "apply_replan"
@@ -381,8 +382,9 @@ componentModule.open({
     confirm = function() return true end,
     chooseSource = function() return "/tmp/mock-plus-models" end,
     onFrame = function(frame) observed = frame end,
-    launch = function(action, selection, backend, source, verifyOnly, planId)
-        dispatched[#dispatched + 1] = { action = action, selection = selection, backend = backend, planId = planId }
+    launch = function(action, selection, backend, source, verifyOnly, planId, drumRuntime)
+        dispatched[#dispatched + 1] = { action = action, selection = selection, backend = backend, planId = planId,
+            drumRuntime = drumRuntime }
         if action == "inspect" then
             -- Simulate multi-tick asynchronous probe (hardware -> runtime -> models -> done)
             pollQueue = {
@@ -569,6 +571,31 @@ elseif scenario == "other_navi48" then
     assert(not settled:find("\nROCm\n", 1, true), "unqualified Navi 48 must not offer ROCm radio option")
 elseif scenario == "installed_ready" then
     assert(settled:gsub("\n", " "):find(text("components_st_ready"), 1, true), "expected Installed · Verified · Ready badge")
+elseif toggleScenario then
+    -- CUDA DrumSep is an explicit, optional choice: offered only with Drum Separation and the CUDA main runtime.
+    local toggle = text("components_drum_runtime_cuda")
+    local function lastPlan()
+        for i = #dispatched, 1, -1 do
+            if dispatched[i].action == "plan" then return dispatched[i] end
+        end
+    end
+    assert(not allText():find(toggle, 1, true), "no CUDA DrumSep choice without Drum Separation")
+    clickLabel(text("components_drum_separation"))
+    stepFrame()
+    assert(allText():find(toggle, 1, true), "the CUDA DrumSep choice must be offered with the CUDA main runtime")
+    assert(lastPlan().selection:find("drum_separation", 1, true) and lastPlan().drumRuntime == nil,
+        "selecting Drum Separation alone must keep the saved DrumSep runtime")
+    clickLabel(toggle)
+    stepFrame()
+    assert(lastPlan().drumRuntime == "cuda", "turning the choice on must request CUDA DrumSep explicitly")
+    clickLabel(toggle)
+    stepFrame()
+    assert(lastPlan().drumRuntime == "cpu", "turning the choice off must request the CPU DrumSep runtime explicitly")
+    clickLabel(text("components_runtime_cpu"), 450)
+    stepFrame()
+    assert(lastPlan().backend == "cpu" and lastPlan().drumRuntime == nil,
+        "no DrumSep runtime request without the CUDA main runtime")
+    assert(not allText():find(toggle, 1, true), "the CUDA DrumSep choice is hidden without the CUDA main runtime")
 elseif scenario == "timeout" then
     assert(settled:find("RX 9070", 1, true), "expected RX 9070 hardware badge")
     clickLabel(text("components_vocal_dereverb"))

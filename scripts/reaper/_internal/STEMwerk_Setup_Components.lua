@@ -382,6 +382,8 @@ function M.open(ctx)
     local details = ids[1] or "normal_stems"
     local viewMode = "plan" -- plan | component | diagnostics
     local backendMode = ctx.canApply and "auto" or "cpu"
+    -- nil keeps the saved DrumSep runtime choice; "cpu" or "cuda" is an explicit choice in this session.
+    local drumRuntime = nil
     local focus, scroll, pageScroll = 1, 0, 0
     local panelMax, pageMax = 0, 0
     local panelScrollState = { dragging = false, dragOffset = 0 }
@@ -718,7 +720,7 @@ function M.open(ctx)
                 .. " [" .. requested() .. "] · " .. backendDisplayName(effectiveBackend()))
         end
         job = ctx.launch(action, requested(), backendMode, confirmed and confirmed.source, verifyOnly,
-            confirmed and confirmed.planId)
+            confirmed and confirmed.planId, effectiveBackend() == "cuda" and drumRuntime or nil)
         if not job then
             activeProgress = nil
             if action == "plan" and applyOperation then
@@ -842,6 +844,7 @@ function M.open(ctx)
             if applyOperation then finishReconciliation(result) else sessionProvisionedOk = false; retainFailedReadiness(result) end
             local supported = supportedBackends()
             if action == "inspect" then
+                drumRuntime = nil
                 for _, id in ipairs(ids) do
                     selected[id] = contains(view.state and view.state.selected, id) or (id == "normal_stems")
                 end
@@ -2014,6 +2017,24 @@ function M.open(ctx)
                 end, tr("components_tooltip_details"))
 
             cursor = cursor + rowH + rowGap
+
+            -- CUDA DrumSep is an optional runtime: an explicit choice, offered only with the CUDA main runtime.
+            if id == "drum_separation" and ctx.canApply and isSel and effectiveBackend() == "cuda"
+                and contains(supportedBackends(), "cuda") then
+                local choice = drumRuntime or (view and view.drum_runtime) or "cpu"
+                local optH = S(27)
+                drawRadioOption("drum_runtime_cuda", tr("components_drum_runtime_cuda"), choice == "cuda",
+                    statusX, cursor, statusW, optH, focus == (#buttons + 1), function()
+                        if not job then
+                            drumRuntime = (choice == "cuda") and "cpu" or "cuda"
+                            clearStatusAfterUserChange()
+                            viewMode = "plan"
+                            scroll = 0
+                            launch("plan", false)
+                        end
+                    end, tr("components_tooltip_drum_runtime_cuda"))
+                cursor = cursor + optH + rowGap
+            end
         end
 
         -- The document uses the remaining height, with page fallback on very short clients.

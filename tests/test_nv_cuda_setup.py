@@ -167,13 +167,13 @@ def test_incremental_clean_provisioning_preserves_shared_resources_and_receipts(
         if mode == "component-main":
             py = base / ".venv/bin/python"; py.parent.mkdir(parents=True); py.touch()
             probes.update({name: {"cpu": True, "cuda": True} for name in ("main", "viperx", "foxjoy")})
-        elif mode == "drumsep-cuda-runtime":
-            assert backend == "cuda"
-            py = setup.drum_python(base, "cuda"); py.parent.mkdir(parents=True); py.touch()
-            setup.drum_marker_path(base, "cuda").write_text(f"STATUS=ok\nDRUMSEP_MODEL_STATUS=ok\nDRUMSEP_PYTHON={py}\n")
-            probes["drum_sources"] = {"cuda": {"cpu": True, "cuda": True}}
+        elif mode == "drumsep-runtime":
+            assert backend == "cpu"
+            py = setup.drum_python(base, "cpu"); py.parent.mkdir(parents=True); py.touch()
+            setup.drum_marker_path(base, "cpu").write_text(f"STATUS=ok\nDRUMSEP_MODEL_STATUS=ok\nDRUMSEP_PYTHON={py}\n")
+            probes["drum_sources"] = {"cpu": {"cpu": True}}
         elif mode == "drumsep-verify-only":
-            assert backend in {"cpu", "cuda"} and kw["drum_source"] == "cuda"
+            assert backend == "cpu"
             return "ok"
         else: pytest.fail("Unexpected provisioning path: " + mode)
     monkeypatch.setattr(setup, "bootstrap", bootstrap)
@@ -189,21 +189,25 @@ def test_incremental_clean_provisioning_preserves_shared_resources_and_receipts(
         plan = setup.make_plan(selected, cache, "Linux", "x86_64")
         assert setup.apply_selection(base, cache, plan, "Linux", "x86_64", "auto", None, lambda _: None) == {}
         state = setup.load_state(base, cache, "Linux", "x86_64")
-        expected = "cuda"
+        expected = "cpu" if cid == "drum_separation" else "cuda"
         assert state["component_verification"][cid] == {**state["component_verification"][cid], "status": "ok", "backend": expected}
-    assert [call for call in bootstraps if call[0] != "drumsep-verify-only"] == [("component-main", "cuda"), ("drumsep-cuda-runtime", "cuda")]
+    assert [call for call in bootstraps if call[0] != "drumsep-verify-only"] == [("component-main", "cuda"), ("drumsep-runtime", "cpu")]
     assert len(transfers) == len(set(transfers)) == 14
     state = setup.load_state(base, cache, "Linux", "x86_64")
     assert state["backend"] == "cuda"
-    assert setup.verified_drum_source(base, cache, state, "cpu") == ("cuda", None)
+    assert setup.verified_drum_source(base, cache, state, "cpu") == ("cpu", None)
     missing = copy.deepcopy(state); missing.pop("drum_verification")
     assert setup.verified_drum_source(base, cache, missing, "cpu")[1] == "receipt_missing"
     invalid = copy.deepcopy(state); invalid["drum_verification"]["cpu"]["identity"] = "0" * 64
     assert setup.verified_drum_source(base, cache, invalid, "cpu")[1] == "runtime_changed"
     ready = setup.readiness(plan, probes, base, [GPU], cache=cache, state=state)
-    assert ready["drum_separation"]["cuda"] == "ready"
+    # CUDA DrumSep is an optional runtime here: available to opt in to, never installed by default.
+    assert ready["drum_separation"]["cuda"] == "not_installed"
     assert ready["drum_separation"]["cpu"] == "ready"
-    assert setup.verified_drum_source(base, cache, state, "cuda") == ("cuda", None)
+    # Without an explicit opt-in, the CUDA main runtime keeps the verified CPU DrumSep runtime.
+    assert ready["drum_separation"]["backend_map"] == {"cuda": "cpu"}
+    assert setup.verified_drum_source(base, cache, state, "cuda")[0] is None
+    assert not setup.drum_python(base, "cuda").exists() and "drum_runtime" not in state
     estimate = setup.compute_storage_estimate(base, setup.make_plan(selected, cache, "Linux", "x86_64"), ready,
         {"cached_bytes": 0, "torch_cached_bytes": 0}, "cuda")
     assert estimate["runtime_needed"] is False and estimate["model_storage_delta_bytes"] == 0
@@ -213,11 +217,138 @@ def test_cuda_drum_verification_only_and_unknown_runtime_estimate():
     plan = {"components": ["normal_stems", "drum_separation"], "model_bytes": 0, "download_bytes": 0,
             "local_bytes": 0, "model_space_peak_bytes": 0, "free_model_bytes": 100}
     state = {"selected": plan["components"]}
-    ready = {"normal_stems": {"cuda": "ready"}, "drum_separation": {"cpu": "ready", "cuda": "backend_unverified"}}
+    ready = {"normal_stems": {"cuda": "ready"}, "drum_separation": {"cpu": "runtime_unverified", "cuda": "unsupported"}}
     assert setup.can_verify_drum_only(plan, state, ready, "cuda")
     est = setup.compute_storage_estimate(Path("/unused"), plan, ready, {"cached_bytes": 0, "torch_cached_bytes": 0}, "cuda")
     assert est["runtime_needed"] and est["runtime_download_bytes"] is None
 
+
+
+def _nvidia_cpu_drum_install(tmp_path, monkeypatch, backend_mode="auto"):
+    """An NVIDIA install with a verified CUDA main runtime and the verified CPU DrumSep runtime."""
+    base, cache = tmp_path / "base", tmp_path / "models"
+    cache.mkdir()
+    probes = {name: {"cpu": True, "cuda": True} for name in ("main", "viperx", "foxjoy")}
+    probes["drum_sources"] = {"cpu": {"cpu": True}}
+    calls = []
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)
+    monkeypatch.setattr(setup, "detected_amd", lambda: [])
+    monkeypatch.setattr(setup, "detected_cuda", lambda: [GPU])
+    monkeypatch.setattr(setup, "asset_status", lambda p, a: "ok")
+    monkeypatch.setattr(setup, "runtime_probes", lambda *_: copy.deepcopy(probes))
+    monkeypatch.setattr(setup, "verify_models", lambda *a: None)
+    identities = {"cpu": "a" * 64, "rocm": "b" * 64, "cuda": "d" * 64}
+    monkeypatch.setattr(setup, "drum_identity", lambda base, cache, source, **kw: identities[source])
+    for name in (".venv", ".venv-drumsep"):
+        python = base / name / "bin/python"
+        python.parent.mkdir(parents=True)
+        python.touch()
+    (base / "state").mkdir()
+    setup.drum_marker_path(base, "cpu").write_text("STATUS=ok\nDRUMSEP_MODEL_STATUS=ok\n")
+
+    def bootstrap(base, cache, mode, backend, **kw):
+        calls.append((mode, backend, kw.get("drum_source")))
+        if mode == "drumsep-cuda-runtime":
+            assert backend == "cuda"
+            python = setup.drum_python(base, "cuda")
+            python.parent.mkdir(parents=True)
+            python.touch()
+            setup.drum_marker_path(base, "cuda").write_text("STATUS=ok\nDRUMSEP_MODEL_STATUS=ok\n")
+            probes["drum_sources"]["cuda"] = {"cpu": True, "cuda": True}
+        elif mode != "drumsep-verify-only":
+            pytest.fail("Unexpected provisioning path: " + mode)
+        return "ok"
+
+    monkeypatch.setattr(setup, "bootstrap", bootstrap)
+    selected = ["normal_stems", "drum_separation"]
+    setup.save_state(base, {
+        "schema": 1, "selected": selected, "owned": [], "ambiguous": [],
+        "backend_mode": backend_mode, "backend": "cuda",
+        "drum_verification": {"cpu": {"status": "ok", "source": "cpu", "identity": "a" * 64}},
+        "component_verification": {"normal_stems": {"status": "ok", "backend": "cuda"},
+                                   "drum_separation": {"status": "ok", "backend": "cpu"}},
+    })
+    return base, cache, selected, calls
+
+
+def _drum_plan(base, cache, selected, backend, drum_runtime="saved"):
+    plan = setup.make_plan(selected, cache, "Linux", "x86_64")
+    state = setup.load_state(base, cache, "Linux", "x86_64")
+    preference = setup.drum_runtime_preference(state, drum_runtime)
+    probes = setup.runtime_probes(base, "Linux")
+    ready = setup.readiness(plan, probes, base, [GPU], cache=cache, state=state, drum_runtime=preference)
+    effective = setup.resolve_backend(backend, "Linux", [GPU])
+    return plan, setup.planned_operations(base, plan, plan, state, effective, probes, ready,
+                                          verify_only=False, drum_runtime=preference)
+
+
+@pytest.mark.parametrize("backend", ["auto", "cuda"])
+def test_cuda_main_runtime_alone_never_plans_cuda_drumsep(tmp_path, monkeypatch, backend):
+    # A saved or explicit CUDA main runtime is not a DrumSep opt-in: the plan stays empty.
+    base, cache, selected, calls = _nvidia_cpu_drum_install(tmp_path, monkeypatch, backend_mode=backend)
+    plan, operations = _drum_plan(base, cache, selected, backend)
+    assert operations["runtime"] == {}
+    assert setup.apply_selection(base, cache, plan, "Linux", "x86_64", backend, None, lambda _: None) == {}
+    assert [call[0] for call in calls] == ["drumsep-verify-only"]
+    state = setup.load_state(base, cache, "Linux", "x86_64")
+    assert "drum_runtime" not in state and not setup.drum_python(base, "cuda").exists()
+    assert state["component_verification"]["drum_separation"]["backend"] == "cpu"
+
+
+def test_explicit_cuda_drumsep_opt_in_is_planned_recorded_and_kept(tmp_path, monkeypatch):
+    base, cache, selected, calls = _nvidia_cpu_drum_install(tmp_path, monkeypatch, backend_mode="cuda")
+    plan, operations = _drum_plan(base, cache, selected, "cuda", "cuda")
+    assert operations["runtime"] == {
+        "drum_separation": {"mode": "drumsep-cuda-runtime", "backend": "cuda", "action": "install"}}
+    # The explicit choice is part of the authorization; the saved choice gives another plan.
+    ids = {setup.plan_identity(base, cache, "Linux", "x86_64", selected, "cuda", "cuda", operations,
+                               verify_only=False, drum_runtime=request) for request in ("saved", "cuda")}
+    assert len(ids) == 2
+    errors = setup.apply_selection(base, cache, plan, "Linux", "x86_64", "cuda", None, lambda _: None,
+                                   drum_runtime="cuda")
+    assert errors == {}
+    assert [call[:2] for call in calls] == [("drumsep-cuda-runtime", "cuda")]
+    state = setup.load_state(base, cache, "Linux", "x86_64")
+    assert state["drum_runtime"] == "cuda"
+    assert state["component_verification"]["drum_separation"]["backend"] == "cuda"
+    assert state["drum_verification"]["cuda"]["source"] == "cuda"
+    # The independently verified CPU receipt survives the CUDA install.
+    assert state["drum_verification"]["cpu"] == {"status": "ok", "source": "cpu", "identity": "a" * 64}
+    # An installed and verified CUDA DrumSep is kept: later plans are empty and verify it, never reinstall it.
+    for backend in ("auto", "cuda"):
+        plan, operations = _drum_plan(base, cache, selected, backend)
+        assert operations["runtime"] == {}
+    del calls[:]
+    assert setup.apply_selection(base, cache, plan, "Linux", "x86_64", "cuda", None, lambda _: None) == {}
+    assert [call[0] for call in calls] == ["drumsep-verify-only"]
+    assert setup.load_state(base, cache, "Linux", "x86_64")["drum_runtime"] == "cuda"
+
+
+def test_cuda_drumsep_opt_out_keeps_files_and_stops_offering_cuda(tmp_path, monkeypatch):
+    base, cache, selected, calls = _nvidia_cpu_drum_install(tmp_path, monkeypatch, backend_mode="cuda")
+    plan, _ = _drum_plan(base, cache, selected, "cuda", "cuda")
+    assert setup.apply_selection(base, cache, plan, "Linux", "x86_64", "cuda", None, lambda _: None,
+                                 drum_runtime="cuda") == {}
+    plan, operations = _drum_plan(base, cache, selected, "cuda", "cpu")
+    assert operations["runtime"] == {}
+    assert setup.apply_selection(base, cache, plan, "Linux", "x86_64", "cuda", None, lambda _: None,
+                                 drum_runtime="cpu") == {}
+    state = setup.load_state(base, cache, "Linux", "x86_64")
+    assert "drum_runtime" not in state and "cuda" not in state["drum_verification"]
+    assert setup.verified_drum_source(base, cache, state, "cuda")[0] is None
+    assert setup.drum_python(base, "cuda").exists()
+    assert setup.verified_drum_source(base, cache, state, "cpu")[0] in {"cpu", "cuda"}
+
+
+@pytest.mark.parametrize("hardware,backend", [([], "cpu"), ([AMD], "rocm"), ([AMD], "auto")])
+def test_cuda_drumsep_request_requires_the_cuda_main_runtime(hardware, backend):
+    effective = setup.resolve_backend(backend, "Linux", hardware)
+    with pytest.raises(ValueError, match="drum_runtime_requires_cuda"):
+        setup.check_drum_runtime_request("cuda", effective)
+    setup.check_drum_runtime_request("cpu", effective)
+    setup.check_drum_runtime_request("saved", effective)
+    # AMD and CPU hosts keep their own DrumSep runtime whatever was saved.
+    assert setup.drum_target(effective, "cuda") == effective
 
 def test_bootstrap_exact_profile_and_index_without_running_installer(tmp_path):
     log = tmp_path / "calls"
@@ -284,6 +415,14 @@ def test_verified_cu128_cache_reuse_never_crosses_index_or_abi(tmp_path):
 def test_native_setup_harness_reconciles_cuda_main_and_cpu_drum(language, scenario):
     p = subprocess.run(["lua", str(ROOT / "tests/support/run_modular_setup_headless.lua"),
                         str(ROOT), language, "classic", "dark", "", scenario],
+                       capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout + p.stderr
+
+
+@pytest.mark.parametrize("language", ["en", "nl", "de"])
+def test_native_setup_offers_cuda_drumsep_only_as_an_explicit_choice(language):
+    p = subprocess.run(["lua", str(ROOT / "tests/support/run_modular_setup_headless.lua"),
+                        str(ROOT), language, "classic", "dark", "", "cuda_drum_toggle"],
                        capture_output=True, text=True)
     assert p.returncode == 0, p.stdout + p.stderr
 

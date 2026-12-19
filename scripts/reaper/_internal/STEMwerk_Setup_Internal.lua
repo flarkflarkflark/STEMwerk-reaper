@@ -11585,11 +11585,16 @@ do
         end
         local PROBE_TIMEOUT_S = 45
         local DEAD_QUIET_GRACE_S = 2.0
-        local function launch(action, selected, backend, source, verifyOnly, planId)
+        local function launch(action, selected, backend, source, verifyOnly, planId, drumRuntime)
             local cache = os.getenv("AUDIO_SEPARATOR_MODEL_DIR")
             if not cache or cache == "" then cache = getModelCacheDir() end
             local args = {tool, runtime.base, action, "--base", runtime.base, "--models", cache,
                 "--selected", selected, "--backend", backend or "auto", "--progress-events"}
+            -- Only an explicit DrumSep runtime choice is passed; otherwise the saved choice applies.
+            if (action == "plan" or action == "apply") and (drumRuntime == "cpu" or drumRuntime == "cuda") then
+                args[#args + 1] = "--drum-runtime"
+                args[#args + 1] = drumRuntime
+            end
             if action == "apply" then
                 if type(planId) ~= "string" or #planId ~= 64 or not planId:match("^[0-9a-f]+$") then return nil end
                 args[#args + 1] = "--consent"

@@ -2635,6 +2635,39 @@ print(json.dumps({
     return True, output[:1200] or "ok", payload
 
 
+def _main_torch_gpu_build():
+    """'rocm' or 'cuda' for the GPU build of this process's PyTorch, else None."""
+    try:
+        import torch
+    except (ImportError, OSError, RuntimeError):
+        return None
+    version = getattr(torch, "version", None)
+    if getattr(version, "hip", None):
+        return "rocm"
+    if getattr(version, "cuda", None):
+        return "cuda"
+    return None
+
+
+def _explicit_gpu_selector_backend(device_id):
+    """The backend an explicit ``cuda`` or ``cuda:N`` request names on this host.
+
+    PyTorch names NVIDIA CUDA and AMD ROCm adapters alike. The main runtime's
+    PyTorch build decides, so an unavailable or hidden adapter still gets the
+    error of its own vendor. A device name is used only without a readable build.
+    """
+    build = _main_torch_gpu_build()
+    if build:
+        return build
+    try:
+        live = next((row for row in get_available_devices()
+                     if row["id"] == device_id or (device_id == "cuda" and row["id"].startswith("cuda:"))), None)
+    except (TypeError, OSError, RuntimeError, ValueError, KeyError):
+        live = None
+    name = str(live["name"]).lower() if live else ""
+    return "rocm" if "amd" in name or "radeon" in name else "cuda"
+
+
 def _select_modular_drumsep_runtime(base, cache, request, device_id, explicit_cuda, explicit_rocm):
     try:
         setup = _load_internal_module("stemwerk_component_setup_runtime", "stemwerk_component_setup.py")
@@ -2645,13 +2678,7 @@ def _select_modular_drumsep_runtime(base, cache, request, device_id, explicit_cu
         if explicit_rocm:
             backends = ("rocm",)
         elif explicit_cuda:
-            live = next((row for row in get_available_devices()
-                         if row["id"] == device_id or (device_id == "cuda" and row["id"].startswith("cuda:"))), None)
-            name = live["name"].lower() if live else ""
-            if "amd" in name or "radeon" in name:
-                backends = ("rocm",)
-            else:
-                backends = ("cuda",)
+            backends = (_explicit_gpu_selector_backend(device_id),)
         failures = {}
         for backend in backends:
             source, reason = setup.verified_drum_source(base, cache, state, backend)

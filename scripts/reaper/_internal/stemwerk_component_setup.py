@@ -1028,6 +1028,45 @@ def resolve_backend(requested, system, hardware, environ=None):
     raise ValueError("unsupported_backend")
 
 
+DRUM_RUNTIME_REQUESTS = ("saved", "cpu", "cuda")
+
+
+def drum_runtime_preference(state, requested="saved"):
+    """The DrumSep runtime the user chose for an NVIDIA CUDA main runtime.
+
+    CUDA DrumSep is an optional heavy runtime. Only an explicit request, or the
+    choice recorded by an earlier successful Apply of such a request, selects it.
+    """
+    if requested in ("cpu", "cuda"):
+        return requested
+    return "cuda" if state.get("drum_runtime") == "cuda" else "cpu"
+
+
+def drum_target(backend, preference):
+    """The DrumSep runtime source a plan provisions and verifies for a main backend."""
+    if backend == "cuda":
+        return "cuda" if preference == "cuda" else "cpu"
+    return backend
+
+
+def record_drum_runtime_choice(state, requested):
+    if requested == "cuda":
+        return {**state, "drum_runtime": "cuda"}
+    if requested == "cpu":
+        # Opting out keeps the installed files but no longer offers CUDA DrumSep.
+        state = {key: value for key, value in state.items() if key != "drum_runtime"}
+        state["drum_verification"] = {key: value for key, value in state.get("drum_verification", {}).items()
+                                      if key != "cuda"}
+    return state
+
+
+def check_drum_runtime_request(requested, effective_backend):
+    if requested not in DRUM_RUNTIME_REQUESTS:
+        raise ValueError("unsupported_drum_runtime")
+    if requested == "cuda" and effective_backend != "cuda":
+        raise ValueError("drum_runtime_requires_cuda")
+
+
 def drum_python(base, source):
     return base / DRUM_VENVS[source] / "bin/python"
 
@@ -1174,7 +1213,7 @@ def component_dependency_reason(runtime, probes):
     return ""
 
 
-def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None):
+def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None, drum_runtime="cpu"):
     main_present = base is not None and (base / ".venv/bin/python").is_file()
     drum_present = {source: base is not None and drum_python(base, source).is_file()
                     for source in DRUM_VENVS}
@@ -1201,7 +1240,7 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
             row["runtime_installed"] = main_present and (
                 "drum" not in runtime or any(drum_present.values())
             )
-        row["backend_map"] = {"cuda": "cuda"}
+        row["backend_map"] = {"cuda": drum_target("cuda", drum_runtime) if cid == "drum_separation" else "cuda"}
         for backend in ("cpu", "rocm", "cuda"):
             if backend == "cuda" and not cuda_hw:
                 row[backend] = "unsupported"
@@ -2155,7 +2194,7 @@ def runtime_operation(mode, backend, exists):
     return {"mode": mode, "backend": backend, "action": "repair" if exists else "install"}
 
 
-def planned_operations(base, plan, before, state, backend, probes, ready, *, verify_only):
+def planned_operations(base, plan, before, state, backend, probes, ready, *, verify_only, drum_runtime="cpu"):
     operations = {"runtime": {}, "models": {}, "remove_components": [], "remove_assets": []}
     if verify_only:
         return operations
@@ -2164,7 +2203,7 @@ def planned_operations(base, plan, before, state, backend, probes, ready, *, ver
         if cid in plan["components"] and not component_runtime_ready(cid, backend, probes):
             runtime[cid] = runtime_operation("component-main", backend, (base / ".venv/bin/python").is_file())
     if "drum_separation" in plan["components"]:
-        target = backend
+        target = drum_target(backend, drum_runtime)
         existing = existing_drum_sources(base, target)
         verdict = ready["drum_separation"]
         reason = verdict.get("runtime_details", {}).get(target)
@@ -2181,17 +2220,21 @@ def planned_operations(base, plan, before, state, backend, probes, ready, *, ver
     return operations
 
 
-def plan_identity(base, cache, system, machine, components, requested, effective, operations, *, verify_only):
+def plan_identity(base, cache, system, machine, components, requested, effective, operations, *, verify_only,
+                  drum_runtime="saved"):
     # This is a digest of the displayed operation set, not a credential. The
     # caller still confirms that plan explicitly. Estimates and free space may
     # fluctuate without changing the operations that were authorized.
     scope = ["component-plan-v1", str(base), str(cache), system, machine, components, requested, effective,
              verify_only, wheel_cache.is_offline_env(), str(wheel_cache.cache_root(base)), operations]
+    if drum_runtime != "saved":
+        # An explicit DrumSep runtime choice is recorded by Apply, so it is part of the authorization.
+        scope.append(["drum-runtime", drum_runtime])
     return hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def apply_selection(base, cache, plan, system, machine, backend, source, emit, *,
-                    verify_only=False, plan_only=False, plan_id=None):
+                    verify_only=False, plan_only=False, plan_id=None, drum_runtime="saved"):
     verify_only = verify_only or plan_only
     if system != "Linux":
         raise ValueError("platform_provision_unavailable")
@@ -2222,7 +2265,10 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             if plan_id is not None:
                 raise ReplanRequired("backend_changed")
             raise ValueError("backend_unverified")
+        check_drum_runtime_request(drum_runtime, effective_backend)
         state = load_state(base, cache, system, machine)
+        drum_preference = drum_runtime_preference(state, drum_runtime)
+        drum_backend = drum_target(effective_backend, drum_preference)
         emit({"event": "stage", "stage": "resolve"})
         before = make_plan(state["selected"], cache, system, machine)
         emit({"event": "stage", "stage": "model_check"})
@@ -2231,16 +2277,16 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             raise ValueError("insufficient_space")
         emit({"event": "stage", "stage": "runtime_check", "backend": effective_backend})
         probes = runtime_probes(base, system)
-        current = readiness(plan, probes, base, hardware, cache=cache, state=state)
+        current = readiness(plan, probes, base, hardware, cache=cache, state=state, drum_runtime=drum_preference)
         operations = planned_operations(base, plan, before, state, effective_backend, probes, current,
-                                        verify_only=verify_only)
+                                        verify_only=verify_only, drum_runtime=drum_preference)
         if plan_id is not None and plan_id != plan_identity(
             base, cache, system, machine, plan["components"], requested_backend, effective_backend,
-            operations, verify_only=verify_only,
+            operations, verify_only=verify_only, drum_runtime=drum_runtime,
         ):
             raise ReplanRequired("plan_changed")
         if plan_only:
-            if not can_verify_drum_only(plan, state, current, effective_backend):
+            if not can_verify_drum_only(plan, state, current, effective_backend, drum_preference):
                 raise ValueError("verify_plan_changed")
 
         def permit_runtime(cid, mode, target, exists, reason=None):
@@ -2253,7 +2299,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         if (plan_id is not None and not verify_only and "drum_separation" in plan["components"]
                 and "drum_separation" not in operations["runtime"] and current["drum_separation"]["models_ready"]):
             # Resolve unplanned repair before any model publication or removal.
-            target = effective_backend
+            target = drum_backend
             preverified_drum = dict(state.get("drum_verification", {}))
             for key in (("cpu", "rocm") if target == "rocm" else (target,)):
                 preverified_drum.pop(key, None)
@@ -2277,7 +2323,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         owned = set(state["owned"])
         targets = ["drum_separation"] if plan_only else plan["components"]
         for cid in targets:
-            target_backend = effective_backend
+            target_backend = drum_backend if cid == "drum_separation" else effective_backend
             attempt = new_provisioning_attempt(base, "component-verify" if verify_only else "component-apply", target_backend, cid)
             write_provisioning_attempt(base, attempt)
             try:
@@ -2320,7 +2366,8 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 # Ignore prior stale failure for cid itself when evaluating its fresh verification attempt.
                 fresh_ver = {k: v for k, v in state.get("component_verification", {}).items() if k != cid}
                 check_state = {**state, "component_verification": fresh_ver}
-                if readiness(current, probes, base, hardware, cache=cache, state=check_state)[cid][target_backend] != "ready":
+                if readiness(current, probes, base, hardware, cache=cache, state=check_state,
+                             drum_runtime=drum_preference)[cid][target_backend] != "ready":
                     raise ValueError("verification_failed")
                 asset_stamps = {}
                 for asset in current["assets"].values():
@@ -2334,6 +2381,9 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 comp_ver[cid] = {"status": "ok", "backend": target_backend, "asset_stamps": asset_stamps}
                 state = {**state, "component_verification": comp_ver}
                 selected.add(cid)
+                if cid == "drum_separation" and not verify_only:
+                    # Record the explicit choice together with the verified DrumSep runtime it installed.
+                    state = record_drum_runtime_choice(state, drum_runtime)
                 if verify_only and cid == "drum_separation":
                     state = {**state, "ambiguous": [name for name in state.get("ambiguous", []) if name != cid]}
             except ReplanRequired:
@@ -2406,6 +2456,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             }
             if "drum_separation" not in selected:
                 state.pop("drum_verification", None)
+                state.pop("drum_runtime", None)
             save_state(base, state)
             retire_assets(cache, retired)
             supersede_unselected_attempts(base, selected, effective_backend)
@@ -2414,8 +2465,8 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         os.close(directory)
 
 
-def can_verify_drum_only(plan, state, readiness_map, backend):
-    target = backend
+def can_verify_drum_only(plan, state, readiness_map, backend, drum_runtime="cpu"):
+    target = drum_target(backend, drum_runtime)
     drum_row = readiness_map.get("drum_separation", {})
     detail = (drum_row.get("runtime_details") or {}).get(target, "")
     if drum_row.get("verification_failed") or (detail and detail not in {"receipt_missing", "runtime_changed", PROBE_TIMEOUT_REASON}):
@@ -2431,9 +2482,9 @@ def can_verify_drum_only(plan, state, readiness_map, backend):
 
 
 def compute_storage_estimate(base, plan, readiness_map, wc_summary, effective_backend, *,
-                             verify_only=False, operations=None):
+                             verify_only=False, operations=None, drum_runtime="cpu"):
     main_state = readiness_map.get("normal_stems", {}).get(effective_backend)
-    drum_state = readiness_map.get("drum_separation", {}).get(effective_backend)
+    drum_state = readiness_map.get("drum_separation", {}).get(drum_target(effective_backend, drum_runtime))
     main_needed = ("normal_stems" in plan["components"]) and main_state in {"not_installed", "runtime_unverified", "backend_unverified"}
     drum_needed = ("drum_separation" in plan["components"]) and drum_state in {"not_installed", "runtime_unverified", "backend_unverified"}
     runtime_needed = bool(main_needed or drum_needed) and not verify_only
@@ -2485,6 +2536,9 @@ def main():
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--selected", default="")
     parser.add_argument("--backend", choices=("auto", "cpu", "rocm", "cuda"), default="auto")
+    parser.add_argument("--drum-runtime", choices=DRUM_RUNTIME_REQUESTS, default="saved",
+                        help="DrumSep runtime for an NVIDIA CUDA main runtime: keep the saved choice (default), "
+                             "cpu, or the optional CUDA DrumSep runtime")
     parser.add_argument("--local-source", type=Path)
     parser.add_argument("--consent", action="store_true")
     parser.add_argument("--plan-id", help="plan_id from the confirmed Component Setup plan")
@@ -2520,7 +2574,8 @@ def main():
             errors = apply_selection(args.base, args.models, plan, system, machine,
                                      args.backend, args.local_source, emit,
                                      verify_only=recovery or args.verify_only, plan_only=args.verify_only,
-                                     plan_id=args.plan_id if not recovery else None)
+                                     plan_id=args.plan_id if not recovery else None,
+                                     drum_runtime="saved" if recovery else args.drum_runtime)
             details = {}
             if errors:
                 try:
@@ -2576,9 +2631,13 @@ def main():
         if requested_mode not in supported_backends:
             requested_mode = preferred_backend
         effective_backend = resolve_backend(requested_mode, system, hardware)
+        drum_request = args.drum_runtime if args.action == "plan" else "saved"
+        check_drum_runtime_request(drum_request, effective_backend)
+        drum_preference = drum_runtime_preference(state, drum_request)
         before_plan = make_plan(state["selected"], args.models, system, machine, status_cache=asset_cache)
         retired = removable(before_plan, plan, set(state.get("owned", [])))
-        readiness_map = readiness(inventory, probes, args.base, hardware, cache=args.models, state=state)
+        readiness_map = readiness(inventory, probes, args.base, hardware, cache=args.models, state=state,
+                                  drum_runtime=drum_preference)
         wc_summary = wheel_cache.inspect_wheelcache_summary(
             wheel_cache.cache_root(args.base), system, machine, effective_backend, probes,
             py_abi=probes.get("python_abi", "cp312")
@@ -2588,16 +2647,17 @@ def main():
                 Path(wc_summary["root"]), system, machine, py_abi=wc_summary["py_abi"],
             )
         verify_only = (system == "Linux"
-                       and can_verify_drum_only(plan, state, readiness_map, effective_backend))
+                       and can_verify_drum_only(plan, state, readiness_map, effective_backend, drum_preference))
         operations = approved_id = None
         if system == "Linux":
             operations = planned_operations(args.base, plan, before_plan, state, effective_backend, probes, readiness_map,
-                                            verify_only=verify_only)
+                                            verify_only=verify_only, drum_runtime=drum_preference)
             approved_id = plan_identity(args.base, args.models, system, machine, plan["components"],
-                                        requested_mode, effective_backend, operations, verify_only=verify_only)
+                                        requested_mode, effective_backend, operations, verify_only=verify_only,
+                                        drum_runtime=drum_request)
         storage_estimate = compute_storage_estimate(
             args.base, plan, readiness_map, wc_summary, effective_backend, verify_only=verify_only,
-            operations=operations,
+            operations=operations, drum_runtime=drum_preference,
         )
         emit({
             "event": "result",
@@ -2615,6 +2675,7 @@ def main():
             "preferred_backend": preferred_backend,
             "backend_mode": requested_mode,
             "effective_backend": effective_backend,
+            "drum_runtime": drum_preference,
             "removable_count": len(retired),
             "runtime_present": (args.base / ".venv/bin/python").is_file(),
             "wheelcache": wc_summary,

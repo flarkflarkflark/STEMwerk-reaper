@@ -23,6 +23,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 AUDIO_PROCESS = ROOT / "scripts" / "reaper" / "audio_separator_process.py"
 
@@ -499,6 +501,7 @@ def test_modular_dispatch_uses_receipt_source_and_blocks_explicit_gpu_fallback(t
              "drum_verification": {backend: {"status": "ok", "source": "rocm", "identity": identity}
                                    for backend in ("cpu", "rocm")}}
     setup.save_state(base, state)
+    monkeypatch.setattr(module, "_main_torch_gpu_build", lambda: "rocm")
     monkeypatch.setattr(module, "get_available_devices", lambda: [{"id": "cuda:0", "name": "AMD Radeon RX 9070"}])
     monkeypatch.setattr(setup, "run_probe", lambda *_: {"drum": {"cpu": True, "rocm": True}})
     for request, backend in (("cpu", "cpu"), ("cuda:0", "rocm"), ("cuda", "rocm"), ("auto", "rocm")):
@@ -519,6 +522,7 @@ def test_modular_nvidia_dispatch_binds_selected_adapter_and_refuses_cpu_fallback
     setup = module._load_internal_module("test_cuda_modular_setup", "stemwerk_component_setup.py")
     monkeypatch.setattr(module, "_load_internal_module", lambda *_: setup)
     gpu = {"device": "cuda:1", "uuid": "gpu-nvidia-fixture", "name": "NVIDIA GeForce RTX 3060 Laptop GPU"}
+    monkeypatch.setattr(module, "_main_torch_gpu_build", lambda: "cuda")
     monkeypatch.setattr(module, "get_available_devices", lambda: [
         {"id": "cuda:0", "name": "NVIDIA GeForce other fixture"},
         {"id": "cuda:1", "name": gpu["name"]},
@@ -562,3 +566,37 @@ def test_modular_nvidia_dispatch_binds_selected_adapter_and_refuses_cpu_fallback
     assert module._select_drumsep_runtime("cuda:1", base, model_cache=cache)[:2] == (None, "cuda_unavailable")
     selected, kind, evidence = module._select_drumsep_runtime("auto", base, model_cache=cache)
     assert (selected, kind, evidence["fallback_reason"]) == (python, "cpu", "cuda_helper_probe_failed")
+
+
+@pytest.mark.parametrize("build,names,backend", [
+    ("rocm", [], "rocm"),
+    ("cuda", [], "cuda"),
+    (None, [{"id": "cuda:0", "name": "AMD Radeon RX 9070"}], "rocm"),
+    (None, [{"id": "cuda:0", "name": "NVIDIA GeForce RTX 3060 Laptop GPU"}], "cuda"),
+])
+def test_explicit_gpu_selector_backend_follows_the_main_runtime_build(monkeypatch, build, names, backend):
+    # PyTorch names AMD and NVIDIA adapters cuda:N. The build decides, so a hidden adapter keeps its vendor.
+    module = _load_audio_process()
+    monkeypatch.setattr(module, "_main_torch_gpu_build", lambda: build)
+    monkeypatch.setattr(module, "get_available_devices", lambda: names)
+    for request in ("cuda:0", "cuda"):
+        assert module._explicit_gpu_selector_backend(request) == backend
+
+
+@pytest.mark.parametrize("build,reason", [("rocm", "drumsep_runtime_broken"), ("cuda", "drumsep_cuda_unavailable")])
+def test_unavailable_explicit_gpu_reports_its_own_vendor(tmp_path, monkeypatch, build, reason):
+    # An explicit RX 9070 (cuda:0) without a visible adapter must not be reported as NVIDIA CUDA.
+    module = _load_audio_process()
+    _set_linux(module, monkeypatch)
+    setup = module._load_internal_module("test_vendor_modular_setup", "stemwerk_component_setup.py")
+    monkeypatch.setattr(module, "_load_internal_module", lambda *_: setup)
+    monkeypatch.setattr(module, "_main_torch_gpu_build", lambda: build)
+    monkeypatch.setattr(module, "get_available_devices", lambda: [])
+    base = tmp_path / "runtime"
+    cache = tmp_path / "models"
+    cache.mkdir()
+    (base / "state").mkdir(parents=True)
+    setup.save_state(base, {"schema": 1, "selected": ["normal_stems", "drum_separation"], "drum_verification": {}})
+    selected, kind, info = module._select_drumsep_runtime("cuda:0", base, model_cache=cache)
+    assert selected is None
+    assert module._drumsep_runtime_unavailable_reason(kind, info, "cuda:0") == reason

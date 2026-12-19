@@ -26358,10 +26358,21 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
         local device = tostring(SETTINGS.device or "auto"):lower()
         local cudaRequested = device == "cuda" or device:match("^cuda:%d+$")
         local gpuReady = compReadiness.backends.rocm or (cudaRequested and compReadiness.backends.cuda)
+        -- PyTorch names AMD ROCm adapters cuda:N too: only a named NVIDIA device gets the NVIDIA CUDA reason.
+        local nvidiaRequested = false
+        if cudaRequested then
+            for _, dev in ipairs(RUNTIME_DEVICES or {}) do
+                local id = tostring(dev.id or ""):lower()
+                if id == device or (device == "cuda" and id:match("^cuda:%d+$")) then
+                    nvidiaRequested = tostring(dev.fullName or dev.name or ""):lower():find("nvidia", 1, true) ~= nil
+                    break
+                end
+            end
+        end
         if (device == "cpu" and not compReadiness.backends.cpu)
             or (device ~= "" and device ~= "cpu" and device ~= "auto" and not gpuReady) then
             compReadiness = { ready = false, selected = true,
-                reason = cudaRequested and "drumsep_cuda_unavailable" or "runtime_unverified" }
+                reason = nvidiaRequested and "drumsep_cuda_unavailable" or "runtime_unverified" }
         end
     end
     if (component ~= "normal_stems" and intelMacDrumsepUnsupported() and not isDrumKitWorkflow)
@@ -26371,7 +26382,7 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
         isProcessingActive = false
         local detail = T("components_workflow_unavailable")
         if compReadiness.reason == "drumsep_cuda_unavailable" then
-            detail = "The requested GPU device is unavailable for DrumSep. Select Auto or CPU, or verify Drum Separation in Setup."
+            detail = "The requested NVIDIA CUDA device is unavailable for DrumSep. Select Auto or CPU, or verify NVIDIA CUDA Drum Separation in Setup."
         elseif compReadiness.selected == true and compReadiness.reason and compReadiness.reason ~= "ready" then
             detail = detail .. "\n\n[" .. tostring(compReadiness.reason) .. "]\n" .. (T("components_recovery_hint") or "")
         end
