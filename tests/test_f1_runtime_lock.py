@@ -258,7 +258,7 @@ def test_policy_refusals_have_their_own_exit_status(monkeypatch, error, status):
 # ---------------------------------------------------------------------------
 
 def _run_scope(tmp_path: Path, *, helper_rc: int, scope: str = "main", backend: str = "cuda",
-               index: str = CU128, managed: bool = True):
+               index: str = CU128, managed: bool = True, component_backend: str = ""):
     argv = tmp_path / "argv.txt"
     status = tmp_path / "status.txt"
     py = tmp_path / "python"
@@ -274,6 +274,7 @@ def _run_scope(tmp_path: Path, *, helper_rc: int, scope: str = "main", backend: 
         f"SCRIPT_DIR='{tmp_path}'",
         "BUNDLED_PAYLOAD_DIR=''",
         f"BACKEND='{backend}'",
+        f"COMPONENT_BACKEND='{component_backend}'",
         f"SELECTED_TORCH_INDEX='{index}'",
         shell_function("pip_install_with_scope"),
         f"pip_install_with_scope {scope} '{py}' --index-url https://pypi.org/simple audio-separator==0.23.0",
@@ -288,6 +289,24 @@ def test_main_cuda_scope_is_governed_by_the_profile_lock(tmp_path):
     proc, args, _ = _run_scope(tmp_path, helper_rc=0)
     assert proc.returncode == 0 and "continued rc=0" in proc.stdout
     assert args[args.index("--runtime-lock") + 1] == "cu128"
+
+
+def test_managed_cuda_drumsep_scope_uses_the_same_profile_lock(tmp_path):
+    profile = tmp_path / "cache/cp312-linux_x86_64/cu128"
+    profile.mkdir(parents=True)
+    proc, args, _ = _run_scope(tmp_path, helper_rc=0, scope="drumsep", component_backend="cuda")
+    assert proc.returncode == 0 and "continued rc=0" in proc.stdout
+    assert args[args.index("--runtime-lock") + 1] == "cu128"
+    assert args[args.index("--torch-bucket") + 1] == "cu128"
+    assert args[args.index("--find-links") + 1] == str(profile)
+
+
+def test_cuda_drumsep_on_an_unverified_python_refuses_before_pip(tmp_path):
+    proc, args, _ = _run_scope(
+        tmp_path, helper_rc=0, scope="drumsep", component_backend="cuda", managed=False,
+    )
+    assert "continued rc=4" in proc.stdout
+    assert not args
 
 
 @pytest.mark.parametrize("kwargs", [{"scope": "drumsep"}, {"backend": "cpu"}, {"backend": "rocm"},

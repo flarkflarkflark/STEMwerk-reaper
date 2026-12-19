@@ -1815,6 +1815,12 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         return msg
     end
 
+    if lowerLog:find("error_reason=drumsep_cuda_unavailable", 1, true) then
+        local detail = tostring(logSnippet or ""):match("detail=([^\r\n]+)") or ""
+        return "The requested NVIDIA CUDA device is unavailable for DrumSep. Select Auto or CPU, or verify NVIDIA CUDA Drum Separation in Setup."
+            .. (detail ~= "" and ("\n" .. detail) or "")
+    end
+
     if lowerLog:find("error_stage=stage2_runtime", 1, true)
         and (lowerLog:find("error_reason=drumsep_runtime_missing", 1, true)
             or lowerLog:find("error_reason=drumsep_runtime_broken", 1, true)
@@ -11390,6 +11396,21 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         local directmlDeviceNames = schedulerRuntimeDirectmlDeviceNames(directmlState, capabilityState)
         rocmReady = rocmReady and rocmPython ~= ""
         local cpuReady = isOkState(cpuState, "DRUMSEP_RUNTIME_STATUS", "STATUS") and cpuPython ~= ""
+        local managedLinux = OS == "Linux" and fileExists(stateDir .. PATH_SEP .. "components.json")
+        local nvidiaDevices = {}
+        if managedLinux then
+            local verified = SW_SETUP.getComponentReadiness("drum_separation").backends or {}
+            cpuReady = verified.cpu == true
+            rocmReady = verified.rocm == true and rocmReady
+            for _, dev in ipairs(RUNTIME_DEVICES or {}) do
+                local id = tostring(dev.id or "")
+                local name = tostring(dev.fullName or dev.name or "")
+                if id:match("^cuda:%d+$") and name:lower():find("nvidia", 1, true) then
+                    nvidiaDevices[#nvidiaDevices + 1] = {id = id, name = name}
+                end
+            end
+            cudaReady = verified.cuda == true and #nvidiaDevices > 0
+        end
         local mpsAvailable = false
 
         if OS == "macOS" and (ARCH == "arm64" or ARCH == "aarch64") then
@@ -11406,13 +11427,17 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         if rocmReady or cpuReady or cudaReady or directmlReady then
             add("auto", "Auto", "auto", "device_auto_dks_desc")
         end
-        if cpuReady or rocmReady or cudaReady or directmlReady then
+        if cpuReady or (not managedLinux and (rocmReady or cudaReady or directmlReady)) then
             add("cpu", "CPU", "cpu", "device_cpu_desc")
         end
         if mpsAvailable and cpuReady then
             add("mps", "Apple MPS", "mps", "device_mps_desc")
         end
-        if rocmReady and rocmCudaAvailable then
+        if managedLinux and cudaReady then
+            for _, dev in ipairs(nvidiaDevices) do
+                add(dev.id, dev.name, "cuda", "device_cuda_desc")
+            end
+        elseif rocmReady and rocmCudaAvailable and not (managedLinux and #nvidiaDevices > 0) then
             local idx = 0
             for rawName in rocmDeviceNames:gmatch("[^|]+") do
                 local trimmed = tostring(rawName):gsub("^%s+", ""):gsub("%s+$", "")
@@ -11448,7 +11473,8 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
             end
         end
 
-        return (#devices > 0) and devices or nil
+        local managedNvidia = managedLinux and (#nvidiaDevices > 0 or cudaState.BACKEND == "cuda")
+        if managedLinux or #devices > 0 then return devices, managedNvidia end
     end
 
     local function isIntegratedAmdGraphicsName(name)
@@ -11478,7 +11504,12 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
     end
 
     local directDksRoute = isDirectDrumKitDeviceRoute()
-    local runtimeDevicesForUi = directDksRoute and buildDirectDksDeviceList() or RUNTIME_DEVICES
+    local runtimeDevicesForUi, managedNvidia = RUNTIME_DEVICES, false
+    if directDksRoute then
+        local drumDevices
+        drumDevices, managedNvidia = buildDirectDksDeviceList()
+        runtimeDevicesForUi = drumDevices or runtimeDevicesForUi
+    end
 
     if runtimeDevicesForUi then
         for _, rd in ipairs(runtimeDevicesForUi) do
@@ -11593,7 +11624,9 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
             break
         end
     end
-    if not selectedDeviceValid then
+    local requestedDevice = tostring(SETTINGS.device or "")
+    local explicitNvidia = managedNvidia and (requestedDevice == "cuda" or requestedDevice:match("^cuda:%d+$"))
+    if not selectedDeviceValid and not explicitNvidia then
         SETTINGS.device = directDksRoute and "auto" or "cpu"
         if saveSettings then saveSettings() end
     end
@@ -26323,9 +26356,12 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
     local compReadiness = SW_SETUP.getComponentReadiness and SW_SETUP.getComponentReadiness(component) or { ready = true }
     if isDrumKitWorkflow and compReadiness.backends then
         local device = tostring(SETTINGS.device or "auto"):lower()
+        local cudaRequested = device == "cuda" or device:match("^cuda:%d+$")
+        local gpuReady = compReadiness.backends.rocm or (cudaRequested and compReadiness.backends.cuda)
         if (device == "cpu" and not compReadiness.backends.cpu)
-            or (device ~= "" and device ~= "cpu" and device ~= "auto" and not compReadiness.backends.rocm) then
-            compReadiness = { ready = false, selected = true, reason = "runtime_unverified" }
+            or (device ~= "" and device ~= "cpu" and device ~= "auto" and not gpuReady) then
+            compReadiness = { ready = false, selected = true,
+                reason = cudaRequested and "drumsep_cuda_unavailable" or "runtime_unverified" }
         end
     end
     if (component ~= "normal_stems" and intelMacDrumsepUnsupported() and not isDrumKitWorkflow)
@@ -26334,7 +26370,9 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
         PROCESS_SELECTION_SNAPSHOT = nil
         isProcessingActive = false
         local detail = T("components_workflow_unavailable")
-        if compReadiness.selected == true and compReadiness.reason and compReadiness.reason ~= "ready" then
+        if compReadiness.reason == "drumsep_cuda_unavailable" then
+            detail = "The requested GPU device is unavailable for DrumSep. Select Auto or CPU, or verify Drum Separation in Setup."
+        elseif compReadiness.selected == true and compReadiness.reason and compReadiness.reason ~= "ready" then
             detail = detail .. "\n\n[" .. tostring(compReadiness.reason) .. "]\n" .. (T("components_recovery_hint") or "")
         end
         showMessage(T("components_title"), detail, "warning", false)

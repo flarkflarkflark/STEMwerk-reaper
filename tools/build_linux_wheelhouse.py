@@ -159,21 +159,6 @@ SPECS: Dict[tuple[str, str], WheelhouseSpec] = {
         index_url="https://download.pytorch.org/whl/cpu",
         skipped_dependency_names=DRUMSEP_UNUSED_DEPENDENCIES,
     ),
-    ("drumsep", "cuda"): WheelhouseSpec(
-        requirements=(
-            "audio-separator==0.34.1",
-            "numpy==2.4.6",
-            "onnxruntime-gpu==1.24.4",
-            "onnx==1.21.0",
-            "onnx2torch==1.5.15",
-            "torch==2.4.1+cu121",
-            "torchvision==0.19.1+cu121",
-            "torchaudio==2.4.1+cu121",
-            "numba==0.65.1",
-        ),
-        index_url="https://download.pytorch.org/whl/cu121",
-        skipped_dependency_names=DRUMSEP_UNUSED_DEPENDENCIES,
-    ),
     ("drumsep", "rocm"): WheelhouseSpec(
         requirements=(
             "audio-separator==0.34.1",
@@ -394,6 +379,13 @@ def main_cuda_pins(repo_root: Path) -> Dict[str, str]:
 
 def wheelhouse_spec(repo_root: Path, runtime: str, backend: str, rocm_profile: Optional[str] = None) -> WheelhouseSpec:
     """The specification for one wheelhouse. Only ROCm has more than one profile."""
+    if (runtime, backend) == ("drumsep", "cuda"):
+        if rocm_profile:
+            raise SystemExit("--rocm-profile needs --backend rocm")
+        pins = contract_pins(repo_root, runtime, backend)
+        return WheelhouseSpec(requirements=tuple(f"{name}=={version}" for name, version in pins.items()),
+                              index_url=cuda_profile_contract(repo_root)["index_url"],
+                              skipped_dependency_names=DRUMSEP_UNUSED_DEPENDENCIES)
     spec = SPECS[(runtime, backend)]
     if (runtime, backend) == ("main", "cuda"):
         if rocm_profile:
@@ -429,7 +421,7 @@ def contract_pins(repo_root: Path, runtime: str, backend: str, rocm_profile: Opt
     if backend == "rocm":
         text = setup.drumsep_constraints_text("rocm", rocm_profile_contract(repo_root, rocm_profile)[0])
     else:
-        text = setup.drumsep_constraints_text("cpu")
+        text = setup.drumsep_constraints_text(backend)
     pins = {}
     for line in text.splitlines():
         name, _, version = line.partition("==")
@@ -563,7 +555,8 @@ def fetch_locked_wheels(out_dir: Path, lock: Dict[str, dict], allowed_hosts: Set
         partial.rename(path)
 
 
-def download_main_cuda(out_dir: Path, pins: Dict[str, str], lock: Dict[str, dict], governs) -> None:
+def download_main_cuda(out_dir: Path, pins: Dict[str, str], lock: Dict[str, dict], governs, *,
+                       drumsep: bool = False) -> None:
     """Fill the main NVIDIA wheelhouse as the online installer resolves it.
 
     The locked files come from the lock alone (fetch_locked_wheels). pip
@@ -580,14 +573,19 @@ def download_main_cuda(out_dir: Path, pins: Dict[str, str], lock: Dict[str, dict
     constraints = out_dir.parent / f".{out_dir.name}-constraints.txt"
     report = out_dir.parent / f".{out_dir.name}-report.json"
     constraints.write_text("".join(f"{n}=={v}\n" for n, v in pins.items()), encoding="utf-8")
-    roots = [f"{name}=={version}" for name, version in pins.items() if not governs(name)]
+    roots = [f"{name}=={version}" for name, version in pins.items()
+             if not governs(name) and (not drumsep or name != "audio-separator")]
     roots += [f"{name}=={pins[name]}" for name in TORCH_REQUIREMENTS]
+    resolve = [sys.executable, "-m", "pip", "install", "--dry-run", "--ignore-installed",
+               "--report", str(report), "--target", str(out_dir.parent / ".resolver-check"),
+               *platform_args, "--find-links", str(out_dir), "-c", str(constraints)]
     try:
-        subprocess.run([sys.executable, "-m", "pip", "install", "--dry-run", "--ignore-installed", "--report",
-                        str(report), "--target", str(out_dir.parent / ".resolver-check"), *platform_args,
-                        "--find-links", str(out_dir), "-c", str(constraints),
-                        *roots, "soundfile", "setuptools>=68", "wheel"], check=True)
+        subprocess.run([*resolve, *roots, "soundfile", "setuptools>=68", "wheel"], check=True)
         plan = json.loads(report.read_text(encoding="utf-8")).get("install", [])
+        if drumsep:
+            # Matches the bootstrap's separate MDXC install, excluding the unused Demucs dependency.
+            subprocess.run([*resolve, "--no-deps", f"audio-separator=={pins['audio-separator']}"], check=True)
+            plan += json.loads(report.read_text(encoding="utf-8")).get("install", [])
         for item in plan:
             name = canonicalize_name(item["metadata"]["name"])
             version = item["metadata"]["version"]
@@ -655,6 +653,22 @@ def build_main_cuda(out_dir: Path, repo_root: Path) -> None:
     print(f"main CUDA wheelhouse follows the {slug} runtime lock: {len(lock)} locked files")
 
 
+def build_drumsep_cuda(out_dir: Path, repo_root: Path, pins: Dict[str, str]) -> None:
+    slug, lock = main_cuda_lock(repo_root)
+    wheel_cache = wheel_cache_module(repo_root)
+    governs = wheel_cache._runtime_lock_governs
+    lock = {filename: entry for filename, entry in lock.items() if governs(entry["name"])}
+    pins = dict(pins)
+    for entry in lock.values():
+        if pins.setdefault(entry["name"], entry["version"]) != entry["version"]:
+            raise SystemExit(f"DrumSep CUDA pin differs from {slug} lock: {entry['name']}")
+    allowed = set(wheel_cache._allowed_artifact_hosts(cuda_profile_contract(repo_root)["index_url"]))
+    fetch_locked_wheels(out_dir, lock, allowed)
+    download_main_cuda(out_dir, pins, lock, governs, drumsep=True)
+    check_main_cuda_house(out_dir, lock, governs)
+    verify_drumsep_steps(out_dir, pins, platform_args=lock_platform_args(lock))
+
+
 def verify_main_rocm_steps(out_dir: Path, pins: Dict[str, str]) -> None:
     """Resolve each main bootstrap step offline against the house."""
     def pinned(*names: str) -> List[str]:
@@ -669,13 +683,13 @@ def verify_main_rocm_steps(out_dir: Path, pins: Dict[str, str]) -> None:
     ))
 
 
-def verify_drumsep_steps(out_dir: Path, pins: Dict[str, str]) -> None:
+def verify_drumsep_steps(out_dir: Path, pins: Dict[str, str], platform_args: Optional[List[str]] = None) -> None:
     """Resolve each production DrumSep bootstrap step offline against the house."""
     torch_roots = [f"{n}=={pins[n]}" for n in ("torch", "torchvision", "torchaudio") if n in pins]
     # Mirrors the production order: audio-separator alone with --no-deps (its
     # Demucs-only diffq edge is unused), then the MDXC roots with constraints.
     mdxc = [f"{n}=={v}" for n, v in pins.items() if n not in {"torch", "torchvision", "torchaudio", "audio-separator"}]
-    verify_steps(out_dir, pins, lambda c: (
+    verify_steps(out_dir, pins, platform_args=platform_args, steps=lambda c: (
         ("bootstrap tools", ["pip", "setuptools", "wheel"], []),
         ("torch stack", torch_roots, []),
         ("audio-separator", [f"audio-separator=={pins['audio-separator']}"], ["--no-deps"]),
@@ -722,10 +736,12 @@ def main() -> int:
         verify_main_rocm_steps(out_dir, main_rocm)
     elif (args.runtime, args.backend) == ("main", "cuda"):
         build_main_cuda(out_dir, repo_root)
+    elif (args.runtime, args.backend) == ("drumsep", "cuda"):
+        build_drumsep_cuda(out_dir, repo_root, pins)
     else:
         build_closure(out_dir, spec, roots, pins, skipped)
-    if pins:
-        verify_drumsep_steps(out_dir, pins)
+        if pins:
+            verify_drumsep_steps(out_dir, pins)
 
     print(f"Wheelhouse ready at {out_dir}")
     print(f"runtime={args.runtime} backend={args.backend} wheels={len(list(out_dir.glob('*.whl')))}")

@@ -124,8 +124,8 @@ def write_manifest(path: Path, root: Path) -> None:
 
 
 def drumsep_backend_for(main_backend: str) -> str:
-    """Linux DrumSep runs on CPU for CPU and NVIDIA variants, on ROCm for AMD."""
-    return "rocm" if main_backend == "rocm" else "cpu"
+    """Select the DrumSep wheelhouse for the variant's declared backend."""
+    return main_backend
 
 
 def wheelhouse_torch_slug(repo_root: Path, runtime: str, backend: str, rocm_profile: str | None = None) -> str | None:

@@ -1150,6 +1150,8 @@ function M.getComponentReadiness(component)
     local drumSection = extractJsonSection(raw, "drum_verification")
     local drumRocmPy = runtimeBase .. sep .. ".venv-drumsep-rocm" .. sep .. (isWin and "Scripts\\python.exe" or "bin/python")
     local drumCpuPy = runtimeBase .. sep .. ".venv-drumsep" .. sep .. (isWin and "Scripts\\python.exe" or "bin/python")
+    local drumCudaPy = runtimeBase .. sep .. ".venv-drumsep-cuda" .. sep .. "bin/python"
+    local drumInstalled = fileExists(drumRocmPy) or fileExists(drumCpuPy) or (C.OS == "Linux" and fileExists(drumCudaPy))
 
     local function drumVerified()
         if C.OS == "Linux" then
@@ -1169,9 +1171,11 @@ function M.getComponentReadiness(component)
             local rc, out = execCommandWithOutput(table.concat(args, " "), 4000)
             local ready = {}
             if rc == 0 then
-                local verdict = trim(out)
-                ready.cpu = verdict == "cpu" or verdict == "cpu rocm" or nil
-                ready.rocm = verdict == "rocm" or verdict == "cpu rocm" or nil
+                for backend in tostring(out or ""):gmatch("%S+") do
+                    if backend == "cpu" or backend == "rocm" or backend == "cuda" then
+                        ready[backend] = true
+                    end
+                end
             end
             drumReadinessCache = { raw = raw, cache = cache, python = mainPython, at = now, ready = ready }
             return next(ready) ~= nil, ready
@@ -1204,16 +1208,16 @@ function M.getComponentReadiness(component)
         elseif targetCid == "drum_separation" then
             local modelsOk, modelReason = checkComponentModels("drum_separation")
             if not modelsOk then
-                return { mandatory = false, selected = isSelected, installed = (fileExists(drumRocmPy) or fileExists(drumCpuPy)), verified = false, ready = false, reason = modelReason }
+                return { mandatory = false, selected = isSelected, installed = drumInstalled, verified = false, ready = false, reason = modelReason }
             end
             if hasComponentsJson then
                 local verified, backends = drumVerified()
                 if not verified then
-                    return { mandatory = false, selected = isSelected, installed = (fileExists(drumRocmPy) or fileExists(drumCpuPy)), verified = false, ready = false, reason = "runtime_unverified" }
+                    return { mandatory = false, selected = isSelected, installed = drumInstalled, verified = false, ready = false, reason = "runtime_unverified" }
                 end
                 return { mandatory = false, selected = isSelected, installed = true, verified = true,
                     ready = true, reason = "ready", backends = backends }
-            elseif not (fileExists(drumRocmPy) or fileExists(drumCpuPy)) then
+            elseif not drumInstalled then
                 return { mandatory = false, selected = isSelected, installed = false, verified = false, ready = false, reason = "runtime_missing" }
             end
             return { mandatory = false, selected = isSelected, installed = true, verified = true, ready = true, reason = "ready" }

@@ -1920,6 +1920,9 @@ function M.open(ctx)
             local subStatus
             if rowState then
                 local parts = { "CPU: " .. backendStateText(rowState, "cpu") }
+                if contains(supportedBackends(), "cuda") then
+                    parts[#parts + 1] = backendDisplayName("cuda") .. ": " .. backendStateText(rowState, "cuda")
+                end
                 if contains(supportedBackends(), "rocm") then
                     parts[#parts + 1] = "ROCm: " .. backendStateText(rowState, "rocm")
                 end

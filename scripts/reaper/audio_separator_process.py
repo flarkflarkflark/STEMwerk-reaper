@@ -1340,6 +1340,8 @@ def _drumsep_runtime_failure_is_verify_timeout_only(runtime_info: Dict[str, Any]
 
 
 def _drumsep_runtime_unavailable_reason(runtime_kind: str, runtime_info: Dict[str, Any], requested_device: str) -> str:
+    if runtime_kind == "cuda_unavailable":
+        return "drumsep_cuda_unavailable"
     if runtime_kind != "missing" and _drumsep_runtime_failure_is_verify_timeout_only(runtime_info):
         return "drumsep_runtime_verify_timeout"
     if str(requested_device or "").strip().lower() == "cpu":
@@ -1356,6 +1358,11 @@ def _emit_direct_dks_stage2_runtime_markers(reason: str, python_path: Path, deta
     if detail:
         print(f"detail={detail}", file=sys.stderr)
     guidance = DRUMSEP_RUNTIME_GUIDANCE
+    if reason == "drumsep_cuda_unavailable":
+        guidance = "Select Auto or CPU, or verify NVIDIA CUDA Drum Separation in Setup."
+        print("The requested NVIDIA CUDA device is unavailable for DrumSep.", file=sys.stderr)
+        print(f"guidance={guidance}", file=sys.stderr)
+        return
     if reason in {"drumsep_cpu_runtime_missing", "drumsep_cpu_runtime_broken"}:
         guidance = "CPU Drum Kit Split runtime is missing or broken. Run Setup/Repair Drum Kit Split runtime before using the CPU option."
     elif reason == "drumsep_runtime_verify_timeout":
@@ -2628,15 +2635,23 @@ print(json.dumps({
     return True, output[:1200] or "ok", payload
 
 
-def _select_modular_drumsep_runtime(base, cache, request, explicit_cuda, explicit_rocm):
+def _select_modular_drumsep_runtime(base, cache, request, device_id, explicit_cuda, explicit_rocm):
     try:
         setup = _load_internal_module("stemwerk_component_setup_runtime", "stemwerk_component_setup.py")
         state = setup.load_state(base, cache, "Linux", platform.machine())
         if "drum_separation" not in state["selected"]:
             return None, "broken", {"detail": "component_not_selected"}
-        backends = {"auto": ("rocm", "cpu"), "cpu": ("cpu",), "gpu": ("rocm",)}.get(request, ())
-        if request == "gpu" and not (explicit_cuda or explicit_rocm):
-            backends = ()  # This managed Linux route only accepts ROCm identifiers.
+        backends = {"auto": ("rocm", "cuda", "cpu"), "cpu": ("cpu",)}.get(request, ())
+        if explicit_rocm:
+            backends = ("rocm",)
+        elif explicit_cuda:
+            live = next((row for row in get_available_devices()
+                         if row["id"] == device_id or (device_id == "cuda" and row["id"].startswith("cuda:"))), None)
+            name = live["name"].lower() if live else ""
+            if "amd" in name or "radeon" in name:
+                backends = ("rocm",)
+            else:
+                backends = ("cuda",)
         failures = {}
         for backend in backends:
             source, reason = setup.verified_drum_source(base, cache, state, backend)
@@ -2655,9 +2670,28 @@ def _select_modular_drumsep_runtime(base, cache, request, explicit_cuda, explici
             if not probe.get("drum", {}).get(backend):
                 failures[backend + "_detail"] = "backend_unverified"
                 continue
-            return python, backend, {**probe.get("evidence", {}), "kind": backend, "detail": "ok",
+            evidence = probe.get("evidence", {})
+            if backend == "cuda":
+                adapter = next((row for row in evidence.get("cuda_adapters", ())
+                                if device_id in ("auto", "cuda", row["device"])), None)
+                if adapter is None:
+                    failures["cuda_detail"] = "requested_nvidia_adapter_unavailable"
+                    continue
+                # The driver requires the uppercase GPU- prefix in CUDA_VISIBLE_DEVICES.
+                adapter = {**adapter, "uuid": "GPU-" + adapter["uuid"].removeprefix("gpu-")}
+                isolation_ok, detail, probe_detail = _probe_cuda_helper_isolation(python, cuda_uuid=adapter["uuid"])
+                if not isolation_ok:
+                    failures["cuda_detail"] = detail
+                    failures["cuda_probe_detail"] = probe_detail
+                    continue
+                evidence = {**evidence, "cuda_adapter": adapter}
+            fallback = failures.get("cuda_detail", "") or failures.get("rocm_detail", "")
+            return python, backend, {**evidence, "kind": backend, "detail": "ok",
                                      "selection_policy": request + "_verified_component",
-                                     "fallback_reason": failures.get("rocm_detail", "")}
+                                     "fallback_reason": fallback if backend == "cpu" else ""}
+        if request == "gpu" and backends == ("cuda",):
+            failures["cuda_python"] = str(setup.drum_python(base, "cuda"))
+            return None, "cuda_unavailable", failures
         return None, "broken", failures
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None, "broken", {"detail": "invalid_component_state"}
@@ -2709,7 +2743,7 @@ def _select_drumsep_runtime(
         base = runtime_base or _runtime_base_candidates()[0]
         component_state = base / "state/components.json"
         if component_state.exists() or component_state.is_symlink():
-            return _select_modular_drumsep_runtime(base, model_cache, normalized_request,
+            return _select_modular_drumsep_runtime(base, model_cache, normalized_request, device_norm,
                                                   explicit_cuda, explicit_rocm)
     bench_helper_device = str(os.environ.get(BENCHMARK_DRUMSEP_HELPER_DEVICE_ENV, "") or "").strip().lower()
     print(f"normalized_device_request={normalized_request}", file=sys.stderr)
@@ -3377,6 +3411,7 @@ def _run_direct_dks_drumsep_helper(
     device: str = "cpu",
     requested_device: str = "",
     backend_runtime: str = "",
+    cuda_uuid: str = "",
 ) -> Tuple[bool, Dict[str, str], str, str]:
     helper_path = _drumsep_helper_path()
     result_json = output_root / "drumsep_result.json"
@@ -3403,6 +3438,9 @@ def _run_direct_dks_drumsep_helper(
         _runtime_venv_root(drumsep_python),
         device,
     )
+    if cuda_uuid:
+        helper_env["CUDA_VISIBLE_DEVICES"] = cuda_uuid
+        helper_env_diag["drumsep_cuda_visible_devices"] = cuda_uuid
     _emit_drumsep_subprocess_env_diagnostics(helper_env_diag)
 
     launcher_path = _drumsep_launcher_path()
@@ -3495,6 +3533,7 @@ def _run_direct_dks_drumsep_helper(
             env=helper_env,
             **_windows_no_window_kwargs(),
         )
+        print(f"drumsep_helper_pid={process.pid}", file=sys.stderr)
         start_time = time.monotonic()
         last_output_at = start_time
         last_percent = -1
@@ -3605,6 +3644,9 @@ def _run_direct_dks_drumsep_helper(
         detail = " | ".join(detail_parts)
         return False, {}, reason, detail
 
+    if cuda_uuid and (result_data.get("model_device") != "cuda:0"
+                      or result_data.get("effective_device") not in {"cuda", "cuda:0"}):
+        return False, {}, "drumsep_cuda_device_mismatch", str(result_data.get("model_device"))
     raw_stems = result_data.get("stems") or {}
     if not isinstance(raw_stems, dict):
         return False, {}, "drumsep_output_count_mismatch", "helper result stems is not an object"
@@ -4129,7 +4171,7 @@ def build_drumsep_subprocess_env(
     return env, diagnostics
 
 
-def _probe_cuda_helper_isolation(runtime_python: Path) -> tuple[bool, str, str]:
+def _probe_cuda_helper_isolation(runtime_python: Path, *, cuda_uuid: str = "") -> tuple[bool, str, str]:
     if not str(runtime_python or "").strip() or not runtime_python.exists():
         return False, "cuda_helper_probe_runtime_missing", str(runtime_python or "")
     runtime_venv = _runtime_venv_root(runtime_python)
@@ -4141,6 +4183,8 @@ def _probe_cuda_helper_isolation(runtime_python: Path) -> tuple[bool, str, str]:
             diagnostics.get("drumsep_cuda_main_venv_leak_path") or "sanitized_ld_library_path_contains_main_venv",
         )
 
+    if cuda_uuid:
+        env["CUDA_VISIBLE_DEVICES"] = cuda_uuid
     main_venv_root = Path(sys.executable).expanduser().parent.parent
     probe_code = r"""
 import json
@@ -6380,6 +6424,20 @@ def main():
 
     device_preference = args.device
     if device_preference in skip_devices:
+        if (
+            sys.platform.startswith("linux")
+            and core_devices.is_nvidia_cuda_build()
+            and str(device_preference).lower().startswith("cuda")
+            and (_is_direct_dks_source(args.workflow_mode, args.workflow_source)
+                 or _is_extract_dks_source(args.workflow_mode, args.workflow_source))
+        ):
+            _emit_direct_dks_stage2_runtime_markers(
+                "drumsep_cuda_unavailable", _drumsep_cuda_runtime_python_path(),
+                f"{device_preference} is excluded by --skip-devices",
+            )
+            if write_done:
+                write_done("ERROR")
+            return _finish_benchmark_run(benchmark_sampler, 1)
         print(f"WARNING: Device '{device_preference}' skipped; using auto", file=sys.stderr)
         device_preference = "auto"
 
@@ -6497,6 +6555,7 @@ def main():
         # a rejected request leaves no empty stage1 or stage2 directories behind.
         stage1_root.mkdir(parents=True, exist_ok=True)
         stage2_root.mkdir(parents=True, exist_ok=True)
+        cuda_adapter = runtime_info.get("cuda_adapter")
         stage1_fallback_reason = ""
         if _is_unexpected_cpu_downgrade(stage1_requested, stage1_preview_device):
             stage1_fallback_reason = "live_runtime_cpu_only"
@@ -6511,6 +6570,9 @@ def main():
                 stage1_preview_device or stage1_resolved,
                 stage1_model,
             )
+            if cuda_adapter:
+                _, stage1_adapter = core_devices.bind_cuda_device(cuda_adapter["device"], cuda_adapter["identity"])
+                stage1_runtime_device = stage1_adapter["device"]
             _enable_torch_weights_only_compat(stage1_model, stage1_runtime_device)
             emit_phase("model_setup_start")
             stage1_sep = StemSeparator(model=stage1_model, device=stage1_runtime_device)
@@ -6542,6 +6604,8 @@ def main():
                         if s1_rt.lower() == "cpu":
                             _emit_cpu_device_identity()
                 emit_phase("separate_end")
+            if cuda_adapter and getattr(stage1_sep, "runtime_evidence", {}).get("selected_device") != cuda_adapter["device"]:
+                raise RuntimeError("Kit Split Demucs did not execute on the selected NVIDIA CUDA adapter")
             print("stage1_mapping_source=generated_stem_token", file=sys.stderr)
             for identity, stem_path in sorted(stage1_result.stems.items()):
                 print(
@@ -6561,7 +6625,9 @@ def main():
             emit_progress(50, "Starting Drum Kit runtime [Stage 2]...")
             emit_phase("stage2_separate")
             stage2_backend = _detect_dks_extract_stage2_backend(runtime_kind, runtime_info, drumsep_python)
-            helper_device, _ = _resolve_benchmark_drumsep_helper_device(device_preference, runtime_kind, drumsep_python)
+            helper_device = "cuda" if cuda_adapter else _resolve_benchmark_drumsep_helper_device(
+                device_preference, runtime_kind, drumsep_python
+            )[0]
             with _dks_extract_stage2_lock(output_root, stage2_backend):
                 helper_ok, helper_stems, helper_reason, helper_detail = _run_direct_dks_drumsep_helper(
                     drums_input,
@@ -6574,6 +6640,7 @@ def main():
                     device=direct_demix_device if use_direct_demix else (managed_wrapper_device or helper_device),
                     requested_device=device_preference,
                     backend_runtime=direct_demix_device if use_direct_demix else stage2_backend,
+                    **({"cuda_uuid": cuda_adapter["uuid"]} if cuda_adapter else {}),
                 )
             if not helper_ok:
                 stage = "stage2_separate"
@@ -6716,7 +6783,10 @@ def main():
         emit_phase("separate_start")
         print(f"timing_utc={_ts()} drumsep_helper_start", file=sys.stderr)
         stage2_backend = _detect_dks_extract_stage2_backend(runtime_kind, runtime_info, drumsep_python)
-        helper_device, _ = _resolve_benchmark_drumsep_helper_device(device_preference, runtime_kind, drumsep_python)
+        cuda_adapter = runtime_info.get("cuda_adapter")
+        helper_device = "cuda" if cuda_adapter else _resolve_benchmark_drumsep_helper_device(
+            device_preference, runtime_kind, drumsep_python
+        )[0]
         helper_ok, helper_stems, helper_reason, helper_detail = _run_direct_dks_drumsep_helper(
             Path(args.input).resolve(),
             output_root,
@@ -6728,6 +6798,7 @@ def main():
             device=direct_demix_device if use_direct_demix else (managed_wrapper_device or helper_device),
             requested_device=device_preference,
             backend_runtime=direct_demix_device if use_direct_demix else stage2_backend,
+            **({"cuda_uuid": cuda_adapter["uuid"]} if cuda_adapter else {}),
         )
         if not helper_ok:
             stage = "stage2_separate"

@@ -113,12 +113,13 @@ MAIN_GROUP_DISTRIBUTIONS = frozenset(
 )
 MAIN_CORE_IMPORTS = tuple(name for name in MAIN_RUNTIME_IMPORTS if name not in MAIN_GROUP_IMPORTS)
 
-DRUM_VENVS = {"cpu": ".venv-drumsep", "rocm": ".venv-drumsep-rocm"}
+DRUM_VENVS = {"cpu": ".venv-drumsep", "rocm": ".venv-drumsep-rocm", "cuda": ".venv-drumsep-cuda"}
+DRUM_INSTALL_MODES = {"cpu": "drumsep-runtime", "rocm": "drumsep-rocm-runtime", "cuda": "drumsep-cuda-runtime"}
 DRUM_FAILURES = {
     "python_missing", "verify_failed", "pip_check_failed", "model_missing",
     "model_load_failed", "model_integrity_failed", "runtime_changed",
     "drum_runtime_missing", "package_install_failed", "cpu_torch_install_failed",
-    "rocm_torch_install_failed", "pip_upgrade_failed", "venv_create_failed",
+    "rocm_torch_install_failed", "cuda_torch_install_failed", "pip_upgrade_failed", "venv_create_failed",
     "wheelcache_sdist_unsupported", "wheelcache_offline_miss",
     "rocm_profile_contract_mismatch",
 }
@@ -225,6 +226,8 @@ def drumsep_torch_pins(source, rocm_profile=None):
     """Exact torch-family pins for one DrumSep runtime profile."""
     if source == "cpu":
         return dict(DRUMSEP_CPU_TORCH_PINS)
+    if source == "cuda":
+        return {name: CUDA_PROFILE[name] for name in ("torch", "torchvision", "torchaudio")}
     if source == "rocm" and rocm_profile in DRUMSEP_ROCM_PROFILES:
         profile = DRUMSEP_ROCM_PROFILES[rocm_profile]
         return {name: profile[name] for name in ("torch", "torchvision", "torchaudio")}
@@ -875,6 +878,18 @@ def evaluate_drumsep_runtime_dependencies(
                     errors.append(f"torchvision_backend_mismatch:expected_cpu:{tv_ver}")
             except Exception as exc:
                 errors.append(f"torch_import_failed:{exc}")
+        elif source == "cuda":
+            if not cuda_stack_available(require_device=False):
+                errors.append("torch_backend_mismatch:expected_cuda")
+            lock = wheel_cache.load_runtime_lock("cu128", "cp312", "linux_x86_64")
+            for line in wheel_cache.runtime_lock_constraints(lock).splitlines():
+                name, _, expected = line.partition("==")
+                try:
+                    actual = md.version(name)
+                except md.PackageNotFoundError:
+                    actual = "missing"
+                if actual != expected:
+                    errors.append(f"pin_mismatch:{name}:{actual}!={expected}")
         elif source == "rocm":
             try:
                 import torch
@@ -911,7 +926,7 @@ def evaluate_drumsep_runtime_dependencies(
                 errors.append(f"torch_import_failed:{exc}")
 
     if check_imports:
-        imports = (*DRUMSEP_RUNTIME_IMPORTS, "torchaudio") if source == "rocm" else DRUMSEP_RUNTIME_IMPORTS
+        imports = (*DRUMSEP_RUNTIME_IMPORTS, "torchaudio") if source != "cpu" else DRUMSEP_RUNTIME_IMPORTS
         for mod_name in imports:
             try:
                 importlib.import_module(mod_name)
@@ -919,7 +934,7 @@ def evaluate_drumsep_runtime_dependencies(
                 errors.append(f"import_failed:{mod_name}:{exc}")
                 missing_imports.append(mod_name)
 
-    required_roots = tuple(DRUMSEP_MDXC_PINS) + (("torch", "torchvision", "torchaudio") if source == "rocm" else ("torch", "torchvision"))
+    required_roots = tuple(DRUMSEP_MDXC_PINS) + (("torch", "torchvision", "torchaudio") if source != "cpu" else ("torch", "torchvision"))
     metadata_report = (
         evaluate_distribution_consistency(
             required_roots=required_roots,
@@ -987,12 +1002,6 @@ def cuda_runtime_available(*, require_device=True):
         return False
 
 
-def component_backend(cid, backend):
-    # The managed DrumSep contract remains CPU/ROCm. CUDA main provisioning
-    # must neither enable GPU drums nor mislabel its verified CPU auxiliary.
-    return "cpu" if cid == "drum_separation" and backend == "cuda" else backend
-
-
 def supported_backends_for_host(system, hardware, environ=None):
     if system != "Linux":
         return ["cpu"]
@@ -1024,7 +1033,7 @@ def drum_python(base, source):
 
 
 def drum_marker_path(base, source):
-    suffix = "_rocm" if source == "rocm" else ""
+    suffix = "" if source == "cpu" else f"_{source}"
     return base / "state" / f"drumsep_runtime{suffix}.env"
 
 
@@ -1060,18 +1069,22 @@ def drum_identity(base, cache, source, *, stage_g=False):
         else:
             stamps.append((str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
                            stat.st_mtime_ns, stat.st_ctime_ns))
-    return _drum_identity_digest(pins, stamps, stage_g=stage_g)
+    return _drum_identity_digest(pins, stamps, stage_g=stage_g, source=source)
 
 
-def _drum_identity_digest(pins, stamps, *, stage_g=False):
+def _drum_identity_digest(pins, stamps, *, stage_g=False, source="cpu"):
     digest = hashlib.sha256(json.dumps([pins, stamps]).encode("utf-8"))
-    for source_file in (HERE / "stemwerk_drumsep_process.py", HERE.parent / "STEMwerk_Bootstrap_Linux.sh",
-                        HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py"):
+    source_files = (HERE / "stemwerk_drumsep_process.py", HERE.parent / "STEMwerk_Bootstrap_Linux.sh",
+                    HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py")
+    if source == "cuda":
+        source_files += (HERE / "stemwerk_component_setup.py", HERE / "stemwerk_wheel_cache.py",
+                         HERE / "stemwerk_components.json")
+    for source_file in source_files:
         contents = source_file.read_bytes()
         # NV provisioning edits do not change either DrumSep verifier. Only
         # the exact reviewed source may be normalized for existing receipts.
         previous = REGISTRY.get("nvidia_provisioning_identity", {}).get(source_file.name)
-        if previous:
+        if previous and source != "cuda":
             if hashlib.sha256(contents).hexdigest() != previous["current_sha256"]:
                 return None
             lines = contents.decode("utf-8").splitlines(keepends=True)
@@ -1080,7 +1093,7 @@ def _drum_identity_digest(pins, stamps, *, stage_g=False):
             contents = "".join(lines).encode("utf-8")
             if hashlib.sha256(contents).hexdigest() != previous["baseline_sha256"]:
                 return None
-        if stage_g and source_file.name in REGISTRY["drumsep_stage_g_identity"]:
+        if stage_g and source != "cuda" and source_file.name in REGISTRY["drumsep_stage_g_identity"]:
             revision = REGISTRY["drumsep_stage_g_identity"][source_file.name]
             if hashlib.sha256(contents).hexdigest() != revision["current_sha256"]:
                 return None
@@ -1098,11 +1111,11 @@ def verified_drum_source(base, cache, state, backend):
     """Check the backend receipt and return only its verified interpreter source."""
     failure = state.get("component_verification", {}).get("drum_separation", {})
     failed_backend = failure.get("backend")
-    if failure.get("status") == "failed" and (failed_backend == backend or failed_backend not in ("cpu", "rocm")):
+    if failure.get("status") == "failed" and (failed_backend == backend or failed_backend not in DRUM_VENVS):
         return None, failure.get("reason") or "verify_failed"
     receipt = state.get("drum_verification", {}).get(backend, {})
     source = receipt.get("source")
-    allowed = ("cpu", "rocm") if backend == "cpu" else ("rocm",)
+    allowed = ("cpu", "rocm", "cuda") if backend == "cpu" else (backend,)
     if not any(drum_python(base, candidate).is_file() for candidate in allowed):
         return None, "drum_runtime_missing"
     if not receipt:
@@ -1163,10 +1176,8 @@ def component_dependency_reason(runtime, probes):
 
 def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None):
     main_present = base is not None and (base / ".venv/bin/python").is_file()
-    drum_present = {
-        "cpu": base is not None and (base / ".venv-drumsep/bin/python").is_file(),
-        "rocm": base is not None and (base / ".venv-drumsep-rocm/bin/python").is_file(),
-    }
+    drum_present = {source: base is not None and drum_python(base, source).is_file()
+                    for source in DRUM_VENVS}
     rocm_hw = any(is_rocm_qualified_adapter(row) for row in (hardware or []))
     cuda_hw = any(is_cuda_qualified_adapter(row) for row in (hardware or []))
     result = {}
@@ -1188,11 +1199,11 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
         }
         if base is not None:
             row["runtime_installed"] = main_present and (
-                "drum" not in runtime or drum_present["cpu"] or drum_present["rocm"]
+                "drum" not in runtime or any(drum_present.values())
             )
-        row["backend_map"] = {"cuda": component_backend(cid, "cuda")}
+        row["backend_map"] = {"cuda": "cuda"}
         for backend in ("cpu", "rocm", "cuda"):
-            if backend == "cuda" and ("drum" in runtime or not cuda_hw):
+            if backend == "cuda" and not cuda_hw:
                 row[backend] = "unsupported"
                 continue
             drum_ok = True
@@ -1225,7 +1236,7 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None)
             elif backend == "rocm" and not rocm_hw:
                 row[backend] = "unsupported"
             elif not main_present or ("drum" in runtime and not (
-                drum_present[backend] or (backend == "cpu" and drum_present["rocm"])
+                drum_present[backend] or (backend == "cpu" and any(drum_present.values()))
             )):
                 row[backend] = "not_installed"
             else:
@@ -1448,7 +1459,7 @@ import torch
 source = sys.argv[2]
 setup_dir = sys.argv[3] if len(sys.argv) > 3 else str(pathlib.Path(sys.argv[1]).parents[2] / "_internal")
 sys.path.insert(0, setup_dir)
-from stemwerk_component_setup import evaluate_drumsep_runtime_dependencies
+from stemwerk_component_setup import evaluate_drumsep_runtime_dependencies, is_cuda_qualified_adapter
 spec = importlib.util.spec_from_file_location(
     "_stemwerk_setup_devices",
     str(pathlib.Path(sys.argv[1]) / "stemwerk_core/devices.py"),
@@ -1461,6 +1472,13 @@ versions["torch"] = getattr(torch, "__version__", "")
 cpu = dep_report["ok"]
 gpu = False
 names = []
+cuda_adapters = []
+if source == "cuda" and dep_report["ok"]:
+    try:
+        cuda_adapters = [row for row in devices.discover_cuda_devices() if is_cuda_qualified_adapter(row)]
+        names = [row["name"] for row in cuda_adapters]
+    except (ValueError, RuntimeError):
+        pass
 if source == "rocm" and dep_report["ok"]:
     rocm_dep_report = evaluate_drumsep_runtime_dependencies(
         source="rocm", backend="rocm", rocm_profile="rocm7.0", check_torch=True
@@ -1473,7 +1491,7 @@ if source == "rocm" and dep_report["ok"]:
         except ValueError:
             pass
 print(json.dumps({
-    "drum": {"cpu": cpu, "rocm": gpu},
+    "drum": {"cpu": cpu, "rocm": gpu, "cuda": bool(cuda_adapters)},
     "dependency_consistency": {
         "ok": dep_report["ok"],
         "errors": dep_report["errors"],
@@ -1481,7 +1499,8 @@ print(json.dumps({
         "dependency_contract": dep_report["dependency_contract"],
         "python_optimize": dep_report["python_optimize"],
     },
-    "evidence": {"versions": versions, "torch_hip": torch.version.hip or "", "device_names": names},
+    "evidence": {"versions": versions, "torch_hip": torch.version.hip or "", "device_names": names,
+                 "cuda_adapters": cuda_adapters},
 }))
 """
 
@@ -1843,7 +1862,7 @@ def supersede_unselected_attempts(base, selected, backend):
 
 def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False):
     # This receipt records provisioning, never model readiness or inference.
-    if mode not in {"component-main", "drumsep-runtime", "drumsep-rocm-runtime"}:
+    if mode != "component-main" and mode not in DRUM_INSTALL_MODES.values():
         return _bootstrap_process(base, cache, mode, backend, drum_source=drum_source, verify_cpu=verify_cpu)
     log = base / "logs/components.log"
     now = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1886,15 +1905,14 @@ def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False)
             if state.get("PROVISIONING_ATTEMPT_ID") == record["ATTEMPT_ID"]:
                 record.update(BOOTSTRAP_STATUS=state.get("STATUS", "unknown"),
                               BOOTSTRAP_STATUS_REASON=state.get("STATUS_REASON", ""))
-        elif mode in {"drumsep-runtime", "drumsep-rocm-runtime"}:
-            marker_source = "rocm" if mode == "drumsep-rocm-runtime" else "cpu"
-            marker = drum_marker(base, marker_source)
+        elif mode in DRUM_INSTALL_MODES.values():
+            marker = drum_marker(base, backend)
             if marker:
                 record.update(
                     BOOTSTRAP_STATUS=marker.get("STATUS", "unknown"),
                     BOOTSTRAP_STATUS_REASON=marker.get("STATUS_REASON", ""),
                 )
-                detail_key = "DRUMSEP_ROCM_FAILURE_DETAIL" if marker_source == "rocm" else "DRUMSEP_FAILURE_DETAIL"
+                detail_key = "DRUMSEP_ROCM_FAILURE_DETAIL" if backend == "rocm" else "DRUMSEP_FAILURE_DETAIL"
                 failure_detail = _sanitize_failure_detail(marker.get(detail_key, ""))
                 if failure_detail:
                     record["FAILURE_DETAIL"] = failure_detail
@@ -1926,7 +1944,7 @@ def _bootstrap_process(base, cache, mode, backend, *, drum_source=None, verify_c
     if result.returncode:
         if drum_source is not None:
             reason = verdicts[0] if verdicts else None
-        elif mode in {"drumsep-runtime", "drumsep-rocm-runtime"}:
+        elif mode in DRUM_INSTALL_MODES.values():
             reason = drum_marker(base, backend).get("STATUS_REASON")
         else:
             reason = None
@@ -1971,7 +1989,7 @@ _DRUM_TERMINAL_PRECEDENCE = ("model_integrity_failed", "model_load_failed", "mod
 
 
 def existing_drum_sources(base, backend):
-    sources = ("cpu", "rocm") if backend == "cpu" else ("rocm",)
+    sources = ("cpu", "rocm", "cuda") if backend == "cpu" else (backend,)
     return [source for source in sources if drum_python(base, source).is_file()]
 
 
@@ -1993,7 +2011,7 @@ def _successful_drum_receipt(base, source, backend, identity, verification_mode)
 
 def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, permit=None):
     existing = existing_drum_sources(base, backend)
-    mode = "drumsep-rocm-runtime" if backend == "rocm" else "drumsep-runtime"
+    mode = DRUM_INSTALL_MODES[backend]
     if not existing:
         if verify_only:
             raise ValueError("drum_runtime_missing")
@@ -2002,7 +2020,10 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
         emit({"event": "stage", "stage": "runtime_install", "component": "drum_separation", "backend": backend})
         emit({"event": "runtime", "component": "drum_separation", "backend": backend})
         bootstrap(base, cache, mode, backend)
-        receipts[backend] = _successful_drum_receipt(base, backend, backend, drum_identity(base, cache, backend), "primary")
+        identity = drum_identity(base, cache, backend)
+        receipts[backend] = _successful_drum_receipt(base, backend, backend, identity, "primary")
+        if backend == "cuda":
+            _verify_cuda_drum_cpu(base, cache, receipts, identity, emit)
         return
 
     emit({"event": "stage", "stage": "verify", "component": "drum_separation", "backend": backend})
@@ -2039,6 +2060,8 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
         }
         if verify_cpu:
             _record_auxiliary_cpu(base, receipts, source, identity, cpu_reason, emit)
+        if backend == "cuda":
+            _verify_cuda_drum_cpu(base, cache, receipts, identity, emit)
         return
     if terminal:
         decisive = min(terminal, key=lambda f: _DRUM_TERMINAL_PRECEDENCE.index(f["reason"]))
@@ -2077,6 +2100,24 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
             cpu_reason = str(exc) if isinstance(exc, ValueError) else (
                 "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
         _record_auxiliary_cpu(base, receipts, "rocm", identity, cpu_reason, emit)
+    if backend == "cuda":
+        _verify_cuda_drum_cpu(base, cache, receipts, identity, emit)
+
+
+def _verify_cuda_drum_cpu(base, cache, receipts, identity, emit):
+    # Keep an independently verified CPU or ROCm CPU auxiliary receipt.
+    receipt = receipts.get("cpu", {})
+    source = receipt.get("source")
+    if (source in ("cpu", "rocm") and receipt.get("status") == "ok"
+            and receipt.get("identity") == drum_identity(base, cache, source)):
+        return
+    try:
+        bootstrap(base, cache, "drumsep-verify-only", "cpu", drum_source="cuda")
+        reason = "ok"
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else (
+            "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
+    _record_auxiliary_cpu(base, receipts, "cuda", identity, reason, emit)
 
 
 def _record_auxiliary_cpu(base, receipts, source, identity, cpu_reason, emit):
@@ -2123,13 +2164,13 @@ def planned_operations(base, plan, before, state, backend, probes, ready, *, ver
         if cid in plan["components"] and not component_runtime_ready(cid, backend, probes):
             runtime[cid] = runtime_operation("component-main", backend, (base / ".venv/bin/python").is_file())
     if "drum_separation" in plan["components"]:
-        target = component_backend("drum_separation", backend)
+        target = backend
         existing = existing_drum_sources(base, target)
         verdict = ready["drum_separation"]
         reason = verdict.get("runtime_details", {}).get(target)
         if not existing or (verdict[target] in {"not_installed", "runtime_unverified", "backend_unverified"}
                             and reason not in _UNRECOVERABLE_DRUM_VERIFY_REASONS):
-            mode = "drumsep-rocm-runtime" if target == "rocm" else "drumsep-runtime"
+            mode = DRUM_INSTALL_MODES[target]
             runtime["drum_separation"] = runtime_operation(mode, target, bool(existing))
     operations["models"] = {
         name: {key: asset[key] for key in ("source", "state", "size", "sha256")}
@@ -2157,8 +2198,8 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
     if provision.processing_downloads_disabled(os.environ):
         raise ValueError("blocked_processing_context")
     managed = (base, base / "state", base / "logs", base / "wheelcache", cache, base / STATE_NAME,
-               base / "state" / STATE_NAME, base / ".venv", base / ".venv-drumsep",
-               base / ".venv-drumsep-rocm", *(drum_marker_path(base, name) for name in DRUM_VENVS))
+               base / "state" / STATE_NAME, base / ".venv", *(base / name for name in DRUM_VENVS.values()),
+               *(drum_marker_path(base, name) for name in DRUM_VENVS))
     if base.is_symlink():
         raise ValueError("unsafe_setup_path")
     # Lock on the runtime directory itself; no lock file survives interruptions.
@@ -2212,9 +2253,9 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         if (plan_id is not None and not verify_only and "drum_separation" in plan["components"]
                 and "drum_separation" not in operations["runtime"] and current["drum_separation"]["models_ready"]):
             # Resolve unplanned repair before any model publication or removal.
-            target = component_backend("drum_separation", effective_backend)
+            target = effective_backend
             preverified_drum = dict(state.get("drum_verification", {}))
-            for key in (("cpu", "rocm") if target == "rocm" else ("cpu",)):
+            for key in (("cpu", "rocm") if target == "rocm" else (target,)):
                 preverified_drum.pop(key, None)
             try:
                 ensure_drum_runtime(base, cache, target, preverified_drum, emit,
@@ -2236,13 +2277,13 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         owned = set(state["owned"])
         targets = ["drum_separation"] if plan_only else plan["components"]
         for cid in targets:
-            target_backend = component_backend(cid, effective_backend)
+            target_backend = effective_backend
             attempt = new_provisioning_attempt(base, "component-verify" if verify_only else "component-apply", target_backend, cid)
             write_provisioning_attempt(base, attempt)
             try:
                 if cid == "drum_separation":
                     receipts = dict(state.get("drum_verification", {}))
-                    attempted = ("cpu", "rocm") if target_backend == "rocm" else ("cpu",)
+                    attempted = ("cpu", "rocm") if target_backend == "rocm" else (target_backend,)
                     for target in attempted:
                         receipts.pop(target, None)
                     state = {**state, "drum_verification": receipts}
@@ -2374,7 +2415,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
 
 
 def can_verify_drum_only(plan, state, readiness_map, backend):
-    target = component_backend("drum_separation", backend)
+    target = backend
     drum_row = readiness_map.get("drum_separation", {})
     detail = (drum_row.get("runtime_details") or {}).get(target, "")
     if drum_row.get("verification_failed") or (detail and detail not in {"receipt_missing", "runtime_changed", PROBE_TIMEOUT_REASON}):
@@ -2392,7 +2433,7 @@ def can_verify_drum_only(plan, state, readiness_map, backend):
 def compute_storage_estimate(base, plan, readiness_map, wc_summary, effective_backend, *,
                              verify_only=False, operations=None):
     main_state = readiness_map.get("normal_stems", {}).get(effective_backend)
-    drum_state = readiness_map.get("drum_separation", {}).get(component_backend("drum_separation", effective_backend))
+    drum_state = readiness_map.get("drum_separation", {}).get(effective_backend)
     main_needed = ("normal_stems" in plan["components"]) and main_state in {"not_installed", "runtime_unverified", "backend_unverified"}
     drum_needed = ("drum_separation" in plan["components"]) and drum_state in {"not_installed", "runtime_unverified", "backend_unverified"}
     runtime_needed = bool(main_needed or drum_needed) and not verify_only
@@ -2502,7 +2543,7 @@ def main():
         if args.action == "drum-status":
             if system != "Linux" or "drum_separation" not in state["selected"]:
                 return 2
-            ready = [backend for backend in ("cpu", "rocm")
+            ready = [backend for backend in DRUM_VENVS
                      if verified_drum_source(args.base, args.models, state, backend)[0]]
             print(" ".join(ready))
             return 0

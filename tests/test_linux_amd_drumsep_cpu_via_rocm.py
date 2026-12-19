@@ -499,8 +499,9 @@ def test_modular_dispatch_uses_receipt_source_and_blocks_explicit_gpu_fallback(t
              "drum_verification": {backend: {"status": "ok", "source": "rocm", "identity": identity}
                                    for backend in ("cpu", "rocm")}}
     setup.save_state(base, state)
+    monkeypatch.setattr(module, "get_available_devices", lambda: [{"id": "cuda:0", "name": "AMD Radeon RX 9070"}])
     monkeypatch.setattr(setup, "run_probe", lambda *_: {"drum": {"cpu": True, "rocm": True}})
-    for request, backend in (("cpu", "cpu"), ("cuda:0", "rocm"), ("auto", "rocm")):
+    for request, backend in (("cpu", "cpu"), ("cuda:0", "rocm"), ("cuda", "rocm"), ("auto", "rocm")):
         selected, kind, _ = module._select_drumsep_runtime(request, base, model_cache=cache)
         assert (selected, kind) == (python, backend)
 
@@ -510,3 +511,54 @@ def test_modular_dispatch_uses_receipt_source_and_blocks_explicit_gpu_fallback(t
     assert (selected, kind, details["rocm_detail"]) == (None, "broken", "runtime_changed")
     selected, kind, _ = module._select_drumsep_runtime("auto", base, model_cache=cache)
     assert (selected, kind) == (python, "cpu")
+
+
+def test_modular_nvidia_dispatch_binds_selected_adapter_and_refuses_cpu_fallback(tmp_path, monkeypatch):
+    module = _load_audio_process()
+    _set_linux(module, monkeypatch)
+    setup = module._load_internal_module("test_cuda_modular_setup", "stemwerk_component_setup.py")
+    monkeypatch.setattr(module, "_load_internal_module", lambda *_: setup)
+    gpu = {"device": "cuda:1", "uuid": "gpu-nvidia-fixture", "name": "NVIDIA GeForce RTX 3060 Laptop GPU"}
+    monkeypatch.setattr(module, "get_available_devices", lambda: [
+        {"id": "cuda:0", "name": "NVIDIA GeForce other fixture"},
+        {"id": "cuda:1", "name": gpu["name"]},
+    ])
+    base = tmp_path / "runtime"
+    cache = tmp_path / "models"
+    cache.mkdir()
+    python = _make_fake_python(setup.drum_python(base, "cuda"))
+    (base / "state").mkdir()
+    setup.drum_marker_path(base, "cuda").write_text(
+        f"STATUS=ok\nDRUMSEP_MODEL_STATUS=ok\nDRUMSEP_PYTHON={python}\n"
+    )
+    identity = setup.drum_identity(base, cache, "cuda")
+    setup.save_state(base, {"schema": 1, "selected": ["normal_stems", "drum_separation"],
+                            "drum_verification": {key: {"status": "ok", "source": "cuda", "identity": identity}
+                                                  for key in ("cpu", "cuda")}})
+    monkeypatch.setattr(setup, "run_probe", lambda *_: {
+        "drum": {"cpu": True, "cuda": True},
+        "evidence": {"cuda_adapters": [gpu]},
+    })
+    probes = []
+    def isolation(runtime, *, cuda_uuid):
+        probes.append((runtime, cuda_uuid))
+        return True, "ok", ""
+    monkeypatch.setattr(module, "_probe_cuda_helper_isolation", isolation)
+
+    bound_gpu = {**gpu, "uuid": "GPU-nvidia-fixture"}
+    for request in ("auto", "cuda:1", "cuda"):
+        selected, kind, evidence = module._select_drumsep_runtime(request, base, model_cache=cache)
+        assert (selected, kind, evidence["cuda_adapter"]) == (python, "cuda", bound_gpu)
+    assert probes == [(python, bound_gpu["uuid"])] * 3
+    selected, kind, _ = module._select_drumsep_runtime("cpu", base, model_cache=cache)
+    assert (selected, kind) == (python, "cpu")
+    selected, kind, details = module._select_drumsep_runtime("cuda:0", base, model_cache=cache)
+    assert (selected, kind, details["cuda_detail"]) == (
+        None, "cuda_unavailable", "requested_nvidia_adapter_unavailable"
+    )
+
+    monkeypatch.setattr(module, "_probe_cuda_helper_isolation",
+                        lambda *_args, **_kw: (False, "cuda_helper_probe_failed", "fixture"))
+    assert module._select_drumsep_runtime("cuda:1", base, model_cache=cache)[:2] == (None, "cuda_unavailable")
+    selected, kind, evidence = module._select_drumsep_runtime("auto", base, model_cache=cache)
+    assert (selected, kind, evidence["fallback_reason"]) == (python, "cpu", "cuda_helper_probe_failed")

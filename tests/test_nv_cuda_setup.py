@@ -167,13 +167,13 @@ def test_incremental_clean_provisioning_preserves_shared_resources_and_receipts(
         if mode == "component-main":
             py = base / ".venv/bin/python"; py.parent.mkdir(parents=True); py.touch()
             probes.update({name: {"cpu": True, "cuda": True} for name in ("main", "viperx", "foxjoy")})
-        elif mode == "drumsep-runtime":
-            assert backend == "cpu"
-            py = setup.drum_python(base, "cpu"); py.parent.mkdir(parents=True); py.touch()
-            setup.drum_marker_path(base, "cpu").write_text(f"STATUS=ok\nDRUMSEP_MODEL_STATUS=ok\nDRUMSEP_PYTHON={py}\n")
-            probes["drum_sources"] = {"cpu": {"cpu": True}}
+        elif mode == "drumsep-cuda-runtime":
+            assert backend == "cuda"
+            py = setup.drum_python(base, "cuda"); py.parent.mkdir(parents=True); py.touch()
+            setup.drum_marker_path(base, "cuda").write_text(f"STATUS=ok\nDRUMSEP_MODEL_STATUS=ok\nDRUMSEP_PYTHON={py}\n")
+            probes["drum_sources"] = {"cuda": {"cpu": True, "cuda": True}}
         elif mode == "drumsep-verify-only":
-            assert backend == "cpu"
+            assert backend in {"cpu", "cuda"} and kw["drum_source"] == "cuda"
             return "ok"
         else: pytest.fail("Unexpected provisioning path: " + mode)
     monkeypatch.setattr(setup, "bootstrap", bootstrap)
@@ -189,21 +189,21 @@ def test_incremental_clean_provisioning_preserves_shared_resources_and_receipts(
         plan = setup.make_plan(selected, cache, "Linux", "x86_64")
         assert setup.apply_selection(base, cache, plan, "Linux", "x86_64", "auto", None, lambda _: None) == {}
         state = setup.load_state(base, cache, "Linux", "x86_64")
-        expected = "cpu" if cid == "drum_separation" else "cuda"
+        expected = "cuda"
         assert state["component_verification"][cid] == {**state["component_verification"][cid], "status": "ok", "backend": expected}
-    assert [call for call in bootstraps if call[0] != "drumsep-verify-only"] == [("component-main", "cuda"), ("drumsep-runtime", "cpu")]
+    assert [call for call in bootstraps if call[0] != "drumsep-verify-only"] == [("component-main", "cuda"), ("drumsep-cuda-runtime", "cuda")]
     assert len(transfers) == len(set(transfers)) == 14
     state = setup.load_state(base, cache, "Linux", "x86_64")
     assert state["backend"] == "cuda"
-    assert setup.verified_drum_source(base, cache, state, "cpu") == ("cpu", None)
+    assert setup.verified_drum_source(base, cache, state, "cpu") == ("cuda", None)
     missing = copy.deepcopy(state); missing.pop("drum_verification")
     assert setup.verified_drum_source(base, cache, missing, "cpu")[1] == "receipt_missing"
     invalid = copy.deepcopy(state); invalid["drum_verification"]["cpu"]["identity"] = "0" * 64
     assert setup.verified_drum_source(base, cache, invalid, "cpu")[1] == "runtime_changed"
     ready = setup.readiness(plan, probes, base, [GPU], cache=cache, state=state)
-    assert ready["drum_separation"]["cuda"] == "unsupported"
+    assert ready["drum_separation"]["cuda"] == "ready"
     assert ready["drum_separation"]["cpu"] == "ready"
-    assert setup.component_backend("drum_separation", "cuda") == "cpu"
+    assert setup.verified_drum_source(base, cache, state, "cuda") == ("cuda", None)
     estimate = setup.compute_storage_estimate(base, setup.make_plan(selected, cache, "Linux", "x86_64"), ready,
         {"cached_bytes": 0, "torch_cached_bytes": 0}, "cuda")
     assert estimate["runtime_needed"] is False and estimate["model_storage_delta_bytes"] == 0
@@ -213,7 +213,7 @@ def test_cuda_drum_verification_only_and_unknown_runtime_estimate():
     plan = {"components": ["normal_stems", "drum_separation"], "model_bytes": 0, "download_bytes": 0,
             "local_bytes": 0, "model_space_peak_bytes": 0, "free_model_bytes": 100}
     state = {"selected": plan["components"]}
-    ready = {"normal_stems": {"cuda": "ready"}, "drum_separation": {"cpu": "runtime_unverified", "cuda": "unsupported"}}
+    ready = {"normal_stems": {"cuda": "ready"}, "drum_separation": {"cpu": "ready", "cuda": "backend_unverified"}}
     assert setup.can_verify_drum_only(plan, state, ready, "cuda")
     est = setup.compute_storage_estimate(Path("/unused"), plan, ready, {"cached_bytes": 0, "torch_cached_bytes": 0}, "cuda")
     assert est["runtime_needed"] and est["runtime_download_bytes"] is None

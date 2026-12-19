@@ -44,7 +44,11 @@ def test_cuda_wheelhouse_follows_the_runtime_contract_and_its_lock():
 
 def test_bundle_declares_the_bucket_the_nvidia_installer_selects():
     assert payload.wheelhouse_torch_slug(ROOT, "main", "cuda") == "cu128"
-    assert payload.wheelhouse_torch_slug(ROOT, "drumsep", payload.drumsep_backend_for("cuda")) == "cpu"
+    assert payload.wheelhouse_torch_slug(ROOT, "drumsep", payload.drumsep_backend_for("cuda")) == "cu128"
+    drum = builder.contract_pins(ROOT, "drumsep", "cuda")
+    assert drum["torch"] == "2.10.0+cu128"
+    assert drum["audio-separator"] == "0.34.1"
+    assert drum["onnxruntime"] == "1.26.0"
 
 
 def test_setup_accepts_the_cuda_bundle_offline_and_refuses_another_bucket(tmp_path):

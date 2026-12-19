@@ -249,14 +249,14 @@ def test_linux_variant_builder_declares_authenticated_bundle_identity(tmp_path):
         identity = json.loads((out / "bundle-identity.json").read_text())
         houses = identity["wheelhouses"]
         if spec["include_drumsep"]:
-            expected = spec.get("rocm_profile", "rocm6.4") if spec["backend"] == "rocm" else "cpu"
+            expected = {"cpu": "cpu", "cuda": "cu128", "rocm": spec.get("rocm_profile", "rocm6.4")}[spec["backend"]]
             assert houses["drumsep-wheels"]["torch_slug"] == expected
         (out / "drumsep-wheels").mkdir(exist_ok=True)
         (out / "wheels/main").mkdir(parents=True, exist_ok=True)
         builder.write_manifest(out / "payload-manifest.txt", out)
         house = "drumsep-wheels" if spec["include_drumsep"] else "wheels/main"
         assert wc._external_trust_records(out / house)[2]["torch_slug"] == houses[house]["torch_slug"]
-    assert builder.drumsep_backend_for("cuda") == "cpu"
+    assert builder.drumsep_backend_for("cuda") == "cuda"
     assert builder.wheelhouse_torch_slug(ROOT, "main", "rocm") is None
 
 
