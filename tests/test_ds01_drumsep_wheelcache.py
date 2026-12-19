@@ -364,11 +364,13 @@ DRUMSEP_ACTIVE_ROCM_TORCH_VERSION="${{DRUMSEP_ROCM7_GFX1201_TORCH_VERSION}}"
 DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION="${{DRUMSEP_ROCM7_GFX1201_TORCHVISION_VERSION}}"
 DRUMSEP_ACTIVE_ROCM_TORCHAUDIO_VERSION="${{DRUMSEP_ROCM7_GFX1201_TORCHAUDIO_VERSION}}"
 {fns}
+COMPONENT_BACKEND="cpu"
 prepare_drumsep_torch_wheelcache "cpu" {str(fake_py)!r} "${{DRUMSEP_CPU_TORCH_INDEX_URL}}"
 write_drumsep_pip_constraints {str(fake_py)!r} "cpu"
 cp "${{DRUMSEP_CONSTRAINTS_FILE}}" {str(tmp_path / 'cpu_constraints.txt')!r}
 printf '%s' "${{DRUMSEP_CONSTRAINTS_SHA256}}" > {str(tmp_path / 'cpu.sha')!r}
 install_drumsep_mdxc_packages {str(fake_py)!r}
+COMPONENT_BACKEND="rocm"
 prepare_drumsep_torch_wheelcache "rocm" {str(fake_py)!r} "${{DRUMSEP_ROCM7_GFX1201_TORCH_INDEX_URL}}"
 write_drumsep_pip_constraints {str(fake_py)!r} "rocm"
 cp "${{DRUMSEP_CONSTRAINTS_FILE}}" {str(tmp_path / 'rocm_constraints.txt')!r}
@@ -424,7 +426,9 @@ def test_targeted_drumsep_repair_preserves_cpu_torch_without_wiping_venv(tmp_pat
     assert "verify_drumsep_cpu_torch_stack" in boot_text
     inst_fn = shell_function("install_drumsep_runtime")
     assert 'log_step "drumsep_torch_stack_preserved=targeted_repair_without_reinstall"' in inst_fn
-    assert 'write_drumsep_pip_constraints "${_drumsep_py}" "cpu"' in inst_fn
+    # The installer takes its source as a parameter; the default is the CPU runtime.
+    assert 'local _drum_source="${1:-cpu}"' in inst_fn
+    assert 'write_drumsep_pip_constraints "${_drumsep_py}" "${_drum_source}"' in inst_fn
     # Negative + positive check on verify_drumsep_cpu_torch_stack against a fake python
     cuda_py = tmp_path / "cuda_py"
     cuda_py.write_text("#!/bin/sh\necho '2.10.0+cu128' >/dev/null; exit 1\n")
@@ -471,7 +475,8 @@ def test_apply_selection_preserves_normal_stems_and_sanitizes_drum_failure(tmp_p
     # Normal stems stays ready on CUDA while drum_separation is failed
     rdy = setup.readiness(plan, probes, base=base, hardware=[{"name": "NVIDIA GeForce RTX 3060 Laptop GPU", "compute_capability": "8.6"}], cache=cache, state=state)
     assert rdy["normal_stems"]["cuda"] == "ready"
-    assert rdy["drum_separation"]["cuda"] == "unsupported"
+    # CUDA DrumSep is an optional runtime that was not chosen: not installed, and never ready.
+    assert rdy["drum_separation"]["cuda"] == "not_installed"
     assert rdy["drum_separation"]["cpu"] != "ready"
     assert "julius" in rdy["drum_separation"].get("runtime_failure_details", {}).get("cpu", "")
 

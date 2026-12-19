@@ -142,12 +142,13 @@ def test_a_run_reports_an_unfinished_drum_check_as_a_timeout(tmp_path, monkeypat
         run_probe = staticmethod(lambda *args: answer)
 
     monkeypatch.setattr(module, "_load_internal_module", lambda *args: Fake)
-    python, kind, info = module._select_modular_drumsep_runtime(tmp_path, tmp_path, "gpu", True, False)
+    monkeypatch.setattr(module, "_main_torch_gpu_build", lambda: "rocm")
+    python, kind, info = module._select_modular_drumsep_runtime(tmp_path, tmp_path, "gpu", "cuda:0", True, False)
     assert python is None
     assert info["rocm_detail"] == "verify_timeout:120s"
     assert module._drumsep_runtime_unavailable_reason(kind, info, "cuda:0") == "drumsep_runtime_verify_timeout"
     answer = {}
-    python, kind, info = module._select_modular_drumsep_runtime(tmp_path, tmp_path, "gpu", True, False)
+    python, kind, info = module._select_modular_drumsep_runtime(tmp_path, tmp_path, "gpu", "cuda:0", True, False)
     assert module._drumsep_runtime_unavailable_reason(kind, info, "cuda:0") == "drumsep_runtime_broken"
 
 
@@ -155,7 +156,7 @@ def test_a_run_reports_an_unfinished_drum_check_as_a_timeout(tmp_path, monkeypat
 
 
 def test_runtime_probes_run_side_by_side(tmp_path, monkeypatch):
-    together = threading.Barrier(3, timeout=10)
+    together = threading.Barrier(1 + len(setup.DRUM_VENVS), timeout=10)
 
     def probe(python, code, *args):
         together.wait()
@@ -166,7 +167,8 @@ def test_runtime_probes_run_side_by_side(tmp_path, monkeypatch):
     assert ffmpeg.is_file()
     probes = setup.runtime_probes(tmp_path, "Linux")
     assert probes["main"] == {"cpu": True}
-    assert probes["drum_sources"] == {"cpu": {"cpu": True}, "rocm": {"cpu": True}}
+    assert probes["drum_sources"] == {source: {"cpu": True} for source in setup.DRUM_VENVS}
+    assert set(setup.DRUM_VENVS) == {"cpu", "rocm", "cuda"}
 
 
 # --- Q49 -----------------------------------------------------------------------------

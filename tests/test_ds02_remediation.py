@@ -619,7 +619,7 @@ def test_ds02d_drum_probe_preserves_cpu_via_rocm_on_legacy_64(tmp_path):
     python.chmod(0o700)
     vendor_core = str(ROOT / "scripts/reaper/vendor/stemwerk-core/src")
     res = setup.run_probe(python, setup.DRUM_PROBE, vendor_core, "rocm", str(INTERNAL))
-    assert res["drum"] == {"cpu": True, "rocm": False}
+    assert res["drum"] == {"cpu": True, "rocm": False, "cuda": False}
     assert res["dependency_consistency"]["ok"] is True
 
 

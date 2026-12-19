@@ -83,7 +83,8 @@ def test_linux_drumsep_wheelhouses_exclude_unused_demucs_diffq_dependency():
     module = _load_wheelhouse_builder()
 
     for backend in ("cpu", "cuda", "rocm"):
-        spec = module.SPECS[("drumsep", backend)]
+        # The CUDA DrumSep house follows the runtime contract and the cu128 lock, not a literal SPECS entry.
+        spec = module.wheelhouse_spec(Path.cwd(), "drumsep", "cuda") if backend == "cuda" else module.SPECS[("drumsep", backend)]
         skipped = {module.canonicalize_name(name) for name in spec.skipped_dependency_names}
         assert "diffq" in skipped
 

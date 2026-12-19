@@ -358,6 +358,8 @@ def _capture_helper_argv(tmp_path, monkeypatch, output_root: Path, requested_dev
     captured = {}
 
     class FakePopen:
+
+        pid = 4242  # logged as drumsep_helper_pid
         def __init__(self, cmd, **_kwargs):
             captured["cmd"] = [str(part) for part in cmd]
             result_json = Path(cmd[cmd.index("--result-json") + 1])

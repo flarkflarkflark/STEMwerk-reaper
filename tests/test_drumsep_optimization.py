@@ -114,6 +114,8 @@ def test_worker_dispatches_guarded_launcher_with_unchanged_helper_arguments(tmp_
     captured = {}
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         returncode = 0
 
         def poll(self):

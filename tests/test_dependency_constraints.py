@@ -3300,6 +3300,8 @@ def test_run_direct_dks_drumsep_helper_uses_cpu_device_and_isolated_env(monkeypa
     captured = {}
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         def __init__(self):
             self.returncode = 0
 
@@ -3396,6 +3398,8 @@ def test_run_direct_dks_drumsep_helper_uses_rocm_device_and_isolated_env(monkeyp
     captured = {}
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         def __init__(self):
             self.returncode = 0
 
@@ -3484,6 +3488,8 @@ def test_run_direct_dks_drumsep_helper_uses_cuda_device_and_isolated_env(monkeyp
     captured = {}
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         def __init__(self):
             self.returncode = 0
 
@@ -4844,6 +4850,8 @@ def test_run_direct_dks_drumsep_helper_preserves_cuda_illegal_memory_access_reas
     )
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         returncode = 1
 
         def poll(self):
@@ -7976,7 +7984,9 @@ def test_main_dialog_uses_fresh_live_device_cache_before_async_probe():
 def test_device_column_uses_route_aware_runtime_sources_and_can_add_explicit_mps_for_drumkit():
     script = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
-    assert 'local runtimeDevicesForUi = directDksRoute and buildDirectDksDeviceList() or RUNTIME_DEVICES' in script
+    assert 'local runtimeDevicesForUi, managedNvidia = RUNTIME_DEVICES, false' in script
+    assert 'drumDevices, managedNvidia = buildDirectDksDeviceList()' in script
+    assert 'runtimeDevicesForUi = drumDevices or runtimeDevicesForUi' in script
     assert 'stateDir .. PATH_SEP .. schedulerRuntimeStateFile("rocm")' in script
     assert 'stateDir .. PATH_SEP .. schedulerRuntimeStateFile("cuda")' in script
     assert 'stateDir .. PATH_SEP .. schedulerRuntimeStateFile("directml")' in script

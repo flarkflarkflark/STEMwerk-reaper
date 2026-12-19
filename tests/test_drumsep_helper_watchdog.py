@@ -77,6 +77,8 @@ def test_drumsep_helper_progress_updates_allow_runs_past_old_3600s_limit(tmp_pat
     _write_success_result(output_root)
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         returncode = None
         killed = False
 
@@ -127,6 +129,8 @@ def test_drumsep_helper_watchdog_fails_only_after_no_output_window(tmp_path, mon
     helper_log.write_text("42%|\n", encoding="utf-8")
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         returncode = None
         killed = False
 
@@ -174,6 +178,8 @@ def test_drumsep_helper_log_updates_reset_watchdog_without_percent_change(tmp_pa
     _write_success_result(output_root)
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         returncode = None
         killed = False
 
@@ -227,6 +233,8 @@ def test_drumsep_helper_nonzero_exit_still_reports_failure(tmp_path, monkeypatch
     )
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         returncode = None
 
         def poll(self):
