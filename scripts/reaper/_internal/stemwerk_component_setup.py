@@ -2381,8 +2381,9 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 comp_ver[cid] = {"status": "ok", "backend": target_backend, "asset_stamps": asset_stamps}
                 state = {**state, "component_verification": comp_ver}
                 selected.add(cid)
-                if cid == "drum_separation" and not verify_only:
-                    # Record the explicit choice together with the verified DrumSep runtime it installed.
+                if cid == "drum_separation":
+                    # Record the explicit choice together with the verified DrumSep runtime,
+                    # including verify-only Apply.
                     state = record_drum_runtime_choice(state, drum_runtime)
                 if verify_only and cid == "drum_separation":
                     state = {**state, "ambiguous": [name for name in state.get("ambiguous", []) if name != cid]}
