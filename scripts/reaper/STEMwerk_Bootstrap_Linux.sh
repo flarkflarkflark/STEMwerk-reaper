@@ -1647,6 +1647,22 @@ run_drumsep_runtime_check() (
   _model_dir="$(model_cache_dir)"
   if [ "${_backend}" = "cpu" ]; then
     export CUDA_VISIBLE_DEVICES="" NVIDIA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES=""
+  elif [ "${_backend}:${_source}" = "cuda:cuda" ]; then
+    # A preloaded dlopen wrapper (e.g. NX) can bypass cuDNN's $ORIGIN.
+    # Mirror the worker's torch/NVIDIA search order in this subshell only.
+    # Use the locked cp312 venv, not the managed Python behind its symlink.
+    _site="${_py%/bin/python}/lib/python3.12/site-packages"
+    for _lib in libcudnn.so.9 libcudnn_graph.so.9; do
+      if [ ! -r "${_site}/nvidia/cudnn/lib/${_lib}" ]; then
+        printf 'DRUMSEP_VERIFY broken missing CUDA runtime library: %s\n' "${_lib}"
+        return 1
+      fi
+    done
+    LD_LIBRARY_PATH="${_site}/torch/lib"
+    for _dir in "${_site}"/nvidia/*/lib; do
+      [ -d "${_dir}" ] && LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${_dir}"
+    done
+    export LD_LIBRARY_PATH
   fi
   AUDIO_SEPARATOR_MODEL_DIR="${_model_dir}" STEMWERK_PROCESSING_MAY_DOWNLOAD=no "${_py}" -I -B - \
     "${SCRIPT_DIR}" "${_model_dir}" "${_backend}" "${_source}" "${COMPONENT_BACKEND}" \

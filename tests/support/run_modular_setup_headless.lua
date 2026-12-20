@@ -414,6 +414,19 @@ componentModule.open({
                 result = refreshedView(selection, backend)
             end
             pollQueue = {{nil, {stage = "model_check"}, false}, {result, nil, true}}
+        elseif toggleScenario and drumRuntime and action == "plan" then
+            local snapshot = makeView(selection, backend)
+            snapshot.state.selected = {"normal_stems", "drum_separation"}
+            snapshot.readiness.drum_separation = {
+                cuda = "backend_unverified", cpu = "runtime_unverified",
+                backend_map = {cuda = drumRuntime}, models_ready = true,
+            }
+            snapshot.verify_only = drumRuntime == "cpu"
+            snapshot.operations = {runtime = {}}
+            if drumRuntime == "cuda" then
+                snapshot.operations.runtime.drum_separation = {action = "repair", backend = "cuda"}
+            end
+            pollQueue = {{ snapshot, nil, true }}
         elseif scenario == "timeout" and action == "plan" then
             pollQueue = {
                 { { ok = false, reason = "probe_timeout" }, nil, true },
@@ -588,9 +601,15 @@ elseif toggleScenario then
     clickLabel(toggle)
     stepFrame()
     assert(lastPlan().drumRuntime == "cuda", "turning the choice on must request CUDA DrumSep explicitly")
+    -- The compact row has no backend suffix. The plan includes the backend.
+    assert(("\n" .. allText() .. "\n"):find("\n" .. text("components_act_runtime_repair") .. "\n", 1, true),
+        "the unverified DrumSep row must disclose the planned runtime repair")
+    assert(not allText():find(text("components_act_verify"), 1, true))
     clickLabel(toggle)
     stepFrame()
     assert(lastPlan().drumRuntime == "cpu", "turning the choice off must request the CPU DrumSep runtime explicitly")
+    assert(allText():find(text("components_act_verify"), 1, true), "verify-only must retain its label")
+    assert(not allText():find(text("components_act_runtime_repair"), 1, true))
     clickLabel(text("components_runtime_cpu"), 450)
     stepFrame()
     assert(lastPlan().backend == "cpu" and lastPlan().drumRuntime == nil,

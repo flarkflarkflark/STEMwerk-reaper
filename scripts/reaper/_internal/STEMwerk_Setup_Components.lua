@@ -510,30 +510,33 @@ function M.open(ctx)
 
     -- Planned per-component actions for the CURRENT selection (presentation of the
     -- existing plan; selection and installation state stay separate).
+    local function plannedAction(id, verdict)
+        local operations = planCurrent and view and view.operations
+        local runtime = operations and operations.runtime and operations.runtime[id]
+        if operations and contains(operations.remove_components, id) then
+            return { id = id, action = "remove", class = verdict.class }
+        elseif selected[id] and runtime then
+            return { id = id, action = runtime.action, class = verdict.class, runtime = runtime }
+        elseif verdict.action then
+            return { id = id, action = verdict.action, class = verdict.class }
+        end
+    end
+
     local function plannedActions()
         local list = {}
-        local operations = view and view.operations
         for _, id in ipairs(ids) do
             local verdict = model.componentVerdict(view, id, selected[id] and true or false, effectiveBackend())
-            local runtime = operations and operations.runtime and operations.runtime[id]
-            if operations and contains(operations.remove_components, id) then
-                list[#list + 1] = { id = id, action = "remove", class = verdict.class }
-            elseif selected[id] and runtime then
-                list[#list + 1] = { id = id, action = runtime.action, class = verdict.class, runtime = runtime }
-            elseif verdict.action and verdict.action ~= "keep" and verdict.action ~= "unsupported" then
-                list[#list + 1] = { id = id, action = verdict.action, class = verdict.class }
-            elseif verdict.action == "keep" then
-                list[#list + 1] = { id = id, action = "keep", class = verdict.class }
-            elseif verdict.action == "unsupported" then
-                list[#list + 1] = { id = id, action = "unsupported", class = verdict.class }
-            end
+            local item = plannedAction(id, verdict)
+            if item then list[#list + 1] = item end
         end
         return list
     end
 
-    local function plannedActionLabel(item)
+    local function plannedActionLabel(item, compact)
         if item.runtime then
-            return tr("components_act_runtime_" .. item.action) .. " · " .. backendDisplayName(item.runtime.backend)
+            local label = tr("components_act_runtime_" .. item.action)
+            if compact then return label end
+            return label .. " · " .. backendDisplayName(item.runtime.backend)
         end
         return tr(model.ACTION_KEY[item.action])
     end
@@ -1907,7 +1910,8 @@ function M.open(ctx)
             local verdict = model.componentVerdict(view, id, isSel, effectiveBackend())
             local cls = model.CLASS[verdict.class] or model.CLASS.unknown
             local verdictText = tr(cls.key)
-            local chipText = verdict.action and tr(model.ACTION_KEY[verdict.action]) or nil
+            local item = planCurrent and plannedAction(id, verdict)
+            local chipText = item and plannedActionLabel(item, true) or nil
             local textX = statusX + S(23)
             local captionFont = math.max(11, S(FONT.caption))
             local titleFont = math.max(12, S(FONT.body))
@@ -1988,9 +1992,9 @@ function M.open(ctx)
             if chipText then
                 local chipH = math.max(S(21), subLineH + S(4))
                 local chipY2 = cursor + math.floor((rowH - chipH) / 2)
-                local actTone = tone((verdict.action == "remove") and "caution"
+                local actTone = tone((item.action == "remove") and "caution"
                     or ((verdict.class == "models_invalid" or verdict.class == "verification_failed") and "bad" or "neutral"))
-                if verdict.action == "keep" or verdict.action == "unsupported" then actTone = tone("muted") end
+                if item.action == "keep" or item.action == "unsupported" then actTone = tone("muted") end
                 surf.drawThemeSurfaceBox(chipX2, chipY2, chipW, chipH, panelBg, actTone, 0.95, 1,
                     utility and 0 or S(4), 1, 0, "button")
                 setFont(captionFont, true)

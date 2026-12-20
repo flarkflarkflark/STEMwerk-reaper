@@ -594,3 +594,65 @@ verify_current_torch_stack {sys.executable!r} cuda unit
     p = subprocess.run(["bash", "-c", code], capture_output=True, text=True,
                        env={**os.environ, "PYTHONPATH": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"})
     assert p.returncode == expected, p.stdout + p.stderr
+
+
+@pytest.mark.parametrize(("backend", "source"), [
+    ("cuda", "cuda"), ("cpu", "cuda"), ("cpu", "cpu"), ("rocm", "rocm"),
+])
+def test_drumsep_verifier_native_paths_are_child_local(tmp_path, backend, source):
+    # Capture the actual shell-to-interpreter boundary, before Python imports torch.
+    venv = tmp_path / "runtime with spaces" / setup.DRUM_VENVS[source]
+    site = venv / "lib/python3.12/site-packages"
+    dirs = [site / name for name in ("torch/lib", "nvidia/cublas/lib", "nvidia/cudnn/lib")]
+    for directory in dirs:
+        directory.mkdir(parents=True)
+    for name in ("libcudnn.so.9", "libcudnn_graph.so.9"):
+        (dirs[-1] / name).touch()
+    interpreter = tmp_path / "managed-python"
+    interpreter.write_text('#!/bin/sh\nprintf "%s\\n" "$LD_LIBRARY_PATH"\n')
+    interpreter.chmod(0o755)
+    python = venv / "bin/python"
+    python.parent.mkdir()
+    python.symlink_to(interpreter)
+    script = BOOT.read_text()
+    verifier = script[script.index("run_drumsep_runtime_check() ("):script.index("verify_drumsep_local_runtime() (")]
+    inherited = str(tmp_path / ".venv/lib/python3.12/site-packages/nvidia/cudnn/lib")
+    command = f"""
+model_cache_dir() {{ echo /models; }}
+{verifier}
+export LD_LIBRARY_PATH="$1"
+run_drumsep_runtime_check "$2" "$3" "$4" || exit 1
+printf '%s\\n' "$LD_LIBRARY_PATH"
+"""
+    args = ["/bin/sh", "-c", command, "test", inherited, backend, source, str(python)]
+    child, parent = subprocess.check_output(args, text=True).splitlines()
+    assert parent == inherited
+    if backend == "cuda":
+        assert child.split(":") == list(map(str, dirs))
+        (dirs[-1] / "libcudnn_graph.so.9").unlink()
+        failure = subprocess.run(args, text=True, capture_output=True)
+        assert failure.returncode != 0 and "libcudnn_graph.so.9" in failure.stdout
+    else:
+        assert child == inherited
+
+
+def test_cuda_repair_plan_verifies_existing_runtime_before_install(tmp_path, monkeypatch):
+    base, cache, selected, calls = _install_unverified_cuda_drumsep(tmp_path, monkeypatch)
+    marker = setup.drum_marker_path(base, "cuda")
+    marker.write_text("STATUS=broken\nSTATUS_REASON=verify_failed\nDRUMSEP_MODEL_STATUS=unverified\n")
+    plan, verify_only, operations, plan_id = _verify_only_plan(base, cache, selected, "cuda")
+    assert not verify_only and operations["runtime"]["drum_separation"]["action"] == "repair"
+    verify = setup.bootstrap
+
+    def successful_check(*args, **kwargs):
+        result = verify(*args, **kwargs)  # Fixture rejects any installation.
+        marker.write_text("STATUS=ok\nDRUMSEP_MODEL_STATUS=ok\n")
+        return result
+
+    monkeypatch.setattr(setup, "bootstrap", successful_check)
+    assert setup.apply_selection(base, cache, plan, "Linux", "x86_64", "cuda", None, lambda _: None,
+                                 plan_id=plan_id, drum_runtime="cuda") == {}
+    assert calls == [("drumsep-verify-only", "cuda", "cuda")]
+    assert setup.load_state(base, cache, "Linux", "x86_64")["drum_runtime"] == "cuda"
+    _, verify_only, operations, _ = _verify_only_plan(base, cache, selected, "saved")
+    assert not verify_only and not any(operations.values())
