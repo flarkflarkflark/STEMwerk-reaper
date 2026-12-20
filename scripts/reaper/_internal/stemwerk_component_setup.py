@@ -20,6 +20,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import stemwerk_model_provision as provision
 import stemwerk_wheel_cache as wheel_cache
+if sys.platform.startswith("linux"):
+    import stemwerk_drum_identity as drum_v2
 
 REGISTRY = json.loads((HERE / "stemwerk_components.json").read_text(encoding="utf-8"))
 CATALOG = provision.load_catalog()
@@ -1084,7 +1086,7 @@ def drum_marker(base, source):
         return {}
 
 
-def drum_identity(base, cache, source, *, stage_g=False):
+def drum_identity(base, cache, source, *, stage_g=False, stable=False, legacy_setup=None):
     """Identify the interpreter, installed stack, checked assets and resolver."""
     python = drum_python(base, source)
     venv = python.parent.parent
@@ -1102,16 +1104,23 @@ def drum_identity(base, cache, source, *, stage_g=False):
     stamps = []
     for path in files:
         try:
+            if stable:
+                stamps.append(drum_v2.stamp(path))
+                continue
             stat = path.stat()
         except FileNotFoundError:
             stamps.append((str(path), None))
         else:
             stamps.append((str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
                            stat.st_mtime_ns, stat.st_ctime_ns))
-    return _drum_identity_digest(pins, stamps, stage_g=stage_g, source=source)
+    if stable:
+        stamps.append(("identity_schema", 2, source))
+        for name in ("stemwerk_drum_identity.py", "stemwerk_component_setup.py"):
+            stamps.append((name, hashlib.sha256((HERE / name).read_bytes()).hexdigest()))
+    return _drum_identity_digest(pins, stamps, stage_g=stage_g, source=source, legacy_setup=legacy_setup)
 
 
-def _drum_identity_digest(pins, stamps, *, stage_g=False, source="cpu"):
+def _drum_identity_digest(pins, stamps, *, stage_g=False, source="cpu", legacy_setup=None):
     digest = hashlib.sha256(json.dumps([pins, stamps]).encode("utf-8"))
     source_files = (HERE / "stemwerk_drumsep_process.py", HERE.parent / "STEMwerk_Bootstrap_Linux.sh",
                     HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py")
@@ -1120,6 +1129,8 @@ def _drum_identity_digest(pins, stamps, *, stage_g=False, source="cpu"):
                          HERE / "stemwerk_components.json")
     for source_file in source_files:
         contents = source_file.read_bytes()
+        if legacy_setup is not None and source_file.name == "stemwerk_component_setup.py":
+            contents = legacy_setup
         # NV provisioning edits do not change either DrumSep verifier. Only
         # the exact reviewed source may be normalized for existing receipts.
         previous = REGISTRY.get("nvidia_provisioning_identity", {}).get(source_file.name)
@@ -1146,7 +1157,7 @@ def _drum_identity_digest(pins, stamps, *, stage_g=False, source="cpu"):
     return digest.hexdigest()
 
 
-def verified_drum_source(base, cache, state, backend):
+def verified_drum_source(base, cache, state, backend, *, legacy_setup=None):
     """Check the backend receipt and return only its verified interpreter source."""
     failure = state.get("component_verification", {}).get("drum_separation", {})
     failed_backend = failure.get("backend")
@@ -1170,12 +1181,23 @@ def verified_drum_source(base, cache, state, backend):
     # including against another unavailable identity.
     if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
         return None, "runtime_changed"
-    if identity != drum_identity(base, cache, source):
-        # Stage H changed rendering, and Stage I changed provisioning. Neither
-        # changed the Stage G backend verification or the pinned model loader.
-        # Recompute the earlier receipt with today's *same* runtime and assets.
-        if identity != drum_identity(base, cache, source, stage_g=True):
+    if "identity_version" in receipt:
+        mode = receipt.get("verification_mode")
+        if (type(receipt["identity_version"]) is not int or receipt["identity_version"] != 2
+                or receipt.get("verified_backend") != backend or mode not in ("primary", "auxiliary_cpu")
+                or (mode == "auxiliary_cpu" and (backend != "cpu" or source == "cpu"))):
             return None, "runtime_changed"
+        try:
+            current = drum_identity(base, cache, source, stable=True)
+            if identity != drum_v2.bind_receipt(current, source, backend, mode):
+                return None, "runtime_changed"
+        except (ValueError, OSError):
+            return None, "runtime_identity_unavailable"
+    else:
+        kwargs = {"legacy_setup": legacy_setup} if legacy_setup is not None else {}
+        if identity != drum_identity(base, cache, source, **kwargs):
+            if identity != drum_identity(base, cache, source, stage_g=True, **kwargs):
+                return None, "runtime_changed"
     if source == backend:
         marker = drum_marker(base, source)
         prefix = "DRUMSEP_ROCM_" if source == "rocm" else "DRUMSEP_"
@@ -1821,6 +1843,74 @@ def save_state(base, state):
             temp.unlink(missing_ok=True)
 
 
+def migrate_drum_receipts(base, cache, legacy_setup):
+    """Upgrade verified successes in one state transaction under the Apply lock."""
+    import fcntl
+    if (base / "state").is_symlink() or base.is_symlink():
+        raise ValueError("unsafe_setup_path")
+    directory = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("operation_in_progress") from exc
+        state_path = base / "state" / STATE_NAME
+        if state_path.is_symlink() or not state_path.is_file():
+            raise ValueError("existing_state_required")
+        original = state_path.read_bytes()
+        state = load_state(base, cache, "Linux", platform.machine())
+        receipts = dict(state.get("drum_verification", {}))
+        changed = {}
+        audited = {}
+        for backend, receipt in receipts.items():
+            if backend not in DRUM_VENVS or not isinstance(receipt, dict):
+                raise ValueError("invalid_drum_receipt")
+            if receipt.get("status") != "ok":
+                continue
+            if receipt.get("identity_version") == 2:
+                if not verified_drum_source(base, cache, state, backend)[0]:
+                    raise ValueError("runtime_changed")
+                continue
+            source = receipt.get("source")
+            mode = receipt.get("verification_mode", "auxiliary_cpu" if source != backend else "primary")
+            if ("identity_version" in receipt or receipt.get("verified_backend", backend) != backend
+                    or mode not in ("primary", "auxiliary_cpu")
+                    or (mode == "auxiliary_cpu" and (backend != "cpu" or source == "cpu"))):
+                raise ValueError("invalid_drum_receipt")
+            previous = None
+            if source == "cuda":
+                if legacy_setup is None:
+                    raise ValueError("legacy_setup_required")
+                if hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != drum_v2.MIGRATION_SETUP_SHA256:
+                    raise ValueError("migration_source_unrecognized")
+                previous = legacy_setup.read_bytes()
+                if hashlib.sha256(previous).hexdigest() != "b2f6478745b3a972b3ef0f95bc7c7e8f6d3904c70f0a530d10b63361c588b946":
+                    raise ValueError("legacy_setup_unrecognized")
+            verified, reason = verified_drum_source(base, cache, state, backend, legacy_setup=previous)
+            if not verified:
+                raise ValueError(reason or "runtime_changed")
+            if source not in audited:
+                try:
+                    audited[source] = audited_drum_identity(base, cache, source)
+                except drum_v2.UnsupportedFilesystemError:
+                    # Leave legacy v1 receipt untouched on filesystems without stable identity.
+                    continue
+            changed[backend] = {**receipt, "identity_version": 2, "verified_backend": backend,
+                                "verification_mode": mode, "identity": drum_v2.bind_receipt(
+                                    audited[source], source, backend, mode)}
+        if changed:
+            if any(asset_status(cache / asset["file"], {**asset, "model": "drumsep"}) != "ok"
+                   for asset in MODELS["drumsep"]["assets"]):
+                raise ValueError("model_integrity_failed")
+            if original != state_path.read_bytes() or any(
+                    drum_identity(base, cache, src, stable=True) != identity for src, identity in audited.items()):
+                raise ValueError("runtime_changed")
+            save_state(base, {**state, "drum_verification": {**receipts, **changed}})
+        return len(changed)
+    finally:
+        os.close(directory)
+
+
 def write_provisioning_attempt(base, record, *, publish_latest=True):
     """Publish the latest attempt and retain its exact per-attempt provenance."""
     state = base / "state"
@@ -2032,25 +2122,49 @@ def existing_drum_sources(base, backend):
     return [source for source in sources if drum_python(base, source).is_file()]
 
 
-def _successful_drum_receipt(base, source, backend, identity, verification_mode):
+def _successful_drum_receipt(base, source, backend, identity, verification_mode, *, stable=True):
     probes = runtime_probes(base, "Linux")
     dependency = probes.get("drum_dependency_consistency", {}).get(source, {})
     receipt = {
         "status": "ok",
         "source": source,
-        "identity": identity,
+        "identity": drum_v2.bind_receipt(identity, source, backend, verification_mode) if stable else identity,
         "dependency_contract": dependency.get("dependency_contract", "drumsep-mdxc"),
         "verified_backend": backend,
         "verification_mode": verification_mode,
     }
+    if stable:
+        receipt["identity_version"] = 2
     if verification_mode == "auxiliary_cpu":
         receipt["reason"] = None
     return receipt
 
 
+def audited_drum_identity(base, cache, source):
+    """Compute stable v2 runtime identity; Phase 07 package-manifest audit is not gated in D3."""
+    before = drum_identity(base, cache, source, stable=True)
+    if not before:
+        raise ValueError("runtime_identity_unavailable")
+    return before
+
+
+def drum_receipt_identity(base, cache, source, *, existing=None):
+    """Return (identity, is_stable). Falls back to legacy v1 only on unsupported FS and non-v2 state."""
+    try:
+        return audited_drum_identity(base, cache, source), True
+    except drum_v2.UnsupportedFilesystemError as exc:
+        if isinstance(existing, dict) and "identity_version" in existing:
+            raise ValueError("runtime_identity_unavailable") from exc
+        legacy = drum_identity(base, cache, source)
+        if not legacy:
+            raise ValueError("runtime_identity_unavailable") from exc
+        return legacy, False
+
+
 def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, permit=None):
     existing = existing_drum_sources(base, backend)
     mode = DRUM_INSTALL_MODES[backend]
+    prior_receipt = receipts.get(backend)
     if not existing:
         if verify_only:
             raise ValueError("drum_runtime_missing")
@@ -2059,10 +2173,10 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
         emit({"event": "stage", "stage": "runtime_install", "component": "drum_separation", "backend": backend})
         emit({"event": "runtime", "component": "drum_separation", "backend": backend})
         bootstrap(base, cache, mode, backend)
-        identity = drum_identity(base, cache, backend)
-        receipts[backend] = _successful_drum_receipt(base, backend, backend, identity, "primary")
+        identity, is_stable = drum_receipt_identity(base, cache, backend, existing=prior_receipt)
+        receipts[backend] = _successful_drum_receipt(base, backend, backend, identity, "primary", stable=is_stable)
         if backend == "cuda":
-            _verify_cuda_drum_cpu(base, cache, receipts, identity, emit)
+            _verify_cuda_drum_cpu(base, cache, receipts, identity, emit, stable=is_stable)
         return
 
     emit({"event": "stage", "stage": "verify", "component": "drum_separation", "backend": backend})
@@ -2075,11 +2189,11 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
     healthy = []
     verify_cpu = backend == "rocm" and not drum_python(base, "cpu").exists()
     for source in existing:
-        identity = drum_identity(base, cache, source)
+        identity, is_stable = drum_receipt_identity(base, cache, source, existing=prior_receipt)
         try:
             cpu_reason = bootstrap(base, cache, "drumsep-verify-only", backend, drum_source=source,
                                    verify_cpu=verify_cpu)
-            if identity is None or identity != drum_identity(base, cache, source):
+            if identity is None or identity != drum_identity(base, cache, source, stable=is_stable):
                 raise ValueError("runtime_changed")
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             reason = str(exc) if isinstance(exc, ValueError) else (
@@ -2088,19 +2202,19 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
             failures.append({"status": "failed", "source": source, "identity": identity, "reason": reason})
             continue
         per_source[source] = {"status": "ok"}
-        healthy.append((source, identity, cpu_reason))
+        healthy.append((source, identity, cpu_reason, is_stable))
 
     terminal = [f for f in failures if f["reason"] in _UNRECOVERABLE_DRUM_VERIFY_REASONS]
     if healthy and not terminal:
-        source, identity, cpu_reason = healthy[0]
+        source, identity, cpu_reason, is_stable = healthy[0]
         receipts[backend] = {
-            **_successful_drum_receipt(base, source, backend, identity, "primary"),
+            **_successful_drum_receipt(base, source, backend, identity, "primary", stable=is_stable),
             "sources": per_source,
         }
         if verify_cpu:
-            _record_auxiliary_cpu(base, receipts, source, identity, cpu_reason, emit)
+            _record_auxiliary_cpu(base, receipts, source, identity, cpu_reason, emit, stable=is_stable)
         if backend == "cuda":
-            _verify_cuda_drum_cpu(base, cache, receipts, identity, emit)
+            _verify_cuda_drum_cpu(base, cache, receipts, identity, emit, stable=is_stable)
         return
     if terminal:
         decisive = min(terminal, key=lambda f: _DRUM_TERMINAL_PRECEDENCE.index(f["reason"]))
@@ -2128,8 +2242,8 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
         }
         raise ValueError(reason) from exc
 
-    identity = drum_identity(base, cache, backend)
-    receipts[backend] = _successful_drum_receipt(base, backend, backend, identity, "primary")
+    identity, is_stable = drum_receipt_identity(base, cache, backend, existing=prior_receipt)
+    receipts[backend] = _successful_drum_receipt(base, backend, backend, identity, "primary", stable=is_stable)
     if backend == "rocm" and not drum_python(base, "cpu").exists():
         try:
             # A CPU-backend verify of the ROCm source succeeds only on an "ok" verdict.
@@ -2138,32 +2252,38 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             cpu_reason = str(exc) if isinstance(exc, ValueError) else (
                 "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
-        _record_auxiliary_cpu(base, receipts, "rocm", identity, cpu_reason, emit)
+        _record_auxiliary_cpu(base, receipts, "rocm", identity, cpu_reason, emit, stable=is_stable)
     if backend == "cuda":
-        _verify_cuda_drum_cpu(base, cache, receipts, identity, emit)
+        _verify_cuda_drum_cpu(base, cache, receipts, identity, emit, stable=is_stable)
 
 
-def _verify_cuda_drum_cpu(base, cache, receipts, identity, emit):
+def _verify_cuda_drum_cpu(base, cache, receipts, identity, emit, *, stable=True):
     # Keep an independently verified CPU or ROCm CPU auxiliary receipt.
     receipt = receipts.get("cpu", {})
     source = receipt.get("source")
     if (source in ("cpu", "rocm") and receipt.get("status") == "ok"
-            and receipt.get("identity") == drum_identity(base, cache, source)):
+            and verified_drum_source(base, cache, {"drum_verification": receipts}, "cpu")[0] == source):
         return
+    if not stable and isinstance(receipt, dict) and "identity_version" in receipt:
+        raise ValueError("runtime_identity_unavailable")
     try:
         bootstrap(base, cache, "drumsep-verify-only", "cpu", drum_source="cuda")
         reason = "ok"
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         reason = str(exc) if isinstance(exc, ValueError) else (
             "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
-    _record_auxiliary_cpu(base, receipts, "cuda", identity, reason, emit)
+    if reason == "ok" and identity != drum_identity(base, cache, "cuda", stable=stable):
+        raise ValueError("runtime_changed")
+    _record_auxiliary_cpu(base, receipts, "cuda", identity, reason, emit, stable=stable)
 
 
-def _record_auxiliary_cpu(base, receipts, source, identity, cpu_reason, emit):
+def _record_auxiliary_cpu(base, receipts, source, identity, cpu_reason, emit, *, stable=True):
     # A repairable auxiliary CPU verdict leaves the ROCm component usable and
     # is reported; a terminal one fails the whole component transaction.
     if cpu_reason == "ok":
-        receipts["cpu"] = _successful_drum_receipt(base, source, "cpu", identity, "auxiliary_cpu")
+        if not stable and isinstance(receipts.get("cpu"), dict) and "identity_version" in receipts["cpu"]:
+            raise ValueError("runtime_identity_unavailable")
+        receipts["cpu"] = _successful_drum_receipt(base, source, "cpu", identity, "auxiliary_cpu", stable=stable)
         return
     receipts["cpu"] = {"status": "failed", "source": source, "identity": identity, "reason": cpu_reason}
     if cpu_reason in _UNRECOVERABLE_DRUM_VERIFY_REASONS:
@@ -2532,7 +2652,8 @@ def _initial_preferred_backend(state, probes, base, supported_backends):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("inspect", "plan", "apply", "verify-models", "recover-drum", "drum-status"))
+    parser.add_argument("action", choices=("inspect", "plan", "apply", "verify-models", "recover-drum", "drum-status", "migrate-drum-receipts"))
+    parser.add_argument("--legacy-setup", type=Path, help="cebf23bb Setup source for legacy CUDA receipts")
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--selected", default="")
@@ -2560,6 +2681,12 @@ def main():
     try:
         if not args.base.is_absolute() or not args.models.is_absolute():
             raise ValueError("unsafe_setup_path")
+        if args.action == "migrate-drum-receipts":
+            if system != "Linux" or not args.consent or provision.processing_downloads_disabled(os.environ):
+                raise ValueError("migration_not_authorized")
+            count = migrate_drum_receipts(args.base, args.models, args.legacy_setup)
+            emit({"ok": True, "migrated": count})
+            return 0
         if args.action == "verify-models":
             plan = make_plan(args.selected.split(",") if args.selected else [], args.models, system, machine)
             return 0 if plan["model_bytes"] == 0 else 2

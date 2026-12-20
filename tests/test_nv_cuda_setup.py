@@ -413,7 +413,8 @@ def test_verify_only_explicit_cuda_opt_in_persists_choice_without_reinstall(tmp_
     state = setup.load_state(base, cache, "Linux", "x86_64")
     assert state["drum_runtime"] == "cuda"
     assert state["drum_verification"]["cuda"]["status"] == "ok"
-    assert state["drum_verification"]["cuda"]["identity"] == "d" * 64
+    assert state["drum_verification"]["cuda"]["identity"] == setup.drum_v2.bind_receipt(
+        "d" * 64, "cuda", "cuda", "primary")
     assert state["drum_verification"]["cpu"] == {"status": "ok", "source": "cpu", "identity": "a" * 64}
     assert state["component_verification"]["drum_separation"]["backend"] == "cuda"
     # Subsequent default plan keeps CUDA DrumSep and requires no operations.

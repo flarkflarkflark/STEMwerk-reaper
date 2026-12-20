@@ -385,7 +385,7 @@ def test_incremental_all_eight_combinations_and_shared_viperx_removal(chosen, tm
     monkeypatch.setattr(setup, "asset_status", fake_asset_status)
     monkeypatch.setattr(setup, "bootstrap", fake_bootstrap)
     monkeypatch.setattr(setup, "detected_amd", lambda: [])
-    monkeypatch.setattr(setup, "drum_identity", lambda b, c, src: hashlib.sha256(f"id-{src}".encode()).hexdigest())
+    monkeypatch.setattr(setup, "drum_identity", lambda b, c, src, **kw: hashlib.sha256(f"id-{src}".encode()).hexdigest())
     monkeypatch.setattr(setup, "runtime_probes", lambda b, sys_name: {
         "main": {"cpu": (b / ".venv/bin/python").is_file(), "rocm": False},
         "viperx": {"cpu": (b / ".venv/bin/python").is_file(), "rocm": False},
@@ -459,7 +459,7 @@ def test_resource_specific_repair_and_corrupt_drum_venv_recovery(tmp_path, monke
     monkeypatch.setattr(setup, "asset_status", lambda path, entry: "ok" if path.is_file() and path.read_bytes() == asset_bytes.get(entry["file"]) else "missing")
     monkeypatch.setattr(setup, "bootstrap", fake_bs)
     monkeypatch.setattr(setup, "detected_amd", lambda: [{"device": "0x7550", "arch": "gfx1201", "simd_count": 112, "marketing_name": "AMD Radeon RX 9070", "rocm_qualified": True}])
-    monkeypatch.setattr(setup, "drum_identity", lambda b, c, src: hashlib.sha256(f"id-{src}".encode()).hexdigest())
+    monkeypatch.setattr(setup, "drum_identity", lambda b, c, src, **kw: hashlib.sha256(f"id-{src}".encode()).hexdigest())
     monkeypatch.setattr(setup, "runtime_probes", lambda b, s: {
         "main": {"cpu": True, "rocm": True},
         "drum_sources": {"rocm": {"cpu": True, "rocm": (b / ".venv-drumsep-rocm/bin/python").is_file()}},

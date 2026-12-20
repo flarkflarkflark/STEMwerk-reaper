@@ -144,9 +144,10 @@ def test_new_receipts_include_informational_backend_and_contract_fields(tmp_path
     auxiliary = setup._successful_drum_receipt(tmp_path, "rocm", "cpu", IDENTITY, "auxiliary_cpu")
 
     assert primary == {
+        "identity_version": 2,
         "status": "ok",
         "source": "rocm",
-        "identity": IDENTITY,
+        "identity": setup.drum_v2.bind_receipt(IDENTITY, "rocm", "rocm", "primary"),
         "dependency_contract": "drumsep-mdxc-legacy-julius-0.2.7",
         "verified_backend": "rocm",
         "verification_mode": "primary",

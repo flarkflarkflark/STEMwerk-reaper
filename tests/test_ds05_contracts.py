@@ -218,7 +218,8 @@ def test_rocm_repair_records_the_true_auxiliary_cpu_verdict(tmp_path, aux, ready
         assert receipts["cpu"] == {
             "status": "ok",
             "source": "rocm",
-            "identity": "9" * 64,
+            "identity_version": 2,
+            "identity": setup.drum_v2.bind_receipt("9" * 64, "rocm", "cpu", "auxiliary_cpu"),
             "reason": None,
             "dependency_contract": "drumsep-mdxc",
             "verified_backend": "cpu",
