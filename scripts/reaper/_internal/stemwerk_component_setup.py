@@ -1623,7 +1623,7 @@ def run_probe(python, code, *args):
 
 
 APPLE_MPS_PROBE = """
-import importlib.util, json, pathlib, sys
+import importlib, json, pathlib, sys
 import torch
 mps_built = bool(getattr(getattr(torch, "backends", None), "mps", None) and torch.backends.mps.is_built())
 mps_available = bool(mps_built and torch.backends.mps.is_available())
@@ -1636,20 +1636,46 @@ for mod_name in ("torchaudio", "audio_separator", "onnxruntime", "numpy"):
         imports_ok = False
         missing.append(mod_name)
 core_ok = False
-try:
-    spec = importlib.util.spec_from_file_location(
-        "_stemwerk_setup_core",
-        str(pathlib.Path(sys.argv[1]) / "stemwerk_core/__init__.py"),
-    )
-    core_ok = spec is not None
-except Exception:
-    core_ok = False
-if not core_ok:
-    try:
-        __import__("stemwerk_core")
-        core_ok = True
-    except Exception:
-        pass
+core_source = ""
+core_error = ""
+vendor_arg = sys.argv[1] if len(sys.argv) > 1 else ""
+if not vendor_arg:
+    core_error = "missing_vendored_core_arg"
+else:
+    vendor_dir = pathlib.Path(vendor_arg).resolve()
+    vendor_pkg = vendor_dir / "stemwerk_core"
+    vendor_init = vendor_pkg / "__init__.py"
+    vendor_devices = vendor_pkg / "devices.py"
+    if not vendor_init.is_file() or not vendor_devices.is_file():
+        core_error = "missing_vendored_core"
+    elif (
+        not vendor_pkg.resolve().is_relative_to(vendor_dir)
+        or not vendor_init.resolve().is_relative_to(vendor_pkg.resolve())
+        or not vendor_devices.resolve().is_relative_to(vendor_pkg.resolve())
+    ):
+        core_error = "vendored_core_path_mismatch"
+    else:
+        vendor_pkg_resolved = vendor_pkg.resolve()
+        vendor_str = str(vendor_dir)
+        if vendor_str in sys.path:
+            sys.path.remove(vendor_str)
+        sys.path.insert(0, vendor_str)
+        # Clear any pre-loaded stemwerk_core modules so only the vendored copy is verified.
+        for mod_key in list(sys.modules):
+            if mod_key == "stemwerk_core" or mod_key.startswith("stemwerk_core."):
+                sys.modules.pop(mod_key, None)
+        try:
+            core_mod = importlib.import_module("stemwerk_core")
+            devices_mod = importlib.import_module("stemwerk_core.devices")
+            core_file = pathlib.Path(getattr(core_mod, "__file__", "") or "").resolve()
+            devices_file = pathlib.Path(getattr(devices_mod, "__file__", "") or "").resolve()
+            if core_file.is_relative_to(vendor_pkg_resolved) and devices_file.is_relative_to(vendor_pkg_resolved):
+                core_ok = True
+                core_source = "vendored"
+            else:
+                core_error = "vendored_core_path_mismatch"
+        except Exception as exc:
+            core_error = f"vendored_core_import_failed:{type(exc).__name__}"
 base_ok = imports_ok and core_ok
 cpu_ok = base_ok
 mps_ok = base_ok and mps_available
@@ -1659,6 +1685,8 @@ print(json.dumps({
     "mps_available": mps_available,
     "imports_ok": imports_ok,
     "core_ok": core_ok,
+    "core_source": core_source,
+    "core_error": core_error,
     "missing": missing,
     "main": {"cpu": cpu_ok, "mps": mps_ok},
     "viperx": {"cpu": cpu_ok, "mps": mps_ok},
