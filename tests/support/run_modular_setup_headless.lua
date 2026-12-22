@@ -512,7 +512,7 @@ if applyScenario then
             return calls
         end
         assert(#applyCalls() == 1 and applyCalls()[1].planId == firstPlanId)
-        clickLabel(text("components_apply"))
+        clickLabel(text("components_repair_action"))
         assert(observed.confirm and #applyCalls() == 1)
         assert(allText():find(text("components_act_runtime_repair"), 1, true), "confirmation must name runtime repair")
         clickLabel(text("components_confirm_go"))

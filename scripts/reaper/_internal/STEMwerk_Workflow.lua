@@ -858,7 +858,11 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
               script:write("PY=" .. WORKFLOW.quotePosixShellArg(PYTHON_PATH) .. "\n")
               script:write("SEP=" .. WORKFLOW.quotePosixShellArg(SEPARATOR_SCRIPT) .. "\n")
             if OS == "macOS" then
-                local ffmpegPath = FFMPEG_PATH or getExtStateValue("ffmpegPath") or getExtStateValue("FFMPEG_PATH")
+                local getExt = C.getExtStateValue
+                local ffmpegPath = FFMPEG_PATH
+                if (not ffmpegPath or ffmpegPath == "") and type(getExt) == "function" then
+                    ffmpegPath = getExt("ffmpegPath") or getExt("FFMPEG_PATH")
+                end
                 if ffmpegPath and ffmpegPath ~= "" then
                     script:write("FFMPEG_PATH=" .. WORKFLOW.quotePosixShellArg(ffmpegPath) .. "\n")
                     script:write("IMAGEIO_FFMPEG_EXE=" .. WORKFLOW.quotePosixShellArg(ffmpegPath) .. "\n")

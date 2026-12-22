@@ -282,6 +282,9 @@ local function hardwareDisplayLabel(name)
 end
 
 local function deviceDisplayName(device)
+    if device.vendor == "apple" then
+        return tostring(device.name or "Apple Silicon MPS")
+    end
     if device.label and device.label ~= "" then
         return hardwareDisplayLabel(tostring(device.label))
     end
@@ -301,6 +304,9 @@ local function deviceDisplayName(device)
 end
 
 local function deviceTooltip(device, tr)
+    if device.vendor == "apple" then
+        return tostring(device.name or "Apple Silicon MPS") .. " (Metal / MPS)"
+    end
     if device.backend == "cuda" then
         return tr("components_backend_cuda_device_tooltip"):format(tostring(device.name or device.label), tostring(device.compute_capability or "?"))
     end
@@ -384,6 +390,7 @@ function M.open(ctx)
     local backendMode = ctx.canApply and "auto" or "cpu"
     -- nil keeps the saved DrumSep runtime choice; "cpu" or "cuda" is an explicit choice in this session.
     local drumRuntime = nil
+    local lastClosePrimary = false
     local focus, scroll, pageScroll = 1, 0, 0
     local panelMax, pageMax = 0, 0
     local panelScrollState = { dragging = false, dragOffset = 0 }
@@ -473,7 +480,9 @@ function M.open(ctx)
             return view.recommended_backend
         end
         local list = supportedBackends()
-        return contains(list, "rocm") and "rocm" or "cpu"
+        if contains(list, "rocm") then return "rocm" end
+        if contains(list, "mps") then return "mps" end
+        return "cpu"
     end
 
     local function effectiveBackend()
@@ -496,6 +505,7 @@ function M.open(ctx)
         if code == "auto" then return tr("components_runtime_auto") end
         if code == "rocm" then return tr("components_runtime_rocm") end
         if code == "cuda" then return tr("components_backend_cuda_label") end
+        if code == "mps" then return tr("components_runtime_mps") or "Apple MPS" end
         return tr("components_runtime_cpu")
     end
 
@@ -903,6 +913,112 @@ function M.open(ctx)
         if gfx and gfx.quit then gfx.quit() end
     end
 
+    local function sortedKey(list)
+        local copy = {}
+        for _, item in ipairs(list or {}) do
+            copy[#copy + 1] = tostring(item)
+        end
+        table.sort(copy)
+        return table.concat(copy, ",")
+    end
+
+    local function hasUnsavedChanges()
+        if not view or not view.state then return false end
+        local currentSelected = {}
+        for _, id in ipairs(ids) do
+            if selected[id] then currentSelected[#currentSelected + 1] = id end
+        end
+        if sortedKey(currentSelected) ~= sortedKey(view.state.selected) then
+            return true
+        end
+        local savedMode = view.state.backend_mode
+        if type(savedMode) == "string" and savedMode ~= "" then
+            if backendMode ~= savedMode then
+                return true
+            end
+        end
+        local savedBackend = view.state.backend
+        if type(savedBackend) == "string" and savedBackend ~= "" then
+            if effectiveBackend() ~= savedBackend then
+                return true
+            end
+        end
+        if drumRuntime ~= nil then
+            local savedDrum = view.state.drum_runtime or "cpu"
+            if drumRuntime ~= savedDrum then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function classifyPendingOperations()
+        local actions = plannedActions()
+        local hasInstall, hasRepair, hasVerify, hasRemove = false, false, false, false
+        for _, item in ipairs(actions) do
+            if item.action == "install" or item.action == "install_models" then hasInstall = true end
+            if item.action == "repair" then hasRepair = true end
+            if item.action == "verify" then hasVerify = true end
+            if item.action == "remove" then hasRemove = true end
+        end
+        local ops = view and view.operations
+        if type(ops) == "table" then
+            if type(ops.models) == "table" and next(ops.models) ~= nil then
+                hasInstall = true
+            end
+            if type(ops.runtime) == "table" then
+                for _, rop in pairs(ops.runtime) do
+                    if type(rop) == "table" then
+                        if rop.action == "repair" then hasRepair = true
+                        elseif rop.action == "install" then hasInstall = true end
+                    end
+                end
+            end
+            if type(ops.remove_components) == "table" and #ops.remove_components > 0 then hasRemove = true end
+            if type(ops.remove_assets) == "table" and #ops.remove_assets > 0 then hasRemove = true end
+        end
+        if view and view.verify_only == true then hasVerify = true end
+        local hasPlanOps = hasInstall or hasRepair or hasVerify or hasRemove
+        local unsaved = hasUnsavedChanges()
+        return {
+            hasInstall = hasInstall,
+            hasRepair = hasRepair,
+            hasVerify = hasVerify,
+            hasRemove = hasRemove,
+            hasPlanOps = hasPlanOps,
+            unsaved = unsaved,
+            selectionOnly = unsaved and not hasPlanOps,
+            hasAnyPending = hasPlanOps or unsaved,
+        }
+    end
+
+    local function computePrimaryAction()
+        local pending = classifyPendingOperations()
+        local allReady = planCurrent and (not job) and (not pending.hasAnyPending)
+        if allReady then
+            return {
+                mode = "close",
+                label = tr("close"),
+                pending = pending,
+            }
+        end
+        local labelKey = "components_apply_changes"
+        if pending.hasVerify and not pending.hasInstall and not pending.hasRepair and not pending.hasRemove then
+            labelKey = "components_verify_only"
+        elseif pending.hasInstall and not pending.hasRepair and not pending.hasVerify and not pending.hasRemove then
+            labelKey = "components_install_action"
+        elseif pending.hasRepair and not pending.hasInstall and not pending.hasVerify and not pending.hasRemove then
+            labelKey = "components_repair_action"
+        elseif pending.hasPlanOps then
+            labelKey = "components_apply"
+        end
+        return {
+            mode = "apply",
+            label = tr(labelKey),
+            pending = pending,
+        }
+    end
+
     -- Builds the integrated confirmation from the actual plan; nothing starts here.
     local function apply()
         if not planCurrent or job or not ctx.canApply or confirmState then return end
@@ -914,11 +1030,10 @@ function M.open(ctx)
             return
         end
         local actions = plannedActions()
-        local hasInstall, hasRepair, removals = false, false, {}
+        local pending = classifyPendingOperations()
+        local hasInstall, hasRepair, removals = pending.hasInstall, pending.hasRepair, {}
         local lines = {}
         for _, item in ipairs(actions) do
-            if item.action == "install" or item.action == "install_models" then hasInstall = true end
-            if item.action == "repair" or item.action == "verify" then hasRepair = true end
             if item.action == "remove" then removals[#removals + 1] = componentName(item.id) end
             if item.action ~= "keep" and item.action ~= "unsupported" then
                 lines[#lines + 1] = { name = componentName(item.id), action = plannedActionLabel(item) }
@@ -931,10 +1046,18 @@ function M.open(ctx)
             titleKey = "components_confirm_title_repair"
         end
         if view.verify_only then titleKey = "components_confirm_title_verify" end
+        local consequenceKey = "components_confirm_consequence"
+        if pending.selectionOnly then
+            consequenceKey = "components_confirm_consequence_selection"
+        elseif view.verify_only then
+            consequenceKey = "components_confirm_consequence_verify"
+        end
         confirmState = {
             verifyOnly = view.verify_only == true,
             planId = view.plan_id,
             title = tr(titleKey),
+            consequence = tr(consequenceKey),
+            selectionOnly = pending.selectionOnly,
             lines = lines,
             removals = removals,
             backend = backendDisplayName(effectiveBackend()),
@@ -1508,6 +1631,11 @@ function M.open(ctx)
                 if runtimeDetails.rocm then gpuLine = gpuLine .. " (" .. tostring(runtimeDetails.rocm) .. ")" end
                 doc[#doc + 1] = { kv = true, label = "ROCm", value = gpuLine, labelColor = faint, valueColor = fg, font = FONT.small }
             end
+            if contains(supportedBackends(), "mps") then
+                local mpsLine = backendStateText(row, "mps")
+                if runtimeDetails.mps then mpsLine = mpsLine .. " (" .. tostring(runtimeDetails.mps) .. ")" end
+                doc[#doc + 1] = { kv = true, label = tr("components_runtime_mps") or "Apple MPS", value = mpsLine, labelColor = faint, valueColor = fg, font = FONT.small }
+            end
             if type(row.invalid) == "table" and #row.invalid > 0 then
                 doc[#doc + 1] = { text = tr("components_st_models_invalid") .. ": " .. table.concat(row.invalid, ", "),
                     font = FONT.small, color = tone("bad") }
@@ -1635,7 +1763,7 @@ function M.open(ctx)
                 font = FONT.small, color = tone("caution") }
         end
         doc[#doc + 1] = { gap = 4 }
-        doc[#doc + 1] = { text = tr("components_confirm_consequence"), font = FONT.small, color = fg }
+        doc[#doc + 1] = { text = confirmState.consequence or tr("components_confirm_consequence"), font = FONT.small, color = fg }
 
         -- Measure first so the dialog is as tall as its content (clamped to window).
         local contentH = renderDoc(doc, -10000, -10000, innerW, 10000, 10001, 0)
@@ -1868,6 +1996,15 @@ function M.open(ctx)
                             break
                         end
                     end
+                elseif mode == "mps" then
+                    optLabel = tr("components_runtime_mps") or "Apple MPS"
+                    optTip = tr("components_tooltip_runtime_mps") or "Use Apple Silicon GPU acceleration (Metal / MPS)."
+                    for _, dev in ipairs(view and view.hardware or {}) do
+                        if dev.vendor == "apple" and dev.mps_available == true then
+                            optTip = optTip .. "\n\n" .. deviceTooltip(dev, tr)
+                            break
+                        end
+                    end
                 else
                     optLabel = tr("components_runtime_cpu")
                     optTip = tr("components_tooltip_runtime_cpu")
@@ -1932,6 +2069,9 @@ function M.open(ctx)
                 end
                 if contains(supportedBackends(), "rocm") then
                     parts[#parts + 1] = "ROCm: " .. backendStateText(rowState, "rocm")
+                end
+                if contains(supportedBackends(), "mps") then
+                    parts[#parts + 1] = (tr("components_runtime_mps") or "Apple MPS") .. ": " .. backendStateText(rowState, "mps")
                 end
                 local est = view and view.estimates and view.estimates[id]
                 if rowState.models_ready then
@@ -2296,17 +2436,22 @@ function M.open(ctx)
         -- 5. Action row.
         local btnRowY = statusY + statusH
         local applyRunning = job and job.action == "apply"
+        local primaryBtnIdx = nil
         if ctx.canApply then
+            local primary = computePrimaryAction()
+            local isClosePrimary = (primary.mode == "close")
             setFont(math.max(11, S(FONT.small)), true)
-            local closeW = math.max(S(75), measure(tr("close")) + S(20))
-            local applyLabel = (view and view.runtime_present) and tr(view and view.verify_only and "components_verify_only" or "components_apply") or tr("components_install_action")
-            local applyW = math.max(S(125), measure(applyLabel) + S(20))
-            drawPillControl("close", tr("close"), pad, btnRowY, closeW, btnRowH, "close",
-                focus == (#buttons + 1), close, nil, applyRunning and tr("components_running_no_close") or tr("close"), applyRunning)
-
-            local nUtil = ctx.supportBundle and 3 or 2
             local gap = S(6)
-            local midAvail = contentW - closeW - applyW - gap * (nUtil + 1)
+            local nUtil = ctx.supportBundle and 3 or 2
+            local rightLabel = primary.label
+            local rightW = math.max(S(125), measure(rightLabel) + S(24))
+            local leftCloseW = isClosePrimary and 0 or math.max(S(75), measure(tr("close")) + S(20))
+            local midAvail = contentW - rightW - leftCloseW - gap * (nUtil + (isClosePrimary and 0 or 1))
+            if not isClosePrimary then
+                drawPillControl("close", tr("close"), pad, btnRowY, leftCloseW, btnRowH, "close",
+                    focus == (#buttons + 1), close, nil, applyRunning and tr("components_running_no_close") or tr("close"), applyRunning)
+            end
+
             setFont(math.max(11, S(FONT.small)), false)
             local sourceW = measure(tr("components_source")) + S(18)
             local refreshW = math.max(measure(tr("components_refresh")), measure(tr("components_retry"))) + S(18)
@@ -2317,7 +2462,7 @@ function M.open(ctx)
             sourceW = math.floor(sourceW * fit) + extra
             refreshW = math.floor(refreshW * fit) + extra
             bundleW = math.floor(bundleW * fit) + extra
-            local utilStartX = pad + closeW + gap
+            local utilStartX = isClosePrimary and pad or (pad + leftCloseW + gap)
             local needsLocalSource = (view and view.plan and (view.plan.local_bytes or 0) > 0) and not source
             local ux = utilStartX
 
@@ -2354,9 +2499,19 @@ function M.open(ctx)
                     applyRunning)
             end
 
-            drawPillControl("apply", applyLabel, pad + contentW - applyW, btnRowY, applyW, btnRowH,
-                "primary", focus == (#buttons + 1), apply, nil,
-                tr("components_tooltip_apply") .. "\n" .. tr("components_hint"), job ~= nil or not planCurrent)
+            primaryBtnIdx = #buttons + 1
+            if isClosePrimary then
+                drawPillControl("close", tr("close"), pad + contentW - rightW, btnRowY, rightW, btnRowH,
+                    "primary", focus == primaryBtnIdx, close, nil, tr("close"), false)
+                if not confirmState and not lastClosePrimary then
+                    focus = primaryBtnIdx
+                end
+            else
+                drawPillControl("apply", rightLabel, pad + contentW - rightW, btnRowY, rightW, btnRowH,
+                    "primary", focus == primaryBtnIdx, apply, nil,
+                    tr("components_tooltip_apply") .. "\n" .. tr("components_hint"), job ~= nil or not planCurrent)
+            end
+            lastClosePrimary = isClosePrimary
         else
             drawPillControl("close", tr("close"), pad, btnRowY, S(120), btnRowH, "close",
                 focus == (#buttons + 1), close, nil, tr("close"))

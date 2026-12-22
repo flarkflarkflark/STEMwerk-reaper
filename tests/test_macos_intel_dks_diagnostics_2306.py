@@ -14,11 +14,11 @@ def test_intel_dks_selection_and_saved_state_are_guarded_before_dispatch():
 
 
 def test_intel_dks_presets_are_not_drawn_but_normal_presets_remain():
-    guarded = MAIN.index("if not intelMacDksPolicyBlocked() then")
-    direct = MAIN.index("presetLabelDrumKit", guarded)
-    kit_split = MAIN.index("presetLabelEdks", direct)
-    guard_end = MAIN.index("\n    end", kit_split)
-    assert guarded < direct < kit_split < guard_end
+    avail_fn = MAIN.index("isWorkflowComponentAvailable = function(component)")
+    avail_end = MAIN.index("\nend\n", avail_fn)
+    avail_body = MAIN[avail_fn:avail_end]
+    assert 'if not component or component == "" or component == "normal_stems" then\n        return true\n    end' in avail_body
+    assert 'if intelMacDksPolicyBlocked() then return false end' in avail_body
     assert "applyPresetAll()" in MAIN
     assert 'isModelAvailableInCurrentMode("htdemucs_6s")' in MAIN
 

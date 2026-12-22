@@ -662,7 +662,19 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
     gpu_device = None
     if device != "cpu":
         try:
-            if cuda_adapter:
+            if device == "mps":
+                import platform as _platform
+                import torch as _torch
+                if not (
+                    sys.platform == "darwin"
+                    and _platform.machine() in {"arm64", "aarch64"}
+                    and getattr(getattr(_torch, "backends", None), "mps", None)
+                    and _torch.backends.mps.is_built()
+                    and _torch.backends.mps.is_available()
+                ):
+                    raise ValueError("Apple MPS is not available on this host")
+                gpu_device = _torch.device("mps")
+            elif cuda_adapter:
                 gpu_device, _ = bind_cuda_device(device, cuda_adapter)
             else:
                 gpu_device, _ = bind_rocm_device(device)
@@ -1161,6 +1173,18 @@ class StemSeparator:
                     self.onnx_execution_provider = None
 
             separator_class = LocalGpuSeparator
+        elif self.preserve_local_mdx_gain and str(separator_device) == "cpu" and sys.platform == "darwin":
+            import torch
+
+            class LocalCpuSeparator(Separator):
+                def setup_torch_device(self, system_info):
+                    self.torch_device = torch.device("cpu")
+                    self.torch_device_cpu = torch.device("cpu")
+                    # Keep explicit CPU strictly on CPUExecutionProvider on macOS
+                    # rather than letting audio-separator auto-select CoreML EP.
+                    self.onnx_execution_provider = ["CPUExecutionProvider"]
+
+            separator_class = LocalCpuSeparator
 
         if not self.preserve_local_mdx_gain:
             _patch_audio_separator_soundfile_writer()
@@ -1295,7 +1319,19 @@ class StemSeparator:
         gpu_device = None
         if self.preserve_local_mdx_gain and str(self.device).lower() != "cpu":
             try:
-                if self.cuda_adapter:
+                if str(self.device).lower() == "mps":
+                    import platform as _platform
+                    if not (
+                        sys.platform == "darwin"
+                        and _platform.machine() in {"arm64", "aarch64"}
+                        and getattr(getattr(torch, "backends", None), "mps", None)
+                        and torch.backends.mps.is_built()
+                        and torch.backends.mps.is_available()
+                    ):
+                        raise ValueError("Apple MPS is not available on this host")
+                    gpu_device = torch.device("mps")
+                    device_name = "Apple MPS"
+                elif self.cuda_adapter:
                     gpu_device, adapter = bind_cuda_device(self.device, self.cuda_adapter)
                     device_name = adapter["name"]
                 else:
@@ -1306,7 +1342,7 @@ class StemSeparator:
             except ValueError as exc:
                 raise ValueError(f"local_mdx_device_unsupported:{exc}") from exc
             if _pkg_version("audio-separator") != "0.23.0":
-                backend = "CUDA" if self.cuda_adapter else "ROCm"
+                backend = "MPS" if str(gpu_device) == "mps" else ("CUDA" if self.cuda_adapter else "ROCm")
                 raise RuntimeError(f"local_mdx_unsupported_audio_separator_version:{backend} requires 0.23.0")
             device_id = str(gpu_device)
         else:

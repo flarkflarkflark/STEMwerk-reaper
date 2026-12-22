@@ -1132,7 +1132,9 @@ function M.getComponentReadiness(component)
         selectedMap[entryCid] = true
     end
 
-    local modelDir = (type(C.getDefaultModelCacheDir) == "function" and C.getDefaultModelCacheDir())
+    local envModelDir = os.getenv("AUDIO_SEPARATOR_MODEL_DIR")
+    local modelDir = (envModelDir and envModelDir ~= "" and envModelDir)
+        or (type(C.getDefaultModelCacheDir) == "function" and C.getDefaultModelCacheDir())
         or (runtimeBase .. sep .. "models")
     local function checkComponentModels(targetCid)
         local specs = COMPONENT_ASSET_SPECS[targetCid] or {}
@@ -1147,13 +1149,24 @@ function M.getComponentReadiness(component)
         return true, nil
     end
 
+    local isAppleSilicon = (C.OS == "macOS") and (C.ARCH == "arm64" or C.ARCH == "aarch64")
     local drumSection = extractJsonSection(raw, "drum_verification")
     local drumRocmPy = runtimeBase .. sep .. ".venv-drumsep-rocm" .. sep .. (isWin and "Scripts\\python.exe" or "bin/python")
     local drumCpuPy = runtimeBase .. sep .. ".venv-drumsep" .. sep .. (isWin and "Scripts\\python.exe" or "bin/python")
     local drumCudaPy = runtimeBase .. sep .. ".venv-drumsep-cuda" .. sep .. "bin/python"
-    local drumInstalled = fileExists(drumRocmPy) or fileExists(drumCpuPy) or (C.OS == "Linux" and fileExists(drumCudaPy))
+    local drumInstalled = (isAppleSilicon and mainPythonOk)
+        or fileExists(drumRocmPy) or fileExists(drumCpuPy) or (C.OS == "Linux" and fileExists(drumCudaPy))
 
     local function drumVerified()
+        if isAppleSilicon then
+            if not mainPythonOk then return false end
+            local mpsOk = drumVerificationBackendOk(drumSection, "mps")
+            local cpuOk = drumVerificationBackendOk(drumSection, "cpu")
+            if mpsOk or cpuOk then
+                return true, { mps = mpsOk, cpu = cpuOk }
+            end
+            return false
+        end
         if C.OS == "Linux" then
             local helper = (C.script_path or "") .. "_internal/stemwerk_component_setup.py"
             if not fileExists(mainPython) or not fileExists(helper) then return false end

@@ -2291,6 +2291,10 @@ def _runtime_base_candidates() -> List[Path]:
         seen.add(key)
         candidates.append(path)
 
+    env_runtime_base = os.environ.get("STEMWERK_RUNTIME_BASE", "").strip()
+    if env_runtime_base:
+        add(env_runtime_base)
+
     if _is_windows_runtime():
         local_appdata = os.environ.get("LOCALAPPDATA")
         if local_appdata:
@@ -5449,9 +5453,26 @@ def _plus_package_version(distribution):
 
 
 def _plus_cpu_qualified():
-    # B-1f and B-H3 are Linux CPU evidence. Add platform qualification
-    # independently of the generic STEMwerk device list.
-    return sys.platform.startswith("linux") and _plus_package_version("audio-separator") == "0.23.0"
+    # B-1f and B-H3 are Linux CPU evidence. Darwin arm64 is qualified separately
+    # in Phase 04 on Apple Silicon M1 8 GB.
+    is_supported_platform = sys.platform.startswith("linux") or (
+        sys.platform == "darwin" and platform.machine() in {"arm64", "aarch64"}
+    )
+    return is_supported_platform and _plus_package_version("audio-separator") == "0.23.0"
+
+
+def _plus_mps_qualified(workflow, torch):
+    return (
+        workflow in {"vocals_hq", "vocal_dereverb"}
+        and sys.platform == "darwin"
+        and platform.machine() in {"arm64", "aarch64"}
+        and bool(
+            getattr(getattr(torch, "backends", None), "mps", None)
+            and torch.backends.mps.is_built()
+            and torch.backends.mps.is_available()
+        )
+        and _plus_package_version("audio-separator") == "0.23.0"
+    )
 
 
 def _plus_rocm_qualified(workflow, torch):
@@ -5520,6 +5541,15 @@ def _plus_device_records():
         for workflow in _PLUS_MODEL_IDS:
             yield workflow, "cpu", "CPU", "cpu", "cpu"
     yield from _plus_cuda_device_records()
+    if sys.platform == "darwin" and platform.machine() in {"arm64", "aarch64"}:
+        try:
+            import torch
+        except Exception:
+            return
+        for workflow in _PLUS_MODEL_IDS:
+            if _plus_mps_qualified(workflow, torch):
+                yield workflow, "mps", "Apple MPS", "mps", "mps"
+        return
     if not sys.platform.startswith("linux"):
         return
     _require_core()
@@ -5587,6 +5617,13 @@ def _run_plus_preflight(args):
 def _select_plus_auto_record(workflow, skip_devices=""):
     """Select the best qualified device for a Plus workflow when Auto is requested."""
     skipped = set(_split_list(str(skip_devices or "").lower()))
+    if "mps" not in skipped and sys.platform == "darwin" and platform.machine() in {"arm64", "aarch64"}:
+        try:
+            import torch
+            if _plus_mps_qualified(workflow, torch):
+                return "mps", "mps", "Apple MPS", "", "apple_silicon_mps"
+        except Exception:
+            pass
     records = [row for row in _plus_device_records() if row[0] == workflow]
     available = [row for row in records if row[1].lower() not in skipped]
     gpu_records = [row for row in available if row[3] in ("rocm", "cuda")]
@@ -5639,6 +5676,22 @@ def _resolve_plus_device(device, skip_devices, workflow, expected_adapter="", *,
             print("selected_device_name=CPU", file=sys.stderr)
             _emit_cpu_device_identity()
         return selected, "cpu"
+
+    if selected == "mps":
+        if not (sys.platform == "darwin" and platform.machine() in {"arm64", "aarch64"}):
+            raise ValueError(f"{error}:MPS is only supported on Apple Silicon macOS")
+        try:
+            import torch
+        except Exception as exc:
+            raise ValueError(f"{workflow}_device_unavailable:torch import failed: {exc}") from exc
+        if not _plus_mps_qualified(workflow, torch):
+            raise ValueError(f"{workflow}_device_unavailable:Apple MPS is not available for {workflow}")
+        if report:
+            print("runtime_selected=mps", file=sys.stderr)
+            print("backend_runtime=mps", file=sys.stderr)
+            print("selected_device=mps", file=sys.stderr)
+            print("selected_device_name=Apple MPS", file=sys.stderr)
+        return "mps", "mps"
 
     _prefer_vendored_stemwerk_core()
     from stemwerk_core.devices import (
@@ -5716,12 +5769,31 @@ def _is_plus_gpu_oom(device, exc):
 def _start_plus_gpu_stage(device):
     import torch
 
+    if device == "mps":
+        return
     torch.cuda.reset_peak_memory_stats(device)
 
 
 def _release_plus_gpu_stage(device, stage, backend):
     """Release unused allocations from this worker after the model is dropped."""
     import torch
+
+    if device == "mps":
+        if hasattr(torch, "mps"):
+            torch.mps.synchronize()
+            gc.collect()
+            torch.mps.empty_cache()
+            cur = torch.mps.current_allocated_memory() if hasattr(torch.mps, "current_allocated_memory") else 0
+            drv = torch.mps.driver_allocated_memory() if hasattr(torch.mps, "driver_allocated_memory") else 0
+            print(
+                f"{stage}_{backend}_memory device={device} "
+                f"current_allocated_bytes={cur} "
+                f"driver_allocated_bytes={drv}",
+                file=sys.stderr,
+            )
+        else:
+            gc.collect()
+        return
 
     torch.cuda.synchronize(device)
     gc.collect()
@@ -6229,7 +6301,7 @@ def _run_vocal_dereverb_route(args):
             print("vocal_dereverb_foxjoy_inference=run", file=sys.stderr)
             if device != "cpu":
                 _start_plus_gpu_stage(device)
-                engine_backend = "hip" if backend == "rocm" else "cuda"
+                engine_backend = "mps" if backend == "mps" else ("hip" if backend == "rocm" else "cuda")
                 print(f"foxjoy_model_backend=onnx2torch_{engine_backend}", file=sys.stderr)
             with _foxjoy_cuda_fp32_convolutions(backend):
                 mapped = _run_vocal_dereverb_foxjoy(vocals, stage2_dir, model, device, **gpu_options)

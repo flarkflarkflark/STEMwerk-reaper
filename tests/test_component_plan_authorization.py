@@ -35,6 +35,11 @@ class SetupFixture:
                        "drum_sources": {"cpu": {"cpu": True}}}
         mock = monkeypatch.setattr
         monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)
+        mock(setup.platform, "system", lambda: "Linux")
+        mock(setup.platform, "machine", lambda: "x86_64")
+        if not hasattr(setup, "drum_v2"):
+            import stemwerk_drum_identity as drum_v2_mod
+            mock(setup, "drum_v2", drum_v2_mod, raising=False)
         mock(setup, "detected_cuda", lambda: [ADAPTER])
         mock(setup, "detected_amd", lambda: [])
         mock(setup, "runtime_probes", lambda *_: self.probes)

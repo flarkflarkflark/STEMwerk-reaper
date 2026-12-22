@@ -11716,7 +11716,7 @@ do
             modelCacheDir = getModelCacheDir(),
             allowed = function(entry)
                 return OS == "Linux" or entry.required or
-                    (MAC_ARCH == "arm64" and entry.id == "drum_separation")
+                    (OS == "macOS" and (MAC_ARCH == "arm64" or MAC_ARCH == "aarch64"))
             end,
             text = T, reason = reason, size = linuxFontSize, color = setupThemeColor,
             brand = drawStemwerkInline, button = drawButton, defer = reaper.defer,
@@ -11767,7 +11767,7 @@ do
                 updateTheme()
                 saveSettings()
             end,
-            canApply = OS == "Linux", launch = launch, poll = poll,
+            canApply = (OS == "Linux") or (OS == "macOS" and (MAC_ARCH == "arm64" or MAC_ARCH == "aarch64")), launch = launch, poll = poll,
             initialSource = (function()
                 local saved = trim(getExt and getExt("lastLocalModelSource") or "")
                 if saved ~= "" and isDirectory and isDirectory(saved) then return saved end

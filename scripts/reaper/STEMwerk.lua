@@ -1003,6 +1003,7 @@ end
 
 SW_SETUP.configure({
     OS = OS,
+    ARCH = ARCH,
     PATH_SEP = PATH_SEP,
     script_path = script_path,
     debugLog = debugLog,
@@ -11211,7 +11212,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         for _, row in ipairs(choices) do
             local label
             if row.id == "auto" then
-                if row.type == "rocm" or row.type == "cuda" then
+                if row.type == "rocm" or row.type == "cuda" or row.type == "mps" then
                     -- Stage J1: always name the predicted qualified adapter;
                     -- drawRadio shrinks the text instead of hiding the GPU.
                     label = MAIN_CONTEXT.autoDeviceLabel(row.name)
@@ -11232,7 +11233,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
             end
             local tip
             if row.id == "auto" then
-                if row.type == "rocm" or row.type == "cuda" then
+                if row.type == "rocm" or row.type == "cuda" or row.type == "mps" then
                     tip = string.format(mainTrSafe("plus_auto_gpu_desc", "Auto selects %s [%s]."),
                         row.name, row.targetId or row.id)
                 else
@@ -21079,6 +21080,12 @@ _sep.resolveSchedulerConcurrencyPolicy = function(opts)
                 policy.cap = 1
                 policy.reason = "scheduler_dks_direct_mps_low_memory_sequential"
             end
+        elseif route == "vocals_hq" or route == "vocal_dereverb" or route == "dereverb" then
+            -- On Apple Silicon (especially 8 GB unified memory), keep the heavier
+            -- optional RoFormer / FoxJoy workflows sequential at cap=1.
+            policy.sequentialMode = true
+            policy.cap = 1
+            policy.reason = "scheduler_" .. route .. "_mps_sequential_cap1"
         else
             policy.sequentialMode = true
             policy.cap = _sep.SCHEDULER_POLICY.NORMAL_MPS_MAX_PARALLEL

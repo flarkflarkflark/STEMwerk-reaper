@@ -297,11 +297,12 @@ PCI_FAMILIES = {
 }
 
 
+def is_apple_silicon(system, machine=None):
+    return system == "Darwin" and (machine or platform.machine()) in {"arm64", "aarch64"}
+
+
 def supported(component, system, machine):
-    return component["required"] or system == "Linux" or (
-        system == "Darwin" and machine in {"arm64", "aarch64"}
-        and component["id"] == "drum_separation"
-    )
+    return component["required"] or system == "Linux" or is_apple_silicon(system, machine)
 
 
 def resolve(selected, system, machine):
@@ -1004,7 +1005,15 @@ def cuda_runtime_available(*, require_device=True):
         return False
 
 
-def supported_backends_for_host(system, hardware, environ=None):
+def is_apple_mps_qualified_adapter(row):
+    return isinstance(row, dict) and row.get("vendor") == "apple" and bool(row.get("mps_available"))
+
+
+def supported_backends_for_host(system, hardware, environ=None, machine=None):
+    if is_apple_silicon(system, machine):
+        if any(is_apple_mps_qualified_adapter(row) for row in (hardware or [])):
+            return ["auto", "cpu", "mps"]
+        return ["auto", "cpu"]
     if system != "Linux":
         return ["cpu"]
     if any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
@@ -1014,7 +1023,9 @@ def supported_backends_for_host(system, hardware, environ=None):
     return ["auto", "cpu"]
 
 
-def recommended_backend_for_host(system, hardware, environ=None):
+def recommended_backend_for_host(system, hardware, environ=None, machine=None):
+    if is_apple_silicon(system, machine) and any(is_apple_mps_qualified_adapter(row) for row in (hardware or [])):
+        return "mps"
     if system == "Linux" and any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
         return "rocm"
     if system == "Linux" and any(is_cuda_qualified_adapter(row) for row in (hardware or [])):
@@ -1022,9 +1033,13 @@ def recommended_backend_for_host(system, hardware, environ=None):
     return "cpu"
 
 
-def resolve_backend(requested, system, hardware, environ=None):
+def resolve_backend(requested, system, hardware, environ=None, machine=None):
     if requested == "auto":
-        return recommended_backend_for_host(system, hardware, environ)
+        return recommended_backend_for_host(system, hardware, environ, machine=machine)
+    if requested == "mps":
+        if is_apple_silicon(system, machine) and any(is_apple_mps_qualified_adapter(row) for row in (hardware or [])):
+            return "mps"
+        raise ValueError("backend_unverified")
     if requested in {"cpu", "rocm", "cuda"}:
         return requested
     raise ValueError("unsupported_backend")
@@ -1241,6 +1256,11 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
                     for source in DRUM_VENVS}
     rocm_hw = any(is_rocm_qualified_adapter(row) for row in (hardware or []))
     cuda_hw = any(is_cuda_qualified_adapter(row) for row in (hardware or []))
+    apple_mps_probe = probes.get("platform") == "darwin-arm64"
+    mps_hw = any(is_apple_mps_qualified_adapter(row) for row in (hardware or [])) or (
+        apple_mps_probe and bool(probes.get("mps_available"))
+    )
+    backends = ("cpu", "mps") if apple_mps_probe else ("cpu", "rocm", "cuda")
     result = {}
     for cid in plan["components"]:
         owned_assets = [asset for asset in plan["assets"].values() if cid in asset["owners"]]
@@ -1260,19 +1280,30 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
         }
         if base is not None:
             row["runtime_installed"] = main_present and (
-                "drum" not in runtime or any(drum_present.values())
+                apple_mps_probe or "drum" not in runtime or any(drum_present.values())
             )
-        row["backend_map"] = {"cuda": drum_target("cuda", drum_runtime) if cid == "drum_separation" else "cuda"}
-        for backend in ("cpu", "rocm", "cuda"):
+        row["backend_map"] = (
+            {"mps": "mps" if mps_hw else "unsupported"}
+            if apple_mps_probe
+            else {"cuda": drum_target("cuda", drum_runtime) if cid == "drum_separation" else "cuda"}
+        )
+        for backend in backends:
             if backend == "cuda" and not cuda_hw:
+                row[backend] = "unsupported"
+                continue
+            if backend == "mps" and not mps_hw:
                 row[backend] = "unsupported"
                 continue
             drum_ok = True
             if "drum" in runtime:
-                drum_ok, reason = (drum_readiness(base, cache, probes, state or {}, backend)
-                                   if base is not None else (False, None))
+                if apple_mps_probe:
+                    drum_ok = bool(probes.get("drum_sources", {}).get(backend))
+                    reason = None if drum_ok else "receipt_missing"
+                else:
+                    drum_ok, reason = (drum_readiness(base, cache, probes, state or {}, backend)
+                                       if base is not None else (False, None))
                 row.setdefault("runtime_verified", {})[backend] = drum_ok
-                if drum_ok:
+                if drum_ok and not apple_mps_probe:
                     receipt_src = (state or {}).get("drum_verification", {}).get(backend, {}).get("source", backend)
                     dependency = probes.get("drum_dependency_consistency", {}).get(receipt_src, {})
                     if dependency.get("legacy_julius_candidate"):
@@ -1282,7 +1313,7 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
                     row.setdefault("runtime_details", {})[backend] = reason
                 elif not drum_ok and receipt_src in probes.get("drum_timeouts", ()):
                     row.setdefault("runtime_details", {})[backend] = PROBE_TIMEOUT_REASON
-                elif not drum_ok and base is not None:
+                elif not drum_ok and base is not None and not apple_mps_probe:
                     drum_dep_map = probes.get("drum_dependency_consistency", {})
                     receipt_src = (state or {}).get("drum_verification", {}).get(backend, {}).get("source")
                     src_key = receipt_src if receipt_src in drum_dep_map else backend
@@ -1296,7 +1327,7 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
                 row[backend] = "runtime_unverified" if backend == "cpu" else "backend_unverified"
             elif backend == "rocm" and not rocm_hw:
                 row[backend] = "unsupported"
-            elif not main_present or ("drum" in runtime and not (
+            elif not main_present or (not apple_mps_probe and "drum" in runtime and not (
                 drum_present[backend] or (backend == "cpu" and any(drum_present.values()))
             )):
                 row[backend] = "not_installed"
@@ -1312,13 +1343,15 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
         comp_ver_entry = (state or {}).get("component_verification", {}).get(cid, {})
         if comp_ver_entry.get("status") == "failed":
             failed_backend = comp_ver_entry.get("backend")
+            known_backends = ("cpu", "rocm", "cuda", "mps")
             # Distinguishes a recorded verification FAILURE from "not verified yet".
-            row["verification_failed"] = failed_backend if failed_backend in ("cpu", "rocm", "cuda") else True
+            row["verification_failed"] = failed_backend if failed_backend in known_backends else True
             failure_detail = _sanitize_failure_detail(comp_ver_entry.get("detail", ""))
+            targets_b = (failed_backend,) if failed_backend in known_backends else backends
             if failure_detail:
-                for target_b in (failed_backend,) if failed_backend in ("cpu", "rocm", "cuda") else ("cpu", "rocm", "cuda"):
+                for target_b in targets_b:
                     row.setdefault("runtime_failure_details", {})[target_b] = failure_detail
-            for target_b in (failed_backend,) if failed_backend in ("cpu", "rocm", "cuda") else ("cpu", "rocm", "cuda"):
+            for target_b in targets_b:
                 if row.get(target_b) == "ready":
                     row[target_b] = "runtime_unverified" if target_b == "cpu" else "backend_unverified"
         result[cid] = row
@@ -1589,7 +1622,93 @@ def run_probe(python, code, *args):
     return {}
 
 
-def runtime_probes(base, system):
+APPLE_MPS_PROBE = """
+import importlib.util, json, pathlib, sys
+import torch
+mps_built = bool(getattr(getattr(torch, "backends", None), "mps", None) and torch.backends.mps.is_built())
+mps_available = bool(mps_built and torch.backends.mps.is_available())
+imports_ok = True
+missing = []
+for mod_name in ("torchaudio", "audio_separator", "onnxruntime", "numpy"):
+    try:
+        __import__(mod_name)
+    except Exception:
+        imports_ok = False
+        missing.append(mod_name)
+core_ok = False
+try:
+    spec = importlib.util.spec_from_file_location(
+        "_stemwerk_setup_core",
+        str(pathlib.Path(sys.argv[1]) / "stemwerk_core/__init__.py"),
+    )
+    core_ok = spec is not None
+except Exception:
+    core_ok = False
+if not core_ok:
+    try:
+        __import__("stemwerk_core")
+        core_ok = True
+    except Exception:
+        pass
+base_ok = imports_ok and core_ok
+cpu_ok = base_ok
+mps_ok = base_ok and mps_available
+print(json.dumps({
+    "platform": "darwin-arm64",
+    "mps_built": mps_built,
+    "mps_available": mps_available,
+    "imports_ok": imports_ok,
+    "core_ok": core_ok,
+    "missing": missing,
+    "main": {"cpu": cpu_ok, "mps": mps_ok},
+    "viperx": {"cpu": cpu_ok, "mps": mps_ok},
+    "foxjoy": {"cpu": cpu_ok, "mps": mps_ok},
+    "drum_sources": {"cpu": cpu_ok, "mps": mps_ok},
+}))
+"""
+
+
+def _ffmpeg_pair_ready(base):
+    candidates = [base / "bin/ffmpeg", base / "ffmpeg/ffmpeg", shutil.which("ffmpeg")]
+    try:
+        for line in (base / "state/bootstrap.env").read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key == "FFMPEG_PATH" and Path(value).is_absolute():
+                candidates.append(Path(value))
+    except (OSError, UnicodeError):
+        pass
+    for candidate in candidates:
+        if not candidate or not os.access(candidate, os.X_OK):
+            continue
+        try:
+            if subprocess.run([str(candidate), "-version"], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=3).returncode == 0:
+                ffprobe = Path(candidate).with_name("ffprobe")
+                if (ffprobe.is_file() and os.access(ffprobe, os.X_OK)) or shutil.which("ffprobe"):
+                    return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return False
+
+
+def detected_apple_mps(probes=None, system=None, machine=None):
+    sys_name = system or platform.system()
+    if not is_apple_silicon(sys_name, machine):
+        return []
+    if probes and probes.get("platform") == "darwin-arm64" and probes.get("mps_available"):
+        return [{"vendor": "apple", "name": "Apple Silicon MPS", "mps_available": True, "mps_built": bool(probes.get("mps_built"))}]
+    return []
+
+
+def runtime_probes(base, system, machine=None):
+    if is_apple_silicon(system, machine):
+        vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
+        result = run_probe(base / ".venv/bin/python", APPLE_MPS_PROBE, vendor_core)
+        if not result or result.get("probe_timeout"):
+            return result or {}
+        if not _ffmpeg_pair_ready(base):
+            result.pop("main", None)
+        return result
     if system != "Linux":
         return {}
     vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
@@ -2314,23 +2433,59 @@ def runtime_operation(mode, backend, exists):
     return {"mode": mode, "backend": backend, "action": "repair" if exists else "install"}
 
 
-def planned_operations(base, plan, before, state, backend, probes, ready, *, verify_only, drum_runtime="cpu"):
+def bootstrap_macos(base, backend, emit):
+    script = HERE.parent / "STEMwerk_Bootstrap_macOS.sh"
+    if not script.is_file():
+        raise ValueError("bootstrap_missing")
+    (base / "state").mkdir(parents=True, exist_ok=True)
+    (base / "logs").mkdir(parents=True, exist_ok=True)
+    emit({"event": "stage", "stage": "runtime_install", "component": "normal_stems", "backend": backend})
+    emit({"event": "runtime", "component": "normal_stems", "backend": backend})
+    result = subprocess.run(
+        [
+            "sh",
+            str(script),
+            "--runtime-base", str(base),
+            "--state-file", str(base / "state/bootstrap.env"),
+            "--log-file", str(base / "logs/components.log"),
+            "--mode", "repair",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise ValueError("runtime_provision_failed")
+
+
+def planned_operations(base, plan, before, state, backend, probes, ready, *, verify_only, drum_runtime="cpu",
+                       system="Linux", machine=None):
     operations = {"runtime": {}, "models": {}, "remove_components": [], "remove_assets": []}
     if verify_only:
         return operations
-    runtime = operations["runtime"]
-    for cid in COMPONENT_RUNTIME_PROBES:
-        if cid in plan["components"] and not component_runtime_ready(cid, backend, probes):
-            runtime[cid] = runtime_operation("component-main", backend, (base / ".venv/bin/python").is_file())
-    if "drum_separation" in plan["components"]:
-        target = drum_target(backend, drum_runtime)
-        existing = existing_drum_sources(base, target)
-        verdict = ready["drum_separation"]
-        reason = verdict.get("runtime_details", {}).get(target)
-        if not existing or (verdict[target] in {"not_installed", "runtime_unverified", "backend_unverified"}
-                            and reason not in _UNRECOVERABLE_DRUM_VERIFY_REASONS):
-            mode = DRUM_INSTALL_MODES[target]
-            runtime["drum_separation"] = runtime_operation(mode, target, bool(existing))
+    if is_apple_silicon(system, machine):
+        exists = (base / ".venv/bin/python").is_file()
+        needs_runtime = any(
+            (not probes.get("drum_sources", {}).get(backend))
+            if cid == "drum_separation"
+            else (not component_runtime_ready(cid, backend, probes))
+            for cid in plan["components"]
+        )
+        if not exists or needs_runtime:
+            operations["runtime"]["normal_stems"] = runtime_operation("macos-bootstrap", backend, exists)
+    else:
+        runtime = operations["runtime"]
+        for cid in COMPONENT_RUNTIME_PROBES:
+            if cid in plan["components"] and not component_runtime_ready(cid, backend, probes):
+                runtime[cid] = runtime_operation("component-main", backend, (base / ".venv/bin/python").is_file())
+        if "drum_separation" in plan["components"]:
+            target = drum_target(backend, drum_runtime)
+            existing = existing_drum_sources(base, target)
+            verdict = ready["drum_separation"]
+            reason = verdict.get("runtime_details", {}).get(target)
+            if not existing or (verdict[target] in {"not_installed", "runtime_unverified", "backend_unverified"}
+                                and reason not in _UNRECOVERABLE_DRUM_VERIFY_REASONS):
+                mode = DRUM_INSTALL_MODES[target]
+                runtime["drum_separation"] = runtime_operation(mode, target, bool(existing))
     operations["models"] = {
         name: {key: asset[key] for key in ("source", "state", "size", "sha256")}
         for name, asset in plan["assets"].items() if asset["state"] != "ok"
@@ -2356,7 +2511,8 @@ def plan_identity(base, cache, system, machine, components, requested, effective
 def apply_selection(base, cache, plan, system, machine, backend, source, emit, *,
                     verify_only=False, plan_only=False, plan_id=None, drum_runtime="saved"):
     verify_only = verify_only or plan_only
-    if system != "Linux":
+    apple_silicon = is_apple_silicon(system, machine)
+    if system != "Linux" and not apple_silicon:
         raise ValueError("platform_provision_unavailable")
     if provision.processing_downloads_disabled(os.environ):
         raise ValueError("blocked_processing_context")
@@ -2377,18 +2533,20 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         if any(path.is_symlink() for path in managed):
             raise ValueError("unsafe_setup_path")
         emit({"event": "stage", "stage": "hardware_detect"})
-        hardware = detected_amd() + detected_cuda()
+        probes = runtime_probes(base, system, machine) if apple_silicon else None
+        hardware = detected_apple_mps(probes, system, machine) if apple_silicon else (detected_amd() + detected_cuda())
         requested_backend = backend
-        effective_backend = resolve_backend(backend, system, hardware)
+        effective_backend = resolve_backend(backend, system, hardware, machine=machine)
         if ((effective_backend == "cuda" and not any(is_cuda_qualified_adapter(row) for row in hardware))
-                or (effective_backend == "rocm" and not any(is_rocm_qualified_adapter(row) for row in hardware))):
+                or (effective_backend == "rocm" and not any(is_rocm_qualified_adapter(row) for row in hardware))
+                or (effective_backend == "mps" and not any(is_apple_mps_qualified_adapter(row) for row in hardware))):
             if plan_id is not None:
                 raise ReplanRequired("backend_changed")
             raise ValueError("backend_unverified")
         check_drum_runtime_request(drum_runtime, effective_backend)
         state = load_state(base, cache, system, machine)
         drum_preference = drum_runtime_preference(state, drum_runtime)
-        drum_backend = drum_target(effective_backend, drum_preference)
+        drum_backend = effective_backend if apple_silicon else drum_target(effective_backend, drum_preference)
         emit({"event": "stage", "stage": "resolve"})
         before = make_plan(state["selected"], cache, system, machine)
         emit({"event": "stage", "stage": "model_check"})
@@ -2396,10 +2554,12 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         if not verify_only and (plan["free_model_bytes"] is None or plan["free_model_bytes"] < plan["model_space_peak_bytes"]):
             raise ValueError("insufficient_space")
         emit({"event": "stage", "stage": "runtime_check", "backend": effective_backend})
-        probes = runtime_probes(base, system)
+        if probes is None:
+            probes = runtime_probes(base, system, machine)
         current = readiness(plan, probes, base, hardware, cache=cache, state=state, drum_runtime=drum_preference)
         operations = planned_operations(base, plan, before, state, effective_backend, probes, current,
-                                        verify_only=verify_only, drum_runtime=drum_preference)
+                                        verify_only=verify_only, drum_runtime=drum_preference,
+                                        system=system, machine=machine)
         if plan_id is not None and plan_id != plan_identity(
             base, cache, system, machine, plan["components"], requested_backend, effective_backend,
             operations, verify_only=verify_only, drum_runtime=drum_runtime,
@@ -2416,7 +2576,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         (base / "state").mkdir(exist_ok=True)
         preverified_drum = None
         drum_precheck_error = None
-        if (plan_id is not None and not verify_only and "drum_separation" in plan["components"]
+        if (not apple_silicon and plan_id is not None and not verify_only and "drum_separation" in plan["components"]
                 and "drum_separation" not in operations["runtime"] and current["drum_separation"]["models_ready"]):
             # Resolve unplanned repair before any model publication or removal.
             target = drum_backend
@@ -2455,6 +2615,24 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                     state = {**state, "drum_verification": receipts}
                     save_state(base, state)
                 emit({"event": "stage", "stage": "model_check", "component": cid})
+                if apple_silicon and not verify_only:
+                    runtime_missing = (
+                        not probes.get("drum_sources", {}).get(target_backend)
+                        if cid == "drum_separation"
+                        else not component_runtime_ready(cid, target_backend, probes)
+                    )
+                    if runtime_missing:
+                        exists = (base / ".venv/bin/python").is_file()
+                        permit_runtime("normal_stems", "macos-bootstrap", target_backend, exists)
+                        bootstrap_macos(base, target_backend, emit)
+                        probes = runtime_probes(base, system, machine)
+                        still_missing = (
+                            not probes.get("drum_sources", {}).get(target_backend)
+                            if cid == "drum_separation"
+                            else not component_runtime_ready(cid, target_backend, probes)
+                        )
+                        if still_missing:
+                            raise ValueError("runtime_unverified" if target_backend == "cpu" else "backend_unverified")
                 if verify_only:
                     for asset in plan["assets"].values():
                         if cid in asset["owners"] and asset["state"] != "ok":
@@ -2462,14 +2640,20 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 else:
                     verify_models(plan, cache, cid, source, emit, owned, operations["models"])
                 if cid == "drum_separation":
-                    if preverified_drum is None:
+                    if apple_silicon:
+                        emit({"event": "stage", "stage": "verify", "component": cid, "backend": target_backend})
+                        if not probes.get("drum_sources", {}).get(target_backend):
+                            raise ValueError("runtime_unverified")
+                        receipts[target_backend] = {"status": "ok", "source": target_backend, "verified_backend": target_backend}
+                        state = {**state, "drum_verification": receipts}
+                    elif preverified_drum is None:
                         ensure_drum_runtime(base, cache, target_backend, receipts, emit,
                                             verify_only=verify_only, permit=permit_runtime)
                     else:
                         receipts.update(preverified_drum)
                         if drum_precheck_error:
                             raise drum_precheck_error
-                    if target_backend == "rocm" and "cpu" not in receipts:
+                    if not apple_silicon and target_backend == "rocm" and "cpu" not in receipts:
                         try:
                             ensure_drum_runtime(base, cache, "cpu", receipts, emit, verify_only=True)
                         except ValueError as exc:
@@ -2477,11 +2661,11 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                                 raise
                             emit({"event": "backend_unverified", "component": cid, "backend": "cpu", "reason": str(exc)})
                 else:
-                    if not verify_only:
+                    if not verify_only and not apple_silicon:
                         ensure_runtime(cid, base, cache, effective_backend, probes, emit, permit=permit_runtime)
                     emit({"event": "stage", "stage": "verify", "component": cid, "backend": target_backend})
                 if cid in COMPONENT_RUNTIME_PROBES or cid == "drum_separation":
-                    probes = runtime_probes(base, system)
+                    probes = runtime_probes(base, system, machine)
                 current = make_plan([cid], cache, system, machine)
                 # Ignore prior stale failure for cid itself when evaluating its fresh verification attempt.
                 fresh_ver = {k: v for k, v in state.get("component_verification", {}).items() if k != cid}
@@ -2645,6 +2829,8 @@ def _initial_preferred_backend(state, probes, base, supported_backends):
         return "cuda"
     if probes.get("main", {}).get("rocm") and "rocm" in supported_backends:
         return "rocm"
+    if probes.get("main", {}).get("mps") and "mps" in supported_backends:
+        return "mps"
     if (base / ".venv/bin/python").is_file() and probes.get("main", {}).get("cpu") and not probes.get("main", {}).get("rocm"):
         return "cpu"
     return "auto" if "auto" in supported_backends else "cpu"
@@ -2657,7 +2843,7 @@ def main():
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--selected", default="")
-    parser.add_argument("--backend", choices=("auto", "cpu", "rocm", "cuda"), default="auto")
+    parser.add_argument("--backend", choices=("auto", "cpu", "rocm", "cuda", "mps"), default="auto")
     parser.add_argument("--drum-runtime", choices=DRUM_RUNTIME_REQUESTS, default="saved",
                         help="DrumSep runtime for an NVIDIA CUDA main runtime: keep the saved choice (default), "
                              "cpu, or the optional CUDA DrumSep runtime")
@@ -2723,8 +2909,16 @@ def main():
             return 2 if errors else 0
         asset_cache = {} if args.action in {"inspect", "plan"} else None
         state = load_state(args.base, args.models, system, machine, status_cache=asset_cache)
+        apple_silicon = is_apple_silicon(system, machine)
         if args.action == "drum-status":
-            if system != "Linux" or "drum_separation" not in state["selected"]:
+            if "drum_separation" not in state["selected"]:
+                return 2
+            if apple_silicon:
+                p = runtime_probes(args.base, system, machine)
+                ready = [b for b in ("mps", "cpu") if p.get("drum_sources", {}).get(b)]
+                print(" ".join(ready))
+                return 0 if ready else 2
+            if system != "Linux":
                 return 2
             ready = [backend for backend in DRUM_VENVS
                      if verified_drum_source(args.base, args.models, state, backend)[0]]
@@ -2733,15 +2927,15 @@ def main():
         if args.action == "inspect":
             desired = state["selected"]
         stage_emit({"event": "stage", "stage": "hardware_detect"})
-        hardware = detected_amd() + detected_cuda()
         stage_emit({"event": "stage", "stage": "runtime_check"})
         available = [entry["id"] for entry in REGISTRY["components"] if supported(entry, system, machine)]
         # Hash the model files while the runtime probes run. Every later plan reuses these results.
         with ThreadPoolExecutor(1) as pool:
             hashed = pool.submit(make_plan, available, args.models, system, machine, status_cache=asset_cache)
-            probes = runtime_probes(args.base, system)
+            probes = runtime_probes(args.base, system, machine)
             stage_emit({"event": "stage", "stage": "model_check"})
             inventory = hashed.result()
+        hardware = detected_apple_mps(probes, system, machine) if apple_silicon else (detected_amd() + detected_cuda())
         plan = make_plan(desired, args.models, system, machine, status_cache=asset_cache)
         estimates = {}
         for cid in available:
@@ -2752,13 +2946,13 @@ def main():
                 "download_bytes": sum(asset["size"] for asset in missing if asset["source"] == "download"),
                 "local_bytes": sum(asset["size"] for asset in missing if asset["source"] == "local"),
             }
-        supported_backends = supported_backends_for_host(system, hardware)
-        recommended_backend = recommended_backend_for_host(system, hardware)
+        supported_backends = supported_backends_for_host(system, hardware, machine=machine)
+        recommended_backend = recommended_backend_for_host(system, hardware, machine=machine)
         preferred_backend = _initial_preferred_backend(state, probes, args.base, supported_backends)
         requested_mode = preferred_backend if args.action == "inspect" else args.backend
         if requested_mode not in supported_backends:
             requested_mode = preferred_backend
-        effective_backend = resolve_backend(requested_mode, system, hardware)
+        effective_backend = resolve_backend(requested_mode, system, hardware, machine=machine)
         drum_request = args.drum_runtime if args.action == "plan" else "saved"
         check_drum_runtime_request(drum_request, effective_backend)
         drum_preference = drum_runtime_preference(state, drum_request)
@@ -2774,12 +2968,13 @@ def main():
             wc_summary["compatibility"] = wheel_cache.inspect_wheelcache_compatibility(
                 Path(wc_summary["root"]), system, machine, py_abi=wc_summary["py_abi"],
             )
-        verify_only = (system == "Linux"
+        verify_only = ((system == "Linux" or apple_silicon)
                        and can_verify_drum_only(plan, state, readiness_map, effective_backend, drum_preference))
         operations = approved_id = None
-        if system == "Linux":
+        if system == "Linux" or apple_silicon:
             operations = planned_operations(args.base, plan, before_plan, state, effective_backend, probes, readiness_map,
-                                            verify_only=verify_only, drum_runtime=drum_preference)
+                                            verify_only=verify_only, drum_runtime=drum_preference,
+                                            system=system, machine=machine)
             approved_id = plan_identity(args.base, args.models, system, machine, plan["components"],
                                         requested_mode, effective_backend, operations, verify_only=verify_only,
                                         drum_runtime=drum_request)
