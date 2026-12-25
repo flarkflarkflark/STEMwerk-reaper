@@ -18,7 +18,12 @@ $ErrorActionPreference = "SilentlyContinue"
 
 function LogLine([string]$Message, [string]$Path) {
     if (-not [string]::IsNullOrWhiteSpace($Path)) {
-        Add-Content -Path $Path -Value $Message -Encoding ascii
+        try {
+            $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+            $writer = New-Object IO.StreamWriter($stream, (New-Object System.Text.UTF8Encoding($false)))
+            try { $writer.WriteLine($Message) } finally { $writer.Dispose() }
+        } catch {
+        }
     }
 }
 
@@ -98,9 +103,9 @@ function Remove-ChildDirectory([string]$BasePath, [string]$ChildName) {
     if ([string]::IsNullOrWhiteSpace($BasePath)) { return $false }
     if ([string]::IsNullOrWhiteSpace($ChildName)) { return $false }
     $target = Join-Path $BasePath $ChildName
-    if (-not (Test-Path $target)) { return $false }
+    if (-not (Test-Path -LiteralPath $target)) { return $false }
     Remove-TreeWithoutFollowingLinks $target
-    return (-not (Test-Path $target))
+    return (-not (Test-Path -LiteralPath $target))
 }
 
 if ([string]::IsNullOrWhiteSpace($RuntimeBase)) {
@@ -124,9 +129,26 @@ $stateFile = Join-NormalizedWindowsPath $stateDir @("bootstrap.env")
 $logFile = Join-NormalizedWindowsPath $logDir @("bootstrap.log")
 
 if ($cleanRuntimeRequested -and -not $PlanOnly) {
+    # The model folder and the chosen components are the person's choices, not runtime state.
+    $choices = @{}
     $runtimeTargets = @("state", "logs", ".venv", ".venv-gpu", "cache", "tmp", "temp", "bin", "ffmpeg", "python")
+    foreach ($name in "model_dir.txt", "components.json") {
+        $path = Join-Path $stateDir $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            try {
+                $choices[$name] = [IO.File]::ReadAllBytes($path)
+            } catch {
+                # Unreadable choices are not thrown away: the state folder stays.
+                $runtimeTargets = @($runtimeTargets | Where-Object { $_ -ne "state" })
+            }
+        }
+    }
     foreach ($target in $runtimeTargets) {
         Remove-ChildDirectory -BasePath $RuntimeBase -ChildName $target | Out-Null
+    }
+    if ($choices.Count -gt 0) {
+        New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+        foreach ($name in $choices.Keys) { [IO.File]::WriteAllBytes((Join-Path $stateDir $name), $choices[$name]) }
     }
 }
 
@@ -136,7 +158,7 @@ if (-not $PlanOnly) {
 
     # Clear previous run artifacts so UI log shows the current run only. The
     # bootstrap state stays: it records the installed backend and FFmpeg path.
-    if (Test-Path $logFile) { Remove-Item $logFile -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $logFile) { Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue }
 }
 
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -196,7 +218,7 @@ function Get-InstalledSelection {
     $statePath = Join-NormalizedWindowsPath $stateDir @("components.json")
     if (Test-Path -LiteralPath $statePath) {
         try {
-            $data = Get-Content -LiteralPath $statePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $data = Get-Content -LiteralPath $statePath -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             return @($data.selected)
         } catch {
             LogLine "Unreadable component state; keeping the detected installation." $logFile
@@ -215,11 +237,37 @@ function Get-InstalledSelection {
 
 function Start-QuotedProcess([string]$FileName, [string[]]$Arguments, [string]$OutputFile) {
     $quoted = @($Arguments | ForEach-Object { ConvertTo-WindowsCrtArgument $_ }) -join " "
-    $process = Start-Process -FilePath $FileName -ArgumentList $quoted -NoNewWindow -PassThru `
-        -RedirectStandardOutput $OutputFile -RedirectStandardError ($OutputFile + ".err")
-    # Reading the handle keeps ExitCode available after the process ends.
-    $null = $process.Handle
+    # Not Start-Process: it reads [ ] in a redirect path as a wildcard and then starts nothing.
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $FileName
+    $info.Arguments = $quoted
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    # A buffer of one byte: the event lines must reach the file while the process runs.
+    $share = [IO.FileShare]::ReadWrite
+    $streams = @(
+        (New-Object IO.FileStream($OutputFile, [IO.FileMode]::Create, [IO.FileAccess]::Write, $share, 1)),
+        (New-Object IO.FileStream(($OutputFile + ".err"), [IO.FileMode]::Create, [IO.FileAccess]::Write, $share, 1)))
+    try {
+        $process = [System.Diagnostics.Process]::Start($info)
+    } catch {
+        foreach ($stream in $streams) { $stream.Dispose() }
+        Stop-Installer "process_start_failed" ("Could not start " + $FileName + ": " + $_.Exception.Message)
+    }
+    $copies = @($process.StandardOutput.BaseStream.CopyToAsync($streams[0]),
+        $process.StandardError.BaseStream.CopyToAsync($streams[1]))
+    Add-Member -InputObject $process -NotePropertyName OutputCopies -NotePropertyValue $copies
+    Add-Member -InputObject $process -NotePropertyName OutputStreams -NotePropertyValue $streams
     return $process
+}
+
+# Waits for the process and for the last of its output to reach the files.
+function Wait-QuotedProcess($Process) {
+    $Process.WaitForExit()
+    # A grandchild can keep a pipe open; it does not hold Setup up for ever.
+    foreach ($copy in $Process.OutputCopies) { [void]$copy.Wait(5000) }
+    foreach ($stream in $Process.OutputStreams) { $stream.Dispose() }
 }
 
 function Read-NewLines([string]$Path, [ref]$Offset) {
@@ -343,7 +391,7 @@ function Wait-SetupProcess($Process) {
         Update-FromComponentLog
         Start-Sleep -Milliseconds 500
     }
-    $Process.WaitForExit()
+    Wait-QuotedProcess $Process
     Update-FromComponentLog
 }
 
@@ -433,9 +481,9 @@ if ($PlanOnly) {
         "--models", (Normalize-WindowsPath $ModelDir), "--selected", ($selection -join ","), "--backend", $Backend)
     if (-not [string]::IsNullOrWhiteSpace($ImportDir)) { $arguments += @("--local-source", $ImportDir) }
     $process = Start-QuotedProcess $python $arguments $PlanOutput
-    $process.WaitForExit()
+    Wait-QuotedProcess $process
     $plan = $null
-    foreach ($line in Get-Content -LiteralPath $PlanOutput -ErrorAction SilentlyContinue) {
+    foreach ($line in Get-Content -LiteralPath $PlanOutput -Encoding UTF8 -ErrorAction SilentlyContinue) {
         try { $parsed = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
         if ($parsed.event -eq "result") { $plan = $parsed }
     }
@@ -466,11 +514,17 @@ if ([string]::IsNullOrWhiteSpace($ModelDir) -and (Test-Path -LiteralPath $modelD
 if ([string]::IsNullOrWhiteSpace($ModelDir)) { $ModelDir = $defaultModels }
 $ModelDir = Normalize-WindowsPath $ModelDir
 if (-not [IO.Path]::IsPathRooted($ModelDir)) { Stop-Installer "unsafe_setup_path" "The model folder must be a full path." }
-if ($ModelDir -ieq (Normalize-WindowsPath $defaultModels)) {
-    if (Test-Path -LiteralPath $modelDirFile) { Remove-Item -LiteralPath $modelDirFile -Force }
-} else {
-    [IO.File]::WriteAllText($modelDirFile, $ModelDir, (New-Object System.Text.UTF8Encoding($false)))
+$rememberModelDir = {
+    if ($ModelDir -ieq (Normalize-WindowsPath $defaultModels)) {
+        if (Test-Path -LiteralPath $modelDirFile) { Remove-Item -LiteralPath $modelDirFile -Force }
+    } else {
+        [IO.File]::WriteAllText($modelDirFile, $ModelDir, (New-Object System.Text.UTF8Encoding($false)))
+    }
 }
+# REAPER reads this file at once. An existing installation keeps its working folder until
+# the new one holds a component; a first installation records the choice right away.
+$hasSetup = Test-Path -LiteralPath (Join-NormalizedWindowsPath $stateDir @("components.json"))
+if (-not $hasSetup) { & $rememberModelDir }
 
 $selection = @($Components -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if ($selection.Count -eq 0) { $selection = @(Get-InstalledSelection) }
@@ -495,7 +549,7 @@ $process = Start-QuotedProcess "powershell.exe" @(
     "-LogFile", $componentLog, "-Mode", "ensure-python") $pythonOutput
 Wait-SetupProcess $process
 $python = ""
-foreach ($line in Get-Content -LiteralPath $pythonOutput -ErrorAction SilentlyContinue) {
+foreach ($line in Get-Content -LiteralPath $pythonOutput -Encoding UTF8 -ErrorAction SilentlyContinue) {
     if ($line -like "STEMWERK_VERDICT=*") { $python = $line.Substring("STEMWERK_VERDICT=".Length) }
     if ($line -like "STEMWERK_VCPP=*") { $script:vcppStatus = $line.Substring("STEMWERK_VCPP=".Length) }
 }
@@ -518,9 +572,9 @@ $options = @("--base", $RuntimeBase, "--models", $ModelDir, "--selected", ($sele
 if (-not [string]::IsNullOrWhiteSpace($ImportDir)) { $options += @("--local-source", $ImportDir) }
 foreach ($attempt in 1, 2) {
     $process = Start-QuotedProcess $python ($common + @("plan") + $options) $eventFile
-    $process.WaitForExit()
+    Wait-QuotedProcess $process
     $plan = $null
-    foreach ($line in Get-Content -LiteralPath $eventFile -ErrorAction SilentlyContinue) {
+    foreach ($line in Get-Content -LiteralPath $eventFile -Encoding UTF8 -ErrorAction SilentlyContinue) {
         try { $parsed = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
         if ($parsed.event -eq "result") { $plan = $parsed }
     }
@@ -543,6 +597,7 @@ foreach ($attempt in 1, 2) {
     $ready = @()
     while ($true) {
         $finished = $process.HasExited
+        if ($finished) { Wait-QuotedProcess $process }
         foreach ($line in (Read-NewLines $eventFile ([ref]$eventOffset))) {
             try { $parsed = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
             if ($parsed.event -eq "result") { $result = $parsed } else { Write-ProgressEvent $parsed }
@@ -561,6 +616,7 @@ if (-not $result) {
 }
 if ([string]$result.reason -eq "cancelled") { Stop-Cancelled $ready $effectiveBackend }
 Remove-Item -LiteralPath $cancelFile -Force -ErrorAction SilentlyContinue
+if ($hasSetup -and ($result.ok -or $ready -contains "normal_stems")) { & $rememberModelDir }
 $failed = @()
 if ($result.errors) {
     foreach ($entry in $result.errors.PSObject.Properties) { $failed += ($entry.Name + ":" + [string]$entry.Value) }

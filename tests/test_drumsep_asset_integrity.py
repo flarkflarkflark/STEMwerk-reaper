@@ -286,7 +286,7 @@ def test_windows_bootstrap_pins_and_enforces_drumsep_hashes():
     assert "Sha256 = $drumsepModelCkptSha256" in body
     assert "Sha256 = $drumsepModelYamlSha256" in body
     # A mismatched fresh download must be deleted, not left installed.
-    assert "Remove-Item -Path $asset.Path -Force -ErrorAction SilentlyContinue" in body
+    assert "Remove-Item -LiteralPath $asset.Path -Force -ErrorAction SilentlyContinue" in body
 
 
 # --- H: macOS/Linux fallback paths wire the same enforcement ---------------

@@ -339,12 +339,35 @@ function M.uniqueTempPath(prefix, extension)
         .. tostring(extension or "")
 end
 
+local BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function base64(value)
+    local out = {}
+    for i = 1, #value, 3 do
+        local a, b, c = value:byte(i, i + 2)
+        local n = a * 65536 + (b or 0) * 256 + (c or 0)
+        local i1, i2 = math.floor(n / 262144) % 64, math.floor(n / 4096) % 64
+        local i3, i4 = math.floor(n / 64) % 64, n % 64
+        out[#out + 1] = BASE64:sub(i1 + 1, i1 + 1) .. BASE64:sub(i2 + 1, i2 + 1)
+            .. (b and BASE64:sub(i3 + 1, i3 + 1) or "=") .. (c and BASE64:sub(i4 + 1, i4 + 1) or "=")
+    end
+    return table.concat(out)
+end
+
+-- Windows PowerShell 5.1 reads a script without a byte order mark in the ANSI code page.
+-- REAPER hands out UTF-8 paths and os.getenv ANSI ones, so one script would hold both:
+-- a text with such letters travels as bytes, decoded with the encoding it really has.
 local function windowsPsLiteral(value)
     if value == nil then return nil end
     local text = tostring(value)
     if text:find("%z") or text:find("[\r\n]") then return nil end
+    if text:find("[\128-\255]") then
+        local encoding = (utf8 and utf8.len(text)) and "UTF8" or "Default"
+        return "([Text.Encoding]::" .. encoding .. ".GetString([Convert]::FromBase64String('" .. base64(text) .. "')))"
+    end
     return "'" .. text:gsub("'", "''") .. "'"
 end
+M.windowsPsLiteral = windowsPsLiteral
 
 local function windowsVbsLiteral(value)
     if value == nil then return nil end
@@ -360,6 +383,28 @@ local function writeLauncherFile(path, content)
     local closed = file:close()
     return wrote ~= nil and closed ~= nil
 end
+
+-- The PowerShell lines that start $p with its output copied to two files by .NET, for paths
+-- Start-Process cannot redirect to. Every argument is a PowerShell expression.
+function M.windowsRedirectedStart(file, arguments, stdoutPath, stderrPath, workingDir)
+    return {
+        "  $si = New-Object System.Diagnostics.ProcessStartInfo",
+        "  $si.FileName = " .. file,
+        "  $si.Arguments = " .. arguments .. " -join ' '",
+        workingDir and ("  $si.WorkingDirectory = " .. workingDir) or "",
+        "  $si.UseShellExecute = $false",
+        "  $si.CreateNoWindow = $true",
+        "  $si.RedirectStandardOutput = $true",
+        "  $si.RedirectStandardError = $true",
+        "  $p = [System.Diagnostics.Process]::Start($si)",
+        "  $targets = @(" .. stdoutPath .. ", " .. stderrPath .. ") | ForEach-Object { "
+            .. "New-Object IO.FileStream($_, 'Create', 'Write', 'ReadWrite', 1) }",
+        "  $copies = @($p.StandardOutput.BaseStream.CopyToAsync($targets[0]), "
+            .. "$p.StandardError.BaseStream.CopyToAsync($targets[1]))",
+    }
+end
+M.windowsRedirectedEnd = "  $null = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$copies, 5000); "
+    .. "$targets | ForEach-Object { $_.Dispose() }"
 
 function M.writeWindowsProcessLauncher(opts)
     if currentOS() ~= "Windows" or type(opts) ~= "table" then return nil, "invalid_launcher_options" end
@@ -431,6 +476,15 @@ function M.writeWindowsProcessLauncher(opts)
         "$args = $workerArgs",
         "$exitCode = 1",
         "try {",
+    }
+    local function append(more)
+        for i = 1, #more do lines[#lines + 1] = more[i] end
+    end
+    -- Start-Process cannot create its redirect files under a folder with [ ]; .NET takes the
+    -- paths as they are.
+    local bracketed = (opts.outputDir .. opts.stdoutFile .. opts.stderrFile):find("[%[%]]") ~= nil
+    append(bracketed and M.windowsRedirectedStart("$py", "$args", windowsPsLiteral(opts.stdoutFile),
+        windowsPsLiteral(opts.stderrFile), windowsPsLiteral(opts.outputDir)) or {
         "  $workerStart = @{",
         "    WorkingDirectory = " .. windowsPsLiteral(opts.outputDir),
         "    PassThru = $true",
@@ -439,6 +493,8 @@ function M.writeWindowsProcessLauncher(opts)
         "  }",
         "  if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) { $workerStart.WindowStyle = 'Hidden' }",
         "  $p = " .. processStart .. " @workerStart",
+    })
+    append({
         -- Without an open handle PowerShell cannot read the exit code and a failure reads as 0.
         "  $null = $p.Handle",
         "  Set-Content -LiteralPath " .. windowsPsLiteral(opts.pidFile) .. " -Value $p.Id -Encoding ascii",
@@ -446,6 +502,7 @@ function M.writeWindowsProcessLauncher(opts)
         "  if (Test-Path -LiteralPath " .. windowsPsLiteral(opts.pidFile .. ".cancel")
             .. ") { & taskkill.exe /PID $p.Id /T /F | Out-Null }",
         "  $p.WaitForExit()",
+        bracketed and M.windowsRedirectedEnd or "",
         "  if ($null -ne $p.ExitCode) { $exitCode = [int]$p.ExitCode }",
         "} catch {",
         "  Add-Content -LiteralPath " .. windowsPsLiteral(opts.stderrFile) .. " -Value ($_ | Out-String) -Encoding utf8",
@@ -453,7 +510,7 @@ function M.writeWindowsProcessLauncher(opts)
         "Set-Content -LiteralPath " .. windowsPsLiteral(opts.exitCodeFile) .. " -Value $exitCode -Encoding ascii",
         "if ($exitCode -eq 0) { Set-Content -LiteralPath " .. windowsPsLiteral(opts.doneFile) .. " -Value 'DONE' -Encoding ascii }",
         "else { Set-Content -LiteralPath " .. windowsPsLiteral(opts.doneFile) .. " -Value 'ERROR' -Encoding ascii }",
-    }
+    })
     os.remove(opts.pidFile .. ".cancel")
     if not writeLauncherFile(opts.psPath, table.concat(lines, "\n") .. "\n") then return nil, "powershell_write_failed" end
 

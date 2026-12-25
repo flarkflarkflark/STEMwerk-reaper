@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import os
@@ -444,6 +445,17 @@ def is_cuda_qualified_adapter(record):
     return [record.get("name"), record.get("compute_capability")] in CUDA_PROFILE["qualified_adapters"]
 
 
+@functools.lru_cache(maxsize=None)
+def device_policy():
+    """stemwerk_core.devices, loaded by path: the package initializer also imports separation libraries."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "_stemwerk_setup_device_policy", HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py")
+    devices = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(devices)
+    return devices
+
+
 def windows_adapter_record(name):
     """Classify one Windows video controller the way the Windows bootstrap does."""
     name = str(name).split("\x00")[0].strip()
@@ -455,7 +467,8 @@ def windows_adapter_record(name):
         return None
     return {**record, "vendor": "intel" if match[1].lower() == "intel" else "amd",
             "backend": "directml",
-            "plus_qualified": bool(re.search(r"\bradeon\s+rx\b", name, re.IGNORECASE))}
+            # The same rule as processing uses, including the video memory limit.
+            "plus_qualified": device_policy().directml_capability_problem(name) is None}
 
 
 def detected_windows():

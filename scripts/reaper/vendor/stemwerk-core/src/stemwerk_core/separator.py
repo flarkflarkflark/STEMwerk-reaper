@@ -1135,7 +1135,7 @@ def _demucs_progress_separator(separator, report):
         arch_sha256 = _DEMUCS_ARCH_0244_SHA256
     elif _pkg_version("audio-separator") != "0.23.0":
         print(
-            "STEMWERK_DIAG demucs_progress_adapter=original reason=audio_separator_version:"            "STEMWERK_DIAG demucs_progress_adapter=original reason=audio_separator_version:"
+            "STEMWERK_DIAG demucs_progress_adapter=original reason=audio_separator_version:"
             + (_pkg_version("audio-separator") or "unknown"),
             file=sys.stderr,
             flush=True,

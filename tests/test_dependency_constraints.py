@@ -8646,9 +8646,9 @@ def test_windows_ready_to_go_verify_mode_is_non_destructive_and_reuses_existing_
     assert 'RunHidden $PythonPath @("-c", $probeCode) "Probe main runtime ready" | Out-Null' in windows_bootstrap
     assert 'if ($LASTEXITCODE -eq 0 -and $probeText -eq "ok") {' in windows_bootstrap
     assert 'WriteBootstrapGuard "running" "ready_to_go_verify"' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepRuntimeStatePath) -Encoding ascii' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepDirectmlRuntimeStatePath) -Encoding ascii' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepCudaRuntimeStatePath) -Encoding ascii' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepDirectmlRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepCudaRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
     assert '$resolvedFfmpeg = ResolveWindowsFfmpegPath' in windows_bootstrap
     assert 'LogStatusDetail "FFmpeg already installed"' in windows_bootstrap
     assert 'LogProgress "FFMPEG_SOURCE=existing"' in windows_bootstrap
@@ -8670,9 +8670,9 @@ def test_windows_drumsep_runtime_writers_persist_to_dedicated_state_files():
     assert 'return Join-Path $RuntimeBase "state\\\\drumsep_runtime.env"' in windows_bootstrap
     assert 'return Join-Path $RuntimeBase "state\\\\drumsep_runtime_directml.env"' in windows_bootstrap
     assert 'return Join-Path $RuntimeBase "state\\\\drumsep_runtime_cuda.env"' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepRuntimeStatePath) -Encoding ascii' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepDirectmlRuntimeStatePath) -Encoding ascii' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepCudaRuntimeStatePath) -Encoding ascii' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepDirectmlRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepCudaRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
 
 
 def test_windows_bootstrap_prefetch_uses_supported_demucs_model_ids():
@@ -8730,12 +8730,12 @@ def test_windows_capabilities_write_failure_clears_stale_state_and_fails_bootstr
     assert 'for ($attempt = 1; $attempt -le 3; $attempt++) {' in windows_bootstrap
     assert '[System.IO.File]::Copy($tmpPath, $Path, $true)' in windows_bootstrap
     assert 'LogLine ("WARN: failed to write capabilities file: " + $Path + " (" + $lastErrorMessage + ")")' in windows_bootstrap
-    assert 'Remove-Item -Path $Path -Force -ErrorAction SilentlyContinue' not in windows_bootstrap
+    assert 'Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue' not in windows_bootstrap
     assert 'Set-Status "deps_failed" "capabilities_write_failed"' in windows_bootstrap
     assert '$lines += "SAMPLERATE=$SamplerateValue"' in windows_bootstrap
     assert '$lines += "JULIUS=$JuliusValue"' in windows_bootstrap
     assert 'WriteBootstrapGuard $guardStatus $guardReason ""' in windows_bootstrap
-    assert 'Remove-Item -Path $pidPath -Force -ErrorAction SilentlyContinue' in windows_bootstrap
+    assert 'Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue' in windows_bootstrap
 
 
 def test_windows_installer_license_text_matches_23_release():
@@ -8799,7 +8799,7 @@ def test_windows_update_patch_forces_current_runtime_repair_after_script_update(
     # bootstrap.env keeps the installed backend and FFmpeg path across a component
     # change. A stale success is prevented by the per-run installer result instead.
     assert 'if (Test-Path -LiteralPath $resultFile) { Remove-Item -LiteralPath $resultFile -Force }' in installer
-    assert 'if (Test-Path $logFile) { Remove-Item $logFile -Force -ErrorAction SilentlyContinue }' in installer
+    assert 'if (Test-Path -LiteralPath $logFile) { Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue }' in installer
     assert 'Step "step_5_drumkit" "drum kit runtime and offline models"' in bootstrap
     assert 'WriteReadyToGoState $readyRuntime $readyRuntimeStatus $readyDrumsepModelStatus $readyCoreStatus $readyDetail $mainRuntimeStatus' in bootstrap
     assert 'WriteDrumsepCudaState "running" "missing" "creating_venv"' in bootstrap

@@ -826,10 +826,6 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
             return tostring(s or ""):gsub('"', '""')
         end
 
-        local function escPsSingle(s)
-            return tostring(s or ""):gsub("'", "''")
-        end
-
         local psPath = probeDir .. C.PATH_SEP .. "run_probe_hidden.ps1"
         local psScript = io.open(psPath, "w")
         if not psScript then
@@ -855,20 +851,26 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
             RUNTIME_DEVICE_PROBE.active = false
             return false
         end
+        systemHelper = systemHelper or dofile(scriptDir .. "STEMwerk_System.lua")
+        local lit = systemHelper.windowsPsLiteral
         psScript:write("$ErrorActionPreference='Stop'\n")
-        psScript:write("$py='" .. escPsSingle(PYTHON_PATH) .. "'\n")
-        psScript:write("$out='" .. escPsSingle(outFile) .. "'\n")
-        psScript:write("$err='" .. escPsSingle(errFile) .. "'\n")
-        psScript:write("$rc='" .. escPsSingle(rcFile) .. "'\n")
-        psScript:write("$done='" .. escPsSingle(doneFile) .. "'\n")
-        psScript:write("$outLast='" .. escPsSingle(C.script_path .. "probe_out_last.txt") .. "'\n")
-        psScript:write("$rcLast='" .. escPsSingle(C.script_path .. "probe_rc_last.txt") .. "'\n")
-        psScript:write("$args1=@('-u','" .. escPsSingle(quotedSeparator) .. "','--list-devices-machine')\n")
-        psScript:write("$args2=@('-u','" .. escPsSingle(quotedSeparator) .. "','--list-devices')\n")
+        psScript:write("$py=" .. lit(PYTHON_PATH) .. "\n")
+        psScript:write("$out=" .. lit(outFile) .. "\n")
+        psScript:write("$err=" .. lit(errFile) .. "\n")
+        psScript:write("$rc=" .. lit(rcFile) .. "\n")
+        psScript:write("$done=" .. lit(doneFile) .. "\n")
+        psScript:write("$outLast=" .. lit(C.script_path .. "probe_out_last.txt") .. "\n")
+        psScript:write("$rcLast=" .. lit(C.script_path .. "probe_rc_last.txt") .. "\n")
+        psScript:write("$args1=@('-u'," .. lit(quotedSeparator) .. ",'--list-devices-machine')\n")
+        psScript:write("$args2=@('-u'," .. lit(quotedSeparator) .. ",'--list-devices')\n")
         psScript:write("function Invoke-Probe([string[]]$Arguments) {\n")
         psScript:write("  Remove-Item -LiteralPath $out,$err -Force -ErrorAction SilentlyContinue\n")
-        psScript:write("  $p=Start-Process -FilePath $py -ArgumentList $Arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err\n")
+        local bracketed = (outFile .. errFile):find("[%[%]]") ~= nil -- Start-Process cannot redirect there.
+        local startLines = { "  $p=Start-Process -FilePath $py -ArgumentList $Arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err" }
+        if bracketed then startLines = systemHelper.windowsRedirectedStart("$py", "$Arguments", "$out", "$err") end
+        psScript:write(table.concat(startLines, "\n") .. "\n")
         psScript:write("  $p.WaitForExit()\n")
+        if bracketed then psScript:write(systemHelper.windowsRedirectedEnd .. "\n") end
         psScript:write("  if (Test-Path -LiteralPath $err) { Get-Content -LiteralPath $err | Add-Content -LiteralPath $out }\n")
         psScript:write("  return [int]$p.ExitCode\n")
         psScript:write("}\n")

@@ -45,9 +45,7 @@ var
 begin
   Result := '';
   if LoadStringFromFile(Path, Raw) then
-    Result := Utf8Decode(Raw);
-  if (Length(Result) > 0) and (Ord(Result[1]) = $FEFF) then
-    Delete(Result, 1, 1);
+    Result := DecodeText(Raw);
   Result := Trim(Result);
 end;
 
@@ -177,6 +175,10 @@ begin
     Result := LText('Setup stopped before it had finished.',
       'Setup is gestopt voordat die klaar was.',
       'Setup wurde beendet, bevor es fertig war.')
+  else if Code = 'process_start_failed' then
+    Result := LText('Windows could not start one of the setup steps; see the log.',
+      'Windows kon een van de installatiestappen niet starten; zie het logbestand.',
+      'Windows konnte einen der Installationsschritte nicht starten; siehe die Protokolldatei.')
   else if (Code = 'missing_bootstrap') or (Code = 'missing_component_setup') then
     Result := LText('Installer files are missing; download the installer again.',
       'Er ontbreken installerbestanden; download de installer opnieuw.',
@@ -322,15 +324,9 @@ begin
 end;
 
 // Some builds carry model files inside the installer itself.
-function ComponentIsBundled(const Id: string): Boolean;
+function FileIsBundled(const Name: string): Boolean;
 begin
-  Result := False;
-  #if ModelPayloadSubdir != ""
-  Result := Result or (Id = 'normal_stems');
-  #endif
-  #if DrumsepModelPayloadSubdir != ""
-  Result := Result or (Id = 'drum_separation');
-  #endif
+  Result := Pos('|' + Name + '|', '{#BundledModelFiles}') > 0;
 end;
 
 // What Setup still has to fetch, and what it can copy from the user's folder. A file that
@@ -347,7 +343,7 @@ begin
   Sources := '';
   Listed := '|';
   for i := 0 to 3 do
-    if ComponentList.Checked[i] and not ComponentIsBundled(ComponentId(i)) then
+    if ComponentList.Checked[i] then
     begin
       Rest := ComponentFiles(ComponentId(i));
       while Rest <> '' do
@@ -363,7 +359,7 @@ begin
           if (ChosenImportDir <> '') and (Pos(Name + '|', ComponentImportFiles(ComponentId(i))) > 0) and
              FileExists(AddBackslash(ChosenImportDir) + Name) then
             Imported := Imported + Size
-          else
+          else if not FileIsBundled(Name) then
           begin
             Download := Download + Size;
             if Pos(Source, Sources) = 0 then

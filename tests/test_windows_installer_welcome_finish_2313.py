@@ -316,7 +316,7 @@ def test_bootstrap_persists_all_footprint_metrics_together_only_after_success():
     final_state_idx = text.index('$lines += "STATUS=$status"', measure_idx)
     assert text.rfind('if ($status -eq "ok")', 0, measure_idx) != -1
     assert measure_idx < final_state_idx
-    state_block = text[final_state_idx:text.index("$lines | Out-File -FilePath $StateFile", final_state_idx)]
+    state_block = text[final_state_idx:text.index("[IO.File]::WriteAllLines($StateFile,", final_state_idx)]
     assert 'if ($null -ne $installedFootprint)' in state_block
     for key in (
         "INSTALLED_SCRIPTS_BYTES",

@@ -34,6 +34,7 @@
 #define WheelPayloadSubdir GetEnv('STEMWERK_WHEEL_PAYLOAD_SUBDIR')
 #define DrumsepWheelPayloadSubdir GetEnv('STEMWERK_DRUMSEP_WHEEL_PAYLOAD_SUBDIR')
 #define DrumsepModelPayloadSubdir GetEnv('STEMWERK_DRUMSEP_MODEL_PAYLOAD_SUBDIR')
+#include "STEMwerk_Bundled_Model_Files.iss"
 
 ; Both build flavors run the same post-copy bootstrap (venv creation, pip
 ; installs, DrumSep runtime setup) after file copy; ExtraDiskSpaceRequired
@@ -190,7 +191,7 @@ Source: "payload\{#DrumsepWheelPayloadSubdir}\*"; DestDir: "{app}\_bundled\drums
 Source: "payload\{#DrumsepModelPayloadSubdir}\*"; DestDir: "{app}\_bundled\drumsep-models"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
 #endif
 #if ModelPayloadSubdir != ""
-Source: "payload\{#ModelPayloadSubdir}\*"; DestDir: "{localappdata}\STEMwerk\models"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist uninsneveruninstall
+Source: "payload\{#ModelPayloadSubdir}\*"; DestDir: "{app}\_bundled\models"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
 #endif
 #endif
 
@@ -412,6 +413,16 @@ begin
   Result := GetRuntimeBasePath + '\state\bootstrap.env';
 end;
 
+// The scripts write these files as UTF-8; anything that is not valid UTF-8 is read as it is.
+function DecodeText(const Raw: AnsiString): string;
+begin
+  Result := Utf8Decode(Raw);
+  if (Result = '') and (Raw <> '') then
+    Result := String(Raw);
+  if (Length(Result) > 0) and (Ord(Result[1]) = $FEFF) then
+    Delete(Result, 1, 1);
+end;
+
 function ReadBootstrapStatus: string;
 var
   RawContent: AnsiString;
@@ -424,7 +435,7 @@ begin
   Result := '';
   if not LoadStringFromFile(GetBootstrapStatePath, RawContent) then
     Exit;
-  Text := String(RawContent);
+  Text := DecodeText(RawContent);
   Marker := 'STATUS=';
   P := Pos(Marker, Text);
   if P = 0 then
@@ -454,7 +465,7 @@ begin
     Exit;
   Lines := TStringList.Create;
   try
-    Lines.Text := String(RawContent);
+    Lines.Text := DecodeText(RawContent);
     Prefix := Key + '=';
     for i := 0 to Lines.Count - 1 do
     begin
@@ -1067,7 +1078,7 @@ var
 begin
   if not LoadStringFromFile(GetRuntimeBasePath + '\logs\installer_progress.env', Raw) then
     Exit;
-  Text := String(Raw);
+  Text := DecodeText(Raw);
   StringChangeEx(Text, #13, '', True);
   if Text <> '' then
     ProgressValues := #10 + Text;
@@ -1307,7 +1318,7 @@ begin
   Result := '';
   if LoadStringFromFile(FileName, S) then
   begin
-    T := String(S);
+    T := DecodeText(S);
     if (MaxChars > 0) and (Length(T) > MaxChars) then
       Result := Copy(T, Length(T) - MaxChars + 1, MaxChars)
     else

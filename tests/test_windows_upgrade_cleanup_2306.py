@@ -261,7 +261,7 @@ def test_uninstaller_full_reset_behavior_is_not_accidentally_removed() -> None:
 def test_online_bootstrap_uses_download_when_no_current_bundle_exists() -> None:
     text = BOOTSTRAP.read_text(encoding="utf-8-sig")
     assert '$bundledFfmpegZip = Join-NormalizedWindowsPath $bundledRuntimeDir' in text
-    assert 'if ($bundledRuntimeMode -and (Test-Path $bundledFfmpegZip))' in text
+    assert 'if ($bundledRuntimeMode -and (Test-Path -LiteralPath $bundledFfmpegZip))' in text
     assert '} elseif ($bundledRuntimeMode) {' in text
     assert 'LogProgress "FFMPEG_SOURCE=download"' in text
 
@@ -304,8 +304,11 @@ def test_uninstall_keeps_models_and_user_data(tmp_path: Path) -> None:
     text = ISS.read_text(encoding="utf-8")
     # The 2.3.1.3 uninstall log deletes the whole runtime folder; appending to it would keep that rule.
     assert re.search(r"^UninstallLogMode=overwrite\s*$", text, re.M)
-    bundled = [line for line in text.splitlines() if 'DestDir: "{localappdata}\\STEMwerk\\models"' in line]
-    assert bundled and all("uninsneveruninstall" in line for line in bundled)
+    # Model files carried by an installer go to the app folder; Setup copies them into the model folder itself,
+    # so no uninstall log ever lists a file there.
+    assert not [line for line in text.splitlines()
+                if 'DestDir: "{localappdata}\\STEMwerk' in line and "uninsneveruninstall" not in line]
+    assert 'DestDir: "{app}\\_bundled\\models"' in text
 
     roots = {"{localappdata}": tmp_path / "local", "{userappdata}": tmp_path / "roaming", "{app}": tmp_path / "app"}
     runtime = roots["{localappdata}"] / "STEMwerk"

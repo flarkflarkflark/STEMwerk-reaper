@@ -517,6 +517,17 @@ def test_system_exec_hidden_has_unique_names_and_no_raw_failure_fallback():
     assert "sh.Exec(\"' .. directCmd" not in body
 
 
+def decoded_ps_expressions(text: str) -> str:
+    """Text with letters beyond ASCII travels as base64 bytes; show it as the literal it stands for."""
+    pattern = r"\(\[Text\.Encoding\]::(UTF8|Default)\.GetString\(\[Convert\]::FromBase64String\('([A-Za-z0-9+/=]*)'\)\)\)"
+
+    def literal(match):
+        value = base64.b64decode(match[2]).decode("utf-8" if match[1] == "UTF8" else "mbcs")
+        return "'" + value.replace("'", "''") + "'"
+
+    return re.sub(pattern, literal, text)
+
+
 def ps_literals(text: str) -> list[str]:
     return [match.replace("''", "'") for match in re.findall(r"'((?:[^']|'')*)'", text)]
 
@@ -564,7 +575,7 @@ local f=assert(io.open(launcher.command,"r"));f:close()
     body = body.replace('local f=assert(io.open(launcher.command,"r"));f:close()', 'local f=assert(io.open("command.txt","w"));f:write(launcher.command);f:close()')
     result = run_lua(tmp_path, lua, source, body)
     assert result.returncode == 0, result.stdout + result.stderr
-    ps1 = (tmp_path / "run hidden.ps1").read_text()
+    ps1 = decoded_ps_expressions((tmp_path / "run hidden.ps1").read_text())
     vbs = (tmp_path / "run hidden.vbs").read_text()
     assert "cmd.exe" not in ps1 + vbs
     assert "-Command" not in ps1 + vbs

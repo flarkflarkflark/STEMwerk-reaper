@@ -26,6 +26,12 @@ IGPU = "AMD Radeon 780M Graphics"
 ALL = ["normal_stems", "drum_separation", "vocals_hq", "vocal_dereverb"]
 
 
+@pytest.fixture(autouse=True)
+def reference_video_memory(monkeypatch):
+    """The reference card's memory: the host's own card differs, and Linux has no DXGI."""
+    monkeypatch.setattr(setup.device_policy(), "dxgi_dedicated_memory", lambda: [(RX, 16 * 1024 ** 3)])
+
+
 def hardware(*names):
     return [record for record in map(setup.windows_adapter_record, names) if record]
 
