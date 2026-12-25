@@ -1,7 +1,9 @@
 """2.4.0.0: a passed DirectML first-block check is remembered until something changes."""
 
+import contextlib
 import json
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -168,3 +170,16 @@ def test_the_stemwerk_version_and_windows_facts_are_read():
     assert separator._stemwerk_version()
     if sys.platform == "win32":
         assert separator._windows_build().replace(".", "").isdigit()
+
+
+def test_a_monthly_windows_update_does_not_repeat_the_check(monkeypatch):
+    registry = {"CurrentBuild": "26200", "UBR": 7171}
+    winreg = types.SimpleNamespace(
+        HKEY_LOCAL_MACHINE=0, OpenKey=lambda *args: contextlib.nullcontext(),
+        QueryValueEx=lambda key, name: (registry[name], 1))
+    monkeypatch.setitem(sys.modules, "winreg", winreg)
+    before = separator._windows_build()
+    registry["UBR"] = 7300  # the monthly patch
+    assert separator._windows_build() == before == "26200"
+    registry["CurrentBuild"] = "27900"  # a new Windows version
+    assert separator._windows_build() != before

@@ -451,10 +451,11 @@ def _windows_driver_version(adapter):
 
 
 def _windows_build():
+    """The build number without the monthly patch number (UBR), which would repeat the check every month."""
     import winreg
 
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
-        return f"{winreg.QueryValueEx(key, 'CurrentBuild')[0]}.{winreg.QueryValueEx(key, 'UBR')[0]}"
+        return str(winreg.QueryValueEx(key, "CurrentBuild")[0])
 
 
 def _directml_selfcheck_identity(label, model_name, model_hash, device):
