@@ -6491,6 +6491,14 @@ def _run_vocal_dereverb_route(args):
     return _finish_benchmark_run(sampler, 0)
 
 
+def _remember_directml_selfchecks(code):
+    """A passed graphics card check is kept only when the whole run succeeded."""
+    separator = sys.modules.get("stemwerk_core.separator")
+    if code == 0 and separator is not None:
+        separator.commit_directml_selfchecks()
+    return code
+
+
 def main():
     parser = argparse.ArgumentParser(description="Audio Separator for STEMwerk")
     parser.add_argument("input", nargs="?", help="Input audio file")
@@ -7187,4 +7195,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_remember_directml_selfchecks(main()))

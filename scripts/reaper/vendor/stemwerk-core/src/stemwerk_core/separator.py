@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import inspect
 import io
+import json
 import logging
 import math
 import os
@@ -393,7 +395,145 @@ _DIRECTML_SELFCHECK_SIGNAL_RMS = 1e-3
 directml_selfcheck_listener = None
 
 
-def _check_first_directml_block(network, reference, label):
+# The check costs about half a minute, so a passed one is remembered per model and adapter. It is
+# repeated when anything it depends on differs or cannot be read, or when this number changes.
+_DIRECTML_SELFCHECK_VERSION = "1"
+# Passed in this process; written only once the whole run has succeeded.
+_pending_directml_checks = {}
+
+
+def _directml_selfcheck_file():
+    base = os.environ.get("STEMWERK_RUNTIME_BASE", "").strip()
+    if not base:
+        local = os.environ.get("LOCALAPPDATA", "").strip()
+        if not local:
+            return None
+        base = os.path.join(local, "STEMwerk")
+    return Path(base) / "state" / "directml_selfcheck.json"
+
+
+def _installed_version(name):
+    from importlib.metadata import version
+
+    return version(name)
+
+
+def _stemwerk_version():
+    root = Path(__file__).resolve().parents[4]  # the folder that holds STEMwerk.lua
+    build = root / "BUILD_INFO"
+    if build.is_file():
+        values = dict(line.split("=", 1) for line in build.read_text(encoding="utf-8").splitlines()
+                      if "=" in line and not line.startswith("#"))
+        return f"{values['display_version']} {values['source_revision']}"
+    with (root / "STEMwerk.lua").open(encoding="utf-8", errors="replace") as handle:
+        for _ in range(40):
+            if found := re.match(r"--\s*@version\s+(\S+)", handle.readline()):
+                return found[1]
+    raise LookupError("STEMwerk version not found")
+
+
+def _windows_driver_version(adapter):
+    import winreg
+
+    found = set()
+    display = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, display) as root:
+        for index in range(winreg.QueryInfoKey(root)[0]):
+            try:
+                with winreg.OpenKey(root, winreg.EnumKey(root, index)) as key:
+                    if winreg.QueryValueEx(key, "DriverDesc")[0].split("\x00")[0].strip() == adapter:
+                        found.add(winreg.QueryValueEx(key, "DriverVersion")[0])
+            except OSError:
+                continue  # not an adapter entry, or not readable
+    if not found:
+        raise LookupError(f"no driver version for {adapter}")
+    return ",".join(sorted(found))
+
+
+def _windows_build():
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
+        return f"{winreg.QueryValueEx(key, 'CurrentBuild')[0]}.{winreg.QueryValueEx(key, 'UBR')[0]}"
+
+
+def _directml_selfcheck_identity(label, model_name, model_hash, device):
+    """(entry name, everything a remembered check depends on), or None when something cannot be read."""
+    try:
+        from . import devices
+
+        index = int(str(device).partition(":")[2] or 0)
+        adapter = devices.directml_adapters()[index]
+        facts = {
+            "check": _DIRECTML_SELFCHECK_VERSION,
+            "adapter": adapter,
+            "driver": _windows_driver_version(adapter),
+            "windows": _windows_build(),
+            "torch": _installed_version("torch"),
+            "torch_directml": _installed_version("torch-directml"),
+            "model_hash": model_hash,
+            "stemwerk": _stemwerk_version(),
+        }
+        if not all(facts.values()):
+            return None
+        return f"{label}|{model_name}|{index}|{adapter}", facts
+    except Exception:
+        return None
+
+
+def _read_directml_checks():
+    try:
+        entries = json.loads(_directml_selfcheck_file().read_text(encoding="utf-8"))["entries"]
+        return entries if isinstance(entries, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_directml_checks(entries):
+    temporary = None
+    try:
+        path = _directml_selfcheck_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps({"schema": 1, "entries": entries}, indent=2), encoding="utf-8")
+        os.replace(temporary, path)
+    except Exception as exc:  # never a reason to fail the run: it is simply checked again
+        print(f"directml_selfcheck_not_saved={type(exc).__name__}", file=sys.stderr, flush=True)
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+
+
+def _forget_directml_check(identity):
+    if identity is None:
+        return
+    _pending_directml_checks.pop(identity[0], None)
+    entries = _read_directml_checks()
+    if entries.pop(identity[0], None) is not None:
+        _write_directml_checks(entries)
+
+
+def commit_directml_selfchecks():
+    """Remember the checks passed in this process. Call only after the run has succeeded."""
+    if _pending_directml_checks:
+        _write_directml_checks({**_read_directml_checks(), **_pending_directml_checks})
+        _pending_directml_checks.clear()
+
+
+def _directml_network(model, bind, label, model_name, model_hash, device):
+    """The model on the adapter, checked against the CPU unless the same combination passed before."""
+    identity = _directml_selfcheck_identity(label, model_name, model_hash, device)
+    if identity is not None:
+        known = _read_directml_checks().get(identity[0])
+        if isinstance(known, dict) and known.get("facts") == identity[1]:
+            print(f"{label}_directml_selfcheck=skipped_verified_earlier db={known.get('db')}",
+                  file=sys.stderr, flush=True)
+            return bind(model)
+    reference = copy.deepcopy(model).eval()  # before the model moves to the adapter
+    return _check_first_directml_block(bind(model), reference, label, identity)
+
+
+def _check_first_directml_block(network, reference, label, identity=None):
     """Run a CPU copy beside the adapter on the first block that has a signal. Later blocks are not compared."""
     import torch
 
@@ -411,16 +551,22 @@ def _check_first_directml_block(network, reference, label):
                 if float(source.double().pow(2).mean().sqrt()) > _DIRECTML_SELFCHECK_SIGNAL_RMS:
                     if directml_selfcheck_listener is not None:
                         directml_selfcheck_listener(label)
-                    expected = self.pending[0](source).double()
-                    actual = output.detach().cpu().double()
-                    if actual.shape != expected.shape:
-                        raise RuntimeError(f"{label}_directml_selfcheck_failed:output shape differs from the CPU")
-                    error = (actual - expected).pow(2).sum().clamp_min(1e-30)
-                    agreement = float(10 * torch.log10(source.double().pow(2).sum() / error))
-                    print(f"{label}_directml_selfcheck_db={agreement:.1f}", file=sys.stderr, flush=True)
-                    if not agreement >= _DIRECTML_SELFCHECK_FLOOR_DB:  # also refuses NaN
-                        raise RuntimeError(f"{label}_directml_selfcheck_failed:the GPU result differs from the CPU "
-                                           f"({agreement:.1f} dB); choose CPU as the device")
+                    try:
+                        expected = self.pending[0](source).double()
+                        actual = output.detach().cpu().double()
+                        if actual.shape != expected.shape:
+                            raise RuntimeError(f"{label}_directml_selfcheck_failed:output shape differs from the CPU")
+                        error = (actual - expected).pow(2).sum().clamp_min(1e-30)
+                        agreement = float(10 * torch.log10(source.double().pow(2).sum() / error))
+                        print(f"{label}_directml_selfcheck_db={agreement:.1f}", file=sys.stderr, flush=True)
+                        if not agreement >= _DIRECTML_SELFCHECK_FLOOR_DB:  # also refuses NaN
+                            raise RuntimeError(f"{label}_directml_selfcheck_failed:the GPU result differs from the "
+                                               f"CPU ({agreement:.1f} dB); choose CPU as the device")
+                    except BaseException:
+                        _forget_directml_check(identity)
+                        raise
+                    if identity is not None:
+                        _pending_directml_checks[identity[0]] = {"facts": identity[1], "db": round(agreement, 1)}
                     self.pending.clear()
             return output
 
@@ -480,9 +626,9 @@ def _load_local_mdx_asset(separator: Any, requested_model_name: str, spec: Any, 
                     # Pass a ModelProto to avoid a shape-inference temp file beside the model.
                     model = onnx2torch.convert(onnx.load(self.model_path))
                 if str(gpu_device).startswith("privateuseone"):  # torch-directml
-                    reference = copy.deepcopy(model).eval()
-                    self.model_run = _check_first_directml_block(
-                        model.to(gpu_device).eval(), reference, "local_mdx").eval()
+                    self.model_run = _directml_network(
+                        model, lambda network: network.to(gpu_device).eval(), "local_mdx", name, actual_md5,
+                        f"directml:{str(gpu_device).rpartition(':')[2]}").eval()
                     return
                 self.model_run = model.to(gpu_device).eval()
 
@@ -828,9 +974,9 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
                     raise RuntimeError(f"local_roformer_state_dict_incompatible:{exc}") from exc
                 if directml:
                     self.chunk_device = torch.device("cpu")
-                    reference = copy.deepcopy(model).eval()
-                    self.model_run = _check_first_directml_block(
-                        _bind_roformer_directml(model, gpu_device), reference, "local_roformer").eval()
+                    self.model_run = _directml_network(
+                        model, lambda network: _bind_roformer_directml(network, gpu_device), "local_roformer",
+                        checkpoint_pin["file"], f"{checkpoint_pin['sha256']} {yaml_pin['sha256']}", str(device)).eval()
                     return
                 if gpu_device is not None:
                     from audio_separator.separator.uvr_lib_v5.roformer.attend import Attend
