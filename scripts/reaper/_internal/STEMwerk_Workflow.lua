@@ -1342,8 +1342,12 @@ function WORKFLOW.finishSeparationCallback(plusValidationResult)
                         if plusRun then
                             WORKFLOW.finishPlusRun("failed")
                             local detail = SW_LOG.readFileSnippet(C.progressState.logFile, 6000) or ""
-                            C.showMessage(plusRun.title, C.T("plus_worker_failed") .. "\n\n"
-                                .. tostring(gateReason) .. "\n" .. detail, "error", false)
+                            -- The marker is at the end of the log, past the snippet shown above.
+                            local log = SW_LOG.readFileSnippet(C.progressState.logFile, math.huge) or ""
+                            local message = log:find("_directml_selfcheck_failed", 1, true)
+                                and C.T("plus_gpu_selfcheck_failed")
+                                or (C.T("plus_worker_failed") .. "\n\n" .. tostring(gateReason) .. "\n" .. detail)
+                            C.showMessage(plusRun.title, message, "error", false)
                         else
                             C.showMessage(
                                 "De-Reverb Failed",

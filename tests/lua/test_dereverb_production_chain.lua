@@ -132,6 +132,14 @@ setmetatable(gfx, { __index = function() return function() return 0 end end })
 -- Load the REAL STEMwerk.lua (trailing main() stripped so the GUI never runs)
 -- ---------------------------------------------------------------------------
 local here = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or ""
+-- os.execute and io.popen use cmd.exe on Windows.
+local WINDOWS = package.config:sub(1, 1) == "\\"
+local function makeDir(dir)
+    os.execute(WINDOWS and ('mkdir "' .. dir:gsub("/", "\\") .. '"') or ("mkdir -p '" .. dir .. "'"))
+end
+local function removeDir(dir)
+    os.execute(WINDOWS and ('rmdir /s /q "' .. dir:gsub("/", "\\") .. '"') or ("rm -rf '" .. dir .. "'"))
+end
 local mainPath = here .. "../../scripts/reaper/STEMwerk.lua"
 local f = io.open(mainPath, "r")
 if not f then print("FATAL: cannot open " .. mainPath); os.exit(2) end
@@ -293,7 +301,7 @@ reaper.CountSelectedTracks = oldCountSelectedTracks
 resetCase({})
 STEMS = DEREVERB_STEMS
 local runDir = os.tmpname() .. "_dereverb_callback"
-os.execute("mkdir -p '" .. runDir .. "'")
+makeDir(runDir)
 for _, name in ipairs({"dry.wav", "reverb.wav", "stdout.txt", "exit_code.txt"}) do
     local fh = assert(io.open(runDir .. "/" .. name, "wb"))
     fh:write("generic-path-fixture")
@@ -331,7 +339,7 @@ check(captured == verified and captured.dry == "/validated/dry.wav",
     "real finish callback imports only validated map")
 check(genericTrackCalls == 0 and genericSelectionCalls == 0,
     "real finish callback never invokes generic import")
-os.execute("rm -rf '" .. runDir .. "'")
+removeDir(runDir)
 
 -- Failure logging through the REAL finishSeparationCallback (Smoke 4.3).
 -- A De-Reverb import that fails inside the dedicated importer (for example
@@ -342,7 +350,7 @@ os.execute("rm -rf '" .. runDir .. "'")
 local function runFinishCallback(opts)
     local tmpFile = os.tmpname()
     local dir = tmpFile .. "_failure_logging"
-    os.execute("mkdir -p '" .. dir .. "'")
+    makeDir(dir)
     for _, name in ipairs({"dry.wav", "reverb.wav", "drums.wav", "stdout.txt", "exit_code.txt"}) do
         local fh = assert(io.open(dir .. "/" .. name, "wb"))
         fh:write("fixture")
@@ -369,7 +377,7 @@ local function runFinishCallback(opts)
     opts.arrange(dir, state)
     local ran, runErr = pcall(WORKFLOW.finishSeparationCallback)
     SW_LOG.logExecResult = originalLog
-    os.execute("rm -rf '" .. dir .. "'")
+    removeDir(dir)
     os.remove(tmpFile)
     if not ran then error(runErr, 0) end
     local function count(needle)
@@ -634,13 +642,15 @@ if arg and arg[1] and arg[2] then
     local messages, summary = {}, nil
     showResultWindow = function(stems, message) summary = {stems=stems, message=message} end
     local function executeValidator(cmd)
-        local pipe = assert(io.popen(cmd .. " 2>&1", "r"))
+        -- cmd.exe removes one outer pair of quotes from a command that starts with one.
+        local pipe = assert(io.popen(WINDOWS and ('"' .. cmd .. ' 2>&1"') or (cmd .. " 2>&1"), "r"))
         local output = pipe:read("*a") or ""
         local okClose, _, code = pipe:close()
         return okClose and 0 or (tonumber(code) or 1), output
     end
     WORKFLOW.configure({progressState=realState, T=function(key) return key end,
         execProcess=executeValidator,
+        directExecProcess=executeValidator,
         cleanupTempWorkDir=function() end,
         showMessage=function(_, text) messages[#messages+1]=text end})
     local validatorResult
@@ -651,7 +661,10 @@ if arg and arg[1] and arg[2] then
             inputFile=WORKFLOW_TEMP_INPUT, runId=realState.runContext.run_id,
             pythonPath=PYTHON_PATH, validatorScript=here .. "../../scripts/reaper/_internal/stemwerk_wav_validation.py",
             plusRun=plusRun, execProcess=executeValidator,
-            quoteArg=function(arg) return "'" .. tostring(arg):gsub("'", "'\\''") .. "'" end,
+            quoteArg=function(arg)
+                if WINDOWS then return '"' .. tostring(arg) .. '"' end
+                return "'" .. tostring(arg):gsub("'", "'\\''") .. "'"
+            end,
         })}
     end
     WORKFLOW.finishSeparationCallback(validatorResult)
@@ -659,6 +672,11 @@ if arg and arg[1] and arg[2] then
         if arg[3] == "reject" then
             check(#mockState.tracks == 0 and mockState.insertTrackCount == 0 and #messages == 1,
                 "Plus completion rejected the output before import")
+        elseif arg[3] == "selfcheck" then
+            check(#mockState.tracks == 0 and mockState.insertTrackCount == 0 and mockState.attachedSources == 0
+                and summary == nil, "Plus imported nothing after the adapter comparison failed")
+            check(#messages == 1 and messages[1] == "plus_gpu_selfcheck_failed",
+                "Plus showed the adapter comparison message", tostring(messages[1]))
         elseif arg[3] == "rollback" then
             check(#mockState.tracks == 0 and mockState.insertTrackCount == 2 and summary == nil,
                 "Plus rolled back after a PCM source failure")
@@ -670,7 +688,7 @@ if arg and arg[1] and arg[2] then
                 and mockState.tracks[1].items[1].pos == plusRun.itemPos
                 and mockState.tracks[1].items[1].len == plusRun.itemLen,
                 "Plus used snapshot labels and timeline")
-            check(plusMode ~= "vocal_dereverb" or mockState.tracks[2].items[1].take.source.path:find("/instrumental.wav",1,true),
+            check(plusMode ~= "vocal_dereverb" or mockState.tracks[2].items[1].take.source.path:gsub("\\", "/"):find("/instrumental.wav",1,true),
                 "Plus used the canonical instrumental path")
         end
         check(genericTrackCalls == 0 and genericSelectionCalls == 0 and mockState.sourceMutations == 0,
@@ -683,8 +701,8 @@ if arg and arg[1] and arg[2] then
     else
         check(#mockState.tracks==2 and mockState.attachedSources==2,
             "real WAV callback created two attached sources")
-        check(mockState.tracks[1].items[1].take.source.path:find("/dry.wav",1,true) ~= nil and
-              mockState.tracks[2].items[1].take.source.path:find("/reverb.wav",1,true) ~= nil,
+        check(mockState.tracks[1].items[1].take.source.path:gsub("\\", "/"):find("/dry.wav",1,true) ~= nil and
+              mockState.tracks[2].items[1].take.source.path:gsub("\\", "/"):find("/reverb.wav",1,true) ~= nil,
               "real WAV callback used validated paths")
         check(genericTrackCalls==0 and genericSelectionCalls==0 and mockState.sourceMutations==0,
             "real WAV callback bypassed generic import and preserved source")

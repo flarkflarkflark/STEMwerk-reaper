@@ -1,0 +1,215 @@
+"""Device rules for Vocals HQ and Vocal De-Reverb on the Windows DirectML runtime.
+
+The adapters are stand-ins; real DirectML execution is qualified on hardware.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+REAPER = Path(__file__).resolve().parents[1] / "scripts" / "reaper"
+sys.path.insert(0, str(REAPER / "vendor" / "stemwerk-core" / "src"))
+
+from stemwerk_core import devices as core_devices  # noqa: E402
+
+ADAPTERS = ["AMD Radeon RX 9070\x00", "AMD Radeon 780M Graphics\x00"]
+
+
+@pytest.fixture
+def directml(monkeypatch):
+    names = list(ADAPTERS)
+    module = types.ModuleType("torch_directml")
+    module.device_count = lambda: len(names)
+    module.device_name = lambda index: names[index]
+    module.device = lambda index: f"privateuseone:{index}"
+    monkeypatch.setitem(sys.modules, "torch_directml", module)
+    return names
+
+
+@pytest.fixture
+def worker(monkeypatch, directml):
+    spec = importlib.util.spec_from_file_location("worker_directml_test", REAPER / "audio_separator_process.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    versions = {"audio-separator": "0.24.4", "torch-directml": "0.2.5"}
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(module, "_plus_package_version", lambda name: versions.get(name, ""))
+    monkeypatch.setattr(module, "_require_core", lambda: None)
+    monkeypatch.setattr(module, "core_devices", core_devices, raising=False)
+    monkeypatch.setattr(module, "_prefer_vendored_stemwerk_core", lambda: None)
+    monkeypatch.setattr(module, "_emit_cpu_device_identity", lambda: None)
+    module.test_versions = versions
+    return module
+
+
+def test_binds_exactly_the_requested_discrete_adapter(directml):
+    assert core_devices.bind_directml_plus_device("directml:0") == ("privateuseone:0", "AMD Radeon RX 9070")
+    assert core_devices.bind_directml_plus_device("directml")[1] == "AMD Radeon RX 9070"
+
+
+def test_integrated_adapter_and_bad_selectors_are_refused(directml):
+    with pytest.raises(ValueError, match="780M"):
+        core_devices.bind_directml_plus_device("directml:1")
+    for selector in ("cuda:0", "directml:-1", "directml:x", ""):
+        with pytest.raises(ValueError):
+            core_devices.bind_directml_plus_device(selector)
+
+
+def test_absent_index_never_falls_through_to_adapter_zero(directml):
+    with pytest.raises(core_devices.DirectmlDeviceUnavailable, match="not present"):
+        core_devices.bind_directml_plus_device("directml:5")
+
+
+def test_windows_advertises_cpu_and_the_discrete_adapter_only(worker):
+    records = list(worker._plus_device_records())
+    assert [(row[0], row[1], row[3]) for row in records] == [
+        ("vocals_hq", "cpu", "cpu"), ("vocal_dereverb", "cpu", "cpu"),
+        ("vocals_hq", "directml:0", "directml"), ("vocal_dereverb", "directml:0", "directml"),
+    ]
+    # The REAPER side parses the identity as one alphanumeric word.
+    assert all(row[4].isalnum() for row in records)
+
+
+def test_auto_prefers_the_adapter_and_cpu_stays_selectable(worker):
+    assert worker._select_plus_auto_record("vocals_hq")[:2] == ("directml:0", "directml")
+    skipped = worker._select_plus_auto_record("vocals_hq", "directml:0")
+    assert (skipped[0], skipped[4]) == ("cpu", "all_qualified_gpus_skipped")
+    assert worker._resolve_plus_device("cpu", "", "vocals_hq", "cpu") == ("cpu", "cpu")
+
+
+def test_pc_with_only_an_unsupported_gpu_runs_auto_on_the_cpu_and_refuses_it_explicitly(worker, directml):
+    del directml[0]  # only the 780M
+    assert {row[1] for row in worker._plus_device_records()} == {"cpu"}
+    selected = worker._select_plus_auto_record("vocals_hq")
+    assert (selected[0], selected[4]) == ("cpu", "no_qualified_gpu_available")
+    assert worker._resolve_plus_device("auto", "", "vocals_hq", "cpu") == ("cpu", "cpu")
+    for workflow in ("vocals_hq", "vocal_dereverb"):
+        with pytest.raises(ValueError, match=f"{workflow}_device_unsupported:.*780M"):
+            worker._resolve_plus_device("directml:0", "", workflow)
+
+
+def test_unsupported_gpus_are_reported_as_unavailable(worker, directml):
+    directml.append("Microsoft Basic Render Driver")
+    rows = list(worker._plus_directml_unavailable_records())
+    assert [(row[0], row[1], row[2]) for row in rows] == [
+        ("vocals_hq", "directml:1", "AMD Radeon 780M Graphics"),
+        ("vocal_dereverb", "directml:1", "AMD Radeon 780M Graphics"),
+    ]
+    assert all(row[3].isalnum() for row in rows)
+
+
+def test_explicit_selection_is_verified_against_the_reported_identity(worker, directml):
+    identity = worker._plus_directml_identity(0, "AMD Radeon RX 9070")
+    assert worker._resolve_plus_device("directml:0", "", "vocals_hq", identity) == ("directml:0", "directml")
+    directml[0] = "AMD Radeon RX 7800 XT"
+    with pytest.raises(ValueError, match="vocals_hq_device_unavailable"):
+        worker._resolve_plus_device("directml:0", "", "vocals_hq", identity)
+    with pytest.raises(ValueError, match="vocal_dereverb_device_unsupported"):
+        worker._resolve_plus_device("directml:1", "", "vocal_dereverb")
+
+
+def test_runtime_without_the_qualified_build_offers_no_gpu(worker):
+    worker.test_versions["audio-separator"] = "0.23.0"
+    assert list(worker._plus_device_records()) == []
+    with pytest.raises(ValueError, match="vocals_hq_device_unsupported"):
+        worker._resolve_plus_device("directml:0", "", "vocals_hq")
+
+
+@pytest.mark.parametrize("mode,route", [
+    ("vocals_hq", "_run_vocals_hq_route"),
+    ("vocal_dereverb", "_run_vocal_dereverb_route"),
+])
+def test_workflow_routes_find_the_managed_ffmpeg(monkeypatch, tmp_path, mode, route):
+    """audio-separator calls "ffmpeg" from PATH; a clean PC only has the one STEMwerk installed."""
+    import shutil
+    spec = importlib.util.spec_from_file_location("worker_ffmpeg_test", REAPER / "audio_separator_process.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    managed = tmp_path / "ffmpeg" / "build" / "bin" / name
+    managed.parent.mkdir(parents=True)
+    managed.write_bytes(b"")
+    managed.chmod(0o755)
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "bootstrap.env").write_text(f"FFMPEG_PATH={managed}\n", encoding="utf-8")
+    monkeypatch.setattr(module, "_runtime_base_candidates", lambda: [tmp_path])
+    for variable in ("STEMWERK_FFMPEG_PATH", "FFMPEG_PATH", "IMAGEIO_FFMPEG_EXE"):
+        # setenv first, so teardown also removes what main() sets for a variable that was absent.
+        monkeypatch.setenv(variable, "")
+        monkeypatch.delenv(variable)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    found = []
+    monkeypatch.setattr(module, route, lambda args: found.append(shutil.which("ffmpeg")) or 0)
+    monkeypatch.setattr(sys, "argv", ["worker", "in.wav", str(tmp_path / "out"), "--workflow-mode", mode])
+
+    assert module.main() == 0
+
+    assert found[0] and Path(found[0]).exists()
+
+
+# torch-directml can return wrong audio without raising, so the first block is compared with the CPU.
+def _checked_network(fault=0.0):
+    torch = pytest.importorskip("torch")
+    from stemwerk_core.separator import _check_first_directml_block
+
+    class Network(torch.nn.Module):
+        def __init__(self, offset):
+            super().__init__()
+            self.offset = offset
+            self.blocks = 0
+
+        def forward(self, block):
+            self.blocks += 1
+            return block * 0.5 + self.offset
+
+    network, reference = Network(fault), Network(0.0)
+    return torch, _check_first_directml_block(network, reference, "local_roformer"), network, reference
+
+
+def test_matching_first_block_passes_and_later_blocks_are_not_compared(capsys):
+    torch, checked, network, reference = _checked_network()
+    block = torch.sin(torch.arange(2048, dtype=torch.float32)).reshape(1, 2, 1024)
+    for _ in range(3):
+        assert torch.equal(checked(block), block * 0.5)
+    assert (network.blocks, reference.blocks) == (3, 1)
+    assert capsys.readouterr().err.count("local_roformer_directml_selfcheck_db=") == 1
+
+
+@pytest.mark.parametrize("fault", [0.01, float("nan"), float("inf")])
+def test_wrong_first_block_stops_the_run_and_suggests_the_cpu(fault):
+    torch, checked, _network, _reference = _checked_network(fault)
+    block = torch.sin(torch.arange(2048, dtype=torch.float32)).reshape(1, 2, 1024)
+    with pytest.raises(RuntimeError, match="^local_roformer_directml_selfcheck_failed:.*choose CPU as the device"):
+        checked(block)
+
+
+def test_silent_blocks_are_not_used_for_the_comparison():
+    torch, checked, _network, reference = _checked_network(0.01)
+    checked(torch.zeros(1, 2, 1024))
+    assert reference.blocks == 0
+    with pytest.raises(RuntimeError, match="local_roformer_directml_selfcheck_failed"):
+        checked(torch.ones(1, 2, 1024))
+
+
+def test_first_block_of_another_shape_is_refused():
+    torch, checked, network, _reference = _checked_network()
+    network.forward = lambda block: block[..., :-1]
+    with pytest.raises(RuntimeError, match="output shape differs"):
+        checked(torch.ones(1, 2, 1024))
+
+
+def test_the_cpu_copy_is_freed_after_the_comparison():
+    import gc
+    import weakref
+
+    torch, checked, _network, reference = _checked_network()
+    alive = weakref.ref(reference)
+    del reference, _network
+    checked(torch.ones(1, 2, 1024))
+    gc.collect()
+    assert alive() is None

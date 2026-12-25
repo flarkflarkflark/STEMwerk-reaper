@@ -389,6 +389,51 @@ def has_rocm_gfx_override():
     return any(value and key.startswith("HSA_OVERRIDE_GFX_VERSION") for key, value in os.environ.items())
 
 
+class DirectmlDeviceUnavailable(ValueError):
+    """torch-directml could not enumerate the requested adapter."""
+
+
+def directml_capability_error(name):
+    """Describe why an adapter cannot run the Plus models, or None.
+
+    torch-directml crashes or resets the driver on the Radeon 780M with ViperX, and other integrated
+    adapters are untested, so only discrete Radeon RX adapters are accepted.
+    """
+    if not re.search(r"\bradeon\s+rx\b", str(name), re.IGNORECASE):
+        return f"is {name}, expected a discrete AMD Radeon RX adapter"
+    return None
+
+
+def directml_adapters():
+    """Return torch-directml's own adapter names in its index order."""
+    try:
+        import torch_directml
+
+        return [
+            str(torch_directml.device_name(index)).split("\x00")[0].strip()
+            for index in range(torch_directml.device_count())
+        ]
+    except (ImportError, OSError, RuntimeError) as exc:
+        raise DirectmlDeviceUnavailable(f"could not enumerate DirectML adapters: {exc}") from exc
+
+
+def bind_directml_plus_device(selector):
+    """Bind the adapter named by "directml" or "directml:N"; never another one."""
+    match = re.fullmatch(r"directml(?::(0|[1-9][0-9]*))?", str(selector))
+    if not match:
+        raise ValueError(f"invalid DirectML selector {selector!r}")
+    names = directml_adapters()
+    index = int(match[1] or 0)
+    if index >= len(names):
+        raise DirectmlDeviceUnavailable(f"DirectML adapter {index} is not present ({len(names)} found)")
+    error = directml_capability_error(names[index])
+    if error:
+        raise ValueError(f"DirectML adapter {index} {error}")
+    import torch_directml
+
+    return torch_directml.device(index), names[index]
+
+
 def bind_rocm_device(selector):
     """Bind an RX 9070 using the index in the process-visible HIP device list."""
     match = re.fullmatch(r"cuda:(0|[1-9][0-9]*)", str(selector))

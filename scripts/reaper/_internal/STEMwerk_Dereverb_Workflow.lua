@@ -73,7 +73,8 @@ function M.plusDeviceChoices(mode, records)
     local list = (records or {})[mode] or {}
     local best = nil
     for _, row in ipairs(list) do
-        if row.id ~= "cpu" then
+        -- "directml_unavailable" rows are only shown, with the reason; they never run.
+        if row.id ~= "cpu" and row.type ~= "directml_unavailable" then
             best = row
             break
         end
@@ -111,7 +112,7 @@ function M.findPlusDevice(mode, selection, records)
         return nil
     end
     for _, row in ipairs(choices) do
-        if row.id ~= "auto" then
+        if row.id ~= "auto" and row.type ~= "directml_unavailable" then
             if selection.identity and selection.identity ~= "cpu" then
                 if row.identity == selection.identity then return row end
             elseif row.id == selection.id then

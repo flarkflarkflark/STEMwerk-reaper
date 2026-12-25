@@ -107,6 +107,8 @@ def test_combined_rejects_invalid_results_even_if_bad_stem_would_not_be_imported
     ("vocal_dereverb", "success", True),
     ("vocal_dereverb", "reject", True),
     ("vocal_dereverb", "rollback", True),
+    ("vocals_hq", "selfcheck", True),
+    ("vocal_dereverb", "selfcheck", True),
 ])
 def test_reaper_completion_chain_with_real_wavs(tmp_path, interpreter, mode, scenario, staged):
     exe = shutil.which(interpreter)
@@ -114,8 +116,12 @@ def test_reaper_completion_chain_with_real_wavs(tmp_path, interpreter, mode, sce
         pytest.skip("Lua interpreter unavailable")
     root = tmp_path / "run"
     prepare_run(root, mode, staged=staged)
-    if scenario == "reject":
+    if scenario in {"reject", "selfcheck"}:
         (root / "done.txt").write_text("ERROR\n")
+    if scenario == "selfcheck":
+        # Past the part of the log the generic failure message shows.
+        (root / "worker.log").write_text(
+            "progress\n" * 2000 + "STEMWERK_ERROR_CLASS=local_roformer_directml_selfcheck_failed\n")
     driver = ROOT / "tests/lua/test_dereverb_production_chain.lua"
     result = subprocess.run([exe, str(driver), str(root), sys.executable, scenario, mode],
                             cwd=ROOT, capture_output=True, text=True, timeout=30)

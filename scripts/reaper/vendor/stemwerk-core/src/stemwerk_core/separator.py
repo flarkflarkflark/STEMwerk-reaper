@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import io
@@ -19,8 +20,8 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
 import yaml
 
 from .devices import (
-    CudaDeviceUnavailable, RocmDeviceUnavailable, bind_cuda_device, bind_rocm_device,
-    runtime_kind_for_device, select_device,
+    CudaDeviceUnavailable, DirectmlDeviceUnavailable, RocmDeviceUnavailable, bind_cuda_device,
+    bind_directml_plus_device, bind_rocm_device, runtime_kind_for_device, select_device,
 )
 from .models import resolve_audio_separator_model_id, resolve_model_name
 from .progress import ProgressCallback
@@ -381,6 +382,44 @@ def _local_mdx_arch_params(separator: Any) -> Dict[str, Any]:
     return arch
 
 
+# torch-directml can return wrong audio without raising: seen on a Radeon 780M, and most Radeon RX cards
+# are untested. A correct adapter agrees with the CPU to well over 100 dB.
+_DIRECTML_SELFCHECK_FLOOR_DB = 60.0
+_DIRECTML_SELFCHECK_SIGNAL_RMS = 1e-3
+
+
+def _check_first_directml_block(network, reference, label):
+    """Run a CPU copy beside the adapter on the first block that has a signal. Later blocks are not compared."""
+    import torch
+
+    class FirstBlockCheck(torch.nn.Module):
+        # Passed in, not closed over: the CPU copy must be freed once the comparison is done.
+        def __init__(self, network, reference):
+            super().__init__()
+            self.network = network
+            self.pending = [reference]  # in a list: it must never follow the module to the adapter
+
+        def forward(self, block):
+            output = self.network(block)
+            if self.pending:
+                source = block.detach().cpu()
+                if float(source.double().pow(2).mean().sqrt()) > _DIRECTML_SELFCHECK_SIGNAL_RMS:
+                    expected = self.pending[0](source).double()
+                    actual = output.detach().cpu().double()
+                    if actual.shape != expected.shape:
+                        raise RuntimeError(f"{label}_directml_selfcheck_failed:output shape differs from the CPU")
+                    error = (actual - expected).pow(2).sum().clamp_min(1e-30)
+                    agreement = float(10 * torch.log10(source.double().pow(2).sum() / error))
+                    print(f"{label}_directml_selfcheck_db={agreement:.1f}", file=sys.stderr, flush=True)
+                    if not agreement >= _DIRECTML_SELFCHECK_FLOOR_DB:  # also refuses NaN
+                        raise RuntimeError(f"{label}_directml_selfcheck_failed:the GPU result differs from the CPU "
+                                           f"({agreement:.1f} dB); choose CPU as the device")
+                    self.pending.clear()
+            return output
+
+    return FirstBlockCheck(network, reference)
+
+
 def _load_local_mdx_asset(separator: Any, requested_model_name: str, spec: Any, *, gpu_device=None) -> None:
     version = _pkg_version("audio-separator")
     if version not in _LOCAL_MDX_AUDIO_SEPARATOR_VERSIONS:
@@ -433,6 +472,11 @@ def _load_local_mdx_asset(separator: Any, requested_model_name: str, spec: Any, 
                 with torch.device("cpu"):
                     # Pass a ModelProto to avoid a shape-inference temp file beside the model.
                     model = onnx2torch.convert(onnx.load(self.model_path))
+                if str(gpu_device).startswith("privateuseone"):  # torch-directml
+                    reference = copy.deepcopy(model).eval()
+                    self.model_run = _check_first_directml_block(
+                        model.to(gpu_device).eval(), reference, "local_mdx").eval()
+                    return
                 self.model_run = model.to(gpu_device).eval()
 
         engine_class = LocalGpuMDX
@@ -617,6 +661,56 @@ def _rocm_math_sdpa(q, k, v):
         ])
 
 
+def _directml_sdpa(q, k, v):
+    import torch
+    from torch.nn.functional import scaled_dot_product_attention
+
+    parts = []
+    for query, key, value in zip(
+        q.split(_ROCM_SDPA_BATCH_SIZE), k.split(_ROCM_SDPA_BATCH_SIZE), v.split(_ROCM_SDPA_BATCH_SIZE), strict=True,
+    ):
+        out = scaled_dot_product_attention(query, key, value, dropout_p=0.0)
+        # A one-value readback submits the queued work, keeping each submission
+        # short enough for the Windows GPU timeout.
+        out.flatten()[:1].cpu()
+        parts.append(out)
+    return torch.cat(parts)
+
+
+def _bind_roformer_directml(model, device):
+    """Run the Roformer network on DirectML; STFT and complex masking stay on the CPU.
+
+    DirectML has neither complex tensors nor zero-width concatenation, so only the
+    real-valued network between the two moves to the adapter.
+    """
+    from audio_separator.separator.uvr_lib_v5.roformer.attend import Attend
+    from rotary_embedding_torch import RotaryEmbedding
+    from rotary_embedding_torch.rotary_embedding_torch import rotate_half
+
+    def full_width_rotation(rotary):
+        def rotate(t, seq_dim=None, offset=0, scale=None):
+            seq_dim = rotary.default_seq_dim if seq_dim is None else seq_dim
+            length = t.shape[seq_dim]
+            seq = rotary.get_seq_pos(length, device=t.device, dtype=t.dtype, offset=offset)
+            freqs = rotary.forward(seq, seq_len=length, offset=offset)
+            if scale is not None or freqs.shape[-1] != t.shape[-1]:
+                raise RuntimeError("local_roformer_directml_rotary_unsupported")
+            return (t * freqs.cos() + rotate_half(t) * freqs.sin()).type(t.dtype)
+
+        return rotate
+
+    for module in model.modules():
+        if isinstance(module, Attend) and module.flash:
+            module.flash_attn = _directml_sdpa
+        elif isinstance(module, RotaryEmbedding):
+            module.rotate_queries_or_keys = full_width_rotation(module)
+    model.to(device)
+    model.band_split.register_forward_pre_hook(lambda module, args: tuple(arg.to(device) for arg in args))
+    for estimator in model.mask_estimators:
+        estimator.register_forward_hook(lambda module, args, output: output.cpu())
+    return model
+
+
 def _demix_roformer_on_gpu(engine, mix, chunk_frames, stride, chunk_progress=None):
     """Use the MDXC 0.23.0 window schedule with host-side overlap-add."""
     import torch
@@ -637,7 +731,7 @@ def _demix_roformer_on_gpu(engine, mix, chunk_frames, stride, chunk_progress=Non
             # offset. Preserve the count and order at the end of the track.
             start = min(offset, frames - chunk_frames)
             end = start + chunk_frames
-            chunk = samples[:, start:end].unsqueeze(0).to(engine.torch_device)
+            chunk = samples[:, start:end].unsqueeze(0).to(getattr(engine, "chunk_device", None) or engine.torch_device)
             prediction = engine.model_run(chunk)[0].cpu()
             del chunk
             if prediction.shape != (2, chunk_frames):
@@ -660,6 +754,7 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
     Checkpoint deserialization is independent of the inference device.
     """
     gpu_device = None
+    directml = str(device).startswith("directml")
     if device != "cpu":
         try:
             if device == "mps":
@@ -674,16 +769,22 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
                 ):
                     raise ValueError("Apple MPS is not available on this host")
                 gpu_device = _torch.device("mps")
+            elif directml:
+                gpu_device, _ = bind_directml_plus_device(device)
             elif cuda_adapter:
                 gpu_device, _ = bind_cuda_device(device, cuda_adapter)
             else:
                 gpu_device, _ = bind_rocm_device(device)
-        except (CudaDeviceUnavailable, RocmDeviceUnavailable) as exc:
+        except (CudaDeviceUnavailable, RocmDeviceUnavailable, DirectmlDeviceUnavailable) as exc:
             raise ValueError(f"local_roformer_device_unavailable:{exc}") from exc
         except ValueError as exc:
             raise ValueError(f"local_roformer_device_unsupported:{exc}") from exc
     version = _pkg_version("audio-separator")
-    supported = {"0.23.0"} if gpu_device is not None else _LOCAL_ROFORMER_AUDIO_SEPARATOR_VERSIONS
+    if gpu_device is None:
+        supported = _LOCAL_ROFORMER_AUDIO_SEPARATOR_VERSIONS
+    else:
+        # The Windows DirectML runtime ships 0.24.4; the other accelerators 0.23.0.
+        supported = {"0.24.4"} if directml else {"0.23.0"}
     if version not in supported:
         raise RuntimeError(f"local_roformer_unsupported_audio_separator_version:{version or 'unknown'}")
     if os.environ.get("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "").strip().lower() in {"1", "y", "yes", "true"}:
@@ -718,6 +819,12 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
                     model.load_state_dict(state_dict, strict=True)
                 except RuntimeError as exc:
                     raise RuntimeError(f"local_roformer_state_dict_incompatible:{exc}") from exc
+                if directml:
+                    self.chunk_device = torch.device("cpu")
+                    reference = copy.deepcopy(model).eval()
+                    self.model_run = _check_first_directml_block(
+                        _bind_roformer_directml(model, gpu_device), reference, "local_roformer").eval()
+                    return
                 if gpu_device is not None:
                     from audio_separator.separator.uvr_lib_v5.roformer.attend import Attend
 
@@ -1331,20 +1438,25 @@ class StemSeparator:
                         raise ValueError("Apple MPS is not available on this host")
                     gpu_device = torch.device("mps")
                     device_name = "Apple MPS"
+                elif str(self.device).lower().startswith("directml"):
+                    gpu_device, device_name = bind_directml_plus_device(str(self.device).lower())
                 elif self.cuda_adapter:
                     gpu_device, adapter = bind_cuda_device(self.device, self.cuda_adapter)
                     device_name = adapter["name"]
                 else:
                     gpu_device, adapters = bind_rocm_device(self.device)
                     device_name = adapters[int(str(gpu_device).split(":")[1])].name
-            except (CudaDeviceUnavailable, RocmDeviceUnavailable) as exc:
+            except (CudaDeviceUnavailable, RocmDeviceUnavailable, DirectmlDeviceUnavailable) as exc:
                 raise ValueError(f"local_mdx_device_unavailable:{exc}") from exc
             except ValueError as exc:
                 raise ValueError(f"local_mdx_device_unsupported:{exc}") from exc
-            if _pkg_version("audio-separator") != "0.23.0":
-                backend = "MPS" if str(gpu_device) == "mps" else ("CUDA" if self.cuda_adapter else "ROCm")
-                raise RuntimeError(f"local_mdx_unsupported_audio_separator_version:{backend} requires 0.23.0")
-            device_id = str(gpu_device)
+            directml = str(self.device).lower().startswith("directml")
+            required = "0.24.4" if directml else "0.23.0"
+            if _pkg_version("audio-separator") != required:
+                backend = "DirectML" if directml else (
+                    "MPS" if str(gpu_device) == "mps" else ("CUDA" if self.cuda_adapter else "ROCm"))
+                raise RuntimeError(f"local_mdx_unsupported_audio_separator_version:{backend} requires {required}")
+            device_id = str(self.device).lower() if directml else str(gpu_device)
         else:
             device_id, device_name = select_device(self.device)
 

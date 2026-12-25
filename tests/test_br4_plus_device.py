@@ -197,6 +197,41 @@ elseif action == "first-use" then
         "first use did not offer all qualified devices with the predicted adapter selected through Auto")
     process(target)
     expectDevice("auto", gpu.identity, 1)
+elseif action == "unsupported-only" or action == "unsupported-explicit" or action == "beside-rx" then
+    local igpu = {id = "directml:1", identity = string.rep("7", 64), type = "directml_unavailable",
+                  name = "AMD Radeon 780M Graphics"}
+    local rx = {id = "directml:0", identity = string.rep("9", 64), type = "directml", name = "AMD Radeon RX 9070"}
+    publish(action == "beside-rx" and {cpu, rx, igpu} or {cpu, igpu})
+    DEREVERB_WORKFLOW.selectPlusWorkflow(target)
+    draw()
+    local text = table.concat(drawn, " ")
+    assert(text:find(string.format(ui.text("plus_row_unavailable"), "780M Graphics"), 1, true),
+        "the 780M is not shown as unavailable: " .. text)
+    assert(text:find(ui.text("plus_780m_unavailable"), 1, true), "no reason is visible: " .. text)
+    for label in pairs(shown) do
+        assert(not label:find("780M", 1, true), "the unavailable adapter is clickable: " .. label)
+    end
+    if action == "beside-rx" then
+        assert(shown["Auto (RX 9070)"], "Auto did not pick the discrete card")
+        process(target)
+        expectDevice("auto", rx.identity, 1)
+    elseif action == "unsupported-only" then
+        assert(shown[autoCpu] and tips[autoCpu] == ui.text("plus_auto_cpu_unsupported_desc"),
+            "Auto does not say that it uses the CPU and why")
+        process(target)
+        expectDevice("auto", "cpu", 1)
+        draw(autoCpu)
+        assert(ext["plus_device_" .. target]:match("^auto\t"), "the choice is not stored as Auto")
+        process(target)
+        expectDevice("auto", "cpu", 2)
+    else
+        assert(not shown[autoCpu] and not shown[cpu.name], "a substitute device is marked selected")
+        assert(not ui.accept(), "Process accepted the 780M")
+        process(target)
+        assert(#attempts == 0, "the explicit 780M request was silently moved")
+        assert(warnings[1]:find(ui.text("plus_780m_unavailable"), 1, true), "the refusal gives no reason: " .. warnings[1])
+        assert(ext["plus_device_" .. target]:match("^directml:1\t"), "the stored choice was rewritten")
+    end
 elseif action == "unavailable" then
     publish({cpu})
     DEREVERB_WORKFLOW.selectPlusWorkflow(target)
@@ -330,3 +365,12 @@ def test_cuda_only_roster_offers_auto_and_explicit_gpu(tmp_path, workflow):
 ])
 def test_long_adapter_names_keep_the_model_readable(tmp_path, workflow, backend, name, shown):
     run_picker(tmp_path, "long-name", workflow, backend=backend, name=name, shown=shown)
+
+
+@pytest.mark.parametrize("workflow", ["vocals_hq", "vocal_dereverb"])
+@pytest.mark.parametrize("action", ["unsupported-only", "beside-rx", "unsupported-explicit"])
+def test_unsupported_adapter_is_shown_with_its_reason(tmp_path, workflow, action):
+    if action == "unsupported-explicit":
+        (tmp_path / "extstate.tsv").write_text(
+            f"device\tcpu\nplus_device_{workflow}\tdirectml:1\t{'7' * 64}\tAMD Radeon 780M Graphics\n")
+    run_picker(tmp_path, action, workflow)

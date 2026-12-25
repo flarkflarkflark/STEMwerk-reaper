@@ -2307,7 +2307,8 @@ end
 
 function DEREVERB_WORKFLOW.deviceUnavailableMessage(selection)
     local detail = selection.name or selection.id
-    return T("plus_device_unavailable") .. (detail and ("\n\n" .. detail) or "")
+    local reason = detail and detail:find("780M", 1, true) and ("\n" .. T("plus_780m_unavailable")) or ""
+    return T("plus_device_unavailable") .. (detail and ("\n\n" .. detail) or "") .. reason
 end
 
 restoreDialogWorkflowSelection = function()
@@ -11209,10 +11210,15 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         local choices = DEREVERB_WORKFLOW.plusDeviceChoices(mode, RUNTIME_PLUS_DEVICES)
         local selected = DEREVERB_WORKFLOW.getDeviceSelection(mode)
         local current = DEREVERB_WORKFLOW.findPlusDevice(mode, selected, RUNTIME_PLUS_DEVICES)
+        local unavailable = {}
         for _, row in ipairs(choices) do
+            if row.type == "directml_unavailable" then unavailable[#unavailable + 1] = row end
+        end
+        for _, row in ipairs(choices) do
+            if row.type ~= "directml_unavailable" then
             local label
             if row.id == "auto" then
-                if row.type == "rocm" or row.type == "cuda" or row.type == "mps" then
+                if row.type == "rocm" or row.type == "cuda" or row.type == "mps" or row.type == "directml" then
                     -- Stage J1: always name the predicted qualified adapter;
                     -- drawRadio shrinks the text instead of hiding the GPU.
                     label = MAIN_CONTEXT.autoDeviceLabel(row.name)
@@ -11233,17 +11239,40 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
             end
             local tip
             if row.id == "auto" then
-                if row.type == "rocm" or row.type == "cuda" or row.type == "mps" then
+                if row.type == "rocm" or row.type == "cuda" or row.type == "mps" or row.type == "directml" then
                     tip = string.format(mainTrSafe("plus_auto_gpu_desc", "Auto selects %s [%s]."),
                         row.name, row.targetId or row.id)
                 else
-                    tip = T("plus_auto_cpu_desc")
+                    tip = T(#unavailable > 0 and "plus_auto_cpu_unsupported_desc" or "plus_auto_cpu_desc")
                 end
             else
                 tip = row.name .. " [" .. row.id .. "]"
             end
             setTooltip(col4X, deviceY, deviceBoxW, btnH, tip)
             deviceY = deviceY + S(22)
+            end
+        end
+        -- Greyed out and not clickable, with the reason visible without hovering.
+        for _, row in ipairs(unavailable) do
+            local label = string.format(T("plus_row_unavailable"), MAIN_CONTEXT.shortGpuName(row.name))
+            local reason = T(row.name:find("780M", 1, true) and "plus_780m_unavailable" or "plus_gpu_unsupported")
+            local top = deviceY
+            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 0.55)
+            gfx.rect(col4X, deviceY, deviceBoxW, S(20), 0)
+            gfx.setfont(1, "Arial", deviceFont(label))
+            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 0.8)
+            gfx.x = col4X + math.max(S(4), (deviceBoxW - gfx.measurestr(label)) / 2)
+            gfx.y = deviceY + (S(20) - gfx.texth) / 2
+            gfx.drawstr(label)
+            deviceY = deviceY + S(22)
+            gfx.setfont(1, "Arial", S(9))
+            for _, line in ipairs(_wrapTextToWidth(reason, deviceBoxW)) do
+                gfx.x, gfx.y = col4X, deviceY
+                gfx.drawstr(line)
+                deviceY = deviceY + gfx.texth + S(1)
+            end
+            setTooltip(col4X, top, deviceBoxW, deviceY - top, row.name .. "\n" .. reason)
+            deviceY = deviceY + S(4)
         end
         if not current then
             gfx.setfont(1, "Arial", S(9))
@@ -14879,11 +14908,17 @@ function B0_getDefaultModelCacheDir()
     local home = (type(getHome) == "function" and getHome()) or os.getenv("HOME") or ""
     if OS == "Windows" then
         local localAppData = os.getenv("LOCALAPPDATA") or ""
-        if localAppData ~= "" then
-            return localAppData .. "\\STEMwerk\\models"
+        if localAppData == "" then
+            localAppData = (os.getenv("USERPROFILE") or home) .. "\\AppData\\Local"
         end
-        local userProfile = os.getenv("USERPROFILE") or home
-        return userProfile .. "\\AppData\\Local\\STEMwerk\\models"
+        -- A model folder chosen in Windows Setup is recorded here.
+        local f = io.open(localAppData .. "\\STEMwerk\\state\\model_dir.txt", "rb")
+        if f then
+            local saved = (f:read(4096) or ""):gsub("^\239\187\191", ""):gsub("^%s+", ""):gsub("%s+$", "")
+            f:close()
+            if saved ~= "" then return saved end
+        end
+        return localAppData .. "\\STEMwerk\\models"
     end
     if OS == "macOS" then
         return home .. "/Library/Application Support/STEMwerk/models"

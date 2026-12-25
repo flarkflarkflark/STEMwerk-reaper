@@ -3475,8 +3475,9 @@ def _run_direct_dks_drumsep_helper(
     _emit_drumsep_subprocess_env_diagnostics(helper_env_diag)
 
     launcher_path = _drumsep_launcher_path()
-    if not helper_path.exists() or not launcher_path.exists():
-        return False, {}, "drumsep_helper_failed", f"helper script missing: {helper_path}"
+    missing = [str(path) for path in (launcher_path, helper_path) if not path.exists()]
+    if missing:
+        return False, {}, "drumsep_helper_failed", f"helper script missing: {', '.join(missing)}"
 
     cmd = [
         str(drumsep_python),
@@ -3847,9 +3848,15 @@ def _default_model_cache_dir() -> Path:
     home = Path.home()
     if os.name == "nt":
         local_appdata = os.environ.get("LOCALAPPDATA")
-        if local_appdata:
-            return Path(local_appdata) / "STEMwerk" / "models"
-        return home / "AppData" / "Local" / "STEMwerk" / "models"
+        base = (Path(local_appdata) if local_appdata else home / "AppData" / "Local") / "STEMwerk"
+        # A model folder chosen in Windows Setup is recorded here.
+        try:
+            saved = Path((base / "state" / "model_dir.txt").read_text(encoding="utf-8-sig").strip())
+        except (OSError, UnicodeError):
+            saved = None
+        if saved is not None and saved.is_absolute():
+            return saved
+        return base / "models"
 
     if sys.platform == "darwin":
         return home / "Library" / "Application Support" / "STEMwerk" / "models"
@@ -4882,6 +4889,9 @@ def list_devices_machine(skip_devices: Optional[Set[str]] = None):
         if not skip_devices or selector not in skip_devices:
             name = " ".join(name.split())
             print(f"STEMWERK_PLUS_DEVICE\t{mode}\t{selector}\t{backend}\t{identity}\t{name}")
+    for mode, selector, name, identity in _plus_directml_unavailable_records():
+        name = " ".join(name.split())
+        print(f"STEMWERK_PLUS_DEVICE\t{mode}\t{selector}\tdirectml_unavailable\t{identity}\t{name}")
     print("STEMWERK_DEVICES_END")
 
 
@@ -5454,11 +5464,56 @@ def _plus_package_version(distribution):
 
 def _plus_cpu_qualified():
     # B-1f and B-H3 are Linux CPU evidence. Darwin arm64 is qualified separately
-    # in Phase 04 on Apple Silicon M1 8 GB.
+    # in Phase 04 on Apple Silicon M1 8 GB. The Windows runtime ships
+    # audio-separator 0.24.4 and is qualified on that build.
+    if sys.platform == "win32":
+        return _plus_package_version("audio-separator") == "0.24.4"
     is_supported_platform = sys.platform.startswith("linux") or (
         sys.platform == "darwin" and platform.machine() in {"arm64", "aarch64"}
     )
     return is_supported_platform and _plus_package_version("audio-separator") == "0.23.0"
+
+
+def _plus_directml_qualified():
+    # Qualified on Windows with a Radeon RX 9070; the adapter rule lives in the core.
+    return (
+        sys.platform == "win32"
+        and _plus_package_version("audio-separator") == "0.24.4"
+        and bool(_plus_package_version("torch-directml"))
+    )
+
+
+def _plus_directml_identity(index, name):
+    return hashlib.sha256(repr(("directml", index, name)).encode()).hexdigest()
+
+
+def _plus_directml_device_records():
+    if not _plus_directml_qualified():
+        return
+    _require_core()
+    try:
+        names = core_devices.directml_adapters()
+    except ValueError:
+        return
+    for workflow in _PLUS_MODEL_IDS:
+        for index, name in enumerate(names):
+            if not core_devices.directml_capability_error(name):
+                yield workflow, f"directml:{index}", name, "directml", _plus_directml_identity(index, name)
+
+
+def _plus_directml_unavailable_records():
+    """GPUs the Plus workflows cannot use, so the screen can say so instead of hiding them."""
+    if not _plus_directml_qualified():
+        return
+    _require_core()
+    try:
+        names = core_devices.directml_adapters()
+    except ValueError:
+        return
+    for workflow in _PLUS_MODEL_IDS:
+        for index, name in enumerate(names):
+            if core_devices.directml_capability_error(name) and re.search(r"\b(radeon|intel)\b", name, re.IGNORECASE):
+                yield workflow, f"directml:{index}", name, _plus_directml_identity(index, name)
 
 
 def _plus_mps_qualified(workflow, torch):
@@ -5541,6 +5596,7 @@ def _plus_device_records():
         for workflow in _PLUS_MODEL_IDS:
             yield workflow, "cpu", "CPU", "cpu", "cpu"
     yield from _plus_cuda_device_records()
+    yield from _plus_directml_device_records()
     if sys.platform == "darwin" and platform.machine() in {"arm64", "aarch64"}:
         try:
             import torch
@@ -5626,7 +5682,7 @@ def _select_plus_auto_record(workflow, skip_devices=""):
             pass
     records = [row for row in _plus_device_records() if row[0] == workflow]
     available = [row for row in records if row[1].lower() not in skipped]
-    gpu_records = [row for row in available if row[3] in ("rocm", "cuda")]
+    gpu_records = [row for row in available if row[3] in ("rocm", "cuda", "directml")]
     if gpu_records:
         if sys.platform.startswith("linux") and len(gpu_records) > 1:
             preferred = _prefer_linux_amd_device(
@@ -5640,7 +5696,7 @@ def _select_plus_auto_record(workflow, skip_devices=""):
         return chosen[1], chosen[3], chosen[2], chosen[4], f"qualified_{chosen[3]}_available"
     cpu_records = [row for row in available if row[3] == "cpu"]
     if cpu_records:
-        had_gpu = any(row[3] in ("rocm", "cuda") for row in records)
+        had_gpu = any(row[3] in ("rocm", "cuda", "directml") for row in records)
         reason = "all_qualified_gpus_skipped" if had_gpu else "no_qualified_gpu_available"
         chosen = cpu_records[0]
         return chosen[1], chosen[3], chosen[2], chosen[4], reason
@@ -5695,9 +5751,30 @@ def _resolve_plus_device(device, skip_devices, workflow, expected_adapter="", *,
 
     _prefer_vendored_stemwerk_core()
     from stemwerk_core.devices import (
-        CudaDeviceUnavailable, RocmDeviceUnavailable, bind_cuda_device, bind_rocm_device,
-        is_nvidia_cuda_build,
+        CudaDeviceUnavailable, RocmDeviceUnavailable, bind_cuda_device, bind_rocm_device, is_nvidia_cuda_build,
     )
+
+    if sys.platform == "win32" and selected.startswith("directml"):
+        if not _plus_directml_qualified():
+            raise ValueError(f"{error}:the Plus DirectML route requires audio-separator 0.24.4 and torch-directml")
+        from stemwerk_core.devices import DirectmlDeviceUnavailable, bind_directml_plus_device
+
+        try:
+            _bound, name = bind_directml_plus_device(selected)
+        except DirectmlDeviceUnavailable as exc:
+            raise ValueError(f"{workflow}_device_unavailable:{exc}") from exc
+        except ValueError as exc:
+            raise ValueError(f"{error}:{exc}") from exc
+        index = int(selected.partition(":")[2] or 0)
+        if expected_adapter and expected_adapter != _plus_directml_identity(index, name):
+            raise ValueError(f"{workflow}_device_unavailable:the visible adapter changed since selection")
+        selected = f"directml:{index}"
+        if report:
+            print("runtime_selected=directml", file=sys.stderr)
+            print("backend_runtime=directml", file=sys.stderr)
+            print(f"selected_device={selected}", file=sys.stderr)
+            print(f"selected_device_name={name}", file=sys.stderr)
+        return selected, "directml"
 
     if sys.platform == "win32" or is_nvidia_cuda_build():
         try:
@@ -5760,6 +5837,7 @@ def _is_plus_gpu_oom(device, exc):
         detail = str(exc).lower()
         if isinstance(exc, oom_type) or any(text in detail for text in (
             "hiperroroutofmemory", "hip out of memory", "hip error: out of memory", "cuda out of memory",
+            "not enough memory resources", "could not allocate tensor",
         )):
             return True
         exc = exc.__cause__
@@ -5769,7 +5847,7 @@ def _is_plus_gpu_oom(device, exc):
 def _start_plus_gpu_stage(device):
     import torch
 
-    if device == "mps":
+    if device == "mps" or device.startswith("directml"):
         return
     torch.cuda.reset_peak_memory_stats(device)
 
@@ -5777,6 +5855,12 @@ def _start_plus_gpu_stage(device):
 def _release_plus_gpu_stage(device, stage, backend):
     """Release unused allocations from this worker after the model is dropped."""
     import torch
+
+    if device.startswith("directml"):
+        # torch-directml exposes no allocator counters; dropping the model frees it.
+        gc.collect()
+        print(f"{stage}_{backend}_memory device={device} allocator=unreported", file=sys.stderr)
+        return
 
     if device == "mps":
         if hasattr(torch, "mps"):
@@ -5973,7 +6057,7 @@ def _run_vocals_hq_route(args):
         engine, chunk_frames = load_local_roformer(cache_dir, model["assets"], device=device, **gpu_options)
         print("vocals_hq_model_loading=local_only_pinned", file=sys.stderr)
         if device != "cpu":
-            print("vocals_hq_sdpa_backend=math", file=sys.stderr)
+            print(f"vocals_hq_sdpa_backend={'directml' if backend == 'directml' else 'math'}", file=sys.stderr)
         emit_phase("model_setup_end")
 
         stage = "vocals_hq_separation_failed"
@@ -6257,7 +6341,7 @@ def _run_vocal_dereverb_route(args):
         print("vocals_hq_model_loading=local_only_pinned", file=sys.stderr)
         print("dereverb_model_loading=local_only_pinned", file=sys.stderr)
         if device != "cpu":
-            print("vocals_hq_sdpa_backend=math", file=sys.stderr)
+            print(f"vocals_hq_sdpa_backend={'directml' if backend == 'directml' else 'math'}", file=sys.stderr)
         emit_phase("vocal_dereverb_preflight_end")
 
         stage, fallback_error = "stage1", "vocals_hq_separation_failed"
@@ -6417,10 +6501,13 @@ def main():
     if workflow_mode == VOCALS_HQ_WORKFLOW_MODE:
         if not args.input or not args.output_dir:
             parser.error("vocals_hq requires input and output_dir")
+        # These routes return early and audio-separator needs "ffmpeg" on PATH.
+        _configure_ffmpeg_runtime()
         return _run_vocals_hq_route(args)
     if _is_vocal_dereverb_mode(workflow_mode):
         if not args.input or not args.output_dir:
             parser.error("vocal_dereverb requires input and output_dir")
+        _configure_ffmpeg_runtime()
         return _run_vocal_dereverb_route(args)
     if workflow_mode != DEREVERB_WORKFLOW_MODE and _requests_vocals_hq_asset(
         args.model, args.requested_stage2_model,
