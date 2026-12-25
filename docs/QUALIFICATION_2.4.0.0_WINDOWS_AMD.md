@@ -51,7 +51,7 @@ Found in this test and fixed afterwards:
 - Mix Stems and the first stage of Kit Split showed no percentage on DirectML. Confirmed with the worker on a 240 s
   clip; not yet seen again in the REAPER window.
 
-Fixed after this test, covered by automated tests and not yet seen again in a REAPER window:
+Fixed after this test and covered by automated tests (what has been seen since is listed below):
 
 - The Direct Kit completion screen names the card.
 - Vocals HQ and De-Reverb tracks and takes are named after the source track and item. The greyed 780M line stays
@@ -70,7 +70,30 @@ Fixed after this test, covered by automated tests and not yet seen again in a RE
 - Installer Cancel: stops during a model download (the partial file is removed) or between steps; a running software
   install finishes first. In a rehearsal build with real downloads, cancel was run in EN, NL and DE: no partial file,
   the 12 model files already present unchanged; running it again after a cancel completed all four components. The
-  buttons were pressed by script, not yet with the mouse.
+  buttons were pressed by script.
+
+Second round, same day: a script operated the rehearsal installer and the test REAPER with injected mouse clicks,
+in Dutch, and each screen was judged from screenshots. It is not a test by a person.
+
+- Installer: all pages, a cancel during the De-Reverb download through the title bar and the Cancel button (the
+  question was answered No, then Yes), a second run that fetched only the missing 64 MiB, a third run with nothing
+  to change, and a run without a source that ended on the failure page.
+- REAPER: the component screen with all four components ready, in NL, DE and EN, and no console window when it
+  opens; Direct Kit with its completion screen naming the RX 9070; Mix Stems Fast on a 240 s clip with percentage,
+  segment counter and remaining time; the 780M line and the processor-check message for Vocals HQ.
+- Not seen again: the track names of Vocals HQ and De-Reverb, and the percentage in the first stage of Kit Split.
+
+Found in the second round and fixed:
+
+- The failure page was taller than the window and lost its last lines. It now shows the cause, the advice and the
+  setup log row. Seen again in NL with clicks; EN and DE in screenshots.
+- The component list gave the full De-Reverb size with the shared model already present, and the Ready page kept
+  "auto" and an English component name in Dutch.
+- With "Open setup log" ticked, Setup stayed running until Notepad was closed.
+- A short click on Cancel during processing was often ignored: the progress windows read the mouse button only when
+  they drew a frame. This is also how 2.3.1.3 behaves. Measured with Vocals HQ and 50 ms clicks, first click only:
+  3 of 8 before the fix, 12 of 12 (one track) and 10 of 10 (two tracks) after it. With 100 ms clicks before the fix,
+  14 of 16.
 
 Found and still open (minor): on the CPU the device is shown as its family and stepping string.
 
@@ -117,7 +140,7 @@ Full `tests` suite on Windows, Python 3.11, compared by test id with the unchang
 | | Total | Passed | Failed | Errors | Skipped |
 |---|---|---|---|---|---|
 | Base `176f624` | 5075 | 3072 | 1662 | 8 | 333 |
-| This branch | 5261 | 3366 | 1552 | 8 | 335 |
+| This branch | 5265 | 3370 | 1552 | 8 | 335 |
 
 No test that passes on the base fails here. 110 failures of the base pass, and one more
 (`test_od7_deferred_gate.py::test_a_failure_outside_the_list_fails_the_gate`) passes in some runs and not in
@@ -126,7 +149,7 @@ behaviour they described. One new test fails on this host:
 `test_real_provisioner_through_the_bootstrap_reports_an_unreachable_source` starts the Linux bootstrap through
 `/bin/sh`, which Windows Python cannot start, like its older sibling tests in the same file. Run with Git's `sh` and a
 real Python 3.11, it passes. The other failures also occur on the base on this host; most come from running tests
-written for Linux or macOS on Windows (POSIX shell, symlink privilege, `fcntl`). 25 of them now fail with a different
+written for Linux or macOS on Windows (POSIX shell, symlink privilege, `fcntl`). 27 of them now fail with a different
 message than on the base. `tests/test_s1b5_windows_process_handling.py` needs Python 3.12 and was run separately:
 149 passed, 35 skipped.
 
