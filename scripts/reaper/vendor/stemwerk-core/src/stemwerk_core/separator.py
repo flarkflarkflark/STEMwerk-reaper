@@ -815,6 +815,11 @@ def _rocm_math_sdpa(q, k, v):
         ])
 
 
+# Waiting for the card keeps each submission short enough for the Windows GPU timeout and lets it free memory
+# (without any wait it runs out). Waiting after every split cost a quarter of the network's time.
+_DIRECTML_SPLITS_PER_WAIT = 16
+
+
 def _directml_sdpa(q, k, v):
     import torch
     from torch.nn.functional import scaled_dot_product_attention
@@ -823,11 +828,11 @@ def _directml_sdpa(q, k, v):
     for query, key, value in zip(
         q.split(_ROCM_SDPA_BATCH_SIZE), k.split(_ROCM_SDPA_BATCH_SIZE), v.split(_ROCM_SDPA_BATCH_SIZE), strict=True,
     ):
-        out = scaled_dot_product_attention(query, key, value, dropout_p=0.0)
-        # A one-value readback submits the queued work, keeping each submission
-        # short enough for the Windows GPU timeout.
-        out.flatten()[:1].cpu()
-        parts.append(out)
+        parts.append(scaled_dot_product_attention(query, key, value, dropout_p=0.0))
+        if len(parts) % _DIRECTML_SPLITS_PER_WAIT == 0:
+            parts[-1].flatten()[:1].cpu()  # a one-value readback submits the queued work and waits for it
+    if len(parts) % _DIRECTML_SPLITS_PER_WAIT:
+        parts[-1].flatten()[:1].cpu()
     return torch.cat(parts)
 
 
