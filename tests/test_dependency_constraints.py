@@ -8769,20 +8769,14 @@ def test_windows_cpu_offline_drumkit_wheelhouse_keeps_numba_and_llvmlite_compati
     assert '"numba==$drumsepNumbaVersion"' in bootstrap
 
 
-def test_windows_installer_uses_five_step_progress_and_drumkit_finish_copy():
+def test_windows_installer_uses_four_step_progress_and_finish_copy():
     script = Path("installer/windows/STEMwerk.iss").read_text(encoding="utf-8")
 
-    assert "StepLabelW: TNewStaticText;" in script
-    assert "StepTrackW: TPanel;" in script
-    assert "StepFillW: TPanel;" in script
-    assert "StepLabelW.Caption := '5. Drum Kit';" in script
-    assert "SetStepLabelState(StepLabelW, Step = 5, RGBColor(255, 180, 90));" in script
-    assert "SetStepBarState(StepTrackW, StepFillW, 5, Step, RGBColor(255, 180, 90));" in script
-    assert "FindLastPos('[5/5]', Text)" in script
-    assert "FindLastPos('[4/5]', Text)" in script
-    assert "FindLastPos('[3/5]', Text)" in script
-    assert "FindLastPos('[2/5]', Text)" in script
-    assert "FindLastPos('[1/5]', Text)" in script
+    assert "StepLabelW" not in script and "StepTrackW" not in script
+    for step, color in ((1, "255, 100, 100"), (2, "100, 200, 255"), (3, "150, 100, 255"), (4, "100, 255, 150")):
+        assert f"Step = {step}, RGBColor({color}));" in script
+    assert "ProgressValue('STAGE')" in script
+    assert "FindLastPos('[5/5]', Text)" not in script
     # P2.1 replaced the overflowing narrative with native structured rows.
     assert "Installed components" in script
     assert "FinishedPathsHeading" in script

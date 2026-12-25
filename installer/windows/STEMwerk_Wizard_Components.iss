@@ -91,7 +91,10 @@ begin
       Reason := Copy(Entry, P + 1, MaxInt);
       if Result <> '' then
         Result := Result + ', ';
-      Result := Result + ComponentCopy(Id) + ' (' + Reason + ')';
+      Result := Result + ComponentCopy(Id);
+      // After Cancel the page already says why; the code would read as English.
+      if Reason <> 'cancelled' then
+        Result := Result + ' (' + Reason + ')';
     end;
   end;
 end;
@@ -674,10 +677,19 @@ begin
   end;
 end;
 
+procedure InstallCancelClick(Sender: TObject); forward;
+
 procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
 begin
   if CloseWithoutConfirm then
     Confirm := False;
+  // While the installation script runs, the title bar's X asks the same
+  // question as Cancel. Setup's own "Exit Setup?" would stop halfway.
+  if (CurPageID = wpInstalling) and CancelHooked then
+  begin
+    Cancel := False;
+    InstallCancelClick(WizardForm.CancelButton);
+  end;
 end;
 
 function ComponentReadyMemo(const NewLine: string): string;

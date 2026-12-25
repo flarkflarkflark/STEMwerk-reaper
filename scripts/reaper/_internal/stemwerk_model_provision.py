@@ -583,12 +583,15 @@ def _fetch_verified(catalog, model, asset, part, emit, opener, allow_http, attem
             continue
         for attempt in range(1, tries + 1):
             emit({"event": "download", "file": asset["file"], "url": url, "attempt": attempt})
-            step = [0]
+            step = [0, time.monotonic()]
 
             def on_progress(received: int, _asset=asset, _step=step) -> None:
+                # Every 5%, and at least once a second while data arrives: the
+                # caller shows megabytes and honours a stop request from here.
                 pct = min(100, received * 100 // size)
-                if pct // 5 > _step[0]:
-                    _step[0] = pct // 5
+                now = time.monotonic()
+                if pct // 5 > _step[0] or now - _step[1] >= 1.0:
+                    _step[0], _step[1] = pct // 5, now
                     emit({"event": "progress", "file": _asset["file"], "bytes": received, "total": size})
 
             try:

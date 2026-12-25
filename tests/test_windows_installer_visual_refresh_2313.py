@@ -231,7 +231,7 @@ def test_status_detail_uses_the_full_page_width():
 def test_installing_controls_still_derive_from_the_page_size():
     body = _function_body(_text(), "InitializeWizard")
     assert "PageW := WizardForm.InstallingPage.ClientWidth;" in body
-    assert "ColumnW := (PageW - (ColumnGap * 4)) div 5;" in body
+    assert "ColumnW := (PageW - (ColumnGap * 3)) div 4;" in body
     assert "WizardForm.ProgressGauge.Width := PageW;" in body
     assert "LogMemo.Width := WizardForm.InstallingPage.ClientWidth;" in body
     assert "LogMemo.Height := WizardForm.InstallingPage.ClientHeight - LogMemo.Top;" in body

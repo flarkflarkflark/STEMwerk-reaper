@@ -3462,6 +3462,16 @@ if ($Mode -eq "ensure-python") {
     exit 1
 }
 
+if ($Mode -eq "ensure-ffmpeg") {
+    # Setup prepares FFmpeg in the same step as Python, before any component.
+    if (ResolveWindowsFfmpegPath -AllowInstall) {
+        Write-Verdict "ok"
+        exit 0
+    }
+    Write-Verdict "ffmpeg_missing"
+    exit 1
+}
+
 if ($Mode -eq "measure-footprint") {
     # Record the size of the whole installation after every component is in place.
     if (-not (Test-Path -LiteralPath $StateFile)) {

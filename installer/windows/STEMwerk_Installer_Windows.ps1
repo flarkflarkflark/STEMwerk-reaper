@@ -253,20 +253,113 @@ function Get-ComponentLabel([string]$Id) {
     }
 }
 
+# The install page reads this one file, so its bars and its text cannot disagree.
+# The log gets the matching line at the same moment.
+$progressFile = Join-NormalizedWindowsPath $logDir @("installer_progress.env")
+$script:progress = [ordered]@{ STAGE = 0; PERCENT = 0; STEP_PERCENT = 0; COMPONENT = ""; INDEX = 0; COUNT = 0
+    ACTIVITY = ""; DONE_BYTES = [int64]0; TOTAL_BYTES = [int64]0; DETAIL = "" }
+$script:fileBytes = @{}
+
+function Save-SetupProgress {
+    $lines = @($script:progress.Keys | ForEach-Object { "$_=$($script:progress[$_])" })
+    $temporary = $progressFile + ".tmp"
+    [IO.File]::WriteAllText($temporary, (($lines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $temporary -Destination $progressFile -Force
+}
+
+function Enter-SetupStage([int]$Stage, [string]$Title, [int]$Percent) {
+    LogLine ("[$Stage/4] " + $Title) $logFile
+    $script:progress.STAGE = $Stage
+    $script:progress.PERCENT = [Math]::Max([int]$script:progress.PERCENT, $Percent)
+    $script:progress.STEP_PERCENT = 0
+    foreach ($key in "COMPONENT", "ACTIVITY", "DETAIL") { $script:progress[$key] = "" }
+    Save-SetupProgress
+}
+
+# Share is how far the current component is; each component is one equal part.
+function Set-ComponentShare([double]$Share) {
+    if ([int]$script:progress.COUNT -lt 1) { return }
+    $done = ([int]$script:progress.INDEX - 1 + $Share) / [int]$script:progress.COUNT
+    $script:progress.STEP_PERCENT = [Math]::Max([int]$script:progress.STEP_PERCENT, [int][Math]::Floor(100 * $done))
+    $script:progress.PERCENT = [Math]::Max([int]$script:progress.PERCENT, [int][Math]::Floor(15 + 77 * $done))
+}
+
+function Set-ComponentActivity([string]$Activity, [string]$Words, [double]$Share) {
+    if ($script:progress.ACTIVITY -ne $Activity) {
+        $script:progress.ACTIVITY = $Activity
+        $script:progress.DETAIL = ""
+        LogLine ("  {0} ({1} of {2}): {3}" -f (Get-ComponentLabel $script:progress.COMPONENT),
+            $script:progress.INDEX, $script:progress.COUNT, $Words) $logFile
+    }
+    Set-ComponentShare $Share
+    Save-SetupProgress
+}
+
 function Write-ProgressEvent($Event) {
-    $label = if ($Event.component) { Get-ComponentLabel $Event.component } else { "" }
-    if ($Event.event -eq "stage") {
+    if ($Event.event -eq "component_start") {
+        $script:progress.COMPONENT = [string]$Event.component
+        $script:progress.INDEX = [int]$Event.index
+        $script:progress.COUNT = [int]$Event.count
+        $script:progress.ACTIVITY = ""
+        Set-ComponentActivity "check" "checking" 0
+    } elseif ($Event.event -eq "stage") {
         switch ($Event.stage) {
             "hardware_detect" { LogLine "STEMWERK_STATUS detail=Detecting graphics adapters." $logFile }
-            "model_download" { LogLine ("STEMWERK_STATUS detail=Downloading models: " + $label) $logFile }
-            "model_import" { LogLine ("STEMWERK_STATUS detail=Importing local models: " + $label) $logFile }
-            "runtime_install" { LogLine ("STEMWERK_STATUS detail=Installing runtime: " + $label) $logFile }
-            "verify" { LogLine ("STEMWERK_STATUS detail=Verifying: " + $label) $logFile }
-            "finalize" { LogLine "[5/5] Verifying the installation" $logFile }
+            "model_download" { Set-ComponentActivity "download" "downloading model files" 0.1 }
+            "model_import" { Set-ComponentActivity "import" "copying model files from your folder" 0.3 }
+            "runtime_install" { Set-ComponentActivity "runtime" "installing the software" 0.65 }
+            "verify" { Set-ComponentActivity "verify" "verifying" 0.85 }
+            "finalize" { Enter-SetupStage 4 "Final check" 92 }
         }
+    } elseif ($Event.event -eq "progress") {
+        # A file that two components share is downloaded, and counted, once.
+        $script:fileBytes[[string]$Event.file] = [int64]$Event.bytes
+        $sum = [int64]0
+        foreach ($value in $script:fileBytes.Values) { $sum += $value }
+        $script:progress.DONE_BYTES = $sum
+        $total = [int64]$script:progress.TOTAL_BYTES
+        if ($total -gt 0) { Set-ComponentShare (0.1 + 0.5 * [Math]::Min(1.0, $sum / $total)) }
+        Save-SetupProgress
     } elseif ($Event.event -eq "component_ready") {
-        LogLine ("STEMWERK_STATUS detail=Ready: " + $label) $logFile
+        Set-ComponentActivity "ready" "ready" 1.0
     }
+}
+
+# Status lines the bootstrap writes to its own log, shown under the current step.
+function Update-FromComponentLog {
+    $changed = $false
+    foreach ($line in (Read-NewLines $componentLog ([ref]$script:componentOffset))) {
+        if ($line -like "STEMWERK_STATUS detail=*") {
+            LogLine $line $logFile
+            $script:progress.DETAIL = $line.Substring("STEMWERK_STATUS detail=".Length)
+            $changed = $true
+        }
+    }
+    if ($changed) { Save-SetupProgress }
+}
+
+function Wait-SetupProcess($Process) {
+    while (-not $Process.HasExited) {
+        Update-FromComponentLog
+        Start-Sleep -Milliseconds 500
+    }
+    $Process.WaitForExit()
+    Update-FromComponentLog
+}
+
+# The wizard writes this file when the person confirms Cancel. Setup stops
+# between steps and during downloads, never in the middle of a package install.
+function Test-CancelRequested { return (Test-Path -LiteralPath $cancelFile) }
+
+function Stop-Cancelled([string[]]$Ready, [string]$EffectiveBackend) {
+    $remaining = @($selection | Where-Object { $installedBefore -notcontains $_ -and $Ready -notcontains $_ } |
+        ForEach-Object { $_ + ":cancelled" })
+    LogLine "STEMWERK_STATUS detail=Setup stopped at your request." $logFile
+    LogLine "Setup stopped at your request. Installed components are unchanged." $logFile
+    LogLine "STATUS=cancelled" $logFile
+    Write-InstallerResult "cancelled" "cancelled" $Ready $remaining $EffectiveBackend
+    Remove-Item -LiteralPath $cancelFile -Force -ErrorAction SilentlyContinue
+    exit 1
 }
 
 function Get-StateValue([string]$Path, [string]$Key) {
@@ -308,7 +401,7 @@ function Get-VerifyOnlyArguments($Plan) {
 # A verification that failed, or a plan that no longer matched, is planned once
 # more: the second plan then contains the repair.
 function Test-PlanAgain([int]$Attempt, $Plan, $Result) {
-    if ($Attempt -ne 1 -or -not $Result -or $Result.ok) { return $false }
+    if ($Attempt -ne 1 -or -not $Result -or $Result.ok -or [string]$Result.reason -eq "cancelled") { return $false }
     return ($Plan.verify_only -eq $true -or [string]$Result.reason -eq "replan_required")
 }
 
@@ -383,14 +476,24 @@ $selection = @($Components -split "," | ForEach-Object { $_.Trim() } | Where-Obj
 if ($selection.Count -eq 0) { $selection = @(Get-InstalledSelection) }
 if ($selection -notcontains "normal_stems") { $selection = @("normal_stems") + $selection }
 
-LogLine "[1/5] Preparing runtime folders" $logFile
-LogLine "[2/5] Preparing Python" $logFile
+$cancelFile = Join-NormalizedWindowsPath $stateDir @("installer_cancel.flag")
+$env:STEMWERK_CANCEL_FILE = $cancelFile
+$installedBefore = @()
+if ((Test-Path -LiteralPath (Join-NormalizedWindowsPath $stateDir @("components.json"))) -or
+    (Test-Path -LiteralPath (Join-NormalizedWindowsPath $RuntimeBase @(".venv", "Scripts", "python.exe")))) {
+    $installedBefore = @(Get-InstalledSelection)
+}
+$script:componentOffset = if (Test-Path -LiteralPath $componentLog) { (Get-Item -LiteralPath $componentLog).Length } else { 0 }
+
+Enter-SetupStage 1 "Preparing" 1
+if (Test-CancelRequested) { Stop-Cancelled @() "" }
+Enter-SetupStage 2 "Python and FFmpeg" 3
 $pythonOutput = Join-NormalizedWindowsPath $logDir @("ensure_python.txt")
 $process = Start-QuotedProcess "powershell.exe" @(
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $bootstrap,
     "-RuntimeBase", $RuntimeBase, "-StateFile", (Join-NormalizedWindowsPath $stateDir @("python.env")),
     "-LogFile", $componentLog, "-Mode", "ensure-python") $pythonOutput
-$process.WaitForExit()
+Wait-SetupProcess $process
 $python = ""
 foreach ($line in Get-Content -LiteralPath $pythonOutput -ErrorAction SilentlyContinue) {
     if ($line -like "STEMWERK_VERDICT=*") { $python = $line.Substring("STEMWERK_VERDICT=".Length) }
@@ -399,8 +502,17 @@ foreach ($line in Get-Content -LiteralPath $pythonOutput -ErrorAction SilentlyCo
 if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $python)) {
     Stop-Installer "python_missing" "Python 3.11 or 3.12 could not be prepared."
 }
+if (Test-CancelRequested) { Stop-Cancelled @() "" }
+$process = Start-QuotedProcess "powershell.exe" @(
+    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $bootstrap,
+    "-RuntimeBase", $RuntimeBase, "-StateFile", (Join-NormalizedWindowsPath $stateDir @("ffmpeg.env")),
+    "-LogFile", $componentLog, "-Mode", "ensure-ffmpeg") (Join-NormalizedWindowsPath $logDir @("ensure_ffmpeg.txt"))
+Wait-SetupProcess $process
+# Not fatal here: the component install prepares FFmpeg again and reports it.
+if ($process.ExitCode -ne 0) { LogLine "FFmpeg is not ready yet; the component install tries again." $logFile }
+if (Test-CancelRequested) { Stop-Cancelled @() "" }
 
-LogLine "[3/5] Checking the installation" $logFile
+Enter-SetupStage 3 "Components" 15
 $common = @("-I", "-B", $setupScript)
 $options = @("--base", $RuntimeBase, "--models", $ModelDir, "--selected", ($selection -join ","), "--backend", $Backend)
 if (-not [string]::IsNullOrWhiteSpace($ImportDir)) { $options += @("--local-source", $ImportDir) }
@@ -419,12 +531,14 @@ foreach ($attempt in 1, 2) {
     if ([string]$plan.plan_id -notmatch '^[0-9a-f]{64}$') { Stop-Installer "plan_failed" "The installation plan has no identity." }
     $effectiveBackend = [string]$plan.effective_backend
     LogLine ("STEMWERK_STATUS detail=Selected processing backend: " + $effectiveBackend) $logFile
+    if (Test-CancelRequested) { Stop-Cancelled @() $effectiveBackend }
+    $script:fileBytes = @{}
+    $script:progress.TOTAL_BYTES = [int64]$plan.storage_estimate.model_download_bytes
+    $script:progress.DONE_BYTES = [int64]0
 
-    LogLine "[4/5] Installing and verifying components" $logFile
     $process = Start-QuotedProcess $python ($common + @("apply") + $options + @(
         "--consent", "--plan-id", [string]$plan.plan_id, "--progress-events") + @(Get-VerifyOnlyArguments $plan)) $eventFile
     $eventOffset = 0
-    $logOffset = if (Test-Path -LiteralPath $componentLog) { (Get-Item -LiteralPath $componentLog).Length } else { 0 }
     $result = $null
     $ready = @()
     while ($true) {
@@ -434,9 +548,7 @@ foreach ($attempt in 1, 2) {
             if ($parsed.event -eq "result") { $result = $parsed } else { Write-ProgressEvent $parsed }
             if ($parsed.event -eq "component_ready") { $ready += [string]$parsed.component }
         }
-        foreach ($line in (Read-NewLines $componentLog ([ref]$logOffset))) {
-            if ($line -like "STEMWERK_STATUS detail=*") { LogLine $line $logFile }
-        }
+        Update-FromComponentLog
         if ($finished) { break }
         Start-Sleep -Milliseconds 500
     }
@@ -447,16 +559,19 @@ foreach ($attempt in 1, 2) {
 if (-not $result) {
     Stop-Installer "setup_interrupted" "Component setup stopped before reporting a result."
 }
+if ([string]$result.reason -eq "cancelled") { Stop-Cancelled $ready $effectiveBackend }
+Remove-Item -LiteralPath $cancelFile -Force -ErrorAction SilentlyContinue
 $failed = @()
 if ($result.errors) {
     foreach ($entry in $result.errors.PSObject.Properties) { $failed += ($entry.Name + ":" + [string]$entry.Value) }
 }
+if ([int]$script:progress.STAGE -lt 4) { Enter-SetupStage 4 "Final check" 92 }
 LogLine "STEMWERK_STATUS detail=Calculating installed size..." $logFile
 $process = Start-QuotedProcess "powershell.exe" @(
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $bootstrap,
     "-RuntimeBase", $RuntimeBase, "-StateFile", $stateFile,
     "-LogFile", $componentLog, "-Mode", "measure-footprint") (Join-NormalizedWindowsPath $logDir @("footprint.txt"))
-$process.WaitForExit()
+Wait-SetupProcess $process
 
 if ($result.ok) {
     LogLine "Bootstrap complete" $logFile

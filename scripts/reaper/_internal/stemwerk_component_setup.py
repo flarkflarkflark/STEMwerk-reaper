@@ -2776,6 +2776,15 @@ class ReplanRequired(ValueError):
             self.details["verification_reason"] = verification_reason
 
 
+class SetupCancelled(Exception):
+    """The person running Setup asked to stop; finished components stay."""
+
+
+def cancel_requested(env=None):
+    path = (os.environ if env is None else env).get("STEMWERK_CANCEL_FILE")
+    return bool(path) and os.path.exists(path)
+
+
 def runtime_operation(mode, backend, exists):
     return {"mode": mode, "backend": backend, "action": "repair" if exists else "install"}
 
@@ -2996,7 +3005,18 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         owned = set(state["owned"])
         targets = ["drum_separation"] if plan_only else plan["components"]
         component_targets = {cid: component_backend(current, cid, effective_backend) for cid in targets}
-        for cid in targets:
+        def report_unless_cancelled(event):
+            # Only used before a component's runtime is touched, so stopping
+            # here leaves every installed component as it was.
+            if cancel_requested():
+                raise SetupCancelled()
+            emit(event)
+
+        for position, cid in enumerate(targets, 1):
+            if cancel_requested():
+                raise SetupCancelled()
+            emit({"event": "component_start", "component": cid, "index": position, "count": len(targets)})
+            before_component = state
             target_backend = drum_backend if cid == "drum_separation" else component_targets[cid]
             attempt = new_provisioning_attempt(base, "component-verify" if verify_only else "component-apply", target_backend, cid)
             write_provisioning_attempt(base, attempt)
@@ -3033,7 +3053,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                         if cid in asset["owners"] and asset["state"] != "ok":
                             raise ValueError("model_missing" if asset["state"] == "missing" else "model_integrity_failed")
                 else:
-                    verify_models(plan, cache, cid, source, emit, owned, operations["models"])
+                    verify_models(plan, cache, cid, source, report_unless_cancelled, owned, operations["models"])
                 if cid == "drum_separation":
                     if apple_silicon:
                         emit({"event": "stage", "stage": "verify", "component": cid, "backend": target_backend})
@@ -3087,6 +3107,12 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                     state = record_drum_runtime_choice(state, drum_runtime)
                 if verify_only and cid == "drum_separation":
                     state = {**state, "ambiguous": [name for name in state.get("ambiguous", []) if name != cid]}
+            except SetupCancelled:
+                save_state(base, before_component)
+                attempt.update(STATUS="failed", STATUS_REASON="cancelled", EXIT_CODE=2,
+                               FINISHED_UTC=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                write_provisioning_attempt(base, attempt)
+                raise
             except ReplanRequired:
                 # A guard denial is a transaction result, not a component failure
                 # that can be reconciled by continuing other mutations.
@@ -3476,6 +3502,9 @@ def main(argv=None):
         return 0
     except ReplanRequired as exc:
         emit({"event": "result", "ok": False, "reason": "replan_required", "replan": exc.details})
+        return 2
+    except SetupCancelled:
+        emit({"event": "result", "ok": False, "reason": "cancelled"})
         return 2
     except (ValueError, OSError, KeyError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) else "io_error"

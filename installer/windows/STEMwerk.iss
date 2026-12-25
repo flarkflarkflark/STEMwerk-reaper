@@ -285,22 +285,23 @@ var
   StepLabelT: TNewStaticText;
   StepLabelE: TNewStaticText;
   StepLabelM: TNewStaticText;
-  StepLabelW: TNewStaticText;
   StepTrackS: TPanel;
   StepTrackT: TPanel;
   StepTrackE: TPanel;
   StepTrackM: TPanel;
-  StepTrackW: TPanel;
   StepFillS: TPanel;
   StepFillT: TPanel;
   StepFillE: TPanel;
   StepFillM: TPanel;
-  StepFillW: TPanel;
   LogTimerId: LongInt;
   LogTimerProc: LongWord;
   LastLogText: string;
   LastProgress: Integer;
   LastStep: Integer;
+  ProgressValues: string;
+  CancelRequested: Boolean;
+  CancelHooked: Boolean;
+  CancelAsking: Boolean;
   UninstallCleanupRuntime: Boolean;
   UninstallCleanupModels: Boolean;
   BootstrapSucceeded: Boolean;
@@ -318,6 +319,9 @@ function SetTimer(hWnd: LongInt; nIDEvent, uElapse: LongInt; lpTimerFunc: LongWo
   external 'SetTimer@user32.dll stdcall';
 function KillTimer(hWnd, nIDEvent: LongInt): LongInt;
   external 'KillTimer@user32.dll stdcall';
+
+function EnableWindow(hWnd: HWND; bEnable: BOOL): BOOL;
+  external 'EnableWindow@user32.dll stdcall';
 
 function RGBColor(R, G, B: Byte): Integer;
 begin
@@ -738,6 +742,15 @@ end;
 
 function BuildFinishedFailureSummaryText: string;
 begin
+  if FailureCode = 'cancelled' then
+  begin
+    Result := LText('STEMwerk setup was stopped at your request.', 'STEMwerk setup is op jouw verzoek gestopt.', 'STEMwerk Setup wurde auf deinen Wunsch abgebrochen.') +
+      ' (' + VersionTag + ')' + #13#10 + #13#10 +
+      LText('Components that were already installed are unchanged.', 'Onderdelen die al geïnstalleerd waren zijn niet veranderd.', 'Bereits installierte Komponenten wurden nicht verändert.') + #13#10 +
+      FailedComponentsLine +
+      LText('Run this STEMwerk installer again to continue.', 'Start deze STEMwerk-installer opnieuw om verder te gaan.', 'Führe diesen STEMwerk-Installer erneut aus, um fortzufahren.');
+    Exit;
+  end;
   Result :=
     LText('STEMwerk setup did not complete successfully.', 'STEMwerk setup is niet succesvol voltooid.', 'STEMwerk Setup wurde nicht erfolgreich abgeschlossen.') +
     ' (' + VersionTag + ')' + #13#10 + #13#10 +
@@ -779,11 +792,7 @@ begin
   Result := LText(
     'First-time setup can take several minutes.',
     'De eerste setup kan enkele minuten duren.',
-    'Die erste Einrichtung kann mehrere Minuten dauern.') + #13#10 +
-    LText(
-      'STEMwerk prepares the runtime, creates the Python environment, checks FFmpeg, and installs the core packages.',
-      'STEMwerk bereidt de runtime voor, maakt de Python-omgeving aan, controleert FFmpeg, installeert kernpakketten en rondt Drum Kit offline-assets af.',
-      'STEMwerk bereitet die Runtime vor, erstellt die Python-Umgebung, prüft FFmpeg, installiert Kernpakete und richtet Drum-Kit-Offline-Assets ein.');
+    'Die erste Einrichtung kann mehrere Minuten dauern.');
 end;
 
 function ExtractingStatusDetailText: string;
@@ -1034,28 +1043,104 @@ begin
   end;
 end;
 
-function ExtractBootstrapProgress(const Text: string): Integer;
+// STEMwerk_Installer_Windows.ps1 writes one KEY=value file for this page. The
+// bars, the text and the log lines all come from the same moment there.
+function ProgressValue(const Key: string): string;
 var
-  UpperText: string;
+  P: Integer;
+  Tail: string;
 begin
-  Result := -1;
-  UpperText := Uppercase(Text);
-  if FindLastPos('BOOTSTRAP COMPLETE', UpperText) > 0 then Result := 100
-  else if (FindLastPos('[5/5]', Text) > 0) or (FindLastPos('STEP 5/5', UpperText) > 0) then Result := 88
-  else if (FindLastPos('[4/5]', Text) > 0) or (FindLastPos('STEP 4/5', UpperText) > 0) then Result := 70
-  else if (FindLastPos('[3/5]', Text) > 0) or (FindLastPos('STEP 3/5', UpperText) > 0) then Result := 52
-  else if (FindLastPos('[2/5]', Text) > 0) or (FindLastPos('STEP 2/5', UpperText) > 0) then Result := 34
-  else if (FindLastPos('[1/5]', Text) > 0) or (FindLastPos('STEP 1/5', UpperText) > 0) then Result := 18;
+  Result := '';
+  P := Pos(#10 + Key + '=', ProgressValues);
+  if P = 0 then
+    Exit;
+  Tail := Copy(ProgressValues, P + Length(Key) + 2, MaxInt);
+  P := Pos(#10, Tail);
+  if P > 0 then
+    Tail := Copy(Tail, 1, P - 1);
+  Result := Trim(Tail);
 end;
 
-function ExtractBootstrapStep(const Text: string): Integer;
+procedure ReadProgressFile;
+var
+  Raw: AnsiString;
+  Text: string;
 begin
-  Result := 0;
-  if (FindLastPos('[5/5]', Text) > 0) or (FindLastPos('STEP 5/5', Uppercase(Text)) > 0) then Result := 5
-  else if (FindLastPos('[4/5]', Text) > 0) or (FindLastPos('STEP 4/5', Uppercase(Text)) > 0) then Result := 4
-  else if (FindLastPos('[3/5]', Text) > 0) or (FindLastPos('STEP 3/5', Uppercase(Text)) > 0) then Result := 3
-  else if (FindLastPos('[2/5]', Text) > 0) or (FindLastPos('STEP 2/5', Uppercase(Text)) > 0) then Result := 2
-  else if (FindLastPos('[1/5]', Text) > 0) or (FindLastPos('STEP 1/5', Uppercase(Text)) > 0) then Result := 1;
+  if not LoadStringFromFile(GetRuntimeBasePath + '\logs\installer_progress.env', Raw) then
+    Exit;
+  Text := String(Raw);
+  StringChangeEx(Text, #13, '', True);
+  if Text <> '' then
+    ProgressValues := #10 + Text;
+end;
+
+function ProgressStage: Integer;
+begin
+  Result := StrToIntDef(ProgressValue('STAGE'), 0);
+end;
+
+function WholeMiB(const Bytes: Int64): string;
+begin
+  Result := IntToStr((Bytes + 524288) div 1048576);
+end;
+
+function SetupActivityText: string;
+var
+  Activity: string;
+  Total: Int64;
+begin
+  Activity := ProgressValue('ACTIVITY');
+  Total := StrToInt64Def(ProgressValue('TOTAL_BYTES'), 0);
+  if (Activity = 'download') and (Total > 0) then
+    Result := LText('Downloading model files: ', 'Modelbestanden downloaden: ', 'Modelldateien werden geladen: ') +
+      WholeMiB(StrToInt64Def(ProgressValue('DONE_BYTES'), 0)) + LText(' of ', ' van ', ' von ') + WholeMiB(Total) + ' MiB'
+  else if Activity = 'download' then
+    Result := LText('Downloading model files.', 'Modelbestanden downloaden.', 'Modelldateien werden geladen.')
+  else if Activity = 'import' then
+    Result := LText('Copying model files from your folder.', 'Modelbestanden uit jouw map kopiëren.', 'Modelldateien werden aus deinem Ordner kopiert.')
+  else if Activity = 'runtime' then
+    Result := LText('Installing the software. This can take several minutes.', 'Software installeren. Dit kan enkele minuten duren.', 'Software wird installiert. Das kann mehrere Minuten dauern.')
+  else if Activity = 'verify' then
+    Result := LText('Checking that it works.', 'Controleren of het werkt.', 'Die Funktion wird geprüft.')
+  else if Activity = 'ready' then
+    Result := LText('Ready.', 'Gereed.', 'Bereit.')
+  else
+    Result := LText('Checking what is needed.', 'Controleren wat nodig is.', 'Der Bedarf wird geprüft.');
+end;
+
+function SetupStatusText: string;
+var
+  Stage: Integer;
+  Id, Detail: string;
+begin
+  if CancelRequested then
+  begin
+    Result := LText('Stopping after the current step...', 'Stoppen na de huidige stap...', 'Abbruch nach dem aktuellen Schritt...') + #13#10 +
+      LText('Installed components stay as they are.', 'Geïnstalleerde onderdelen blijven zoals ze zijn.', 'Installierte Komponenten bleiben unverändert.');
+    Exit;
+  end;
+  Detail := '';
+  if ProgressValue('DETAIL') <> '' then
+    Detail := SanitizeStatusUiText(LocalizeStatusDetail(ProgressValue('DETAIL')));
+  Stage := ProgressStage;
+  Id := ProgressValue('COMPONENT');
+  if Stage = 1 then
+    Result := LText('Preparing the folders.', 'Mappen voorbereiden.', 'Ordner werden vorbereitet.')
+  else if Stage = 2 then
+    Result := LText('Checking Python and FFmpeg.', 'Python en FFmpeg controleren.', 'Python und FFmpeg werden geprüft.') + #13#10 + Detail
+  else if (Stage = 3) and (Id = '') then
+    Result := LText('Checking the chosen components.', 'Gekozen onderdelen controleren.', 'Ausgewählte Komponenten werden geprüft.')
+  else if Stage = 3 then
+  begin
+    Result := ComponentCopy(Id) + ' (' + ProgressValue('INDEX') + LText(' of ', ' van ', ' von ') + ProgressValue('COUNT') + ')' + #13#10 +
+      SetupActivityText;
+    if ProgressValue('ACTIVITY') = 'runtime' then
+      Result := Result + #13#10 + Detail;
+  end
+  else if Stage = 4 then
+    Result := LText('Final check: measuring the installed size.', 'Eindcontrole: installatiegrootte bepalen.', 'Abschlussprüfung: installierte Größe wird ermittelt.')
+  else
+    Result := ExtractingStatusDetailText;
 end;
 
 procedure SetStepLabelState(L: TNewStaticText; Active: Boolean; BaseColor: Integer);
@@ -1083,6 +1168,7 @@ begin
 end;
 
 procedure SetStepBarState(TrackPanel, FillPanel: TPanel; Step, ActiveStep, FillColor: Integer);
+// The current step fills as far as it really is, with a sliver when it has just begun.
 var
   TargetWidth: Integer;
 begin
@@ -1100,18 +1186,22 @@ begin
   if (ActiveStep > 0) and (Step < ActiveStep) then
     TargetWidth := TrackPanel.Width
   else if Step = ActiveStep then
-    TargetWidth := (TrackPanel.Width * 55) div 100
+  begin
+    TargetWidth := (TrackPanel.Width * StrToIntDef(ProgressValue('STEP_PERCENT'), 0)) div 100;
+    if TargetWidth < TrackPanel.Width div 10 then
+      TargetWidth := TrackPanel.Width div 10;
+  end
   else
     TargetWidth := 0;
   FillPanel.Width := TargetWidth;
   FillPanel.Visible := TargetWidth > 0;
 end;
 
-procedure UpdateStepLegend(const Text: string);
+procedure UpdateStepLegend;
 var
   Step: Integer;
 begin
-  Step := ExtractBootstrapStep(Text);
+  Step := ProgressStage;
   if Step > 0 then
     LastStep := Step
   else
@@ -1120,19 +1210,19 @@ begin
   SetStepLabelState(StepLabelT, Step = 2, RGBColor(100, 200, 255));
   SetStepLabelState(StepLabelE, Step = 3, RGBColor(150, 100, 255));
   SetStepLabelState(StepLabelM, Step = 4, RGBColor(100, 255, 150));
-  SetStepLabelState(StepLabelW, Step = 5, RGBColor(255, 180, 90));
   SetStepBarState(StepTrackS, StepFillS, 1, Step, RGBColor(255, 100, 100));
   SetStepBarState(StepTrackT, StepFillT, 2, Step, RGBColor(100, 200, 255));
   SetStepBarState(StepTrackE, StepFillE, 3, Step, RGBColor(150, 100, 255));
   SetStepBarState(StepTrackM, StepFillM, 4, Step, RGBColor(100, 255, 150));
-  SetStepBarState(StepTrackW, StepFillW, 5, Step, RGBColor(255, 180, 90));
 end;
 
 procedure UpdateProgressGauge(const Text: string);
 var
   P: Integer;
 begin
-  P := ExtractBootstrapProgress(Text);
+  P := StrToIntDef(ProgressValue('PERCENT'), -1);
+  if FindLastPos('BOOTSTRAP COMPLETE', Uppercase(Text)) > 0 then
+    P := 100;
   if P < 0 then Exit;
   if P <> LastProgress then
   begin
@@ -1140,6 +1230,47 @@ begin
     WizardForm.ProgressGauge.Max := 100;
     WizardForm.ProgressGauge.Position := P;
   end;
+end;
+
+procedure InstallCancelClick(Sender: TObject);
+var
+  Answer: Integer;
+begin
+  if CancelAsking or CancelRequested or (ProgressStage >= 4) then
+    Exit;
+  // The page keeps updating behind the question. This stops a second click.
+  CancelAsking := True;
+  Answer := SuppressibleMsgBox(LText(
+       'Stop the installation?' + #13#10 + #13#10 + 'Components that are already installed stay as they are. Unfinished downloads are removed. A software installation that is running is finished first. Run Setup again to continue.',
+       'De installatie stoppen?' + #13#10 + #13#10 + 'Onderdelen die al geïnstalleerd zijn blijven zoals ze zijn. Onvolledige downloads worden verwijderd. Een lopende software-installatie wordt eerst afgemaakt. Start Setup opnieuw om verder te gaan.',
+       'Die Installation abbrechen?' + #13#10 + #13#10 + 'Bereits installierte Komponenten bleiben unverändert. Unvollständige Downloads werden entfernt. Eine laufende Software-Installation wird zuerst abgeschlossen. Starte Setup erneut, um fortzufahren.'),
+     mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO);
+  CancelAsking := False;
+  if (Answer <> IDYES) or (ProgressStage >= 4) then
+    Exit;
+  CancelRequested := True;
+  SaveStringToFile(GetRuntimeBasePath + '\state\installer_cancel.flag', 'cancel', False);
+  WizardForm.CancelButton.Enabled := False;
+  if StatusDetailLabel <> nil then
+    StatusDetailLabel.Caption := SetupStatusText;
+end;
+
+// Setup disables Cancel, and the whole window, while its script runs. The
+// script can stop safely, so both are offered again once it reports where it is.
+procedure OfferCancel;
+begin
+  if WizardSilent or CancelAsking or (ProgressStage = 0) then
+    Exit;
+  if not CancelHooked then
+  begin
+    CancelHooked := True;
+    WizardForm.CancelButton.OnClick := @InstallCancelClick;
+  end;
+  WizardForm.CancelButton.Visible := True;
+  WizardForm.CancelButton.Enabled := (not CancelRequested) and (ProgressStage < 4);
+  // An enabled button in a disabled window still ignores the mouse.
+  if WizardForm.CancelButton.Enabled then
+    EnableWindow(WizardForm.Handle, True);
 end;
 
 procedure UpdateProgressOverlay(WaitingForBootstrap: Boolean);
@@ -1185,16 +1316,58 @@ begin
   end;
 end;
 
+// The log file stays English for support. The page shows the same step and
+// component names as the bars and the text above it.
+function LocalizedSetupLog(const Text: string): string;
+var
+  I, N: Integer;
+  Name: string;
+begin
+  Result := Text;
+  if ActiveLanguage = 'english' then
+    Exit;
+  StringChangeEx(Result, '[1/4] Preparing', '[1/4] ' + LText('Preparing', 'Voorbereiden', 'Vorbereiten'), True);
+  StringChangeEx(Result, '[2/4] Python and FFmpeg', '[2/4] ' + LText('Python and FFmpeg', 'Python en FFmpeg', 'Python und FFmpeg'), True);
+  StringChangeEx(Result, '[3/4] Components', '[3/4] ' + LText('Components', 'Onderdelen', 'Komponenten'), True);
+  StringChangeEx(Result, '[4/4] Final check', '[4/4] ' + LText('Final check', 'Eindcontrole', 'Abschlussprüfung'), True);
+  for I := 0 to 3 do
+  begin
+    case ComponentId(I) of
+      'normal_stems': Name := 'Normal Stem Separation';
+      'drum_separation': Name := 'Drum Separation';
+      'vocals_hq': Name := 'Vocals HQ';
+      'vocal_dereverb': Name := 'Vocal De-Reverb';
+    else
+      Continue;
+    end;
+    StringChangeEx(Result, '  ' + Name + ' (', '  ' + ComponentCopy(ComponentId(I)) + ' (', True);
+  end;
+  for N := 1 to 4 do
+    for I := 1 to N do
+      StringChangeEx(Result, '(' + IntToStr(I) + ' of ' + IntToStr(N) + '): ',
+        '(' + IntToStr(I) + LText(' of ', ' van ', ' von ') + IntToStr(N) + '): ', True);
+  StringChangeEx(Result, '): checking', '): ' + LText('checking', 'controleren', 'wird geprüft'), True);
+  StringChangeEx(Result, '): verifying', '): ' + LText('verifying', 'controleren of het werkt', 'Funktion wird geprüft'), True);
+  StringChangeEx(Result, '): downloading model files', '): ' + LText('downloading model files', 'modelbestanden downloaden', 'Modelldateien werden geladen'), True);
+  StringChangeEx(Result, '): copying model files from your folder', '): ' + LText('copying model files from your folder', 'modelbestanden uit jouw map kopiëren', 'Modelldateien werden aus deinem Ordner kopiert'), True);
+  StringChangeEx(Result, '): installing the software', '): ' + LText('installing the software', 'software installeren', 'Software wird installiert'), True);
+  StringChangeEx(Result, '): ready', '): ' + LText('ready', 'gereed', 'bereit'), True);
+end;
+
 procedure UpdateLogMemo;
 var
-  Path, Text, VisibleText, Detail, DetailText: string;
+  Path, Text, VisibleText: string;
   WaitingForBootstrap: Boolean;
   WasAtBottom: Boolean;
 begin
   if (LogMemo <> nil) and LogMemo.Focused then
   begin
+    ReadProgressFile;
     UpdateProgressGauge(LastLogText);
-    UpdateStepLegend(LastLogText);
+    UpdateStepLegend;
+    if (StatusDetailLabel <> nil) and (ProgressStage > 0) then
+      StatusDetailLabel.Caption := SetupStatusText;
+    OfferCancel;
     Exit;
   end;
   WasAtBottom := MemoIsAtBottom(LogMemo);
@@ -1214,7 +1387,7 @@ begin
               'Installer will update this view automatically... after extraction.',
               'Installer werkt dit venster automatisch bij... na het uitpakken.',
               'Der Installer aktualisiert diese Ansicht automatisch... nach dem Entpacken.');
-  VisibleText := FilterVisibleLogText(Text);
+  VisibleText := LocalizedSetupLog(FilterVisibleLogText(Text));
   if VisibleText <> LastLogText then
   begin
     LastLogText := VisibleText;
@@ -1225,30 +1398,20 @@ begin
         SendMessage(LogMemo.Handle, WM_VSCROLL, SB_BOTTOM, 0);
     end;
   end;
-  Detail := ExtractStatusDetail(Text);
+  ReadProgressFile;
   if StatusDetailLabel <> nil then
   begin
-    if WaitingForBootstrap then
+    if ProgressStage > 0 then
+      StatusDetailLabel.Caption := SetupStatusText
+    else if WaitingForBootstrap then
       StatusDetailLabel.Caption := ExtractingStatusDetailText
-    else if Detail <> '' then
-    begin
-      DetailText := SanitizeStatusUiText(LocalizeStatusDetail(Detail));
-      if DetailText <> '' then
-        StatusDetailLabel.Caption := LText('Current task:', 'Huidige taak:', 'Aktuelle Aufgabe:') + #13#10 +
-          DetailText + #13#10 +
-          LText(
-            'Package installation can take several minutes...',
-            'Pakketinstallatie kan enkele minuten duren...',
-            'Die Paketinstallation kann mehrere Minuten dauern...')
-      else
-        StatusDetailLabel.Caption := DefaultStatusDetailText;
-    end
     else
       StatusDetailLabel.Caption := DefaultStatusDetailText;
   end;
   UpdateProgressOverlay(WaitingForBootstrap);
   UpdateProgressGauge(Text);
-  UpdateStepLegend(Text);
+  UpdateStepLegend;
+  OfferCancel;
 end;
 
 procedure LogTimerTick(Sender: TObject);
@@ -1535,7 +1698,7 @@ begin
   y := WizardForm.StatusLabel.Top - ScaleY(18);
   PageW := WizardForm.InstallingPage.ClientWidth;
   ColumnGap := ScaleX(10);
-  ColumnW := (PageW - (ColumnGap * 4)) div 5;
+  ColumnW := (PageW - (ColumnGap * 3)) div 4;
 
   StatusPrefixLabel := TNewStaticText.Create(WizardForm);
   StatusPrefixLabel.Parent := WizardForm.InstallingPage;
@@ -1622,7 +1785,7 @@ begin
   StepLabelS.Width := ColumnW;
   StepLabelS.Height := ScaleY(16);
   StepLabelS.Font.Size := 9;
-  StepLabelS.Caption := '1. Runtime';
+  StepLabelS.Caption := '1. ' + LText('Preparing', 'Voorbereiden', 'Vorbereiten');
   StepLabelS.Left := 0;
   StepLabelS.Top := StepTop;
 
@@ -1655,7 +1818,7 @@ begin
   StepLabelT.Width := ColumnW;
   StepLabelT.Height := ScaleY(16);
   StepLabelT.Font.Size := 9;
-  StepLabelT.Caption := '2. Python + venv';
+  StepLabelT.Caption := '2. ' + LText('Python and FFmpeg', 'Python en FFmpeg', 'Python und FFmpeg');
   StepLabelT.Left := ColumnW + ColumnGap;
   StepLabelT.Top := StepTop;
 
@@ -1688,7 +1851,7 @@ begin
   StepLabelE.Width := ColumnW;
   StepLabelE.Height := ScaleY(16);
   StepLabelE.Font.Size := 9;
-  StepLabelE.Caption := '3. FFmpeg';
+  StepLabelE.Caption := '3. ' + LText('Components', 'Onderdelen', 'Komponenten');
   StepLabelE.Left := (ColumnW + ColumnGap) * 2;
   StepLabelE.Top := StepTop;
 
@@ -1721,7 +1884,7 @@ begin
   StepLabelM.Width := ColumnW;
   StepLabelM.Height := ScaleY(16);
   StepLabelM.Font.Size := 9;
-  StepLabelM.Caption := '4. Core packages';
+  StepLabelM.Caption := '4. ' + LText('Final check', 'Eindcontrole', 'Abschlussprüfung');
   StepLabelM.Left := (ColumnW + ColumnGap) * 3;
   StepLabelM.Top := StepTop;
 
@@ -1748,49 +1911,14 @@ begin
   StepFillM.BevelOuter := bvNone;
   StepFillM.Color := RGBColor(100, 255, 150);
 
-  StepLabelW := TNewStaticText.Create(WizardForm);
-  StepLabelW.Parent := WizardForm.InstallingPage;
-  StepLabelW.AutoSize := False;
-  StepLabelW.Width := ColumnW;
-  StepLabelW.Height := ScaleY(16);
-  StepLabelW.Font.Size := 9;
-  StepLabelW.Caption := '5. Drum Kit';
-  StepLabelW.Left := (ColumnW + ColumnGap) * 4;
-  StepLabelW.Top := StepTop;
-
-  StepTrackW := TPanel.Create(WizardForm);
-  StepTrackW.Parent := WizardForm.InstallingPage;
-  StepTrackW.Left := (ColumnW + ColumnGap) * 4;
-  StepTrackW.Top := BarTop;
-  StepTrackW.Width := ColumnW;
-  StepTrackW.Height := ScaleY(12);
-  StepTrackW.Caption := '';
-  StepTrackW.ParentBackground := False;
-  StepTrackW.BevelInner := bvNone;
-  StepTrackW.BevelOuter := bvNone;
-
-  StepFillW := TPanel.Create(WizardForm);
-  StepFillW.Parent := StepTrackW;
-  StepFillW.Left := 0;
-  StepFillW.Top := 0;
-  StepFillW.Width := 0;
-  StepFillW.Height := StepTrackW.Height;
-  StepFillW.Caption := '';
-  StepFillW.ParentBackground := False;
-  StepFillW.BevelInner := bvNone;
-  StepFillW.BevelOuter := bvNone;
-  StepFillW.Color := RGBColor(255, 180, 90);
-
   StepTrackS.BringToFront;
   StepTrackT.BringToFront;
   StepTrackE.BringToFront;
   StepTrackM.BringToFront;
-  StepTrackW.BringToFront;
   StepLabelS.BringToFront;
   StepLabelT.BringToFront;
   StepLabelE.BringToFront;
   StepLabelM.BringToFront;
-  StepLabelW.BringToFront;
 
   WizardForm.ProgressGauge.Left := 0;
   WizardForm.ProgressGauge.Width := PageW;
@@ -1810,7 +1938,7 @@ begin
   ProgressOverlayLabel.Top := WizardForm.ProgressGauge.Top + ScaleY(3);
   ProgressOverlayLabel.Visible := False;
 
-  UpdateStepLegend('');
+  UpdateStepLegend;
 
   LogMemo := TNewMemo.Create(WizardForm);
   LogMemo.Parent := WizardForm.InstallingPage;
@@ -1948,7 +2076,13 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
+  begin
     DeleteFile(GetRuntimeBasePath + '\state\installer_result.env');
+    DeleteFile(GetRuntimeBasePath + '\state\installer_cancel.flag');
+    DeleteFile(GetRuntimeBasePath + '\logs\installer_progress.env');
+    ProgressValues := '';
+    CancelRequested := False;
+  end;
   if CurStep = ssPostInstall then
   begin
     KeepInstallerCopy;
