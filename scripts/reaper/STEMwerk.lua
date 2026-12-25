@@ -9546,6 +9546,15 @@ function renderResultTitleArea(ctx)
 
 end
 
+-- Red that stays readable on both themes, for what the user must not miss.
+function HELPERS.setNoticeColor(alpha)
+    if isThemeLightMode() then
+        gfx.set(0.55, 0.10, 0.10, alpha or 1)
+    else
+        gfx.set(1, 0.49, 0.49, alpha or 1)
+    end
+end
+
 function renderResultMessageBox(ctx)
     local w, h, PS = ctx.w, ctx.h, ctx.PS
     local resultTokens = (UI_TOKENS and UI_TOKENS.result) or {}
@@ -9560,17 +9569,25 @@ function renderResultMessageBox(ctx)
     local msgBoxW = w - msgBoxX * 2
     local fitW = math.max(1, msgBoxW - PS(18))
     local fontSize = PS(fonts.message or 11)
-    local wrapped, wrappedTips, lineStep
+    local wrapped, wrappedTips, wrappedNotice, lineStep
     repeat
         gfx.setfont(1, "Arial", fontSize)
         lineStep = gfx.texth + PS(1)
         wrapped = {}
         wrappedTips = {}
+        wrappedNotice = {}
+        local spaced = false
         for idx, rawLine in ipairs(msgLines) do
             local tip = msgLineTips and msgLineTips[idx] or nil
+            local notice = HELPERS.isStorageNotice(rawLine)
+            if notice and not spaced and #wrapped > 0 then
+                wrapped[#wrapped + 1] = ""
+                spaced = true
+            end
             for _, line in ipairs(_wrapTextToWidth(rawLine, fitW, true)) do
                 wrapped[#wrapped + 1] = line
                 wrappedTips[#wrapped] = tip
+                wrappedNotice[#wrapped] = notice
             end
         end
         if #wrapped * lineStep + textTop * 2 <= maxBoxH or fontSize <= math.max(11, PS(9)) then break end
@@ -9622,6 +9639,8 @@ function renderResultMessageBox(ctx)
         local ly = msgBoxY + textTop + (i - 1) * lineStep
         gfx.x = lx
         gfx.y = ly
+        if wrappedNotice[i + scroll] then HELPERS.setNoticeColor()
+        else gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1) end
         gfx.drawstr(line)
         local lineTip = wrappedTips[i + scroll]
         if allowTooltip and lineTip and lineTip ~= "" and ctx.mx and ctx.my then
@@ -13404,7 +13423,7 @@ function renderOutputSummary(ctx, x, y, w, wfId)
         or (storage == "project_media" and HELPERS.getStemFileProjectLabel())
         or (storage == "custom" and HELPERS.getStemFileCustomLabel()) or T("main_temp_folder")
     add(tostring(HELPERS.getStemFilesHeaderLabel()):gsub(":%s*$", "") .. ": " .. storageLabel, unsaved,
-        unsaved and T("stem_storage_unsaved_note")
+        unsaved and T("stem_storage_unsaved_before")
         or (storage == "custom" and HELPERS.trimString(SETTINGS.customStemDir) ~= "" and SETTINGS.customStemDir)
         or (storage == "project_media" and HELPERS.getStemFilesProjectTooltip()) or HELPERS.getStemFilesTempTooltip())
     local sourceKeys = {
@@ -13876,6 +13895,18 @@ function renderMainColumns(ctx)
         end
         setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesProjectTooltip())
         outY = outY + S(22)
+        if SETTINGS.stemFileDestination == "project_media" and not HELPERS.isProjectSaved() then
+            gfx.setfont(1, "Arial", S(9))
+            local top = outY
+            HELPERS.setNoticeColor()
+            for _, line in ipairs(_wrapTextToWidth(T("stem_storage_unsaved_short"), outBoxW)) do
+                gfx.x, gfx.y = col5X, outY
+                gfx.drawstr(line)
+                outY = outY + gfx.texth + S(1)
+            end
+            setTooltip(col5X, top, outBoxW, outY - top, T("stem_storage_unsaved_before"))
+            outY = outY + S(3)
+        end
         if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "custom", HELPERS.getStemFileCustomLabel(), nil, outBoxW, nil, nil, outputBtnFontSize) then
             SETTINGS.stemFileDestination = "custom"
             HELPERS.markStorageChoiceMade()

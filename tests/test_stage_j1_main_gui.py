@@ -316,6 +316,31 @@ elseif mode == "source_confirmation" then
     out.new_run_no = run("simple", true, "deleteOriginal", {27})
     SETTINGS.postProcessTakes = "explode_new_tracks"
     out.persisted_explode_no = run("simple", false, "deleteOriginal", {27})
+elseif mode == "unsaved" then
+    pick("normal_fast")
+    local where = {}
+    gfx.drawstr = function(s)
+        J1_DRAWN[#J1_DRAWN + 1] = tostring(s)
+        where[tostring(s)] = { x = gfx.x, y = gfx.y }
+    end
+    local function tipOn(uiMode, label)
+        gfx.mouse_x, gfx.mouse_y = -100, -100
+        render(uiMode)
+        local at = where[label]
+        if not at then return "not drawn: " .. label end
+        gfx.mouse_x, gfx.mouse_y, GUI.tooltip = at.x + 2, at.y + 2, nil
+        render(uiMode)
+        gfx.mouse_x, gfx.mouse_y = -100, -100
+        return GUI.tooltip or "no tooltip"
+    end
+    SETTINGS.stemFileDestination = "temp"
+    out.temp_advanced = render("advanced")
+    SETTINGS.stemFileDestination = "project_media"
+    out.unsaved_advanced = render("advanced")
+    out.short_tip = tipOn("advanced", "Not saved yet: Temp")
+    out.summary_tip = tipOn("simple", "\226\128\162 Storage: Temp folder")
+    reaper.EnumProjects = function() return 0, "/projects/song.rpp" end
+    out.saved_advanced = render("advanced")
 elseif mode == "keyboard" then
     local function key(wf, ch)
         pick(wf)
@@ -737,3 +762,13 @@ def test_persisted_source_deletion_requires_per_run_approval(tmp_path):
     assert guard["changed_action"] == {"reached": 0}
     assert "Delete original" in guard["stale_selection"]["prompt"]
     assert guard["stale_selection"]["reached"] == 0
+
+
+def test_an_unsaved_project_is_explained_in_both_modes(tmp_path):
+    out = _harness(tmp_path, "unsaved")
+    short = "Not saved yet: Temp"
+    assert short in out["unsaved_advanced"]
+    assert short not in out["temp_advanced"] and short not in out["saved_advanced"]
+    for tip in (out["summary_tip"], out["short_tip"]):
+        # Before processing: what will happen, not where finished stems are.
+        assert "Save the project first" in tip and "new stems" in tip, tip

@@ -571,6 +571,12 @@ end
 
 -- What the user has to know about where the stems of this run ended up.
 local storageNotes = {}
+local noticeLines = {}
+
+-- So the result window can set these lines apart from its statistics.
+function HELPERS.isStorageNotice(line)
+    return noticeLines[line] == true
+end
 
 function HELPERS.resetStorageNotes()
     storageNotes = {}
@@ -584,6 +590,7 @@ function HELPERS.takeStorageNoteLines()
     if notes.failed then
         lines[#lines + 1] = T("stem_storage_move_failed_note") .. " " .. table.concat(notes.failed, ", ")
     end
+    for _, line in ipairs(lines) do noticeLines[line] = true end
     return lines
 end
 

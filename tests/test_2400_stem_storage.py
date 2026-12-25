@@ -543,3 +543,37 @@ assert(normalizeItemName("mix.wav") == "mix", normalizeItemName("mix.wav"))
 def test_no_name_is_cut_at_just_any_dot():
     for path in (MAIN, HELPERS):
         assert '%.[^.]*$' not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_storage_notices_stand_out_in_the_result_window(tmp_path):
+    _run(tmp_path, _main_prelude(tmp_path, project_file="") + """
+updateTheme()
+SETTINGS.stemFileDestination = "project_media"
+HELPERS.relocateStems({}, {}, "Lead", "Verse")
+local notices = HELPERS.takeStorageNoteLines()
+assert(#notices == 1)
+buildResultMessageLines = function() return { "4 stem tracks created.", "Time: 0:10", notices[1] } end
+local colour, drawn = {}, {}
+gfx.set = function(r, g, b) colour = { r, g, b } end
+gfx.texth, gfx.x, gfx.y, gfx.mouse_wheel = 12, 0, 0, 0
+gfx.measurestr = function(s) return #tostring(s or "") * 6, 12 end
+gfx.drawstr = function(s) drawn[#drawn + 1] = { text = tostring(s), y = gfx.y, colour = colour } end
+renderResultMessageBox({ w = 800, h = 600, PS = function(v) return v end, mouseDown = false })
+local function find(word)
+    for i, row in ipairs(drawn) do if row.text:find(word, 1, true) then return row, i end end
+    error("not drawn: " .. word)
+end
+local stats = find("Time: 0:10")
+local notice = find("unsaved")
+assert(stats.colour[1] == THEME.text[1] and stats.colour[2] == THEME.text[2], "statistics recoloured")
+assert(notice.colour[1] > 2 * notice.colour[2], "notice not in the warning colour")
+assert(notice.y - stats.y >= 2 * 13, "no room above the notice: " .. (notice.y - stats.y))
+""")
+
+
+def test_the_text_before_processing_is_its_own():
+    blocks = _language_blocks()
+    opening = {"en": "new stems", "nl": "Nieuwe stems", "de": "Neue Stems"}
+    for language, block in blocks.items():
+        assert opening[language] in _value(block, "stem_storage_unsaved_before"), language
+        _value(block, "stem_storage_unsaved_short")
