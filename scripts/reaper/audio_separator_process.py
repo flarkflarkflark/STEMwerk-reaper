@@ -4889,9 +4889,9 @@ def list_devices_machine(skip_devices: Optional[Set[str]] = None):
         if not skip_devices or selector not in skip_devices:
             name = " ".join(name.split())
             print(f"STEMWERK_PLUS_DEVICE\t{mode}\t{selector}\t{backend}\t{identity}\t{name}")
-    for mode, selector, name, identity in _plus_directml_unavailable_records():
+    for mode, selector, name, identity, kind in _plus_directml_unavailable_records():
         name = " ".join(name.split())
-        print(f"STEMWERK_PLUS_DEVICE\t{mode}\t{selector}\tdirectml_unavailable\t{identity}\t{name}")
+        print(f"STEMWERK_PLUS_DEVICE\t{mode}\t{selector}\t{kind}\t{identity}\t{name}")
     print("STEMWERK_DEVICES_END")
 
 
@@ -5512,8 +5512,11 @@ def _plus_directml_unavailable_records():
         return
     for workflow in _PLUS_MODEL_IDS:
         for index, name in enumerate(names):
-            if core_devices.directml_capability_error(name) and re.search(r"\b(radeon|intel)\b", name, re.IGNORECASE):
-                yield workflow, f"directml:{index}", name, _plus_directml_identity(index, name)
+            problem = core_devices.directml_capability_problem(name)
+            if problem and re.search(r"\b(radeon|intel)\b", name, re.IGNORECASE):
+                # The suffix tells the screen which reason to show.
+                kind = "directml_unavailable" if problem == "adapter" else f"directml_unavailable_{problem}"
+                yield workflow, f"directml:{index}", name, _plus_directml_identity(index, name), kind
 
 
 def _plus_mps_qualified(workflow, torch):

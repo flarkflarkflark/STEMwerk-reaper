@@ -69,12 +69,22 @@ function M.plusStemSet(mode, translate)
     return stems
 end
 
+-- "directml_unavailable[_reason]" rows are only shown, with the reason; they never run.
+function M.plusRowBlocked(row)
+    return tostring(row.type or ""):find("^directml_unavailable") ~= nil
+end
+
+function M.plusBlockedReasonKey(row)
+    if row.type == "directml_unavailable_low_memory" then return "plus_low_memory_unavailable" end
+    if row.type == "directml_unavailable_memory_unknown" then return "plus_memory_unknown_unavailable" end
+    return tostring(row.name):find("780M", 1, true) and "plus_780m_unavailable" or "plus_gpu_unsupported"
+end
+
 function M.plusDeviceChoices(mode, records)
     local list = (records or {})[mode] or {}
     local best = nil
     for _, row in ipairs(list) do
-        -- "directml_unavailable" rows are only shown, with the reason; they never run.
-        if row.id ~= "cpu" and row.type ~= "directml_unavailable" then
+        if row.id ~= "cpu" and not M.plusRowBlocked(row) then
             best = row
             break
         end
@@ -112,7 +122,7 @@ function M.findPlusDevice(mode, selection, records)
         return nil
     end
     for _, row in ipairs(choices) do
-        if row.id ~= "auto" and row.type ~= "directml_unavailable" then
+        if row.id ~= "auto" and not M.plusRowBlocked(row) then
             if selection.identity and selection.identity ~= "cpu" then
                 if row.identity == selection.identity then return row end
             elseif row.id == selection.id then

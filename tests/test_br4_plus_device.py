@@ -198,18 +198,24 @@ elseif action == "first-use" then
     process(target)
     expectDevice("auto", gpu.identity, 1)
 elseif action == "unsupported-only" or action == "unsupported-explicit" or action == "beside-rx" then
-    local igpu = {id = "directml:1", identity = string.rep("7", 64), type = "directml_unavailable",
-                  name = "AMD Radeon 780M Graphics"}
+    local lowmem = backend and backend:find("^directml_unavailable") ~= nil
+    local igpu = {id = "directml:1", identity = string.rep("7", 64),
+                  type = lowmem and backend or "directml_unavailable",
+                  name = lowmem and adapterName or "AMD Radeon 780M Graphics"}
+    local short = lowmem and shownName or "780M Graphics"
+    local reasonKey = not lowmem and "plus_780m_unavailable"
+        or (backend:find("low_memory", 1, true) and "plus_low_memory_unavailable" or "plus_memory_unknown_unavailable")
     local rx = {id = "directml:0", identity = string.rep("9", 64), type = "directml", name = "AMD Radeon RX 9070"}
     publish(action == "beside-rx" and {cpu, rx, igpu} or {cpu, igpu})
     DEREVERB_WORKFLOW.selectPlusWorkflow(target)
     draw()
     local text = table.concat(drawn, " ")
-    assert(text:find(string.format(ui.text("plus_row_unavailable"), "780M Graphics"), 1, true),
-        "the 780M is not shown as unavailable: " .. text)
-    assert(text:find(ui.text("plus_780m_unavailable"), 1, true), "no reason is visible: " .. text)
+    local flat = text:gsub("%s+", "")  -- the reason wraps over several lines
+    assert(flat:find((string.format(ui.text("plus_row_unavailable"), short):gsub("%s+", "")), 1, true),
+        "the adapter is not shown as unavailable: " .. text)
+    assert(flat:find((ui.text(reasonKey):gsub("%s+", "")), 1, true), "no reason is visible: " .. text)
     for label in pairs(shown) do
-        assert(not label:find("780M", 1, true), "the unavailable adapter is clickable: " .. label)
+        assert(not label:find(lowmem and shownName or "780M", 1, true), "the unavailable adapter is clickable: " .. label)
     end
     if action == "beside-rx" then
         assert(shown["Auto (RX 9070)"], "Auto did not pick the discrete card")
@@ -226,10 +232,10 @@ elseif action == "unsupported-only" or action == "unsupported-explicit" or actio
         expectDevice("auto", "cpu", 2)
     else
         assert(not shown[autoCpu] and not shown[cpu.name], "a substitute device is marked selected")
-        assert(not ui.accept(), "Process accepted the 780M")
+        assert(not ui.accept(), "Process accepted the unavailable adapter")
         process(target)
-        assert(#attempts == 0, "the explicit 780M request was silently moved")
-        assert(warnings[1]:find(ui.text("plus_780m_unavailable"), 1, true), "the refusal gives no reason: " .. warnings[1])
+        assert(#attempts == 0, "the explicit request was silently moved")
+        assert(warnings[1]:find(ui.text(reasonKey), 1, true), "the refusal gives no reason: " .. warnings[1])
         assert(ext["plus_device_" .. target]:match("^directml:1\t"), "the stored choice was rewritten")
     end
 elseif action == "unavailable" then
@@ -374,3 +380,13 @@ def test_unsupported_adapter_is_shown_with_its_reason(tmp_path, workflow, action
         (tmp_path / "extstate.tsv").write_text(
             f"device\tcpu\nplus_device_{workflow}\tdirectml:1\t{'7' * 64}\tAMD Radeon 780M Graphics\n")
     run_picker(tmp_path, action, workflow)
+
+
+@pytest.mark.parametrize("workflow", ["vocals_hq", "vocal_dereverb"])
+@pytest.mark.parametrize("kind", ["directml_unavailable_low_memory", "directml_unavailable_memory_unknown"])
+@pytest.mark.parametrize("action", ["unsupported-only", "unsupported-explicit"])
+def test_radeon_without_enough_memory_is_shown_with_its_reason(tmp_path, workflow, kind, action):
+    if action == "unsupported-explicit":
+        (tmp_path / "extstate.tsv").write_text(
+            f"device\tcpu\nplus_device_{workflow}\tdirectml:1\t{'7' * 64}\tAMD Radeon RX 7600\n")
+    run_picker(tmp_path, action, workflow, backend=kind, name="AMD Radeon RX 7600", shown="RX 7600")

@@ -2308,6 +2308,13 @@ end
 function DEREVERB_WORKFLOW.deviceUnavailableMessage(selection)
     local detail = selection.name or selection.id
     local reason = detail and detail:find("780M", 1, true) and ("\n" .. T("plus_780m_unavailable")) or ""
+    for _, records in pairs(RUNTIME_PLUS_DEVICES or {}) do
+        for _, row in ipairs(records) do
+            if DEREVERB_WORKFLOW.plusRowBlocked(row) and row.identity == selection.identity then
+                reason = "\n" .. T(DEREVERB_WORKFLOW.plusBlockedReasonKey(row))
+            end
+        end
+    end
     return T("plus_device_unavailable") .. (detail and ("\n\n" .. detail) or "") .. reason
 end
 
@@ -11212,10 +11219,10 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         local current = DEREVERB_WORKFLOW.findPlusDevice(mode, selected, RUNTIME_PLUS_DEVICES)
         local unavailable = {}
         for _, row in ipairs(choices) do
-            if row.type == "directml_unavailable" then unavailable[#unavailable + 1] = row end
+            if DEREVERB_WORKFLOW.plusRowBlocked(row) then unavailable[#unavailable + 1] = row end
         end
         for _, row in ipairs(choices) do
-            if row.type ~= "directml_unavailable" then
+            if not DEREVERB_WORKFLOW.plusRowBlocked(row) then
             local label
             if row.id == "auto" then
                 if row.type == "rocm" or row.type == "cuda" or row.type == "mps" or row.type == "directml" then
@@ -11255,7 +11262,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         -- Greyed out and not clickable, with the reason visible without hovering.
         for _, row in ipairs(unavailable) do
             local label = string.format(T("plus_row_unavailable"), MAIN_CONTEXT.shortGpuName(row.name))
-            local reason = T(row.name:find("780M", 1, true) and "plus_780m_unavailable" or "plus_gpu_unsupported")
+            local reason = T(DEREVERB_WORKFLOW.plusBlockedReasonKey(row))
             local top = deviceY
             gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 0.55)
             gfx.rect(col4X, deviceY, deviceBoxW, S(20), 0)

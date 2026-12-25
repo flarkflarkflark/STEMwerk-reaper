@@ -393,14 +393,93 @@ class DirectmlDeviceUnavailable(ValueError):
     """torch-directml could not enumerate the requested adapter."""
 
 
-def directml_capability_error(name):
-    """Describe why an adapter cannot run the Plus models, or None.
+# The Plus models need about 10 GB of video memory. A card reports a little less than it is sold
+# with (a 16 GB RX 9070 reports 15.87 GiB), so the limit sits between the 10 GB and 12 GB classes.
+PLUS_MIN_DEDICATED_BYTES = 11 * 1024 ** 3
+
+
+def dxgi_dedicated_memory():
+    """Return (adapter name, dedicated video memory in bytes) from DXGI; empty when it cannot be read."""
+    if platform.system() != "Windows":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Guid(ctypes.Structure):
+            _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD),
+                        ("d", ctypes.c_ubyte * 8)]
+
+        class AdapterDesc(ctypes.Structure):  # DXGI_ADAPTER_DESC1
+            _fields_ = [("Description", ctypes.c_wchar * 128), ("VendorId", wintypes.UINT),
+                        ("DeviceId", wintypes.UINT), ("SubSysId", wintypes.UINT), ("Revision", wintypes.UINT),
+                        ("DedicatedVideoMemory", ctypes.c_size_t), ("DedicatedSystemMemory", ctypes.c_size_t),
+                        ("SharedSystemMemory", ctypes.c_size_t), ("LuidLow", wintypes.DWORD),
+                        ("LuidHigh", wintypes.LONG), ("Flags", wintypes.UINT)]
+
+        def method(pointer, index, *argtypes):
+            table = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)(table[index])
+
+        iid = Guid(0x770AAE78, 0xF26F, 0x4DBA,  # IDXGIFactory1
+                   (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+        factory = ctypes.c_void_p()
+        if ctypes.WinDLL("dxgi").CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)):
+            return []
+        adapters = []
+        try:
+            enum_adapters = method(factory, 12, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))
+            for index in range(64):
+                adapter = ctypes.c_void_p()
+                if enum_adapters(factory, index, ctypes.byref(adapter)):
+                    break
+                try:
+                    desc = AdapterDesc()
+                    if not method(adapter, 10, ctypes.POINTER(AdapterDesc))(adapter, ctypes.byref(desc)):
+                        adapters.append((desc.Description, int(desc.DedicatedVideoMemory)))
+                finally:
+                    method(adapter, 2)(adapter)  # Release
+        finally:
+            method(factory, 2)(factory)
+        return adapters
+    except (AttributeError, OSError, ValueError):
+        return []
+
+
+def dedicated_video_memory(name):
+    """Bytes of dedicated video memory of the adapter with this name, or None when unknown.
+
+    torch-directml gives only a name. Cards that share a name can differ in memory, so the smallest counts.
+    """
+    wanted = str(name).split("\x00")[0].strip().casefold()
+    sizes = [size for found, size in dxgi_dedicated_memory() if found.strip().casefold() == wanted]
+    return min(sizes) if sizes and min(sizes) > 0 else None
+
+
+def directml_capability_problem(name):
+    """Why an adapter cannot run the Plus models: "adapter", "low_memory", "memory_unknown" or None.
 
     torch-directml crashes or resets the driver on the Radeon 780M with ViperX, and other integrated
-    adapters are untested, so only discrete Radeon RX adapters are accepted.
+    adapters are untested, so only discrete Radeon RX adapters with enough memory are accepted. A memory
+    size that cannot be read counts as not enough.
     """
     if not re.search(r"\bradeon\s+rx\b", str(name), re.IGNORECASE):
+        return "adapter"
+    memory = dedicated_video_memory(name)
+    if memory is None:
+        return "memory_unknown"
+    return "low_memory" if memory < PLUS_MIN_DEDICATED_BYTES else None
+
+
+def directml_capability_error(name):
+    """Describe why an adapter cannot run the Plus models, or None."""
+    problem = directml_capability_problem(name)
+    if problem == "adapter":
         return f"is {name}, expected a discrete AMD Radeon RX adapter"
+    if problem == "low_memory":
+        return f"is {name} with less than 12 GB of dedicated video memory; these models need about 10 GB"
+    if problem == "memory_unknown":
+        return f"is {name}, and its dedicated video memory size could not be read"
     return None
 
 

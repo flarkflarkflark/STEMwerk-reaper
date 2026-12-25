@@ -18,10 +18,21 @@ sys.path.insert(0, str(REAPER / "vendor" / "stemwerk-core" / "src"))
 from stemwerk_core import devices as core_devices  # noqa: E402
 
 ADAPTERS = ["AMD Radeon RX 9070\x00", "AMD Radeon 780M Graphics\x00"]
+GIB = 1024 ** 3
+RX9070_BYTES = 17043542016  # what DXGI reports for the 16 GB card
+REAL_DXGI = core_devices.dxgi_dedicated_memory
 
 
 @pytest.fixture
-def directml(monkeypatch):
+def video_memory(monkeypatch):
+    sizes = {"AMD Radeon RX 9070": RX9070_BYTES, "AMD Radeon RX 7800 XT": RX9070_BYTES,
+             "AMD Radeon 780M Graphics": 441675776}
+    monkeypatch.setattr(core_devices, "dxgi_dedicated_memory", lambda: list(sizes.items()))
+    return sizes
+
+
+@pytest.fixture
+def directml(monkeypatch, video_memory):
     names = list(ADAPTERS)
     module = types.ModuleType("torch_directml")
     module.device_count = lambda: len(names)
@@ -101,6 +112,7 @@ def test_unsupported_gpus_are_reported_as_unavailable(worker, directml):
         ("vocal_dereverb", "directml:1", "AMD Radeon 780M Graphics"),
     ]
     assert all(row[3].isalnum() for row in rows)
+    assert {row[4] for row in rows} == {"directml_unavailable"}  # the 780M keeps its own reason
 
 
 def test_explicit_selection_is_verified_against_the_reported_identity(worker, directml):
@@ -118,6 +130,51 @@ def test_runtime_without_the_qualified_build_offers_no_gpu(worker):
     assert list(worker._plus_device_records()) == []
     with pytest.raises(ValueError, match="vocals_hq_device_unsupported"):
         worker._resolve_plus_device("directml:0", "", "vocals_hq")
+
+
+@pytest.mark.parametrize("size,problem", [
+    (8 * GIB, "low_memory"),
+    (10 * GIB, "low_memory"),
+    (int(11.9 * GIB), None),  # a 12 GB card
+    (RX9070_BYTES, None),
+    (0, "memory_unknown"),
+    (None, "memory_unknown"),
+])
+def test_video_memory_decides_whether_a_radeon_rx_is_accepted(video_memory, size, problem):
+    video_memory.pop("AMD Radeon RX 9070")
+    if size is not None:
+        video_memory["AMD Radeon RX 9070"] = size
+    assert core_devices.directml_capability_problem("AMD Radeon RX 9070\x00") == problem
+
+
+def test_cards_that_share_a_name_count_with_the_smallest_memory(monkeypatch):
+    name = "AMD Radeon RX 9060 XT"
+    monkeypatch.setattr(core_devices, "dxgi_dedicated_memory", lambda: [(name, 16 * GIB), (name, 8 * GIB)])
+    assert core_devices.directml_capability_problem(name) == "low_memory"
+
+
+@pytest.mark.parametrize("size,kind,message", [
+    (8 * GIB, "directml_unavailable_low_memory", "less than 12 GB"),
+    (None, "directml_unavailable_memory_unknown", "could not be read"),
+])
+def test_radeon_without_enough_memory_runs_auto_on_the_cpu_and_refuses_it_explicitly(
+        worker, directml, video_memory, size, kind, message):
+    del directml[1]  # only the RX card
+    video_memory.pop("AMD Radeon RX 9070")
+    if size is not None:
+        video_memory["AMD Radeon RX 9070"] = size
+    assert {row[1] for row in worker._plus_device_records()} == {"cpu"}
+    assert worker._resolve_plus_device("auto", "", "vocals_hq", "cpu") == ("cpu", "cpu")
+    assert [(row[1], row[4]) for row in worker._plus_directml_unavailable_records()] == [("directml:0", kind)] * 2
+    for workflow in ("vocals_hq", "vocal_dereverb"):
+        with pytest.raises(ValueError, match=f"{workflow}_device_unsupported:.*{message}"):
+            worker._resolve_plus_device("directml:0", "", workflow)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="DXGI is a Windows interface")
+def test_dxgi_reports_the_adapters_of_this_pc():
+    adapters = REAL_DXGI()
+    assert adapters and all(isinstance(name, str) and name and size >= 0 for name, size in adapters)
 
 
 @pytest.mark.parametrize("mode,route", [

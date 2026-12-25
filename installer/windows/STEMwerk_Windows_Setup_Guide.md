@@ -70,6 +70,7 @@ STEMwerk does not download the Vocals HQ and Vocal De-Reverb models. In the inst
 
 - These two run on an AMD Radeon RX card or on the CPU. On other graphics cards, including NVIDIA and integrated Radeon graphics, they use the CPU, which is much slower.
 - On a Radeon 780M they are shown as not available, because DirectML crashes on these models. `Auto` uses the CPU. The other workflows can still use the 780M.
+- A Radeon RX card with less than 12 GB of dedicated video memory is treated the same way, because these models need about 10 GB.
 - Only the Radeon RX 9070 was tested. On any card, STEMwerk compares the first block with the CPU. If they differ it stops and imports nothing; choose `CPU` then.
 
 ## Setup and repair
