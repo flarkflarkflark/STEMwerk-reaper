@@ -10822,7 +10822,7 @@ function drawMainDialogModalOverlay()
         local piInputX  = (gfx.w - piBoxW) / 2 + piTxtX
         local piInputW  = piBoxW - piTxtX - piPad        -- full-width inside box
         local piFieldW  = piInputW - piClearW - S(4)
-        local piHintH   = UI_PATH_INPUT.hasClipboard() and 0 or piLineH
+        local piHintH   = UI_PATH_INPUT.canPaste() and 0 or piLineH
         local piBoxH    = piPad + piTopBar + S(10) + piTitleH + S(8)
                         + (#piLines * piLineH) + S(10)
                         + piLineH + piInputH + S(4)      -- label + field
@@ -10978,8 +10978,9 @@ function drawMainDialogModalOverlay()
         end
         if piBrowseHov and piRel and piWas then
             GUI.modalWasMouseDown = false
-            local dir = UI_PATH_INPUT.browseForFolder(ps.value)
-            if dir then ps.value = dir; ps.cursor = #dir; ps.allSelected = false end
+            local dir, why = UI_PATH_INPUT.browseForFolder(ps.value)
+            if dir then ps.value = dir; ps.cursor = #dir; ps.allSelected = false
+            elseif why == "failed" then modal.message, modal.icon = T("custom_folder_picker_failed"), "warning" end
         elseif piOkHov and piRel and piWas then
             local sv, fn = ps.value, modal.onSubmit
             GUI.modal = nil
@@ -14258,16 +14259,29 @@ openDialogWarning = function(title, message)
     GUI.modalWasMouseDown = false
 end
 
-openCustomFolderDialogManual = function()
+-- The stored custom folder, when this run could not use it; nil when it can.
+function HELPERS.unusableCustomFolder(settings)
+    if tostring(settings.stemFileDestination) ~= "custom" then return nil end
+    local dir = HELPERS.trimString(SETTINGS.customStemDir)
+    if dir == "" or UI_PATH_INPUT.isUsableFolder(dir) then return nil end
+    return dir
+end
+
+openCustomFolderDialogManual = function(notice, typed)
     GUI.modal = {
         mode = "path_input",
         title = HELPERS.getCustomFolderPromptTitle(),
-        message = HELPERS.getStemFilesCustomPathTooltip(),
+        message = notice or HELPERS.getStemFilesCustomPathTooltip(),
         inputLabel = HELPERS.getCustomFolderPromptLabel(),
-        inputValue = tostring(SETTINGS.customStemDir or ""),
-        icon = "info",
+        inputValue = tostring(typed or SETTINGS.customStemDir or ""),
+        icon = notice and "warning" or "info",
         onSubmit = function(value)
-            SETTINGS.customStemDir = HELPERS.trimString(value)
+            value = UI_PATH_INPUT.cleanPathText(value)
+            if value ~= "" and not UI_PATH_INPUT.acceptTypedFolder(value) then
+                openCustomFolderDialogManual(T("custom_folder_invalid"), value)
+                return
+            end
+            SETTINGS.customStemDir = value
             saveSettings()
         end,
     }
@@ -14276,10 +14290,12 @@ end
 
 openCustomFolderDialog = function()
     if UI_PATH_INPUT.hasBrowse() then
-        local dir = UI_PATH_INPUT.browseForFolder(SETTINGS.customStemDir or "")
-        if dir and dir ~= "" then
-            SETTINGS.customStemDir = HELPERS.trimString(dir)
+        local dir, why = UI_PATH_INPUT.browseForFolder(SETTINGS.customStemDir or "")
+        if dir then
+            SETTINGS.customStemDir = dir
             saveSettings()
+        elseif why == "failed" then
+            openCustomFolderDialogManual(T("custom_folder_picker_failed"))
         end
         return
     end
@@ -14335,6 +14351,10 @@ canStartProcessingFromDialog = function()
 
     if tostring(startSettings.stemFileDestination or "temp") == "custom" and HELPERS.trimString(SETTINGS.customStemDir) == "" then
         openDialogWarning(HELPERS.getStemFilesWarningTitle(), HELPERS.getStemFilesMissingCustomWarning())
+        return false
+    end
+    if HELPERS.unusableCustomFolder(startSettings) then
+        openCustomFolderDialogManual(T("custom_folder_invalid"))
         return false
     end
 
@@ -26763,6 +26783,19 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
         showMessage(HELPERS.getStemFilesWarningTitle(), HELPERS.getStemFilesMissingCustomWarning(), "warning")
         setWorkflowContextForRun(nil)
         isProcessingActive = false
+        return
+    end
+    -- A toolbar action has no window yet: open it to ask for a usable folder.
+    -- Not between the jobs of a queue, which would drop the finished ones.
+    if not (PLUS_QUEUE and PLUS_QUEUE.pendingMode)
+        and HELPERS.unusableCustomFolder(MAIN_CONTEXT.effectiveSettings(SETTINGS, plusSpec and workflowModeState or nil)) then
+        if OS == "Windows" and progressState.windowOpen then
+            closeProcessingWindow()
+        end
+        setWorkflowContextForRun(nil)
+        isProcessingActive = false
+        openCustomFolderDialogManual(T("custom_folder_invalid"))
+        showStemSelectionDialog()
         return
     end
     -- Save playback state to restore after processing
