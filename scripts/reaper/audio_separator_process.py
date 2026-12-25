@@ -8,6 +8,7 @@ Progress output (stdout):
 """
 
 import argparse
+import contextlib
 from contextlib import contextmanager
 import gc
 import importlib
@@ -5977,6 +5978,21 @@ class _ViperXChunkLog:
         return written
 
 
+@contextlib.contextmanager
+def _report_directml_selfcheck(stage, percent):
+    """Say that the CPU is checking the graphics card while the first block is compared."""
+    separator = sys.modules.get("stemwerk_core.separator")
+    if separator is None:
+        yield
+        return
+    separator.directml_selfcheck_listener = lambda _label: emit_progress(
+        percent(), f"{stage}: checking the graphics card with the processor")
+    try:
+        yield
+    finally:
+        separator.directml_selfcheck_listener = None
+
+
 def _demix_viperx_with_progress(engine, mix, device, stage, ceiling):
     from contextlib import redirect_stderr
 
@@ -5998,7 +6014,8 @@ def _demix_viperx_with_progress(engine, mix, device, stage, ceiling):
             return engine.demix(mix)
     engine.chunk_progress = completed
     try:
-        return engine.demix(mix)
+        with _report_directml_selfcheck(stage, lambda: last_percent):
+            return engine.demix(mix)
     finally:
         engine.chunk_progress = None
 
@@ -6199,7 +6216,7 @@ def _run_vocal_dereverb_foxjoy(vocals, stage_dir, model, device, **gpu_options):
     sep.on_phase = on_phase
     sep.on_local_mdx_chunk = on_chunk
     try:
-        with _working_directory(stage_dir):
+        with _working_directory(stage_dir), _report_directml_selfcheck(stage, lambda: last_percent):
             result = sep.separate(vocals, str(stage_dir), stems=DEREVERB_EXPECTED_STEMS)
     finally:
         _emit_normal_runtime_evidence(sep)

@@ -253,6 +253,22 @@ def test_silent_blocks_are_not_used_for_the_comparison():
         checked(torch.ones(1, 2, 1024))
 
 
+def test_the_check_is_announced_before_the_processor_pass():
+    torch, checked, _network, reference = _checked_network()
+    from stemwerk_core import separator
+
+    seen = []
+    separator.directml_selfcheck_listener = lambda label: seen.append((label, reference.blocks))
+    try:
+        checked(torch.zeros(1, 2, 1024))
+        assert seen == []
+        checked(torch.ones(1, 2, 1024))
+        checked(torch.ones(1, 2, 1024))
+    finally:
+        separator.directml_selfcheck_listener = None
+    assert seen == [("local_roformer", 0)]
+
+
 def test_first_block_of_another_shape_is_refused():
     torch, checked, network, _reference = _checked_network()
     network.forward = lambda block: block[..., :-1]

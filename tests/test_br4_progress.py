@@ -122,6 +122,8 @@ for _, language in ipairs({"en", "nl", "de"}) do
     local published = "Stage 2/2 - De-Reverb: three outputs validated and published"
     assert(workflow.plusActivityText(combined, published, 100, "2:02", i18n.T):find(validating, 1, true))
     assert(workflow.plusActivityText(standalone, "Vocals HQ: outputs validated", 100, "1:00", i18n.T):find(validating, 1, true))
+    local checking = "Stage 1/2 - Vocals HQ: checking the graphics card with the processor"
+    assert(workflow.plusActivityText(combined, checking, 15, "0:20", i18n.T):find(translations[language].plus_progress_gpu_check, 1, true))
     local silent = "Stage 2/2 - De-Reverb: digital silence, writing silent vocal stems"
     assert(workflow.plusActivityText(combined, silent, 98, "2:01", i18n.T):find(translations[language].plus_progress_silence, 1, true))
     local foxjoy = "Stage 2/2 - De-Reverb: processing FoxJoy audio"

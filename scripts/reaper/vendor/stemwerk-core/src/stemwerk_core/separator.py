@@ -388,6 +388,11 @@ _DIRECTML_SELFCHECK_FLOOR_DB = 60.0
 _DIRECTML_SELFCHECK_SIGNAL_RMS = 1e-3
 
 
+# Set by the caller to report the first-block check: the CPU pass can take half
+# a minute, and no block count moves while it runs.
+directml_selfcheck_listener = None
+
+
 def _check_first_directml_block(network, reference, label):
     """Run a CPU copy beside the adapter on the first block that has a signal. Later blocks are not compared."""
     import torch
@@ -404,6 +409,8 @@ def _check_first_directml_block(network, reference, label):
             if self.pending:
                 source = block.detach().cpu()
                 if float(source.double().pow(2).mean().sqrt()) > _DIRECTML_SELFCHECK_SIGNAL_RMS:
+                    if directml_selfcheck_listener is not None:
+                        directml_selfcheck_listener(label)
                     expected = self.pending[0](source).double()
                     actual = output.detach().cpu().double()
                     if actual.shape != expected.shape:
