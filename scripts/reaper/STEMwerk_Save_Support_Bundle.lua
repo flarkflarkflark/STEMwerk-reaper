@@ -426,7 +426,7 @@ local function sanitizeAbsolutePathToken(token)
     if artifactKind == "media" then
         return (isTempPath and "[TEMP_AUDIO_FILE]" or "[MEDIA_FILE]") .. suffix
     end
-    if lower:match("%.rpp$") then
+    if lower:match("%.rpp$") or lower:match("%.rpp%-bak$") then
         return "[PROJECT_FILE]" .. suffix
     end
     if isTempPath then
@@ -490,36 +490,69 @@ end
 
 local function sanitizeTextContent(text)
     local sanitized = tostring(text or "")
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Ww][Aa][Vv])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Ff][Ll][Aa][Cc])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Mm][Pp]3)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Aa][Ii][Ff][Ff]?)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Mm]4[Aa])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Oo][Gg][Gg])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Oo][Pp][Uu][Ss])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Mm][Pp]4)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Mm][Oo][Vv])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Ww][Aa][Vv])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Ff][Ll][Aa][Cc])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Mm][Pp]3)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Aa][Ii][Ff][Ff]?)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Mm]4[Aa])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Oo][Gg][Gg])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Oo][Pp][Uu][Ss])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Mm][Pp]4)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Mm][Oo][Vv])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub('"([A-Za-z]:[/\\][^"\r\n]+)"', function(path)
-        return '"' .. sanitizeAbsolutePathToken(path) .. '"'
-    end)
-    sanitized = sanitized:gsub('"(/[^"\r\n]+)"', function(path)
-        return '"' .. sanitizeAbsolutePathToken(path) .. '"'
-    end)
-    sanitized = sanitized:gsub("'([A-Za-z]:[/\\][^'\r\n]+)'", function(path)
-        return "'" .. sanitizeAbsolutePathToken(path) .. "'"
-    end)
-    sanitized = sanitized:gsub("'(/[^'\r\n]+)'", function(path)
-        return "'" .. sanitizeAbsolutePathToken(path) .. "'"
-    end)
+    -- Quoted paths first: the quotes say exactly where each one ends.
+    local function quotedPaths(quote)
+        for _, start in ipairs({"[A-Za-z]:[/\\]", "\\\\", "/"}) do
+            sanitized = sanitized:gsub(quote .. "(" .. start .. "[^" .. quote .. "\r\n]+)" .. quote, function(path)
+                return quote .. sanitizeAbsolutePathToken(path) .. quote
+            end)
+        end
+    end
+    quotedPaths('"')
+    quotedPaths("'")
+    -- Without quotes a path may still hold spaces, apostrophes and brackets, so a media or
+    -- project file is hidden from where its path starts to where its extension ends.
+    local endings = {"rpp%-bak", "rpp"}
+    for i = 1, #MEDIA_PATH_EXTENSIONS do endings[#endings + 1] = MEDIA_PATH_EXTENSIONS[i] end
+    local function nextStart(line, from)
+        for i = from, #line do
+            local c, before = line:sub(i, i), i > 1 and line:sub(i - 1, i - 1) or " "
+            if (c:match("%a") and line:find("^:[/\\]", i + 1) and not before:match("%w"))
+                or (before:match("[%s=:%(%[{,]")
+                    and (line:find("^\\\\[^\\%s]", i) or line:find("^/+[^/%s]", i))) then
+                return i
+            end
+        end
+    end
+    local function hidePaths(line)
+        local lower, out, done = line:lower(), {}, 1
+        local named = lower:find(".rpp", 1, true)
+        for i = 1, #MEDIA_PATH_EXTENSIONS do
+            named = named or lower:find("." .. MEDIA_PATH_EXTENSIONS[i], 1, true)
+        end
+        if not named then return line end -- Most log lines name no such file.
+        local first = nextStart(line, 1)
+        while first do
+            -- This path cannot reach past the next one, a command option or a character no name has here.
+            local limit = #line
+            for _, stop in ipairs({"%s+/[^/%s]", "%s+%a:[/\\]", "%s+\\\\", "%s+%-%-%a", "%s+%->", "[<>\"|*]"}) do
+                local at = line:find(stop, first + 1)
+                if at and at - 1 < limit then limit = at - 1 end
+            end
+            local segment, last = lower:sub(1, limit), nil
+            for _, ending in ipairs(endings) do
+                local from = first
+                while true do
+                    local at, stop = segment:find("%." .. ending .. "%f[^%w]", from)
+                    if not at then break end
+                    if not last or stop > last then last = stop end
+                    from = stop + 1
+                end
+            end
+            if last then
+                for _, extra in ipairs({"^%.ffmpeg%.log", "^%.reapeaks"}) do
+                    local _, stop = lower:find(extra, last + 1)
+                    if stop then last = stop end
+                end
+                out[#out + 1] = line:sub(done, first - 1) .. sanitizeAbsolutePathToken(line:sub(first, last))
+                done = last + 1
+            end
+            first = nextStart(line, last and last + 1 or first + 1)
+        end
+        out[#out + 1] = line:sub(done)
+        return table.concat(out)
+    end
+    sanitized = sanitized:gsub("[^\r\n]+", hidePaths)
     -- Handle unquoted occurrences of a runtime home root that contains whitespace
     -- (for example "D:\Custom Profiles\Jane Doe\..."), which whitespace-delimited
     -- token matching below would otherwise split before classifyHomeRoot sees it.
@@ -2747,6 +2780,10 @@ end
 -- Provisioning receipts are bounded provenance, independent of inference evidence.
 PROVISIONING = { maxReceiptBytes = 65536, maxAttempts = 128, maxDepth = 32,
     maxTotalBytes = 2 * 1024 * 1024, maxEdges = 512 }
+-- The names Component Setup writes (stemwerk_component_setup.py).
+PROVISIONING.backends = {cpu=true, cuda=true, rocm=true, directml=true, mps=true}
+PROVISIONING.drumModes = {["drumsep-runtime"]=true, ["drumsep-rocm-runtime"]=true,
+    ["drumsep-cuda-runtime"]=true, ["drumsep-directml-runtime"]=true}
 
 function PROVISIONING.validId(id)
     return type(id) == "string" and #id == 32 and not id:find("[^0-9a-f]")
@@ -2757,7 +2794,9 @@ function PROVISIONING.safeFile(path)
     -- state directories, receipts and logs are never followed into the bundle.
     if OS == "Windows" then
         local literal = path:gsub("'", "''")
-        local rc, out = execPowerShell("$p = Get-Item -LiteralPath '" .. literal .. "' -ErrorAction Stop; " ..
+        -- UTF-8 out: a hidden console would otherwise return a name like Jörg in the OEM code page.
+        local rc, out = execPowerShell("[Console]::OutputEncoding = [Text.Encoding]::UTF8; " ..
+            "$p = Get-Item -LiteralPath '" .. literal .. "' -ErrorAction Stop; " ..
             "$f = $p.FullName; while ($p) { if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }; $p = $p.Parent }; Write-Output $f", 5000)
         return rc == 0 and normalizePath(trim(out)) == normalizePath(path)
     end
@@ -2786,7 +2825,7 @@ function PROVISIONING.context(runtimeBase)
         now = os.date("!%Y-%m-%dT%H:%M:%SZ"), runtimeBase = runtimeBase }
     local root = INSTALL.scriptsDir or SCRIPT_DIR
     local paths = {
-        SOURCE_SHA256 = "STEMwerk_Bootstrap_Linux.sh",
+        SOURCE_SHA256 = OS == "Windows" and "STEMwerk_Bootstrap_Windows.ps1" or "STEMwerk_Bootstrap_Linux.sh",
         SETUP_SOURCE_SHA256 = "_internal/stemwerk_component_setup.py",
         POLICY_SOURCE_SHA256 = "_internal/stemwerk_components.json",
         WHEEL_CACHE_SOURCE_SHA256 = "_internal/stemwerk_wheel_cache.py",
@@ -2848,12 +2887,12 @@ function PROVISIONING.validate(receipt, context, runtimeState, component, seen, 
     seen[id] = true
     local allowed = {normal_stems=true, drum_separation=true, vocals_hq=true, vocal_dereverb=true}
     if not allowed[receipt.COMPONENT] or (component and receipt.COMPONENT ~= component) then return "component_identity_mismatch" end
-    if not ({cpu=true, cuda=true, rocm=true})[receipt.BACKEND] then return "invalid_backend" end
+    if not PROVISIONING.backends[receipt.BACKEND] then return "invalid_backend" end
     local mode, status = receipt.MODE, receipt.STATUS
-    if not ({["component-apply"]=true, ["component-verify"]=true, ["component-main"]=true,
-        ["drumsep-runtime"]=true, ["drumsep-rocm-runtime"]=true, ["component-deselected"]=true})[mode] then return "invalid_mode" end
+    if not (({["component-apply"]=true, ["component-verify"]=true, ["component-main"]=true,
+        ["component-deselected"]=true})[mode] or PROVISIONING.drumModes[mode]) then return "invalid_mode" end
     if (mode == "component-main" and receipt.COMPONENT ~= "normal_stems")
-        or ((mode == "drumsep-runtime" or mode == "drumsep-rocm-runtime") and receipt.COMPONENT ~= "drum_separation") then
+        or (PROVISIONING.drumModes[mode] and receipt.COMPONENT ~= "drum_separation") then
         return "component_identity_mismatch"
     end
     local historicalSource = false
@@ -2898,7 +2937,7 @@ function PROVISIONING.validate(receipt, context, runtimeState, component, seen, 
         if linked.ATTEMPT_ID ~= ref.id or linked.SCHEMA ~= "1" or linked.COMPONENT ~= receipt.COMPONENT then return "referenced_identity_mismatch" end
         if ref.key == "CHILD_ATTEMPT_ID" or ref.key == "CHILD_ATTEMPT_IDS" then
             if not childSeen[ref.id] then children[#children+1] = linked; childSeen[ref.id] = true end
-            if linked.PARENT_ATTEMPT_ID ~= id or not ({["component-main"]=true, ["drumsep-runtime"]=true, ["drumsep-rocm-runtime"]=true})[linked.MODE]
+            if linked.PARENT_ATTEMPT_ID ~= id or not (linked.MODE == "component-main" or PROVISIONING.drumModes[linked.MODE])
                 or (linked.BACKEND ~= receipt.BACKEND and not (receipt.COMPONENT == "drum_separation" and receipt.BACKEND == "rocm" and linked.BACKEND == "cpu")) then
                 return "invalid_parent_child_relationship"
             end

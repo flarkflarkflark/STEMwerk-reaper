@@ -594,11 +594,8 @@ def test_existing_placeholder_behavior_and_source_ordering_are_unchanged(tmp_pat
     source = SUPPORT_BUNDLE.read_text(encoding="utf-8")
     cases = [
         (HOME_ROOTS["Linux"] + "/StemwerkStems/vocals.wav", "[MEDIA_FILE]"),
-        # Quoted token with spaces: the media-extension gsub runs first and its
-        # class excludes whitespace, so only the post-space suffix classifies;
-        # the home segment now redacts through the quoted-token gsub. Pre-fix
-        # this line carried the username verbatim.
-        ('"' + HOME_ROOTS["macOS"] + '/Music/My Tracks/drums.flac"', '"[HOME_DIR]/Music/My Tracks[MEDIA_FILE]"'),
+        # Quoted token with spaces: the quotes bound the path, so no folder of it stays.
+        ('"' + HOME_ROOTS["macOS"] + '/Music/My Tracks/drums.flac"', '"[MEDIA_FILE]"'),
         (HOME_ROOTS["Windows"] + "\\Downloads\\song.mp3", "[MEDIA_FILE]"),
         ("/tmp/STEMwerk_temp_run_01/state/x.env", "[STEMWERK_TEMP_DIR]/state/x.env"),
         (HOME_ROOTS["Linux"] + "/project/mix.rpp", "[PROJECT_FILE]"),
