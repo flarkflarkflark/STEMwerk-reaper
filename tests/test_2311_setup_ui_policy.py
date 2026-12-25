@@ -474,7 +474,7 @@ def test_installer_finished_page_no_longer_offers_check_or_repair_in_reaper() ->
     assert "LText('- Use STEMwerk: Setup to check the runtime (Check only). " in section
     assert "re-run this STEMwerk installer to repair it." in section, "EN finished-page text must point to the external installer for repair"
     assert "voer deze STEMwerk-installer opnieuw uit om te herstellen." in section, "NL finished-page text must point to the external installer for repair"
-    assert "fuehre diesen STEMwerk-Installer erneut aus, um sie zu reparieren." in section, "DE finished-page text must point to the external installer for repair"
+    assert "führe diesen STEMwerk-Installer erneut aus, um sie zu reparieren." in section, "DE finished-page text must point to the external installer for repair"
 
 
 def test_windows_guide_still_correctly_points_repair_at_the_installer() -> None:

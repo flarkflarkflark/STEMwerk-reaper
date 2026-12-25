@@ -143,7 +143,7 @@ def test_welcome_no_longer_claims_a_clean_setup_only():
     [
         "This installer will guide you through installing or repairing STEMwerk.",
         "Deze installer begeleidt je bij het installeren of herstellen van STEMwerk.",
-        "Dieser Installer fuehrt dich durch die Installation oder Reparatur von STEMwerk.",
+        "Dieser Installer führt dich durch die Installation oder Reparatur von STEMwerk.",
     ],
 )
 def test_welcome_intro_states_install_or_repair_in_all_three_languages(needle):
@@ -416,7 +416,7 @@ def test_size_scan_uses_existing_localized_status_detail_without_fake_progress()
     for label in (
         "Calculating installed size...",
         "Installatiegrootte wordt berekend...",
-        "Installierte Groesse wird berechnet...",
+        "Installierte Größe wird berechnet...",
     ):
         assert label in localizer
 
@@ -426,7 +426,7 @@ def test_size_scan_uses_existing_localized_status_detail_without_fake_progress()
     [
         "- Use STEMwerk: Setup to check the runtime (Check only). If it reports a problem, re-run this STEMwerk installer to repair it.",
         "- Gebruik STEMwerk: Setup om de runtime te controleren (Check only). Meldt dat een probleem, voer deze STEMwerk-installer opnieuw uit om te herstellen.",
-        "- Nutze STEMwerk: Setup, um die Runtime zu pruefen (Check only). Meldet das ein Problem, fuehre diesen STEMwerk-Installer erneut aus, um sie zu reparieren.",
+        "- Nutze STEMwerk: Setup, um die Runtime zu prüfen (Check only). Meldet das ein Problem, führe diesen STEMwerk-Installer erneut aus, um sie zu reparieren.",
     ],
 )
 def test_protected_check_only_and_installer_repair_guidance_remains(needle):
@@ -588,7 +588,7 @@ def test_ready_memo_disk_space_line_localized_in_all_three_languages():
         assert needle in body
     for needle in ("required", "vereist", "erforderlich"):
         assert needle in body
-    for needle in ("available", "beschikbaar", "verfuegbar"):
+    for needle in ("available", "beschikbaar", "verfügbar"):
         assert needle in body
     for needle in (
         "NOT ENOUGH SPACE",

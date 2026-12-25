@@ -549,11 +549,11 @@ begin
   ImportDirButton.OnClick := @BrowseImportDirClick;
   // The exact names a folder of one's own must use.
   CreatePageText(OptionsPage, 'model_bs_roformer_ep_317_sdr_12.9755.ckpt, model_bs_roformer_ep_317_sdr_12.9755.yaml, Reverb_HQ_By_FoxJoy.onnx',
-    ScaleY(208), ScaleY(28)).Font.Size := 7;
+    ScaleY(176), ScaleY(28)).Font.Size := 7;
 
   ReverifyCheck := TNewCheckBox.Create(OptionsPage);
   ReverifyCheck.Parent := OptionsPage.Surface;
-  ReverifyCheck.SetBounds(0, ScaleY(190), OptionsPage.SurfaceWidth, ScaleY(17));
+  ReverifyCheck.SetBounds(0, ScaleY(208), OptionsPage.SurfaceWidth, ScaleY(17));
   ReverifyCheck.Caption := LText('Reinstall and verify even if nothing has changed',
     'Ook zonder wijzigingen opnieuw installeren en controleren',
     'Auch ohne Änderungen neu installieren und prüfen');

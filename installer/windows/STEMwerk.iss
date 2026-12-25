@@ -694,7 +694,7 @@ begin
   else if Source = 'existing' then
     Result := LText('Reused', 'Hergebruikt', 'Wiederverwendet')
   else if Source <> '' then
-    Result := LText('Not confirmed', 'Niet bevestigd', 'Nicht bestaetigt')
+    Result := LText('Not confirmed', 'Niet bevestigd', 'Nicht bestätigt')
   else
     Result := LText('Unknown', 'Onbekend', 'Unbekannt');
 end;
@@ -726,7 +726,7 @@ begin
   Result :=
     LText('STEMwerk setup completed.', 'STEMwerk setup voltooid.', 'STEMwerk Setup abgeschlossen.') +
     ' (' + VersionTag + ')' + #13#10 +
-    LText('- Use STEMwerk: Setup to check the runtime (Check only). If it reports a problem, re-run this STEMwerk installer to repair it.', '- Gebruik STEMwerk: Setup om de runtime te controleren (Check only). Meldt dat een probleem, voer deze STEMwerk-installer opnieuw uit om te herstellen.', '- Nutze STEMwerk: Setup, um die Runtime zu pruefen (Check only). Meldet das ein Problem, fuehre diesen STEMwerk-Installer erneut aus, um sie zu reparieren.');
+    LText('- Use STEMwerk: Setup to check the runtime (Check only). If it reports a problem, re-run this STEMwerk installer to repair it.', '- Gebruik STEMwerk: Setup om de runtime te controleren (Check only). Meldt dat een probleem, voer deze STEMwerk-installer opnieuw uit om te herstellen.', '- Nutze STEMwerk: Setup, um die Runtime zu prüfen (Check only). Meldet das ein Problem, führe diesen STEMwerk-Installer erneut aus, um sie zu reparieren.');
 end;
 
 function FailedComponentsLine: string;
@@ -745,8 +745,8 @@ begin
     FailedComponentsLine +
     LText('Do not assume that any part is ready to use.', 'Ga er niet van uit dat een onderdeel klaar is voor gebruik.', 'Gehe nicht davon aus, dass ein Teil einsatzbereit ist.') + #13#10 + #13#10 +
     LText('What you can do:', 'Wat je kunt doen:', 'Was du tun kannst:') + #13#10 +
-    LText('- Check the setup log for the specific failure reason: ', '- Controleer het setup-log voor de exacte foutreden: ', '- Pruefe das Setup-Log auf den genauen Fehlergrund: ') + ExtractFileName(GetLogPath) + #13#10 +
-    LText('- Re-run this STEMwerk installer to try again.', '- Voer deze STEMwerk-installer opnieuw uit om het nogmaals te proberen.', '- Fuehre diesen STEMwerk-Installer erneut aus, um es erneut zu versuchen.');
+    LText('- Check the setup log for the specific failure reason: ', '- Controleer het setup-log voor de exacte foutreden: ', '- Prüfe das Setup-Log auf den genauen Fehlergrund: ') + ExtractFileName(GetLogPath) + #13#10 +
+    LText('- Re-run this STEMwerk installer to try again.', '- Voer deze STEMwerk-installer opnieuw uit om het nogmaals te proberen.', '- Führe diesen STEMwerk-Installer erneut aus, um es erneut zu versuchen.');
 end;
 
 function BuildFinishedSummaryText: string;
@@ -783,7 +783,7 @@ begin
     LText(
       'STEMwerk prepares the runtime, creates the Python environment, checks FFmpeg, and installs the core packages.',
       'STEMwerk bereidt de runtime voor, maakt de Python-omgeving aan, controleert FFmpeg, installeert kernpakketten en rondt Drum Kit offline-assets af.',
-      'STEMwerk bereitet die Runtime vor, erstellt die Python-Umgebung, prueft FFmpeg, installiert Kernpakete und richtet Drum-Kit-Offline-Assets ein.');
+      'STEMwerk bereitet die Runtime vor, erstellt die Python-Umgebung, prüft FFmpeg, installiert Kernpakete und richtet Drum-Kit-Offline-Assets ein.');
 end;
 
 function ExtractingStatusDetailText: string;
@@ -872,7 +872,7 @@ begin
     Result := LText(
       'Installing audio-separator into the venv. Pip may still be resolving dependencies or unpacking wheels.',
       'Audio-separator wordt in de venv geinstalleerd. Pip kan nog afhankelijkheden oplossen of wheels uitpakken.',
-      'Audio-separator wird in die venv installiert. Pip loest moeglicherweise noch Abhaengigkeiten auf oder entpackt Wheels.')
+      'Audio-separator wird in die venv installiert. Pip löst möglicherweise noch Abhängigkeiten auf oder entpackt Wheels.')
   else if Detail = 'Installing DirectML runtime packages (torch-directml and onnxruntime-directml).' then
     Result := LText(
       'Installing DirectML runtime packages (torch-directml and onnxruntime-directml).',
@@ -882,17 +882,17 @@ begin
     Result := LText(
       'Installing CUDA-enabled PyTorch packages into the venv.',
       'CUDA-geschikte PyTorch-pakketten worden in de venv geinstalleerd.',
-      'CUDA-faehige PyTorch-Pakete werden in die venv installiert.')
+      'CUDA-fähige PyTorch-Pakete werden in die venv installiert.')
   else if Detail = 'Installing the ONNX Runtime package required by the separator backend.' then
     Result := LText(
       'Installing the ONNX Runtime package required by the separator backend.',
       'Het ONNX Runtime-pakket dat nodig is voor de separator-backend wordt geinstalleerd.',
-      'Das fuer das Separator-Backend benoetigte ONNX-Runtime-Paket wird installiert.')
+      'Das für das Separator-Backend benötigte ONNX-Runtime-Paket wird installiert.')
   else if Detail = 'Installing the bundled stemwerk-core package into the Python environment.' then
     Result := LText(
       'Installing the bundled stemwerk-core package into the Python environment.',
       'Het meegeleverde stemwerk-core-pakket wordt in de Python-omgeving geinstalleerd.',
-      'Das gebuendelte stemwerk-core-Paket wird in die Python-Umgebung installiert.')
+      'Das gebündelte stemwerk-core-Paket wird in die Python-Umgebung installiert.')
   else if Detail = 'Creating the Python virtual environment used by STEMwerk.' then
     Result := LText(
       'Creating the Python virtual environment used by STEMwerk.',
@@ -902,17 +902,17 @@ begin
     Result := LText(
       'Installing Python for the STEMwerk runtime.',
       'Python voor de STEMwerk-runtime wordt geinstalleerd.',
-      'Python fuer die STEMwerk-Runtime wird installiert.')
+      'Python für die STEMwerk-Runtime wird installiert.')
   else if Detail = 'Installing bundled FFmpeg...' then
     Result := LText(
       'Installing bundled FFmpeg...',
       'Meegeleverde FFmpeg wordt geinstalleerd...',
-      'Gebuendeltes FFmpeg wird installiert...')
+      'Gebündeltes FFmpeg wird installiert...')
   else if Detail = 'Extracting bundled FFmpeg...' then
     Result := LText(
       'Extracting bundled FFmpeg...',
       'Meegeleverde FFmpeg wordt uitgepakt...',
-      'Gebuendeltes FFmpeg wird entpackt...')
+      'Gebündeltes FFmpeg wird entpackt...')
   else if Detail = 'Downloading FFmpeg...' then
     Result := LText(
       'Downloading FFmpeg...',
@@ -937,7 +937,7 @@ begin
     Result := LText(
       'Calculating installed size...',
       'Installatiegrootte wordt berekend...',
-      'Installierte Groesse wird berechnet...')
+      'Installierte Größe wird berechnet...')
   else if Detail = 'Installing separator runtime packages.' then
     Result := LText(
       'Installing separator runtime packages.',
@@ -947,12 +947,12 @@ begin
     Result := LText(
       'samplerate dependency is missing. Attempting automatic repair.',
       'De samplerate-afhankelijkheid ontbreekt. Automatisch herstel wordt geprobeerd.',
-      'Die samplerate-Abhaengigkeit fehlt. Automatische Reparatur wird versucht.')
+      'Die samplerate-Abhängigkeit fehlt. Automatische Reparatur wird versucht.')
   else if Detail = 'samplerate is still missing. Separation may fail for some models; check bootstrap.log for details.' then
     Result := LText(
       'samplerate is still missing. Separation may fail for some models; check bootstrap.log for details.',
       'samplerate ontbreekt nog steeds. Separatie kan voor sommige modellen mislukken; zie bootstrap.log voor details.',
-      'samplerate fehlt weiterhin. Die Separation kann bei einigen Modellen fehlschlagen; siehe bootstrap.log fuer Details.')
+      'samplerate fehlt weiterhin. Die Separation kann bei einigen Modellen fehlschlagen; siehe bootstrap.log für Details.')
   else
   begin
     Result := LocalizeSetupDetail(Detail);
@@ -967,7 +967,7 @@ begin
       Result := LText(
         'PowerShell policy is restrictive (' + PolicyValue + '). Manual script runs may need CurrentUser RemoteSigned.',
         'PowerShell-beleid is restrictief (' + PolicyValue + '). Voor handmatige script-runs is mogelijk CurrentUser RemoteSigned nodig.',
-        'PowerShell-Richtlinie ist restriktiv (' + PolicyValue + '). Fuer manuelle Skriptstarts kann CurrentUser RemoteSigned noetig sein.');
+        'PowerShell-Richtlinie ist restriktiv (' + PolicyValue + '). Für manuelle Skriptstarts kann CurrentUser RemoteSigned nötig sein.');
     end;
   end;
 end;
@@ -1396,11 +1396,11 @@ begin
     LText(
       'This installer will guide you through installing or repairing STEMwerk.',
       'Deze installer begeleidt je bij het installeren of herstellen van STEMwerk.',
-      'Dieser Installer fuehrt dich durch die Installation oder Reparatur von STEMwerk.') + #13#10 + #13#10 +
+      'Dieser Installer führt dich durch die Installation oder Reparatur von STEMwerk.') + #13#10 + #13#10 +
     LText(
       'In the next steps it will:',
       'In de volgende stappen zal het:',
-      'In den naechsten Schritten wird:') + #13#10 +
+      'In den nächsten Schritten wird:') + #13#10 +
     LText(
       '- Install or update the REAPER STEMwerk scripts.',
       '- De REAPER STEMwerk scripts installeren of bijwerken.',
@@ -1416,7 +1416,7 @@ begin
     LText(
       'Tip: after setup, use "Open setup log" to review exactly what was done.',
       'Tip: gebruik na setup "Open setup-log" om precies te zien wat is gedaan.',
-      'Tipp: Nach dem Setup "Setup-Log oeffnen" nutzen, um genau zu sehen, was gemacht wurde.');
+      'Tipp: Nach dem Setup "Setup-Log öffnen" nutzen, um genau zu sehen, was gemacht wurde.');
 
   if WizardForm.SelectTasksLabel <> nil then
   begin
@@ -1909,7 +1909,7 @@ begin
 
     FinishedOpenButtons[i] := TNewButton.Create(WizardForm);
     FinishedOpenButtons[i].Parent := WizardForm.FinishedPage;
-    FinishedOpenButtons[i].Caption := LText('Open', 'Open', 'Oeffnen');
+    FinishedOpenButtons[i].Caption := LText('Open', 'Open', 'Öffnen');
     FinishedOpenButtons[i].OnClick := @FinishedOpenClick;
   end;
 end;
@@ -2266,7 +2266,7 @@ begin
     DiskLine :=
       LText('Disk space (STEMwerk runtime): ', 'Schijfruimte (STEMwerk-runtime): ', 'Speicherplatz (STEMwerk-Runtime): ') +
       FormatGB(RequiredMB) + ' ' + LText('required', 'vereist', 'erforderlich') +
-      ' / ' + FormatGB(FreeMB) + ' ' + LText('available', 'beschikbaar', 'verfuegbar') +
+      ' / ' + FormatGB(FreeMB) + ' ' + LText('available', 'beschikbaar', 'verfügbar') +
       ' - ' + StatusText;
   end
   else
