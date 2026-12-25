@@ -396,7 +396,7 @@ def test_ds02c_full_modular_repair_sequence_preserves_cpu_torch_and_normal_stems
     monkeypatch.setattr(setup, "asset_status", lambda *_: "ok")
     monkeypatch.setattr(setup, "detected_amd", lambda: [])
     monkeypatch.setattr(setup, "detected_cuda", lambda: [{"name": "NVIDIA GeForce RTX 3060 Laptop GPU", "compute_capability": "8.6"}])
-    monkeypatch.setattr(setup, "runtime_probes", lambda b, s: {
+    monkeypatch.setattr(setup, "runtime_probes", lambda b, s, machine=None: {
         **fake_probe(main_py, ""),
         "drum_sources": {"cpu": fake_probe(drum_py, "")["drum"]},
         "drum_dependency_consistency": {"cpu": fake_probe(drum_py, "")["dependency_consistency"]},
