@@ -53,14 +53,16 @@ Der Installer richtet die ausgewaehlten Komponenten ein. Fuehre ihn jederzeit er
 | --- | --- | --- |
 | Normale Stem-Trennung | Fast, Quality und 6-Stem | laedt der Installer herunter |
 | Schlagzeugtrennung | Direct Kit und Kit Split | laedt der Installer herunter |
-| Vocals HQ | Gesang und Instrumental, ViperX-Modell | stellst du selbst bereit |
-| Vocal De-Reverb (im Installer: Gesangsenthallung) | trockener Gesang, Gesangshall und Instrumental | stellst du selbst bereit |
+| Vocals HQ | Gesang und Instrumental, ViperX-Modell | laedt der Installer herunter |
+| Vocal De-Reverb (im Installer: Gesangsenthallung) | trockener Gesang, Gesangshall und Instrumental | laedt der Installer herunter |
 
-STEMwerk laedt die Modelle fuer Vocals HQ und Vocal De-Reverb nicht herunter. Waehle im Installer den Ordner, in dem sie liegen; sie werden von dort kopiert. Beide Komponenten brauchen die ersten zwei Dateien, Vocal De-Reverb auch die dritte:
+Der Installer laedt die Modelle fuer Vocals HQ und Vocal De-Reverb nur, wenn du diese Komponenten auswaehlst, und zeigt Quelle und Groesse vor der Bestaetigung. Sie stammen vom Projekt Ultimate Vocal Remover auf GitHub (`TRvlvr/model_repo` und `TRvlvr/application_data`): etwa 0,6 GB fuer Vocals HQ und 0,7 GB fuer beide, weil sie das ViperX-Modell teilen. Jede Datei wird vor der Verwendung auf Groesse und SHA-256 geprueft. STEMwerk laedt nie waehrend der Verarbeitung ein Modell. Die Modelle stammen von ViperX und FoxJoy; fuer die Modelldateien ist keine Lizenz angegeben.
 
-- `model_bs_roformer_ep_317_sdr_12.9755.ckpt`
-- `model_bs_roformer_ep_317_sdr_12.9755.yaml`
-- `Reverb_HQ_By_FoxJoy.onnx`
+Ist die Quelle nicht erreichbar oder moechtest du nicht herunterladen, lege die Dateien in einen Ordner und waehle ihn auf der Seite `Verarbeitung und Modellspeicher`; sie werden von dort kopiert. Verwende genau diese Namen. Beide Komponenten brauchen die ersten zwei Dateien, Vocal De-Reverb auch die dritte:
+
+- `model_bs_roformer_ep_317_sdr_12.9755.ckpt` (639.331.213 bytes)
+- `model_bs_roformer_ep_317_sdr_12.9755.yaml` (2.273 bytes)
+- `Reverb_HQ_By_FoxJoy.onnx` (66.780.123 bytes)
 
 ### Grafikkarten fuer Vocals HQ und Vocal De-Reverb
 

@@ -53,14 +53,16 @@ De installer richt de onderdelen in die je selecteert. Voer hem op elk moment op
 | --- | --- | --- |
 | Normale stemscheiding | Fast, Quality en 6-Stem | de installer downloadt ze |
 | Drumscheiding | Direct Kit en Kit Split | de installer downloadt ze |
-| Vocals HQ | zang en instrumentaal, ViperX-model | lever je zelf aan |
-| Vocal De-Reverb (in de installer: Zanggalm verwijderen) | droge zang, zanggalm en instrumentaal | lever je zelf aan |
+| Vocals HQ | zang en instrumentaal, ViperX-model | de installer downloadt ze |
+| Vocal De-Reverb (in de installer: Zanggalm verwijderen) | droge zang, zanggalm en instrumentaal | de installer downloadt ze |
 
-STEMwerk downloadt de modellen voor Vocals HQ en Vocal De-Reverb niet. Kies in de installer de map waarin ze staan; ze worden vanuit die map gekopieerd. Beide onderdelen hebben de eerste twee bestanden nodig, Vocal De-Reverb ook het derde:
+De installer downloadt de modellen voor Vocals HQ en Vocal De-Reverb alleen als je die onderdelen kiest, en toont bron en grootte voordat je bevestigt. Ze komen van het project Ultimate Vocal Remover op GitHub (`TRvlvr/model_repo` en `TRvlvr/application_data`): ongeveer 0,6 GB voor Vocals HQ en 0,7 GB voor beide, omdat ze het ViperX-model delen. Elk bestand wordt op grootte en SHA-256 gecontroleerd voordat het wordt gebruikt. STEMwerk downloadt nooit een model tijdens het verwerken. De modellen zijn van ViperX en FoxJoy; voor de modelbestanden is geen licentie opgegeven.
 
-- `model_bs_roformer_ep_317_sdr_12.9755.ckpt`
-- `model_bs_roformer_ep_317_sdr_12.9755.yaml`
-- `Reverb_HQ_By_FoxJoy.onnx`
+Is de bron niet bereikbaar, of download je liever niet, zet de bestanden dan in een map en kies die op de pagina `Verwerking en modelopslag`; ze worden vanuit die map gekopieerd. Gebruik precies deze namen. Beide onderdelen hebben de eerste twee bestanden nodig, Vocal De-Reverb ook het derde:
+
+- `model_bs_roformer_ep_317_sdr_12.9755.ckpt` (639.331.213 bytes)
+- `model_bs_roformer_ep_317_sdr_12.9755.yaml` (2.273 bytes)
+- `Reverb_HQ_By_FoxJoy.onnx` (66.780.123 bytes)
 
 ### Grafische kaarten voor Vocals HQ en Vocal De-Reverb
 

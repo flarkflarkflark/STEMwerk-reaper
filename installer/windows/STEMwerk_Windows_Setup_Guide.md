@@ -57,14 +57,16 @@ The installer sets up the components you select. Run it again at any time to add
 | --- | --- | --- |
 | Normal Stem Separation | Fast, Quality and 6-Stem | downloaded by the installer |
 | Drum Separation | Direct Kit and Kit Split | downloaded by the installer |
-| Vocals HQ | vocals and instrumental, ViperX model | supplied by you |
-| Vocal De-Reverb | dry vocal, vocal reverb and instrumental | supplied by you |
+| Vocals HQ | vocals and instrumental, ViperX model | downloaded by the installer |
+| Vocal De-Reverb | dry vocal, vocal reverb and instrumental | downloaded by the installer |
 
-STEMwerk does not download the Vocals HQ and Vocal De-Reverb models. In the installer, select the folder that holds them; they are copied from there. Both components need the first two files, Vocal De-Reverb also needs the third:
+The installer downloads the Vocals HQ and Vocal De-Reverb models only when you select those components, and shows the source and size before you confirm. They come from the Ultimate Vocal Remover project on GitHub (`TRvlvr/model_repo` and `TRvlvr/application_data`): about 0.6 GB for Vocals HQ and 0.7 GB for both, because they share the ViperX model. Every file is checked for size and SHA-256 before it is used. STEMwerk never downloads a model while processing. The models are by ViperX and FoxJoy; no licence is stated for the model files.
 
-- `model_bs_roformer_ep_317_sdr_12.9755.ckpt`
-- `model_bs_roformer_ep_317_sdr_12.9755.yaml`
-- `Reverb_HQ_By_FoxJoy.onnx`
+If the source cannot be reached, or you prefer not to download, put the files in a folder and select it on the `Processing and model storage` page; they are copied from there. Use these exact names. Both components need the first two files, Vocal De-Reverb also needs the third:
+
+- `model_bs_roformer_ep_317_sdr_12.9755.ckpt` (639,331,213 bytes)
+- `model_bs_roformer_ep_317_sdr_12.9755.yaml` (2,273 bytes)
+- `Reverb_HQ_By_FoxJoy.onnx` (66,780,123 bytes)
 
 ### Graphics cards for Vocals HQ and Vocal De-Reverb
 
