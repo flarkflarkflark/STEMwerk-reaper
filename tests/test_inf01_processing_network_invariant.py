@@ -54,6 +54,19 @@ sys.addaudithook(_audit)
 
 
 @pytest.fixture(autouse=True)
+def restore_download_policy():
+    """The worker's main() sets the policy in this process; it must not outlive the test.
+
+    monkeypatch.delenv on a variable that is not set records nothing to undo."""
+    before = os.environ.get("STEMWERK_PROCESSING_MAY_DOWNLOAD")
+    yield
+    if before is None:
+        os.environ.pop("STEMWERK_PROCESSING_MAY_DOWNLOAD", None)
+    else:
+        os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = before
+
+
+@pytest.fixture(autouse=True)
 def network_attempts(monkeypatch):
     attempts = []
 
