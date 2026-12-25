@@ -349,7 +349,7 @@ def test_i2_closure_corrupt_models_broken_normal_failed_verification_and_crosspl
     setup.invalidateComponentReadinessCache()
     local rNormMissing = setup.getComponentReadiness("normal_stems")
     assert(rNormMissing.ready == false and rNormMissing.reason == "runtime_missing", rNormMissing.reason)
-    -- Cross-platform: Windows without components.json checks Normal Stems runtime, keeps legacy optional contract
+    -- Windows without components.json: optional workflows are judged by their real files, never assumed
     os.remove(stateDir .. "/state/components.json")
     setup.configure({
         OS = "Windows",
@@ -362,7 +362,7 @@ def test_i2_closure_corrupt_models_broken_normal_failed_verification_and_crosspl
     local rWinNorm = setup.getComponentReadiness("normal_stems")
     assert(rWinNorm.mandatory == true and rWinNorm.ready == false)
     local rWinOpt = setup.getComponentReadiness("vocals_hq")
-    assert(rWinOpt.ready == true and rWinOpt.reason == "platform_legacy")
+    assert(rWinOpt.ready == false and rWinOpt.reason == "components_state_missing", rWinOpt.reason)
     print("I2_CLOSURE_PROBES_OK")
     """
     res = subprocess.run(

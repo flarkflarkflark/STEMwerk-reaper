@@ -34,6 +34,7 @@ contract in tests/test_macos_verify_only_read_only_2306.py.
 from __future__ import annotations
 
 import io
+import os
 import re
 import sys
 from contextlib import redirect_stderr
@@ -58,6 +59,17 @@ from stemwerk_core.separator import StemSeparator  # noqa: E402
 # --------------------------------------------------------------------------
 # A -- Check-only must not persist runtime state
 # --------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _restore_model_directory_environment():
+    """The worker under test exports AUDIO_SEPARATOR_MODEL_DIR into os.environ."""
+    saved = os.environ.get("AUDIO_SEPARATOR_MODEL_DIR")
+    yield
+    if saved is None:
+        os.environ.pop("AUDIO_SEPARATOR_MODEL_DIR", None)
+    else:
+        os.environ["AUDIO_SEPARATOR_MODEL_DIR"] = saved
 
 
 def _perform_post_bootstrap_body() -> str:
@@ -328,13 +340,14 @@ _VENDOR_NAMES = ("RX 9070", "Radeon", "AMD", "NVIDIA", "GeForce")
 
 # Backend-qualification diagnostics in devices.py that legitimately name the
 # supported backend or reference adapter. They are refusal/error text for the
-# Plus ROCm and CUDA routes, never evidence output, friendly device names or
+# Plus ROCm, CUDA and DirectML routes, never evidence output, friendly device names or
 # result/progress labels. Any other vendor literal is a violation.
 _DEVICES_DIAGNOSTIC_ALLOWLIST = (
     "expected RX 9070 (gfx1201)",
     "the Plus CUDA route requires NVIDIA CUDA-enabled PyTorch",
     "could not enumerate NVIDIA CUDA devices: ",
     "expected an indexed NVIDIA device such as cuda:1",
+    "expected a discrete AMD Radeon RX adapter",
 )
 
 

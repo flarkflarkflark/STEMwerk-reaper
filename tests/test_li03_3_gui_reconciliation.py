@@ -35,7 +35,11 @@ def test_every_component_apply_launch_carries_a_validated_plan_id():
         text = path.read_text(encoding="utf-8", errors="ignore")
         if "stemwerk_component_setup" in text and re.search(r"""['"]apply['"]""", text):
             launchers.append(path)
-    assert launchers == [SETUP_INTERNAL]
+    windows_installer = ROOT / "installer/windows/STEMwerk_Installer_Windows.ps1"
+    assert launchers == [SETUP_INTERNAL, windows_installer]
+    installer = windows_installer.read_text(encoding="utf-8")
+    gate = "if ([string]$plan.plan_id -notmatch '^[0-9a-f]{64}$')"
+    assert installer.index(gate) < installer.index('"--plan-id", [string]$plan.plan_id')
     text = SETUP_INTERNAL.read_text(encoding="utf-8")
     gate = 'if type(planId) ~= "string" or #planId ~= 64 or not planId:match("^[0-9a-f]+$") then return nil end'
     apply_block = text.split('if action == "apply" then', 1)[1]

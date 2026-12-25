@@ -45,7 +45,8 @@ def test_recommendation_preserves_amd_and_exact_nvidia_scope(hardware, expected)
     assert setup.recommended_backend_for_host("Linux", hardware) == expected
     assert setup.resolve_backend("auto", "Linux", hardware) == expected
     assert ("cuda" in setup.supported_backends_for_host("Linux", hardware)) == (expected == "cuda")
-    assert setup.supported_backends_for_host("Windows", hardware) == ["cpu"]
+    # Linux-shaped records name no Windows adapter, so no GPU backend is offered there.
+    assert setup.supported_backends_for_host("Windows", hardware) == ["auto", "cpu"]
 
 
 def test_clean_hardware_detection_and_wsl_do_not_need_a_runtime(monkeypatch):

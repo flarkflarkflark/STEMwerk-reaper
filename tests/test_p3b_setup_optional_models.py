@@ -139,16 +139,18 @@ def test_setup_optional_models_headless(lua, provisioner_output):
 # ---------------------------------------------------------------------------
 
 @needs_lua
+@pytest.mark.parametrize("system", ["Linux", "macOS", "Windows"])
 @pytest.mark.parametrize("lua", LUAS)
-def test_first_run_opens_the_component_setup_before_install(lua, tmp_path):
-    start = SETUP_TEXT.rindex('    if OS == "Linux" or OS == "macOS" then')
-    end = SETUP_TEXT.index('    if OS == "Windows" then', start)
+def test_first_run_opens_the_component_setup_before_install(lua, system, tmp_path):
+    start = SETUP_TEXT.rindex('    if OS == "Linux" or OS == "macOS" or OS == "Windows" then')
+    end = SETUP_TEXT.index('    finishBootstrapAndShow(runtime, separatorScript)', start)
     assert "msgBox" not in SETUP_TEXT[start:end]
     harness = tmp_path / "first-run.lua"
     harness.write_text(
-        'OS = "Linux"\nlocal runtime = {}\nlocal separatorScript = "worker.py"\n'
+        f'OS = "{system}"\nlocal runtime = {{}}\nlocal separatorScript = "worker.py"\n'
         'function startModularComponentSetup(rt, path) assert(rt == runtime and path == separatorScript) end\n'
         'function startLinuxSetup() error("first run started a runtime install") end\n'
+        'function startWindowsSetup() error("first run started a runtime install") end\n'
         + SETUP_TEXT[start:end] + '\nerror("did not enter component Setup")\n',
         encoding="utf-8",
     )

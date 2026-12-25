@@ -11,6 +11,12 @@ MAIN_LUA = ROOT / "scripts/reaper/STEMwerk.lua"
 
 def _run_readiness_lua(runtime_base: Path, model_dir: Path, os_name: str, arch: str, state_obj=None):
     (runtime_base / "state").mkdir(parents=True, exist_ok=True)
+    cwd = None
+    if os.name == "nt":
+        # A simulated macOS host only accepts POSIX absolute paths. Dropping the
+        # drive keeps them valid on this host as long as cwd is on that drive.
+        cwd = runtime_base.anchor
+        runtime_base, model_dir = (Path(p.as_posix()[len(p.drive):]) for p in (runtime_base, model_dir))
     if state_obj is not None:
         (runtime_base / "state/components.json").write_text(json.dumps(state_obj), encoding="utf-8")
     lua_code = f"""
@@ -29,7 +35,7 @@ mod.configure({{
   end,
   getHome = function() return "/tmp" end,
   getExtStateValue = function(k)
-    if k == "runtimeBase" then return {json.dumps(str(runtime_base))} end
+    if k == "runtimeBase" then return {json.dumps(runtime_base.as_posix())} end
     return ""
   end,
   setExtStateValue = function() end,
@@ -49,8 +55,8 @@ for _, cid in ipairs({{"normal_stems","drum_separation","vocals_hq","vocal_derev
   print(cid .. "|" .. tostring(r.ready) .. "|" .. tostring(r.reason))
 end
 """
-    env = {**os.environ, "AUDIO_SEPARATOR_MODEL_DIR": str(model_dir)}
-    res = subprocess.run(["lua", "-e", lua_code], capture_output=True, text=True, env=env)
+    env = {**os.environ, "AUDIO_SEPARATOR_MODEL_DIR": model_dir.as_posix()}
+    res = subprocess.run(["lua", "-e", lua_code], capture_output=True, text=True, env=env, cwd=cwd)
     assert res.returncode == 0, res.stderr
     out = {}
     for line in res.stdout.strip().splitlines():

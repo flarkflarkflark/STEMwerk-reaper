@@ -649,7 +649,7 @@ def test_contract_windows_drive_path_does_not_silently_become_valid(tmp_path: Pa
 def test_real_production_payload_contract_still_parses() -> None:
     contract = release_gate.parse_production_payload_contract(release_gate.PRODUCTION_PAYLOAD_CONTRACT)
     required = release_gate.required_files_for_platform(contract, "reapack")
-    assert len(required) == 94
+    assert len(required) == 96
     assert {
         "scripts/reaper/STEMwerk_De-Reverb.lua",
         "scripts/reaper/_internal/STEMwerk_Dereverb_Import.lua",
@@ -659,6 +659,8 @@ def test_real_production_payload_contract_still_parses() -> None:
         "scripts/reaper/_internal/stemwerk_model_catalog.py",
         "scripts/reaper/_internal/stemwerk_model_provision.py",
         "scripts/reaper/_internal/stemwerk_wav_validation.py",
+        "scripts/reaper/_internal/stemwerk_drumsep_launcher.py",
+        "scripts/reaper/_internal/stemwerk_drum_identity.py",
     } <= required
 
 

@@ -1,5 +1,6 @@
 """Regression tests for fail-closed APPLE_MPS_PROBE core verification."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -140,14 +141,42 @@ def test_unavailable_mps_keeps_cpu_ready(tmp_path):
     _assert_all_components(res, cpu=True, mps=False)
 
 
+def _escape_package_files(package, external_package):
+    """Make package/*.py resolve outside the vendor directory.
+
+    File symlinks need a privilege on Windows; a directory junction is the
+    unprivileged way to produce the same escape there.
+    """
+    try:
+        for name in ("__init__.py", "devices.py"):
+            (package / name).symlink_to(external_package / name)
+    except OSError:
+        if os.name != "nt":
+            raise
+        package.rmdir()
+        _junction(package, external_package)
+
+
+def _junction(link, target):
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+
+
+def _link_directory(link, target):
+    try:
+        link.symlink_to(target)
+    except OSError:
+        if os.name != "nt":
+            raise
+        _junction(link, target)
+
+
 def test_symlinked_escape_core_fails_closed(tmp_path):
     external = tmp_path / "external_core"
     ext_pkg = _write_valid_fake_core(external)
     vendor_dir = tmp_path / "vendor_src"
     pkg = vendor_dir / "stemwerk_core"
     pkg.mkdir(parents=True)
-    (pkg / "__init__.py").symlink_to(ext_pkg / "__init__.py")
-    (pkg / "devices.py").symlink_to(ext_pkg / "devices.py")
+    _escape_package_files(pkg, ext_pkg)
     res = _run_apple_mps_probe(str(vendor_dir))
     assert res["core_ok"] is False
     assert res["core_error"] == "vendored_core_path_mismatch"
@@ -170,7 +199,7 @@ def test_symlinked_escape_core_rejected_before_module_execution(tmp_path):
     # Symlink the entire package directory outside vendor_dir.
     vendor_dir = tmp_path / "vendor_src"
     vendor_dir.mkdir(parents=True)
-    (vendor_dir / "stemwerk_core").symlink_to(ext_pkg)
+    _link_directory(vendor_dir / "stemwerk_core", ext_pkg)
 
     res = _run_apple_mps_probe(str(vendor_dir))
     assert res["core_ok"] is False
@@ -182,8 +211,7 @@ def test_symlinked_escape_core_rejected_before_module_execution(tmp_path):
     vendor_dir2 = tmp_path / "vendor_src_files"
     pkg2 = vendor_dir2 / "stemwerk_core"
     pkg2.mkdir(parents=True)
-    (pkg2 / "__init__.py").symlink_to(ext_pkg / "__init__.py")
-    (pkg2 / "devices.py").symlink_to(ext_pkg / "devices.py")
+    _escape_package_files(pkg2, ext_pkg)
 
     res2 = _run_apple_mps_probe(str(vendor_dir2))
     assert res2["core_ok"] is False

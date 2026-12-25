@@ -168,7 +168,7 @@ def test_runtime_probes_run_side_by_side(tmp_path, monkeypatch):
     probes = setup.runtime_probes(tmp_path, "Linux")
     assert probes["main"] == {"cpu": True}
     assert probes["drum_sources"] == {source: {"cpu": True} for source in setup.DRUM_VENVS}
-    assert set(setup.DRUM_VENVS) == {"cpu", "rocm", "cuda"}
+    assert set(setup.DRUM_VENVS) == {"cpu", "rocm", "cuda", "directml"}
 
 
 # --- Q49 -----------------------------------------------------------------------------
