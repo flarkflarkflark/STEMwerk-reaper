@@ -205,6 +205,7 @@ C = {{
 }}
 HELPERS = {{
     getNoAudibleTargetsMessage = function() return "" end,
+    isStorageNotice = function() return false end,
     getStemNamingContextForItem = function() return "Source", "input" end,
     finalizeStemFiles = function(stems) return stems end,
     forceArrangeRefresh = function() end,

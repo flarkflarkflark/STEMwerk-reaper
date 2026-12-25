@@ -412,12 +412,12 @@ def test_powershell_process_start_uses_crt_helper(path):
 ])
 def test_folder_picker_uses_utf16_encoded_command(tmp_path, lua, initial):
     text = PATH_INPUT.read_text()
-    source = section(text, "local function _isWindows", "function M.hasBrowse")
+    source = "local M = {}\n" + section(text, "local function _isWindows", "function M.hasBrowse")
     capture = tmp_path / "command.txt"
     body = f'''reaper={{GetOS=function() return "Win64" end}}
 reaper.ExecProcess=function(cmd,timeout)
  local f=assert(io.open({lua_string(str(capture))},"w"));f:write(cmd);f:close()
- return {lua_string("0\nC:\\Picked\\")}
+ return {lua_string("0\nSTEMWERK_PICKED=C:\\Picked\\")}
 end
 local picked=_browseForFolderWindowsFallback({lua_string(initial)})
 assert(picked=={lua_string("C:\\Picked\\")},picked)
@@ -434,7 +434,7 @@ assert(picked=={lua_string("C:\\Picked\\")},picked)
 @pytest.mark.parametrize("lua", LUAS)
 def test_folder_picker_rejects_nul_without_dispatch(tmp_path, lua):
     text = PATH_INPUT.read_text()
-    source = section(text, "local function _isWindows", "function M.hasBrowse")
+    source = "local M = {}\n" + section(text, "local function _isWindows", "function M.hasBrowse")
     body = '''local calls=0
 reaper={GetOS=function() return "Win64" end,ExecProcess=function() calls=calls+1;return "0\\n" end}
 assert(_browseForFolderWindowsFallback("bad"..string.char(0).."path")==nil)

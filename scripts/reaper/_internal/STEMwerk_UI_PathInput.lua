@@ -231,6 +231,7 @@ _powershell = function(script, timeout)
 end
 
 local function _browseForFolderWindowsFallback(start)
+    if start:find("%z") or start:find("[\r\n]") then return nil, "failed" end
     local escStart = start:gsub("'", "''")
     local out = _powershell(table.concat({
         "try {",

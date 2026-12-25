@@ -163,7 +163,8 @@ local artAdvanceCalls = 0
 GUI = {{ uiClickedThisFrame = false }}
 UI_Window = {{ setTitle = function() end, handleArtAdvance = function() if not GUI.uiClickedThisFrame then artAdvanceCalls = artAdvanceCalls + 1 end end }}
 UI_PACING = {{ terminalReadInterval = 0.5 }}
-HELPERS = {{ getStemNamingContextForItem = function() return "Drums", "Loop" end }}
+HELPERS = {{ getStemNamingContextForItem = function() return "Drums", "Loop" end,
+    isStorageNotice = function() return false end }}
 STEMS = {{ {{ id = "drums", name = "Drums", color = {{255, 180, 60}}, selected = true }} }}
 DRUMKIT_STEMS = {{ {{ id = "kick", name = "Kick", color = {{255, 120, 80}}, selected = true }} }}
 reaper = {{}}
