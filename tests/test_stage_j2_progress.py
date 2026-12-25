@@ -107,6 +107,39 @@ def test_actual_work_units_and_stage_reset():
     assert lines == ["PASS"]
 
 
+def test_demucs_eta_covers_every_pass_like_the_percentage():
+    """htdemucs_ft runs four passes: the estimate is for all of them, not the running one."""
+    lines = run_lua(r'''
+        SETTINGS = {darkMode=true}; T = function(k) return k end
+        local p = dofile(arg[0])
+        local function at(count, pass)
+            return p.parseWorkCounter("Demucs segments " .. count .. "/40 pass " .. pass .. "/4 (pass-local)")
+        end
+        local s = {}
+        assert(p.observeCounterEta(s, at(10, 1), 0) == nil)
+        assert(p.observeCounterEta(s, at(20, 1), 10) == nil)
+        -- One second a segment: 10 left in this pass and three more passes of 40.
+        assert(p.observeCounterEta(s, at(30, 1), 20) == 130)
+        -- The next pass continues the measurement instead of starting over
+        -- (110 remain, smoothed with the 130 before it).
+        assert(p.observeCounterEta(s, at(10, 2), 40) == 126)
+        assert(p.observeCounterEta(s, at(40, 4), 160) == nil)
+        -- A new run starts again.
+        assert(p.observeCounterEta(s, at(1, 1), 200) == nil)
+        assert(s.counterEtaObservations == 1)
+        -- One pass (Fast, 6-Stem) is as before.
+        local one = {}
+        local function single(count)
+            return p.parseWorkCounter("Demucs segments " .. count .. "/42 pass 1/1 (pass-local)")
+        end
+        assert(p.observeCounterEta(one, single(2), 0) == nil)
+        assert(p.observeCounterEta(one, single(7), 5) == nil)
+        assert(p.observeCounterEta(one, single(12), 10) == 30)
+        print("PASS")
+    ''')
+    assert lines == ["PASS"]
+
+
 def test_invalid_time_and_unknown_totals_never_estimate():
     lines = run_lua(r'''
         SETTINGS = {darkMode=true}; T = function(k) return k end

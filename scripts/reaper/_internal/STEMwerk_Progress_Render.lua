@@ -297,38 +297,45 @@ local function observeCounterEta(state, counter, now)
         state.counterEtaLastEstimatedCount = nil
         return nil
     end
-    local id = counter.key .. ":" .. counter.total .. (counter.passLocal and (":" .. counter.pass) or "")
-    if state.counterEtaId ~= id or (state.counterEtaCount and counter.count < state.counterEtaCount)
+    -- A pass-local counter is measured in passes, like the percentage, so the
+    -- estimate includes the passes still to come. One counter step is `step`.
+    local position, final, step = counter.count, counter.total, 1
+    if counter.passLocal then
+        step = 1 / counter.total
+        position, final = counter.pass - 1 + counter.count * step, counter.passes
+    end
+    local id = counter.key .. ":" .. (counter.passLocal and ("passes" .. counter.passes) or counter.total)
+    if state.counterEtaId ~= id or (state.counterEtaCount and position < state.counterEtaCount)
         or (state.counterEtaAt and now < state.counterEtaAt) then
         state.counterEtaId = id
         state.counterEtaCount = nil
-        state.counterEtaFirstCount = counter.count
+        state.counterEtaFirstCount = position
         state.counterEtaFirstAt = now
         state.counterEtaObservations = 1
         state.counterEtaRate = nil
         state.counterEtaLastEstimatedCount = nil
         state.counterEta = nil
-    elseif counter.count > (state.counterEtaCount or -1) then
+    elseif position > (state.counterEtaCount or -1) then
         state.counterEtaObservations = (state.counterEtaObservations or 1) + 1
     end
-    if counter.count ~= state.counterEtaCount then state.counterEtaAt = now end
-    state.counterEtaCount = counter.count
-    local gained = counter.count - (state.counterEtaFirstCount or counter.count)
+    if position ~= state.counterEtaCount then state.counterEtaAt = now end
+    state.counterEtaCount = position
+    local gained = position - (state.counterEtaFirstCount or position)
     local span = now - (state.counterEtaFirstAt or now)
-    if gained <= 0 or span < 10 or (state.counterEtaObservations or 0) < 3 or counter.count >= counter.total then
+    if gained <= 0 or span < 10 or (state.counterEtaObservations or 0) < 3 or position >= final then
         state.counterEta = nil
         return nil
     end
-    if counter.count > (state.counterEtaLastEstimatedCount or -1) then
+    if position > (state.counterEtaLastEstimatedCount or -1) then
         state.counterEtaRate = span / gained
-        state.counterEtaLastEstimatedCount = counter.count
+        state.counterEtaLastEstimatedCount = position
     end
     local secondsPerUnit = state.counterEtaRate or (span / gained)
-    if now - (state.counterEtaAt or now) > math.max(15, secondsPerUnit * 2.5) then
+    if now - (state.counterEtaAt or now) > math.max(15, secondsPerUnit * step * 2.5) then
         state.counterEta = nil
         return nil
     end
-    local estimate = (counter.total - counter.count) * secondsPerUnit
+    local estimate = (final - position) * secondsPerUnit
     if estimate ~= estimate or estimate == math.huge or estimate <= 0 then return nil end
     if state.counterEta then estimate = state.counterEta * 0.8 + estimate * 0.2 end
     state.counterEta = estimate

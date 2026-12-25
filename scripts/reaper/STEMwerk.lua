@@ -9824,7 +9824,8 @@ function estimateQueueEta(jobs)
             if not job.startTime or not counter or not eta or eta ~= eta or eta == math.huge or eta <= 0 then
                 return 0
             end
-            if (counter.pass and counter.pass ~= counter.passes)
+            -- A pass-local counter's estimate already includes the passes to come.
+            if (counter.pass and not counter.passLocal and counter.pass ~= counter.passes)
                 or (job.workflowSource == "dks_extract" and counter.key ~= "DrumSep:batches")
                 or (job.workflowMode == "vocal_dereverb" and counter.key ~= "FoxJoy:chunks") then
                 return 0

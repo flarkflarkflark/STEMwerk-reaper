@@ -40,6 +40,10 @@ def test_queue_eta_uses_the_active_critical_path():
         assert(estimateQueueEta({ done, active(19, "DrumSep:batches", "", nil, "dks_extract") }) == 19)
         assert(estimateQueueEta({ done, active(0, "DrumSep:batches", "", nil, "dks_extract") }) == 0)
         assert(estimateQueueEta({ done }) == 0)
+        -- A pass-local estimate covers the passes still to come, so it counts in any pass.
+        local early = active(90, "Demucs:segments", "", nil, nil, 1, 4)
+        early.counter.passLocal = true
+        assert(estimateQueueEta({ done, early }) == 90)
     '''
     result = subprocess.run([LUA, "-"], input=script, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
