@@ -3232,6 +3232,30 @@ def _initial_preferred_backend(state, probes, base, supported_backends):
     return "auto" if "auto" in supported_backends else "cpu"
 
 
+@contextlib.contextmanager
+def hidden_child_windows():
+    """Keep programs started from a job without a console from opening their own window.
+
+    REAPER starts the job with pythonw.exe, so Windows would give every console
+    child (PowerShell, ffmpeg, a probe interpreter) a new visible one.
+    """
+    if os.name != "nt":
+        yield
+        return
+    original = subprocess.Popen
+
+    class HiddenPopen(original):
+        def __init__(self, *args, **kwargs):
+            kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = HiddenPopen
+    try:
+        yield
+    finally:
+        subprocess.Popen = original
+
+
 def run_job(prefix, argv):
     """Write one read-only run's events, errors, process id and exit code to files.
 
@@ -3243,7 +3267,7 @@ def run_job(prefix, argv):
     with open(prefix + ".events", "w", encoding="utf-8", newline="\n") as events, \
             open(prefix + ".errors", "w", encoding="utf-8", newline="\n") as errors:
         Path(prefix + ".pid").write_text(str(os.getpid()), encoding="ascii")
-        with contextlib.redirect_stdout(events), contextlib.redirect_stderr(errors):
+        with contextlib.redirect_stdout(events), contextlib.redirect_stderr(errors), hidden_child_windows():
             try:
                 if argv[:1] not in (["inspect"], ["plan"]):
                     print("job mode is read-only", file=sys.stderr)

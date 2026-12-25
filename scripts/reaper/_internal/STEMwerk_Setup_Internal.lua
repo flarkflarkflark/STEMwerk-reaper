@@ -11485,8 +11485,11 @@ do
         end
         local function windowsPython()
             local candidate = runtime and runtime.venvPython or ""
-            if candidate ~= "" and fileExists(candidate) then return candidate end
-            return nil
+            if candidate == "" or not fileExists(candidate) then return nil end
+            -- python.exe opens a console window when REAPER starts it; pythonw.exe does not.
+            local windowless = candidate:gsub("python%.exe$", "pythonw.exe")
+            if fileExists(windowless) then return windowless end
+            return candidate
         end
         local function launchWindows(action, helperArgs)
             if action ~= "inspect" and action ~= "plan" then return nil end

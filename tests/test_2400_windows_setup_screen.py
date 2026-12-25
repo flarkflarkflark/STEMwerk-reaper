@@ -41,7 +41,8 @@ def helper_result(drum_state):
     }
 
 
-def run_screen(tmp_path, scenario, *, drum_state="ready", runtime=True, saved_installer=False, language="en"):
+def run_screen(tmp_path, scenario, *, drum_state="ready", runtime=True, saved_installer=False, language="en",
+               windowless=True):
     base = tmp_path / "runtime (x86) é"
     local = tmp_path / "local"
     work = tmp_path / "work"
@@ -51,6 +52,8 @@ def run_screen(tmp_path, scenario, *, drum_state="ready", runtime=True, saved_in
         python = base / ".venv/Scripts/python.exe"
         python.parent.mkdir(parents=True)
         python.write_bytes(b"")
+        if windowless:
+            python.with_name("pythonw.exe").write_bytes(b"")
     if saved_installer:
         (local / "STEMwerk/installer").mkdir()
         (local / "STEMwerk/installer/STEMwerk-Setup.exe").write_bytes(b"MZ")
@@ -160,3 +163,33 @@ def test_job_mode_writes_the_result_and_exit_code(tmp_path):
     result = json.loads(read("events").strip().splitlines()[-1])
     assert result["event"] == "result"
     assert list(base.iterdir()) == []
+
+
+@windows_screen
+@pytest.mark.parametrize("windowless", [True, False])
+def test_helper_starts_without_a_console_window(tmp_path, windowless):
+    report = run_screen(tmp_path, "enter", windowless=windowless)
+    command = helper_commands(report)[0]
+    expected = "pythonw.exe" if windowless else "python.exe"
+    assert command.split('"')[1].endswith("\\.venv\\Scripts\\" + expected)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console windows")
+def test_programs_started_by_a_job_get_no_console_window(tmp_path):
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if not pythonw.is_file():
+        pytest.skip("this Python has no pythonw.exe")
+    out = tmp_path / "window.txt"
+    child = "import ctypes; print(ctypes.windll.kernel32.GetConsoleWindow())"
+    parent = (
+        "import pathlib, subprocess, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import stemwerk_component_setup as helper\n"
+        "with helper.hidden_child_windows():\n"
+        "    done = subprocess.run([sys.argv[2], '-c', sys.argv[3]], capture_output=True, text=True)\n"
+        "pathlib.Path(sys.argv[4]).write_text(done.stdout.strip())\n"
+    )
+    python = Path(sys.executable).with_name("python.exe")
+    subprocess.run([str(pythonw), "-B", "-c", parent, str(HELPER.parent), str(python), child, str(out)],
+                   check=True, timeout=120)
+    assert out.read_text() == "0"
