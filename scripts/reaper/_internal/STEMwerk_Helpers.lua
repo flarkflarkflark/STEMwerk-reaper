@@ -75,6 +75,95 @@ function HELPERS.stemSourceNames(item)
     return trackName, sourceName
 end
 
+-- Cancelled runs leave a copy of the user's audio (input.wav) in their run
+-- folder. The marker proves a folder is a cancelled STEMwerk run, so the copy
+-- can be removed now or, while a worker still holds it, at a later run. Logs
+-- stay. Only direct children of the temp folder are ever touched.
+HELPERS.CANCEL_MARKER = "stemwerk_cancelled.marker"
+
+local function isRunFolderName(name)
+    return tostring(name or ""):match("^STEMwerk_%d+_%d+_%d+$") ~= nil
+end
+
+local function samePath(a, b)
+    local function norm(p)
+        p = tostring(p or ""):gsub("\\", "/"):gsub("/+$", "")
+        return p:match("^%a:/") and p:lower() or p
+    end
+    return norm(a) == norm(b)
+end
+
+local function splitPath(path)
+    return tostring(path or ""):match("^(.*)[/\\]([^/\\]+)[/\\]*$")
+end
+
+-- The run folder for a run or job directory, or nil when it is not one.
+function HELPERS.cancelledRunFolder(dir, tempDir)
+    local parent, name = splitPath(dir)
+    if not parent then return nil end
+    if not isRunFolderName(name) then
+        dir = parent
+        parent, name = splitPath(dir)
+    end
+    if parent and isRunFolderName(name) and samePath(parent, tempDir) then return dir end
+    return nil
+end
+
+local function subfolders(dir)
+    local names = {}
+    if not (reaper and reaper.EnumerateSubdirectories) then return names end
+    reaper.EnumerateSubdirectories(dir, -1) -- REAPER caches listings.
+    local index = 0
+    while true do
+        local name = reaper.EnumerateSubdirectories(dir, index)
+        if not name then return names end
+        names[#names + 1] = name
+        index = index + 1
+    end
+end
+
+-- Returns true when no input copy is left, and then removes the marker.
+function HELPERS.removeCancelledInputs(runDir, sep)
+    local dirs = { runDir }
+    for _, name in ipairs(subfolders(runDir)) do dirs[#dirs + 1] = runDir .. sep .. name end
+    local clean = true
+    for _, dir in ipairs(dirs) do
+        local input = dir .. sep .. "input.wav"
+        os.remove(input)
+        local left = io.open(input, "rb")
+        if left then
+            left:close()
+            clean = false
+        end
+    end
+    if clean then os.remove(runDir .. sep .. HELPERS.CANCEL_MARKER) end
+    return clean
+end
+
+function HELPERS.discardCancelledRun(dir, tempDir, sep)
+    local runDir = HELPERS.cancelledRunFolder(dir, tempDir)
+    if not runDir or (SETTINGS and SETTINGS.keepTempFiles) or (DEBUG and DEBUG.enabled) then return false end
+    local marker = io.open(runDir .. sep .. HELPERS.CANCEL_MARKER, "w")
+    if not marker then return false end
+    marker:write("cancelled\n")
+    marker:close()
+    return HELPERS.removeCancelledInputs(runDir, sep)
+end
+
+function HELPERS.sweepCancelledRuns(tempDir, sep)
+    if SETTINGS and SETTINGS.keepTempFiles then return end
+    for _, name in ipairs(subfolders(tempDir)) do
+        if isRunFolderName(name) then
+            local runDir = tempDir .. sep .. name
+            local marker = io.open(runDir .. sep .. HELPERS.CANCEL_MARKER, "r")
+            if marker then
+                marker:close()
+                HELPERS.removeCancelledInputs(runDir, sep)
+            end
+        end
+    end
+end
+
 function HELPERS.trimString(s)
     s = tostring(s or "")
     return s:gsub("^%s+", ""):gsub("%s+$", "")

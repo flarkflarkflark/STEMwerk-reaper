@@ -1066,6 +1066,7 @@ function WORKFLOW.progressLoop()
         if not validatorActive then HELPERS.killProcessFromPidFile(C.progressState.pidFile) end
         if C.progressState.outputDir and C.progressState.outputDir ~= "" then
             SW_LOG.preserveDiagnosticsForRun(C.progressState.outputDir, { reason = "user_cancel" })
+            if C.discardCancelledRun then C.discardCancelledRun(C.progressState.outputDir) end
         end
 
         gfx.quit()

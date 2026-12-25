@@ -18440,6 +18440,7 @@ WORKFLOW.configure({
     rgbToReaperColor              = rgbToReaperColor,
     suppressStderr                = suppressStderr,
     cleanupTempWorkDir            = cleanupTempWorkDir,
+    discardCancelledRun           = function(dir) HELPERS.discardCancelledRun(dir, getTempDir(), PATH_SEP) end,
     drawProgressWindow            = drawProgressWindow,
     refreshPythonPathFromExtState = refreshPythonPathFromExtState,
     refreshRuntimeDevices         = refreshRuntimeDevices,
@@ -22800,6 +22801,7 @@ _sep.startPlusMultiTrackRun = function(plan, contract, workflowMode, originProje
     end
     SW_LOG.logExecResult("plus_preflight_ready", 0, preflightTiming)
 
+    HELPERS.sweepCancelledRuns(getTempDir(), PATH_SEP)
     local baseTempDir = makeUniqueTempSubdir("STEMwerk")
     makeDir(baseTempDir)
 
@@ -24947,6 +24949,7 @@ function multiTrackProgressLoop()
             for _, job in ipairs(multiTrackQueue.jobs) do
                 if job.trackDir and job.trackDir ~= "" then
                     SW_LOG.preserveDiagnosticsForRun(job.trackDir, { reason = "user_cancel" })
+                    HELPERS.discardCancelledRun(job.trackDir, getTempDir(), PATH_SEP)
                 end
             end
         end
@@ -26926,6 +26929,7 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
         showProcessingPlaceholderWindow(T("progress_preparing_audio") or "Preparing audio...")
     end
 
+    HELPERS.sweepCancelledRuns(getTempDir(), PATH_SEP)
     WORKFLOW_TEMP_DIR = makeUniqueTempSubdir("STEMwerk")
     makeDir(WORKFLOW_TEMP_DIR)
     WORKFLOW_TEMP_INPUT = WORKFLOW_TEMP_DIR .. PATH_SEP .. "input.wav"
