@@ -582,6 +582,13 @@ end
 function HELPERS.killWindowsProcessFromPidFile(pidFile)
     if OS ~= "Windows" then return false end
     if not pidFile or pidFile == "" then return false end
+    -- The launcher may not have written the process id yet; it looks for this marker
+    -- right after it does, so write the marker before reading the id.
+    local marker = io.open(pidFile .. ".cancel", "w")
+    if marker then
+        marker:write("cancel\n")
+        marker:close()
+    end
     local f = io.open(pidFile, "r")
     if not f then return false end
     local pidStr = (f:read("*l") or ""):match("%d+")

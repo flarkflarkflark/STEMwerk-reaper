@@ -17,11 +17,17 @@ function SW_LOG.getCacheBase()
     return os.getenv("XDG_CACHE_HOME") or ((os.getenv("HOME") or "/tmp") .. "/.cache")
 end
 
+local sw_scriptDir = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or ""
+local sw_system
 local function sw_directoryExists(path)
-    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
-    local f = io.open(path .. "/.", "r")
-    if f then f:close(); return true end
-    return false
+    if package.config:sub(1, 1) ~= "\\" then
+        if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+        local f = io.open(path .. "/.", "r")
+        if f then f:close(); return true end
+        return false
+    end
+    sw_system = sw_system or dofile(sw_scriptDir .. "STEMwerk_System.lua")
+    return sw_system.directoryExists(path)
 end
 
 function SW_LOG.ensureDir(path)

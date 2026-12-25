@@ -287,12 +287,15 @@ assert(seen=='tasklist /FI "PID eq 123" /NH /FO CSV 2>nul',seen)
 
 
 def directory_source(kind: str) -> str:
+    # The sliced sections call the shared System helper through these names.
+    internal = str(SYSTEM.parent) + "/"
+    helpers = (f'RAW_SCRIPT_DIR={lua_string(internal)}\n'
+               f'SCRIPT_DIR={lua_string(str(SYSTEM.parent.parent) + "/")}\n')
     if kind == "system":
         return f'OS="Windows"\nreaper={{GetOS=function() return "Win64" end}}\nM=dofile({lua_string(str(SYSTEM))})\nlocal function ensure(path) return M.makeDir(path) end'
     if kind == "log":
-        text = LOG.read_text()
-        start = "local function sw_directoryExists" if "local function sw_directoryExists" in text else "function SW_LOG.ensureDir"
-        source = section(text, start, "function SW_LOG.getLogDir")
+        source = section(LOG.read_text(), "local sw_scriptDir", "function SW_LOG.getLogDir")
+        source = source.replace('debug.getinfo(1, "S").source', "(" + lua_string("@" + str(LOG)) + ")")
         return 'SW_LOG={isWindows=function() return true end}\n' + source + '\nlocal function ensure(path) return SW_LOG.ensureDir(path) end'
     if kind == "setup":
         text = SETUP.read_text()
@@ -301,18 +304,26 @@ def directory_source(kind: str) -> str:
         source += section(text, "pathExists = function", "ensureDir = function")
         source += section(text, "ensureDir = function", "local function ensureWritableDir")
         source += section(text, "function setupDirectoryExists", "function setupDirectoryCreationFailed")
-        return 'OS="Windows"\nPATH_SEP=string.char(92)\n' + source + '\nlocal function ensure(path) return ensureDir(path) end'
+        return helpers + 'OS="Windows"\nPATH_SEP=string.char(92)\n' + source + '\nlocal function ensure(path) return ensureDir(path) end'
     if kind == "support":
         text = SUPPORT.read_text()
         source = section(text, "local function pathExists", "local function readFile")
-        return 'OS="Windows"\n' + source + '\nlocal function ensure(path) return ensureDir(path) end'
+        return helpers + 'OS="Windows"\n' + source + '\nlocal function ensure(path) return ensureDir(path) end'
     raise AssertionError(kind)
 
 
 @pytest.mark.parametrize("lua", LUAS)
 @pytest.mark.parametrize("kind", ["system", "log", "setup", "support"])
 def test_windows_ensure_dir_never_uses_cmd_and_checks_postcondition(tmp_path, lua, kind):
-    target = tmp_path / "R&D %USERPROFILE% Café"
+    # Stock lua.exe on Windows reads paths in the ANSI code page; REAPER reads UTF-8.
+    target = tmp_path / ("R&D %USERPROFILE% Cafe" if os.name == "nt" else "R&D %USERPROFILE% Café")
+    # cmd.exe has no "mkdir -p" and would expand %USERPROFILE%, so Windows moves a
+    # ready-made directory into place instead of asking a shell to create one.
+    staged = tmp_path / "staged-directory"
+    if os.name == "nt":
+        staged.mkdir()
+    create = (f"os.rename({lua_string(str(staged))}, path)" if os.name == "nt"
+              else 'realExecute("mkdir -p -- "..shellQuote(path))')
     body = f'''local shellCalls=0
 local realExecute=os.execute
 os.execute=function() shellCalls=shellCalls+1; return nil end
@@ -320,7 +331,7 @@ local function shellQuote(s) return "'"..s:gsub("'", "'\\\\''").."'" end
 reaper=reaper or {{}}
 reaper.RecursiveCreateDirectory=function(path,ignored)
  assert(ignored==0)
- realExecute("mkdir -p -- "..shellQuote(path))
+ {create}
  return 1
 end
 assert(ensure({lua_string(str(target))}) == true)

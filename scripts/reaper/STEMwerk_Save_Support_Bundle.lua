@@ -139,17 +139,30 @@ local function fileExists(path)
     return false
 end
 
+local sharedDirectoryExists
 local function pathExists(path)
     if not path or path == "" then return false end
     local ok, _, code = os.rename(path, path)
-    if ok then return true end
-    return tonumber(code) == 13
+    if ok or tonumber(code) == 13 then return true end
+    -- Inside REAPER on Windows the rename probe can miss an existing folder
+    -- (seen with %TEMP%); the shared check also lists it through REAPER.
+    if package.config:sub(1, 1) ~= "\\" then return false end
+    if sharedDirectoryExists == nil then
+        local loaded, system = pcall(dofile, SCRIPT_DIR .. "_internal/STEMwerk_System.lua")
+        sharedDirectoryExists = loaded and type(system) == "table" and system.directoryExists or false
+    end
+    return sharedDirectoryExists and sharedDirectoryExists(path) or false
 end
 
 local function ensureDir(path)
     if type(path) ~= "string" or path == "" or path:find("%z") then return false end
     if OS == "Windows" and path:find("[\r\n]") then return false end
     local function exists()
+        -- The "/." probe is inverted on a Windows host; use the shared check there.
+        if package.config:sub(1, 1) == "\\" then
+            local ok, system = pcall(function() return dofile(SCRIPT_DIR .. "_internal/STEMwerk_System.lua") end)
+            if ok then return system.directoryExists(path) end
+        end
         local f = io.open(path .. "/.", "r")
         if f then f:close(); return true end
         return false
@@ -742,10 +755,15 @@ local function getModelCacheDir()
     local home = getHome()
     if OS == "Windows" then
         local localAppData = os.getenv("LOCALAPPDATA") or ""
-        if localAppData ~= "" then
-            return localAppData .. "\\STEMwerk\\models"
+        if localAppData == "" then localAppData = home .. "\\AppData\\Local" end
+        -- A model folder chosen in Windows Setup is recorded here.
+        local f = io.open(localAppData .. "\\STEMwerk\\state\\model_dir.txt", "rb")
+        if f then
+            local saved = (f:read(4096) or ""):gsub("^\239\187\191", ""):gsub("^%s+", ""):gsub("%s+$", "")
+            f:close()
+            if saved ~= "" then return saved end
         end
-        return home .. "\\AppData\\Local\\STEMwerk\\models"
+        return localAppData .. "\\STEMwerk\\models"
     elseif OS == "macOS" then
         return home .. "/Library/Application Support/STEMwerk/models"
     else
@@ -6854,7 +6872,9 @@ local function performBundleCollection()
     local bundleParent = joinPath(resourcePath, "STEMwerk-support-bundles")
     local bundleDir = joinPath(bundleParent, bundleName)
 
-    if not ensureDir(bundleParent) or not ensureDir(bundleDir) then
+    local haveSystem, system = pcall(function() return dofile(SCRIPT_DIR .. "_internal/STEMwerk_System.lua") end)
+    if not ensureDir(bundleParent) or not ensureDir(bundleDir)
+        or (haveSystem and not system.isWritableDirectory(bundleDir)) then
         return false, "Could not create bundle folder:\n" .. tostring(bundleDir)
     end
 

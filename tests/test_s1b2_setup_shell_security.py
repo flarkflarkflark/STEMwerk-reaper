@@ -39,6 +39,8 @@ def run(tmp_path, lua, body, platform='linux', dispatch='direct', native='none')
         (tmp_path / name).mkdir(exist_ok=True)
     prelude = f'''
 local OS = {lua_string('macOS' if platform == 'macos' else 'Linux')}
+-- On a Windows host the folder check loads the shared System helper from here.
+local RAW_SCRIPT_DIR = {lua_string(str(SOURCE.parent) + '/')}
 local PATH_SEP = "/"
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 local function resolvePath(s) return s end

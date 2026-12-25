@@ -4,6 +4,17 @@
 DEVICE_RUNTIME = DEVICE_RUNTIME or {}
 
 local C = {}
+local scriptDir = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or ""
+local systemHelper
+local function directoryExists(path)
+    if package.config:sub(1, 1) ~= "\\" then
+        local f = io.open(path .. "/.", "r")
+        if f then f:close(); return true end
+        return false
+    end
+    systemHelper = systemHelper or dofile(scriptDir .. "STEMwerk_System.lua")
+    return systemHelper.directoryExists(path)
+end
 local DEVICE_PROBE_CACHE_TTL_SECONDS = 600
 local DEVICE_PROBE_CACHE_VERSION = "1"
 
@@ -756,19 +767,14 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
     end
     local function makeDirEarly(path)
         if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
-        local function exists()
-            local f = io.open(path .. "/.", "r")
-            if f then f:close(); return true end
-            return false
-        end
-        if exists() then return true end
+        if directoryExists(path) then return true end
         if reaper and reaper.RecursiveCreateDirectory then
             local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
-            return ok and type(result) == "number" and result > 0 and exists()
+            return ok and type(result) == "number" and result > 0 and directoryExists(path)
         end
         if OS == "Windows" then return false end
         os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
-        return exists()
+        return directoryExists(path)
     end
     local function uniqueProbeDir()
         local t = (reaper and reaper.time_precise) and reaper.time_precise() or os.clock() or 0
@@ -1197,19 +1203,14 @@ if env.get('directml_possible'):
         end
         local function makeDirEarly(path)
             if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
-            local function exists()
-                local f = io.open(path .. "/.", "r")
-                if f then f:close(); return true end
-                return false
-            end
-            if exists() then return true end
+            if directoryExists(path) then return true end
             if reaper and reaper.RecursiveCreateDirectory then
                 local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
-                return ok and type(result) == "number" and result > 0 and exists()
+                return ok and type(result) == "number" and result > 0 and directoryExists(path)
             end
             if OS == "Windows" then return false end
             os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
-            return exists()
+            return directoryExists(path)
         end
         local function uniqueProbeDir()
             local t = (reaper and reaper.time_precise) and reaper.time_precise() or os.clock() or 0

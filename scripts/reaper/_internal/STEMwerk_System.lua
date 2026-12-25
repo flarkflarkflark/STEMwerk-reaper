@@ -136,11 +136,80 @@ function M.getTempDir()
     return os.getenv("TMPDIR") or "/tmp"
 end
 
+-- The directory test depends on the real host filesystem, not on the OS a
+-- caller may be simulating through the OS / PATH_SEP globals.
+local HOST_IS_WINDOWS = package.config:sub(1, 1) == "\\"
+
+-- The Windows C runtime cannot open a directory, and opening "<file>\\."
+-- succeeds there, so the POSIX "/." probe gives the inverse answer. Renaming a
+-- path with a trailing separator onto itself succeeds only for a directory.
+-- The rename fails for a directory that may not be renamed (no delete right, in
+-- use, drive root). REAPER leaves errno stale after a failed os.rename, so
+-- inside REAPER those cases are settled by directory enumeration instead.
+local function enumeratesEntries(dir)
+    reaper.EnumerateSubdirectories(dir, -1)
+    reaper.EnumerateFiles(dir, -1)
+    return reaper.EnumerateSubdirectories(dir, 0) ~= nil or reaper.EnumerateFiles(dir, 0) ~= nil
+end
+
+local function listedAsSubdirectory(parent, name)
+    reaper.EnumerateSubdirectories(parent, -1)
+    local index = 0
+    while true do
+        local entry = reaper.EnumerateSubdirectories(parent, index)
+        if not entry then return false end
+        if entry:lower() == name:lower() then return true end
+        index = index + 1
+    end
+end
+
+local function windowsDirectoryExists(path)
+    local f = io.open(path, "r")
+    if f then f:close(); return false end
+    local trimmed = path:gsub("[/\\]+$", "")
+    local probe = trimmed .. "\\"
+    local renamed, _, renameCode = os.rename(probe, probe)
+    if renamed then return true end
+    if not (reaper and reaper.EnumerateSubdirectories and reaper.EnumerateFiles) then
+        return renameCode == 13
+    end
+    if enumeratesEntries(probe) then return true end
+    local isRoot = trimmed == "" or trimmed:match("^%a:$") or trimmed:match("^\\\\[^\\]+\\[^\\]+$")
+    if isRoot then
+        -- An empty root has no parent to list; opening "X:" reports EACCES.
+        local _, _, openCode = io.open(trimmed, "r")
+        return openCode == 13
+    end
+    local parent, name = trimmed:match("^(.*)[/\\]([^/\\]+)$")
+    if not parent then parent, name = ".", trimmed end
+    return listedAsSubdirectory(parent .. "\\", name)
+end
+
 local function directoryExists(path)
-    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
-    local f = io.open(path .. currentPathSep() .. ".", "r")
+    if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
+    if HOST_IS_WINDOWS then return windowsDirectoryExists(path) end
+    local f = io.open(path .. "/.", "r")
     if f then f:close(); return true end
     return false
+end
+
+M.directoryExists = directoryExists
+
+-- Existence does not imply write access. Callers that are about to store
+-- results use this to fail early with an honest answer.
+function M.isWritableDirectory(path)
+    if not directoryExists(path) then return false end
+    local stamp = (reaper and reaper.time_precise) and reaper.time_precise() or os.clock()
+    local probe = path:gsub("[/\\]+$", "") .. (HOST_IS_WINDOWS and "\\" or "/")
+        .. ".stemwerk_write_probe_" .. tostring(os.time()) .. "_" .. tostring(math.floor(stamp * 1000000))
+    local existing = io.open(probe, "r")
+    if existing then existing:close(); return false end
+    local f = io.open(probe, "w")
+    if not f then return false end
+    local written = f:write("probe") ~= nil
+    local closed = f:close()
+    os.remove(probe)
+    return written and closed == true
 end
 
 -- Create directory (cross-platform)
@@ -370,9 +439,14 @@ function M.writeWindowsProcessLauncher(opts)
         "  }",
         "  if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) { $workerStart.WindowStyle = 'Hidden' }",
         "  $p = " .. processStart .. " @workerStart",
+        -- Without an open handle PowerShell cannot read the exit code and a failure reads as 0.
+        "  $null = $p.Handle",
         "  Set-Content -LiteralPath " .. windowsPsLiteral(opts.pidFile) .. " -Value $p.Id -Encoding ascii",
+        -- A cancel that came before the process id was on disk left this marker.
+        "  if (Test-Path -LiteralPath " .. windowsPsLiteral(opts.pidFile .. ".cancel")
+            .. ") { & taskkill.exe /PID $p.Id /T /F | Out-Null }",
         "  $p.WaitForExit()",
-        "  $exitCode = [int]$p.ExitCode",
+        "  if ($null -ne $p.ExitCode) { $exitCode = [int]$p.ExitCode }",
         "} catch {",
         "  Add-Content -LiteralPath " .. windowsPsLiteral(opts.stderrFile) .. " -Value ($_ | Out-String) -Encoding utf8",
         "}",
@@ -380,6 +454,7 @@ function M.writeWindowsProcessLauncher(opts)
         "if ($exitCode -eq 0) { Set-Content -LiteralPath " .. windowsPsLiteral(opts.doneFile) .. " -Value 'DONE' -Encoding ascii }",
         "else { Set-Content -LiteralPath " .. windowsPsLiteral(opts.doneFile) .. " -Value 'ERROR' -Encoding ascii }",
     }
+    os.remove(opts.pidFile .. ".cancel")
     if not writeLauncherFile(opts.psPath, table.concat(lines, "\n") .. "\n") then return nil, "powershell_write_failed" end
 
     local psCommand = powershellQuoted .. " -NoProfile -ExecutionPolicy Bypass -File " .. psPathQuoted
