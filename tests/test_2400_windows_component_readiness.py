@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from tests.sparse_files import sparse_file
 
 SETUP = Path(__file__).resolve().parents[1] / "scripts" / "reaper" / "_internal" / "STEMwerk_Runtime_Setup.lua"
 LUA = shutil.which("lua5.4") or shutil.which("lua")
@@ -50,9 +51,7 @@ def legacy_install(tmp_path: Path, *, drum_venv: bool, drum_models: bool) -> tup
         python.write_bytes(b"MZ")
     if drum_models:
         for name, (size, head) in DRUM.items():
-            with open(models / name, "wb") as handle:
-                handle.write(head)
-                handle.truncate(size)
+            sparse_file(models / name, size, head)
     return base, models
 
 

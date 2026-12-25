@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import pytest
+from tests.sparse_files import sparse_file
 
 ROOT = Path(__file__).resolve().parents[1]
 LUA = shutil.which("lua") or shutil.which("lua5.4")
@@ -220,9 +221,7 @@ def _setup_runtime_env(tmp_path: Path, selected: tuple[str, ...], *, create_mode
             ("model_bs_roformer_ep_317_sdr_12.9755.yaml", 2273, b"audio:\n"),
             ("Reverb_HQ_By_FoxJoy.onnx", 66780123, b"\x08\x07\x12\x07pyto"),
         ):
-            with (model_dir / fname).open("wb") as mf:
-                mf.write(hdr)
-                mf.truncate(size)
+            sparse_file(model_dir / fname, size, hdr)
 
     drum_ver = {}
     if drum_ok:
@@ -314,9 +313,7 @@ def test_i2_closure_corrupt_models_broken_normal_failed_verification_and_crosspl
         pytest.skip("Lua interpreter unavailable")
     state_dir, model_dir = _setup_runtime_env(tmp_path, ALL_OPTIONAL)
     # 1. Corrupt large model (sufficient size, invalid header -> model_corrupt)
-    with (model_dir / "model_bs_roformer_ep_317_sdr_12.9755.ckpt").open("wb") as f:
-        f.write(b"\x00" * 16)
-        f.truncate(639331213)
+    sparse_file(model_dir / "model_bs_roformer_ep_317_sdr_12.9755.ckpt", 639331213, b"\x00" * 16)
     # 2. Failed verification for normal_stems invalidates readiness
     comp_file = state_dir / "state/components.json"
     data = json.loads(comp_file.read_text())

@@ -32,6 +32,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.sparse_files import sparse_file
 
 ROOT = Path(__file__).resolve().parents[1]
 PROCESS = ROOT / "scripts" / "reaper" / "audio_separator_process.py"
@@ -79,8 +80,7 @@ def test_the_loader_read_descriptor_is_checked_before_the_stage_creates_a_worksp
     models.mkdir()
     # L6 is existence and size: a sparse file of the declared size passes the size check, so the
     # assertion isolates the loader-read descriptor this test keeps absent.
-    with (models / ckpt).open("wb") as handle:
-        handle.truncate(next(a["size"] for a in model["assets"] if a["file"] == ckpt))
+    sparse_file(models / ckpt, next(a["size"] for a in model["assets"] if a["file"] == ckpt))
     monkeypatch.setenv("AUDIO_SEPARATOR_MODEL_DIR", str(models))
     monkeypatch.setattr(work, "_resolve_plus_device", lambda *a, **k: ("cpu", "cpu"))
 

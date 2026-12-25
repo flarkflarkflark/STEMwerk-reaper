@@ -6,6 +6,7 @@ import shutil
 import subprocess
 
 import pytest
+from tests.sparse_files import sparse_file
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -305,9 +306,7 @@ def run_picker(tmp_path, action, workflow, cpu_choice="", *, backend="rocm", nam
         ("model_bs_roformer_ep_317_sdr_12.9755.yaml", 2273, b"audio:\n"),
         ("Reverb_HQ_By_FoxJoy.onnx", 66780123, b"\x08\x07\x12\x07pyto"),
     ):
-        with (model_dir / fname).open("wb") as mf:
-            mf.write(hdr)
-            mf.truncate(size)
+        sparse_file(model_dir / fname, size, hdr)
     result = subprocess.run(
         [
             LUA,

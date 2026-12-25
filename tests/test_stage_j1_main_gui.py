@@ -14,6 +14,7 @@ import shutil
 import subprocess
 
 import pytest
+from tests.sparse_files import sparse_file
 
 ROOT = Path(__file__).resolve().parents[1]
 LUA = shutil.which("lua") or shutil.which("lua5.4")
@@ -428,9 +429,7 @@ def _runtime(tmp_path: Path, selected) -> tuple[Path, Path]:
         ("model_bs_roformer_ep_317_sdr_12.9755.yaml", 2273, b"audio:\n"),
         ("Reverb_HQ_By_FoxJoy.onnx", 66780123, b"\x08\x07\x12\x07pyto"),
     ):
-        with (model_dir / name).open("wb") as fh:
-            fh.write(header)
-            fh.truncate(size)
+        sparse_file(model_dir / name, size, header)
     (state_dir / "state/components.json").write_text(json.dumps({
         "schema": 1, "selected": ["normal_stems", *selected], "ambiguous": [],
         "drum_verification": {"rocm": {"status": "ok", "source": "rocm", "identity": "id"}},

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from tests.sparse_files import sparse_file
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_SETUP = ROOT / "scripts/reaper/_internal/STEMwerk_Runtime_Setup.lua"
@@ -90,9 +91,7 @@ def _seed_fake_runtime_and_models(base: Path, model_dir: Path):
             header = b"\x08\x07\x12\x07pytorch"
         else:
             header = b"PK\x03\x04\x00\x00\x00\x00"
-        with (model_dir / name).open("wb") as f:
-            f.write(header)
-            f.truncate(sz)
+        sparse_file(model_dir / name, sz, header)
 
 
 def test_stemwerk_lua_passes_arch_to_runtime_setup():
