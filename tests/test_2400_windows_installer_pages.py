@@ -58,3 +58,20 @@ def test_the_setup_log_is_preselected_only_after_a_failure():
     success, failure = entries
     assert "unchecked" in success and "Check: IsBootstrapSucceeded" in success
     assert "unchecked" not in failure and "Check: IsBootstrapFailed" in failure
+
+
+def test_component_sizes_do_not_count_the_shared_model_twice():
+    wizard = WIZARD
+    size = wizard.split("function ComponentSizeText(", 1)[1].split("\nend;", 1)[0]
+    assert "RemainingDownloadBytes(Id)" in size
+    remaining = wizard.split("function RemainingDownloadBytes(", 1)[1].split("\nend;", 1)[0]
+    assert "Result := Result - ComponentDownloadBytes('vocals_hq')" in remaining
+    assert "%s and %s is counted once" in wizard and "De-Reverb delen" not in wizard
+
+
+def test_a_failed_setup_shows_only_the_log_folder_and_setup_does_not_wait_for_notepad():
+    page = ISS
+    assert "Shown := BootstrapSucceeded or (i = 3);" in page
+    for line in page.splitlines():
+        if line.startswith('Filename: "{sys}\\notepad.exe"'):
+            assert " nowait;" in line, line

@@ -197,7 +197,7 @@ def test_cancel_and_the_title_bar_cross_ask_the_same_question():
     handler = wizard.split("procedure CancelButtonClick(", 1)[1].split("\nend;", 1)[0]
     assert "(CurPageID = wpInstalling) and CancelHooked" in handler
     assert "Cancel := False;" in handler and "InstallCancelClick(" in handler
-    assert "if Reason <> 'cancelled' then" in wizard
+    assert "' (' + Reason + ')'" not in wizard, "reason codes stay in the log"
 
 
 def test_the_log_on_the_page_names_steps_and_components_like_the_bars():

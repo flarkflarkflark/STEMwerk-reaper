@@ -127,7 +127,11 @@ def test_success_finished_text_reports_success():
 def test_failure_finished_text_reports_failure_and_points_to_the_log():
     body = _function_body(_text(), "BuildFinishedFailureSummaryText")
     assert "did not complete successfully" in body
-    assert "GetLogPath" in body
+    # The text names the setup log; its path and Open button sit in the path row
+    # below, which is the only row left on screen after a failure.
+    assert "setup log" in body
+    assert "FinishedPathEdits[3].Text := GetLogPath;" in _text()
+    assert "Shown := BootstrapSucceeded or (i = 3);" in _text()
 
 
 def test_failure_finished_text_makes_no_unconditional_installed_claims():

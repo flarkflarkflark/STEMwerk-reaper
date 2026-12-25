@@ -247,8 +247,8 @@ Name: "{userprograms}\STEMwerk\License agreement"; Filename: "{app}\STEMwerk_Lic
 
 [Run]
 Filename: "{code:GetLocalizedGuidePath}"; Description: "{cm:RunOpenGuide}"; Flags: postinstall shellexec skipifsilent; Check: IsBootstrapSucceeded
-Filename: "{sys}\notepad.exe"; Parameters: """{localappdata}\STEMwerk\logs\bootstrap.log"""; Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent unchecked; Check: IsBootstrapSucceeded
-Filename: "{sys}\notepad.exe"; Parameters: """{localappdata}\STEMwerk\logs\bootstrap.log"""; Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent; Check: IsBootstrapFailed
+Filename: "{sys}\notepad.exe"; Parameters: """{localappdata}\STEMwerk\logs\bootstrap.log"""; Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent unchecked nowait; Check: IsBootstrapSucceeded
+Filename: "{sys}\notepad.exe"; Parameters: """{localappdata}\STEMwerk\logs\bootstrap.log"""; Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent nowait; Check: IsBootstrapFailed
 Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -NoProfile -File ""{app}\STEMwerk_Installer_Windows.ps1""{code:GetInstallerScriptArgs}"; StatusMsg: "Preparing STEMwerk runtime..."; Flags: runhidden waituntilterminated
 
 [Code]
@@ -756,10 +756,9 @@ begin
     ' (' + VersionTag + ')' + #13#10 + #13#10 +
     FailureCauseText + #13#10 + #13#10 +
     FailedComponentsLine +
-    LText('Do not assume that any part is ready to use.', 'Ga er niet van uit dat een onderdeel klaar is voor gebruik.', 'Gehe nicht davon aus, dass ein Teil einsatzbereit ist.') + #13#10 + #13#10 +
-    LText('What you can do:', 'Wat je kunt doen:', 'Was du tun kannst:') + #13#10 +
-    LText('- Check the setup log for the specific failure reason: ', '- Controleer het setup-log voor de exacte foutreden: ', '- Prüfe das Setup-Log auf den genauen Fehlergrund: ') + ExtractFileName(GetLogPath) + #13#10 +
-    LText('- Re-run this STEMwerk installer to try again.', '- Voer deze STEMwerk-installer opnieuw uit om het nogmaals te proberen.', '- Führe diesen STEMwerk-Installer erneut aus, um es erneut zu versuchen.');
+    LText('Run this STEMwerk installer again to try again. The setup log has the details.',
+      'Voer deze STEMwerk-installer opnieuw uit om het nogmaals te proberen. Het setup-log heeft de details.',
+      'Führe diesen STEMwerk-Installer erneut aus. Das Setup-Log enthält die Details.');
 end;
 
 function BuildFinishedSummaryText: string;
@@ -2151,6 +2150,7 @@ var
   RowH, Gap, FieldH, BtnW, LabelW, EditX, EditW: Integer;
   RunListTop: Integer;
   Room: Integer;
+  Shown: Boolean;
 begin
   WizardForm.FinishedLabel.Visible := False;
   WizardForm.FinishedLabel.Caption := '';
@@ -2174,7 +2174,7 @@ begin
   else
   begin
     Room := WizardForm.FinishedPage.ClientHeight - y - FinishedPathsHeading.Height -
-      (4 * (FinishedPathEdits[0].Height + ScaleY(1))) - ScaleY(16);
+      (FinishedPathEdits[0].Height + ScaleY(1)) - ScaleY(16);
     if (WizardForm.RunList <> nil) and (WizardForm.RunList.Items.Count > 0) then
       Room := Room - (RunListRowHeight(WizardForm.RunList) * WizardForm.RunList.Items.Count) - ScaleY(14);
     FinishedOutcomeLabel.Height := ScaleY(84);
@@ -2248,10 +2248,18 @@ begin
   EditW := CW - LabelW - Gap - BtnW - Gap;
   for i := 0 to 3 do
   begin
-    FinishedPathLabels[i].SetBounds(L, y + ScaleY(3), LabelW, RowH);
-    FinishedPathEdits[i].SetBounds(EditX, y, EditW, FieldH);
-    FinishedOpenButtons[i].SetBounds(EditX + EditW + Gap, y, BtnW, FieldH);
-    y := y + FieldH + ScaleY(1);
+    // After a failure only the setup log helps; the other folders make room.
+    Shown := BootstrapSucceeded or (i = 3);
+    FinishedPathLabels[i].Visible := Shown;
+    FinishedPathEdits[i].Visible := Shown;
+    FinishedOpenButtons[i].Visible := Shown;
+    if Shown then
+    begin
+      FinishedPathLabels[i].SetBounds(L, y + ScaleY(3), LabelW, RowH);
+      FinishedPathEdits[i].SetBounds(EditX, y, EditW, FieldH);
+      FinishedOpenButtons[i].SetBounds(EditX + EditW + Gap, y, BtnW, FieldH);
+      y := y + FieldH + ScaleY(1);
+    end;
   end;
 
   if (WizardForm.RunList <> nil) and (WizardForm.RunList.Items.Count > 0) then

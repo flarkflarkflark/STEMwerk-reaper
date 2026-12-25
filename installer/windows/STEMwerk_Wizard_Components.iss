@@ -72,7 +72,7 @@ end;
 
 function FailedComponentsText: string;
 var
-  Rest, Entry, Id, Reason: string;
+  Rest, Entry, Id: string;
   P: Integer;
 begin
   Result := '';
@@ -88,13 +88,10 @@ begin
     if P > 0 then
     begin
       Id := Copy(Entry, 1, P - 1);
-      Reason := Copy(Entry, P + 1, MaxInt);
       if Result <> '' then
         Result := Result + ', ';
+      // The cause has its own sentence; the reason codes stay in the log.
       Result := Result + ComponentCopy(Id);
-      // After Cancel the page already says why; the code would read as English.
-      if Reason <> 'cancelled' then
-        Result := Result + ' (' + Reason + ')';
     end;
   end;
 end;
@@ -381,11 +378,21 @@ begin
     end;
 end;
 
+// Vocals HQ and De-Reverb share the ViperX model; what is installed is on disk.
+function RemainingDownloadBytes(const Id: string): Int64;
+begin
+  Result := ComponentDownloadBytes(Id);
+  if (Id = 'vocal_dereverb') and (Pos(',vocals_hq,', InstalledComponents) > 0) then
+    Result := Result - ComponentDownloadBytes('vocals_hq')
+  else if (Id = 'vocals_hq') and (Pos(',vocal_dereverb,', InstalledComponents) > 0) then
+    Result := 0;
+end;
+
 function ComponentSizeText(const Id: string): string;
 begin
   Result := '';
-  if ComponentDownloadBytes(Id) > 0 then
-    Result := FormatApproxInstalledSize(ComponentDownloadBytes(Id)) + ' ' +
+  if RemainingDownloadBytes(Id) > 0 then
+    Result := FormatApproxInstalledSize(RemainingDownloadBytes(Id)) + ' ' +
       LText('download', 'download', 'Download');
   if Pos(',' + Id + ',', InstalledComponents) > 0 then
     Result := LText('installed', 'geïnstalleerd', 'installiert');
@@ -542,8 +549,8 @@ begin
 
   CreatePageText(OptionsPage,
     LText('Optional: a folder with Vocals HQ or De-Reverb files you already downloaded. Leave empty to download them.',
-      'Optioneel: een map met Vocals HQ- of De-Reverb-bestanden die je al hebt. Leeg laten om ze te downloaden.',
-      'Optional: Ordner mit bereits geladenen Vocals-HQ- oder De-Reverb-Dateien. Leer lassen, um sie zu laden.'), ScaleY(120), ScaleY(32));
+      'Optioneel: een map met bestanden voor Vocals HQ of Zanggalm verwijderen die je al hebt. Leeg laten om ze te downloaden.',
+      'Optional: Ordner mit bereits geladenen Dateien für Vocals HQ oder Gesangsenthallung. Leer lassen, um sie zu laden.'), ScaleY(120), ScaleY(32));
   Value := ExpandConstant('{param:IMPORTDIR|}');
   if Value = '' then
     Value := GetPreviousData('StemImportDir', '');
@@ -715,8 +722,13 @@ begin
     if Line <> '' then
       Result := Result + NewLine + '    ' + ComponentCopy(ComponentId(i)) + ': ' + Line;
   end;
+  Line := ChosenBackend;
+  if Line = 'auto' then
+    Line := LText('automatic', 'automatisch', 'automatisch')
+  else if Line = 'cpu' then
+    Line := 'CPU';
   Result := Result + NewLine + NewLine +
-    LText('Processing device: ', 'Verwerkingsapparaat: ', 'Verarbeitungsgerät: ') + ChosenBackend + NewLine +
+    LText('Processing device: ', 'Verwerkingsapparaat: ', 'Verarbeitungsgerät: ') + Line + NewLine +
     LText('Model folder: ', 'Modelmap: ', 'Modellordner: ') + ChosenModelDir;
   if ChosenImportDir <> '' then
     Result := Result + NewLine +
@@ -731,10 +743,14 @@ begin
     if Imported > 0 then
       Result := Result + NewLine +
         LText('Copied from your folder: ', 'Gekopieerd uit je map: ', 'Aus deinem Ordner kopiert: ') + FormatApproxInstalledSize(Imported);
-    if (Download > 0) and ComponentList.Checked[2] and ComponentList.Checked[3] then
+    // Only worth saying while the shared model is part of this download.
+    if (Download >= ComponentDownloadBytes('vocal_dereverb')) and
+       ComponentList.Checked[2] and ComponentList.Checked[3] and
+       (Pos(',vocals_hq,', InstalledComponents) = 0) and (Pos(',vocal_dereverb,', InstalledComponents) = 0) then
       Result := Result + NewLine +
-        LText('The ViperX model shared by Vocals HQ and Vocal De-Reverb is counted once.',
-          'Het ViperX-model dat Vocals HQ en Vocal De-Reverb delen, telt één keer.',
-          'Das gemeinsame ViperX-Modell von Vocals HQ und Vocal De-Reverb zählt einmal.');
+        Format(LText('The ViperX model shared by %s and %s is counted once.',
+          'Het ViperX-model dat %s en %s delen, telt één keer.',
+          'Das gemeinsame ViperX-Modell von %s und %s zählt einmal.'), [
+          ComponentCopy('vocals_hq'), ComponentCopy('vocal_dereverb')]);
   end;
 end;
