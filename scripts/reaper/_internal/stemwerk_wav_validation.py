@@ -395,12 +395,14 @@ def validate_dereverb_preimport(run_dir, stdout_file, exit_file, done_file,
         raise ValueError("invalid_run_dir")
     root = root.resolve(strict=True)
     for path in (stdout_file, exit_file, done_file, input_file):
+        if path is None:  # the worker's own check: the launcher writes these after it has left
+            continue
         target = Path(path)
         if target.is_symlink() or target.parent.resolve(strict=True) != root:
             raise ValueError("control_path_outside_run")
-    if read_limited(exit_file).strip() != "0":
+    if exit_file is not None and read_limited(exit_file).strip() != "0":
         raise ValueError("exit_nonzero")
-    if read_limited(done_file).strip() != "DONE":
+    if done_file is not None and read_limited(done_file).strip() != "DONE":
         raise ValueError("done_not_success")
     lines = [line.strip() for line in read_limited(stdout_file).splitlines()
              if line.lstrip().startswith("{")]
@@ -551,8 +553,32 @@ def _dereverb_preimport_cli(argv, *, workflow="dereverb"):
     except Exception as exc:
         print("ERROR:%s" % str(exc).replace("\n", " ")[:200])
         return 2
-    sys.stdout.write("OK:" + "".join(f"{len(path.encode('utf-8'))}:{path}" for path in outputs))
+    sys.stdout.write(_approval(outputs))
     return 0
+
+
+def _approval(outputs):
+    return "OK:" + "".join(f"{len(path.encode('utf-8'))}:{path}" for path in outputs)
+
+
+def publish_worker_approval(workflow, run_dir, stdout_file, input_file, run_id, job_id=None):
+    """The same check, run by the worker before it leaves, so REAPER need not start Python again.
+
+    The answer is named after the run (and the queued job) it belongs to. REAPER accepts it only together
+    with exit code 0 and the DONE marker, which it reads itself.
+    """
+    import re
+
+    if workflow not in _PLUS_OUTPUTS:
+        raise ValueError("workflow_invalid")
+    outputs = validate_dereverb_preimport(run_dir, stdout_file, None, None, input_file, run_id, job_id,
+                                          workflow=workflow)
+    names = [re.sub(r"[^A-Za-z0-9-]", "", value) for value in (run_id, job_id) if value]
+    receipt = Path(run_dir) / f"plus_validation_worker_{'_'.join(names)}.receipt"
+    temporary = receipt.with_suffix(receipt.suffix + ".tmp")
+    with temporary.open("xb") as stream:
+        stream.write(b"0\n" + _approval(outputs).encode("utf-8"))
+    os.replace(temporary, receipt)
 
 
 _PLUS_VALIDATOR_TIMEOUT_SECONDS = 120

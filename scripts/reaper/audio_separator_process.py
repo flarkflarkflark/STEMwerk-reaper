@@ -6055,6 +6055,26 @@ def _verify_plus_loader_assets(cache_dir: Path, logical_id: str, reason_prefix: 
     return model
 
 
+def _approve_plus_outputs(workflow, output_root, input_path):
+    """Check the published files here, so REAPER need not start Python twice more to do it.
+
+    Never a reason to fail the run: without the answer REAPER checks the files itself and reports what
+    is wrong with them.
+    """
+    try:
+        sys.stdout.flush()
+        output_root = Path(output_root).resolve()
+        # A queued job runs in a folder named after it, and only then is its context part of the check.
+        job_id = os.environ.get("STEMWERK_JOB_ID", "")
+        _load_plus_wav_validation().publish_worker_approval(
+            workflow, output_root, output_root / "stdout.txt", Path(input_path).resolve(),
+            os.environ.get("STEMWERK_RUN_ID", ""), job_id if job_id == output_root.name else None,
+        )
+    except Exception as exc:
+        print(f"plus_worker_validation_skipped={type(exc).__name__}: {' '.join(str(exc).split())[:200]}",
+              file=sys.stderr)
+
+
 def _run_vocals_hq_route(args):
     """CLI backend contract for Vocals HQ. Publish one JSON result on success."""
     _disable_onnxruntime_telemetry()
@@ -6167,6 +6187,7 @@ def _run_vocals_hq_route(args):
 
     emit_progress(100, "Vocals HQ: outputs validated")
     print(json.dumps(final))
+    _approve_plus_outputs(VOCALS_HQ_WORKFLOW_MODE, output_root, args.input)
     emit_phase("python_done")
     if write_done:
         write_done("DONE")
@@ -6487,6 +6508,7 @@ def _run_vocal_dereverb_route(args):
     emit_phase("vocal_dereverb_publish_end")
     emit_progress(100, "Stage 2/2 - De-Reverb: three outputs validated and published")
     print(json.dumps(final), flush=True)
+    _approve_plus_outputs("vocal_dereverb", output_root, args.input)
     emit_phase("python_done")
     return _finish_benchmark_run(sampler, 0)
 
@@ -6497,6 +6519,23 @@ def _remember_directml_selfchecks(code):
     if code == 0 and separator is not None:
         separator.commit_directml_selfchecks()
     return code
+
+
+def _leave(code):
+    """End the process with this exit code.
+
+    With torch-directml loaded, Python's own teardown costs about half a second that REAPER waits for. Every
+    file is closed by then, so only the exit handlers and the flushes are still needed.
+    """
+    if sys.platform == "win32" and "torch_directml" in sys.modules:
+        import atexit
+
+        atexit._run_exitfuncs()
+        for stream in (_progress_file, _phase_file, sys.stdout, sys.stderr):
+            with contextlib.suppress(Exception):
+                stream.flush()
+        os._exit(int(code or 0))
+    raise SystemExit(code)
 
 
 def main():
@@ -7195,4 +7234,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(_remember_directml_selfchecks(main()))
+    _leave(_remember_directml_selfchecks(main()))

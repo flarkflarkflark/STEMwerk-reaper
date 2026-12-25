@@ -123,10 +123,34 @@ function M.gateDereverbImport(state)
     return acceptValidatorResponse(keys, rc, output)
 end
 
+-- The worker checks its own published files before it leaves and writes the answer the background
+-- check would give, which saves starting Python twice more. Exit code and DONE marker stay required.
+local function workerReceipt(state)
+    local function marker(path)
+        local file = io.open(path, "rb")
+        if not file then return nil end
+        local text = file:read(16)
+        file:close()
+        return text and text:match("^%s*(.-)%s*$")
+    end
+    if marker(state.exitCodeFile) ~= "0" or marker(state.doneFile) ~= "DONE" then return nil end
+    local path = state.outputDir .. "/plus_validation_worker_" .. (state.runId:gsub("[^%w%-]", ""))
+    if state.jobId then path = path .. "_" .. (state.jobId:gsub("[^%w%-]", "")) end
+    path = path .. ".receipt"
+    local file = io.open(path, "rb")
+    if not file then return nil end
+    file:close()
+    return path
+end
+
 function M.startPlusValidation(state, now)
     local args, keys = validatorArguments(state)
     if not args or not state.plusRun or not C.dispatchValidation or not C.validationToken then
         return nil, "dereverb_gate_validator_unavailable"
+    end
+    local answered = workerReceipt(state)
+    if answered then
+        return { keys = keys, receipt = answered, deadline = now + VALIDATOR_TIMEOUT_SECONDS + 5 }
     end
     local token = C.validationToken()
     if type(token) ~= "string" or not token:match("^[a-fA-F0-9-]+$") then

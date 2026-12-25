@@ -163,7 +163,7 @@ def test_the_worker_remembers_only_after_a_successful_run(machine, code, saved):
     assert worker._remember_directml_selfchecks(code) == code
     assert machine["file"].exists() is saved
     source = Path(worker.__file__).read_text(encoding="utf-8")
-    assert "raise SystemExit(_remember_directml_selfchecks(main()))" in source
+    assert "_leave(_remember_directml_selfchecks(main()))" in source
 
 
 def test_the_stemwerk_version_and_windows_facts_are_read():
