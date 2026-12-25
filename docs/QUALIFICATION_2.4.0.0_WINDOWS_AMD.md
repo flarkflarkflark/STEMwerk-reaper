@@ -192,6 +192,53 @@ check removes the remembered result, and an unreadable or read-only file never s
 RX 9070 with 10 s clips: Vocals HQ 62.4 s the first time and 24.0 s the second, De-Reverb 60.5 s and 27.2 s, with
 identical output samples.
 
+## Speed and setup round
+
+From `ef62e1b`, on the test machine with the RX 9070. "Song" is a 2:50 track at 48 kHz unless stated.
+
+| What | Before | After |
+|---|---|---|
+| Vocals HQ on the song in REAPER, click to imported tracks | 236 s | 164 s |
+| Separation by the model (same song) | 216 s | 153 s |
+| Reading the song out of REAPER (2:50 / 5:33) | 6.1 s / 9.6 s | 1.4 s / 1.7 s |
+| Wait after the worker is done (Vocals HQ) | 5.4 s | 0.6 s |
+| Graphics card check in the first Vocals HQ and De-Reverb run | 24 to 27 s each | none, done by Setup |
+
+**Check in Setup.** At the end of the installation the worker loads each chosen Plus model as processing does and
+compares one block with the processor, on a signal it makes itself (a sung-like tone with vibrato and reverb; plain
+tones or noise made the vocal model answer with near-silence, which a card returning nothing would also pass). ViperX
+is checked once for both workflows, adapters that are not offered are not checked, and a result that still counts is
+skipped. It took 44 s on this machine and 5 s when there was nothing to do. It stops after 300 s, Cancel skips it,
+and whatever does not finish leaves the installation successful and the first processing checks as before. Run with
+the real models through the worker (133.6 and 119.5 dB) and in tests with stand-ins; **not yet seen inside the real
+installer**. A ReaPack-only update does not run Setup.
+
+**Remembered check.** The Windows build is now used without the monthly patch number.
+
+**End wait.** Most of it was REAPER starting the output check after the worker: two new Python processes. The worker
+now checks its own files and leaves the answer for REAPER; the old check stays as the fallback.
+
+**Reading the song.** Samples are packed a block at a time. 22 old against new comparisons in REAPER gave identical
+bytes: play rate, pitch, fades, take volume, channel modes, 44.1 and 48 kHz.
+
+**Separation.** The DirectML network waits for the card after every sixteen attention splits instead of after each.
+Against a processor run of the whole song: 115.2 dB (vocals) and 124.9 dB (instrumental), as before; video memory
+9.9 GB, as before. Running GLU on the card instead of the processor gave nothing on a whole song (154.5 s against
+153.1 s) and is not included, so the log still reports `aten::glu.out` falling back.
+
+**Overlap, research only, nothing changed in the product.** Vocals HQ computes every moment four times.
+
+| Source | 4x | 2x | Vocals difference | Instrumental difference |
+|---|---|---|---|---|
+| 2:50 song | 150.6 s | 75.4 s | 18.2 dB below the 4x vocals | 27.9 dB below |
+| 4:00 test track | 210.1 s | 105.3 s | 42.5 dB below | 43.3 dB below |
+
+Whether 2x sounds the same is for a listening test; the numbers say the difference on the song is not small.
+
+**Found, not fixed.** The fallback output check writes paths in the Windows code page but counts UTF-8 bytes, so a
+path with a letter such as "é" makes REAPER refuse Vocals HQ and De-Reverb stems. The new route writes UTF-8 and is
+not affected; the fallback still is.
+
 ## Automated tests
 
 Full `tests` suite before the two repair rounds, compared by test id with the unchanged base `176f624` on the same host.
@@ -257,6 +304,17 @@ were run again on all three without it. Of those 1489 tests, 635 fail on `0add11
 `9096e87`, with no new failure. 30 of the failures are tests that call `bash` and need a distribution; they run on
 Linux. The Python 3.12 module: 149 passed, 35 skipped.
 
+### Speed and setup round
+
+Windows full suite at `77de7fa`, compared by test id and failure message with `ef62e1b` without a WSL distribution:
+5499 tests, 3631 passed, 1522 failed, 8 errors, 338 skipped. No new failure, four old ones fixed, 40 new tests passed.
+The Python 3.12 module: 149 passed, 35 skipped. The 639 MB stand-in models of six test files are sparse files now;
+written in full they had filled the system drive.
+
+Linux (Ubuntu 24.04, WSL2) full suite at `77de7fa` against `ef62e1b`: 5110 passed, 427 failed, 243 skipped against
+5074, 427 and 239. No new failure and no other failure message; the four extra skips are the new installer tests,
+which need Windows PowerShell.
+
 ## Limitations
 
 - Only the RX 9070 was tested as a discrete card. Other Radeon RX cards are allowed but untested.
@@ -271,6 +329,8 @@ Linux. The Python 3.12 module: 149 passed, 35 skipped.
 - Vocals HQ and Vocal De-Reverb need their models to be downloaded by Setup, or supplied in a folder.
 - Lua allows 200 local variables at the top level of a script. `STEMwerk.lua` has no room left and
   `STEMwerk_Setup_Internal.lua` room for one, both as on the base: one more stops the script from loading.
+- The check at the end of Setup covers the adapters offered at that moment and the STEMwerk version installed; after a
+  ReaPack-only update the first processing checks again.
 
 ## Not yet proven
 
@@ -286,6 +346,9 @@ Linux. The Python 3.12 module: 149 passed, 35 skipped.
 - Linux and macOS in use. Shared code changed, including the model download. The automated tests ran on Linux, but
   nothing was processed there with real models, and nothing ran on macOS.
 - The installers are unsigned.
+- The graphics card check inside the real installer (page text, Cancel, time limit). Its code was run with stand-ins
+  and the worker with the real models.
+- The new attention interval on any card but the RX 9070, and the speed gains on another computer.
 
 ## Open before release
 
