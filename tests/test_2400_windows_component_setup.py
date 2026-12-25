@@ -362,6 +362,9 @@ def test_lua_model_folder_follows_the_windows_setup_choice(tmp_path, script):
         'local function getHome() return arg[1] end\n'
         'local function normalizePlatformPath(path) return path end\n'
         'os.getenv = function(name) if name == "LOCALAPPDATA" then return arg[1] end end\n'
+        # The Windows branch joins with backslashes; other hosts need their own separator to read it.
+        'local open, sep = io.open, package.config:sub(1, 1)\n'
+        'io.open = function(path, mode) return open((path:gsub("\\\\", sep)), mode) end\n'
         "local function getModelCacheDir()" + body + "\nend\nio.write(getModelCacheDir())\n",
         encoding="utf-8",
     )

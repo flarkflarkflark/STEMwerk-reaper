@@ -18,7 +18,12 @@ DRUM = {"aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt": (4376526
 PROBE = r"""
 local setup = dofile(arg[1])
 local base, models = arg[2], arg[3]
-local function fileExists(path) local f = io.open(path, "rb"); if f then f:close(); return true end; return false end
+-- The DirectML venv path ends in a literal "Scripts\python.exe"; map it for other hosts.
+local function fileExists(path)
+    local f = io.open((path:gsub("\\", package.config:sub(1, 1))), "rb")
+    if f then f:close(); return true end
+    return false
+end
 setup.configure({ OS = "Windows", PATH_SEP = package.config:sub(1, 1), fileExists = fileExists,
     getDefaultModelCacheDir = function() return models end, getPythonPath = function() return "" end })
 setup.getRuntimePaths = function() return { base = base, runtimeState = base .. package.config:sub(1, 1) .. "state" } end
