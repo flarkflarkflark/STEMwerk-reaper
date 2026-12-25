@@ -166,7 +166,7 @@ def test_no_other_helper_uses_the_dot_probe():
 @pytest.mark.skipif(not WINDOWS, reason="Windows rename behaviour")
 def test_support_bundle_finds_a_folder_when_the_rename_probe_fails(tmp_path):
     source = (ROOT / "scripts/reaper/STEMwerk_Save_Support_Bundle.lua").read_text(encoding="utf-8")
-    start = source.index("local sharedDirectoryExists")
+    start = source.index("local function pathExists(path)")
     function = source[start:source.index("local function ensureDir(path)")]
     folder = tmp_path / "Temp"
     folder.mkdir()

@@ -139,7 +139,6 @@ local function fileExists(path)
     return false
 end
 
-local sharedDirectoryExists
 local function pathExists(path)
     if not path or path == "" then return false end
     local ok, _, code = os.rename(path, path)
@@ -147,11 +146,14 @@ local function pathExists(path)
     -- Inside REAPER on Windows the rename probe can miss an existing folder
     -- (seen with %TEMP%); the shared check also lists it through REAPER.
     if package.config:sub(1, 1) ~= "\\" then return false end
-    if sharedDirectoryExists == nil then
-        local loaded, system = pcall(dofile, SCRIPT_DIR .. "_internal/STEMwerk_System.lua")
-        sharedDirectoryExists = loaded and type(system) == "table" and system.directoryExists or false
+    -- Cached outside this chunk, which is close to Lua's limit of 200 locals.
+    local system = package.loaded["stemwerk.bundle.system"]
+    if system == nil then
+        local loaded, module = pcall(dofile, SCRIPT_DIR .. "_internal/STEMwerk_System.lua")
+        system = loaded and type(module) == "table" and module or false
+        package.loaded["stemwerk.bundle.system"] = system
     end
-    return sharedDirectoryExists and sharedDirectoryExists(path) or false
+    return system and system.directoryExists and system.directoryExists(path) or false
 end
 
 local function ensureDir(path)
