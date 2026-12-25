@@ -64,6 +64,13 @@ Fixed after this test, covered by automated tests and not yet seen again in a RE
 - Component screen: long German texts wrap instead of being cut off (checked on a rendered screen).
 - Installer: the button captions fit, the Ready page names the button, and the failure page gives the cause and
   preselects the setup log. Checked by tests and seen in screenshots of a rehearsal build of the installer.
+- Installer progress page: four steps (Preparing, Python and FFmpeg, Components, Final check), only the chosen
+  components with a counter, model downloads in MiB, step and component names in EN, NL and DE. German setup texts
+  use umlauts.
+- Installer Cancel: stops during a model download (the partial file is removed) or between steps; a running software
+  install finishes first. In a rehearsal build with real downloads, cancel was run in EN, NL and DE: no partial file,
+  the 12 model files already present unchanged; running it again after a cancel completed all four components. The
+  buttons were pressed by script, not yet with the mouse.
 
 Found and still open (minor): on the CPU the device is shown as its family and stepping string.
 
@@ -110,10 +117,12 @@ Full `tests` suite on Windows, Python 3.11, compared by test id with the unchang
 | | Total | Passed | Failed | Errors | Skipped |
 |---|---|---|---|---|---|
 | Base `176f624` | 5075 | 3072 | 1662 | 8 | 333 |
-| This branch | 5251 | 3357 | 1551 | 8 | 335 |
+| This branch | 5261 | 3366 | 1552 | 8 | 335 |
 
-No test that passes on the base fails here. 111 failures of the base pass. Four test ids of the base were replaced
-along with the behaviour they described. One new test fails on this host:
+No test that passes on the base fails here. 110 failures of the base pass, and one more
+(`test_od7_deferred_gate.py::test_a_failure_outside_the_list_fails_the_gate`) passes in some runs and not in
+others on this host, with or without the latest commits. Seven test ids of the base were replaced along with the
+behaviour they described. One new test fails on this host:
 `test_real_provisioner_through_the_bootstrap_reports_an_unreachable_source` starts the Linux bootstrap through
 `/bin/sh`, which Windows Python cannot start, like its older sibling tests in the same file. Run with Git's `sh` and a
 real Python 3.11, it passes. The other failures also occur on the base on this host; most come from running tests
@@ -137,7 +146,8 @@ message than on the base. `tests/test_s1b5_windows_process_handling.py` needs Py
 - An upgrade from 2.3.1.3 with the current build. An earlier build upgraded successfully, but Drum Separation then
   failed because a script was missing from the package. That is fixed and covered by a package completeness test.
 - Behaviour on a real Radeon with less than 12 GB of video memory.
-- The installer and component screen at 125% and 150% display scaling on a real display.
+- The installer at 150% display scaling (only imitated with a larger font; screenshots at 125% are real), and the
+  component screen at 125% and 150%.
 - Linux and macOS. Shared code changed, including the model download, and was only run on Windows.
 - Installers built during qualification are unsigned and were built before these commits.
 
