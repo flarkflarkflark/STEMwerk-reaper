@@ -21,7 +21,7 @@ Werk je een oudere installatie bij, voer dan de nieuwe installer er gewoon overh
 ## Installertypen
 
 - `online installer`: kleinere installer; die kan runtime- of modelassets downloaden wanneer dat nodig is
-- `bundled installer`: bevat Python en FFmpeg
+- `bundled installer`: bevat Python en FFmpeg. Dit is geen offline installer: de setup downloadt de Python-pakketten en de modellen nog steeds, dus er is een internetverbinding nodig
 - `offline-bundled ... allmodels installer`: bevat de meegeleverde runtimepayloads die nodig zijn voor een volledig offline installatie voor de doel-backend
 
 ## Offline allmodels-varianten

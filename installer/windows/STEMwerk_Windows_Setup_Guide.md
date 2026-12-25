@@ -23,7 +23,7 @@ To update an older Windows STEMwerk install, run the new installer over it. Do n
 ## Installer types
 
 - `online installer`: smaller installer; it can download runtime or model assets when needed
-- `bundled installer`: includes Python and FFmpeg
+- `bundled installer`: includes Python and FFmpeg. It is not an offline installer: setup still downloads the Python packages and the models, so it needs an internet connection
 - `offline-bundled ... allmodels installer`: includes the bundled runtime payloads needed for a fully offline install for its target backend
 
 The large offline allmodels installers remain on the `2.3.0.0` release line and are still valid unless you specifically need the latest Windows setup/runtime fixes from `2.3.1.3`.

@@ -95,6 +95,13 @@ Found in the second round and fixed:
   3 of 8 before the fix, 12 of 12 (one track) and 10 of 10 (two tracks) after it. With 100 ms clicks before the fix,
   14 of 16.
 
+After the second round the user ran Kit Split, Vocals HQ and Cancel with the mouse in the test REAPER: all three were
+good.
+
+Fixed after that, covered by automated tests and not yet seen in REAPER: the remaining time of a phase counted only
+the current pass of a model that runs several passes (`htdemucs_ft`, and Quality for the normal stems); at 8% it showed
+0:26 while the phase still needed about 2:25.
+
 Found and still open (minor): on the CPU the device is shown as its family and stepping string.
 
 ## Vocals HQ and Vocal De-Reverb models
@@ -108,9 +115,20 @@ after 120 MB was retried and succeeded; a Setup killed after 224 MB left no mode
 succeeded (it starts again, it does not resume); a damaged and a truncated file were set aside and downloaded again;
 a damaged file in the user's own folder was refused.
 
-No licence that forbids this download was found, and none that permits it: Ultimate Vocal Remover states that its
-MIT licence covers its code only, and the `TRvlvr` model repositories carry no licence. The authors are credited in
-`THIRD_PARTY_NOTICES.md`.
+What Ultimate Vocal Remover says (README, `THIRD_PARTY_NOTICES.md` and model catalogue of its `master` branch at
+`d086c9d`, read 2026-12-25):
+
+- Its README addresses third-party developers who use UVR's code or models and asks them to credit UVR and its
+  developers ("please honor the MIT license by providing credit to UVR and its developers"). So UVR expects other
+  programs to use the models with credit.
+- The same README and notices say the MIT licence covers UVR's code only: each model belongs to its authors and
+  keeps their licence, which is to be followed along with crediting them. UVR therefore does not, and cannot, grant a
+  licence for these two models, which it did not publish under its own.
+- UVR's model catalogue records a licence for 66 of 171 models, and none for BS-Roformer-Viperx-1297 or Reverb HQ by
+  FoxJoy. The `TRvlvr` repositories the files come from carry no licence.
+
+So credit is given as asked (UVR and its developers, ViperX and FoxJoy, in `THIRD_PARTY_NOTICES.md`), no term that
+forbids the download was found, and no licence from the model authors was found either.
 
 ## Video memory limit for Vocals HQ and Vocal De-Reverb
 
@@ -135,23 +153,48 @@ measured 120 to 133 dB. The check adds about 24 s (Vocals HQ) and 27 s (Vocal De
 
 ## Automated tests
 
-Full `tests` suite on Windows, Python 3.11, compared by test id with the unchanged base `176f624` on the same host:
+Full `tests` suite at the last code commit, compared by test id with the unchanged base `176f624` on the same host.
+Both systems ran it with `audio-separator` 0.40.0, **not** the versions the product pins (0.23.0, 0.24.4, 0.34.1).
 
-| | Total | Passed | Failed | Errors | Skipped |
+| Windows, Python 3.11 | Total | Passed | Failed | Errors | Skipped |
 |---|---|---|---|---|---|
 | Base `176f624` | 5075 | 3072 | 1662 | 8 | 333 |
-| This branch | 5265 | 3370 | 1552 | 8 | 335 |
+| This branch | 5267 | 3378 | 1546 | 8 | 335 |
 
-No test that passes on the base fails here. 110 failures of the base pass, and one more
-(`test_od7_deferred_gate.py::test_a_failure_outside_the_list_fails_the_gate`) passes in some runs and not in
-others on this host, with or without the latest commits. Seven test ids of the base were replaced along with the
-behaviour they described. One new test fails on this host:
+| Linux (Ubuntu 24.04, WSL2), Python 3.12, CPU, downloads blocked | Total | Passed | Failed | Skipped |
+|---|---|---|---|---|
+| Base `176f624` | 5346 | 4717 | 470 | 159 |
+| This branch | 5540 | 4886 | 446 | 208 |
+
+On Linux no test that passes on the base fails here. On Windows one new test does:
 `test_real_provisioner_through_the_bootstrap_reports_an_unreachable_source` starts the Linux bootstrap through
-`/bin/sh`, which Windows Python cannot start, like its older sibling tests in the same file. Run with Git's `sh` and a
-real Python 3.11, it passes. The other failures also occur on the base on this host; most come from running tests
-written for Linux or macOS on Windows (POSIX shell, symlink privilege, `fcntl`). 27 of them now fail with a different
-message than on the base. `tests/test_s1b5_windows_process_handling.py` needs Python 3.12 and was run separately:
-149 passed, 35 skipped.
+`/bin/sh`, which Windows Python cannot start; with Git's `sh` and a real Python 3.11 it passes. Seven test ids of the
+base were replaced along with the behaviour they described.
+Some `test_od7_deferred_gate.py` tests pass in one Windows run and fail in the next: the gate recognises memory
+addresses in lower case only and Windows writes them in upper case. It is a defect of that test tool.
+`tests/test_s1b5_windows_process_handling.py` needs Python 3.12 and was run separately: 149 passed, 35 skipped.
+
+The Windows suite has to run without a WSL distribution. With one installed, tests that call `bash` execute inside it,
+as root and with the Windows drives mounted.
+
+The Linux run was added at the end and found what Windows had not shown:
+
+- Six component setup and lifecycle tests planned without the model folder and applied with one, so the refusal was
+  correct. On Windows they could not run or already failed on the base.
+- A stand-in in a DrumSep repair test did not accept an argument the product has passed since the Apple Silicon work. It
+  failed this way on the base too; on Windows a file lock hid it.
+- Three tests of Windows behaviour built Windows paths that Linux cannot open.
+- One added local variable had pushed the support bundle over Lua's limit in the tests that extend it. Windows skips
+  those tests (they look for `lua5.4`).
+
+A test that fails on the base and here can hide a new defect behind its old failure. All such tests whose Windows
+message changed were read (25 before the fixes below, 21 after). Besides the stand-in above, three macOS workflow tests
+had a defect of their own, made on this branch (a file written to the wrong drive); both are fixed. One variant of
+`test_stale_verification_does_not_override_apply` reports `runtime_identity_unavailable` instead of `model_load_failed`
+(on Linux already on the base; not fixed, not investigated further). The rest comes from the test machine.
+
+Still hidden, on the base as well as here: 12 tests in `test_windows_normal_route_matrix.py` fail on an outdated
+stand-in (`model_cache`), and more generally nothing that fails on both can be trusted to guard its behaviour.
 
 ## Limitations
 
@@ -162,6 +205,8 @@ message than on the base. `tests/test_s1b5_windows_process_handling.py` needs Py
 - Demucs and MDX23C DrumSep also run on torch-directml with no output comparison, so the same kind of silent error
   is possible there in principle. It was not observed (above 120 dB on both adapters, 10 s clips).
 - Vocals HQ and Vocal De-Reverb need their models to be downloaded by Setup, or supplied in a folder.
+- Lua allows 200 local variables at the top level of a script. `STEMwerk.lua` has no room left and
+  `STEMwerk_Setup_Internal.lua` room for one, both as on the base: one more stops the script from loading.
 
 ## Not yet proven
 
@@ -171,16 +216,17 @@ message than on the base. `tests/test_s1b5_windows_process_handling.py` needs Py
 - Behaviour on a real Radeon with less than 12 GB of video memory.
 - The installer at 150% display scaling (only imitated with a larger font; screenshots at 125% are real), and the
   component screen at 125% and 150%.
-- Linux and macOS. Shared code changed, including the model download, and was only run on Windows.
-- Installers built during qualification are unsigned and were built before these commits.
+- Linux and macOS in use. Shared code changed, including the model download. The automated tests ran on Linux, but
+  nothing was processed there with real models, and nothing ran on macOS.
+- The installers are unsigned.
 
 ## Open before release
 
 - `index.xml`: add `stemwerk_drumsep_launcher.py` and `stemwerk_drum_identity.py`.
 - Version lines in the three Windows setup guides and the license file still say 2.3.1.3.
-- Build `STEMwerk-Setup-2.4.0.0.exe` and `STEMwerk-Setup-2.4.0.0-bundled.exe` from the same commit, test each in a
-  clean VM, and state in the guides that the bundled version still downloads packages and models.
-- Run the test suite on Linux and macOS.
+- Test `STEMwerk-Setup-2.4.0.0.exe` and `STEMwerk-Setup-2.4.0.0-bundled.exe`, built from the same commit, each in a
+  clean VM.
+- Run the test suite on macOS.
 
 Known and unchanged: the warning for starting STEMwerk from a non-standard folder never appears for an installed
 copy (the same on Linux and macOS).

@@ -21,7 +21,7 @@ Um eine aeltere Installation zu aktualisieren, fuehre den neuen Installer einfac
 ## Installer-Typen
 
 - `Online-Installer`: kleinerer Installer; er kann bei Bedarf Runtime- oder Modell-Assets herunterladen
-- `gebuendelter Installer`: enthaelt Python und FFmpeg
+- `gebuendelter Installer`: enthaelt Python und FFmpeg. Er ist kein Offline-Installer: das Setup laedt die Python-Pakete und die Modelle weiterhin herunter und braucht dafuer eine Internetverbindung
 - `offline-bundled ... allmodels Installer`: enthaelt die gebuendelten Runtime-Payloads, die fuer eine vollstaendig offline abschliessbare Installation fuer das Ziel-Backend noetig sind
 
 ## Offline-allmodels-Varianten
