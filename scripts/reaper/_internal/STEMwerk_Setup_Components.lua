@@ -546,6 +546,13 @@ function M.open(ctx)
         return list
     end
 
+    -- A heading reused in mid-sentence is lower-cased, except in German, where
+    -- these are nouns and keep their capital.
+    local function inSentence(label)
+        if tostring(SETTINGS and SETTINGS.language or ""):sub(1, 2) == "de" then return label end
+        return label:lower()
+    end
+
     local function plannedActionLabel(item, compact)
         if item.runtime then
             local label = tr("components_act_runtime_" .. item.action)
@@ -1909,6 +1916,11 @@ function M.open(ctx)
         local headerH = S(geometry.header)
         local needsExpandedStatus = lastOutcome and (lastOutcome.kind == "error" or lastOutcome.retryable
             or lastOutcome.key == "components_replan_required")
+        if not job and not needsExpandedStatus then
+            local message = lastOutcome and outcomeText(lastOutcome) or computeIdleMessage()
+            setFont(S(FONT.body), true)
+            needsExpandedStatus = #model.wrapText(message, contentW - S(28), measure) > 1
+        end
         local statusH = S(job and geometry.statusActive
             or (needsExpandedStatus and geometry.statusError or geometry.status))
         local btnRowH = S(geometry.actions)
@@ -2116,9 +2128,9 @@ function M.open(ctx)
                 if rowState.models_ready then
                     parts[#parts + 1] = tr("components_models_verified")
                 elseif est and (est.local_bytes or 0) > 0 then
-                    parts[#parts + 1] = formatSize(est.local_bytes, tr) .. " " .. tr("components_local_bytes"):lower()
+                    parts[#parts + 1] = formatSize(est.local_bytes, tr) .. " " .. inSentence(tr("components_local_bytes"))
                 elseif est and (est.download_bytes or 0) > 0 then
-                    parts[#parts + 1] = formatSize(est.download_bytes, tr) .. " " .. tr("components_download"):lower()
+                    parts[#parts + 1] = formatSize(est.download_bytes, tr) .. " " .. inSentence(tr("components_download"))
                 end
                 -- Name what blocks the component here: the Details page needs scrolling to show it.
                 local reason = verdict.class == "unverified" and rowState.runtime_details
@@ -2134,7 +2146,12 @@ function M.open(ctx)
             local subtitles = subStatus and model.wrapText(subStatus, textW, measure) or {}
             local subLineH = textHeight(captionFont)
             local textH = #titles * titleLineH + #subtitles * subLineH
-            local rowH = math.max(S(geometry.row), textH + S(8), titleLineH + subLineH + S(6))
+            -- The planned action wraps inside its box; German ones do not fit on one line.
+            setFont(captionFont, true)
+            local chipLines = chipText and model.wrapText(chipText, chipW - S(8), measure) or {}
+            local chipH = math.max(S(21), #chipLines * subLineH + S(6))
+            local rowH = math.max(S(geometry.row), textH + S(8), titleLineH + subLineH + S(6),
+                chipText and (chipH + S(6)) or 0)
             drawComponentToggle(rowIdx, id, componentName(id), caption, isSel, mandatory,
                 pad, cursor, toggleW, rowH, focus == (#buttons + 1), toggleTip)
             registerTarget("component_" .. id, pad, cursor, toggleW, rowH, function()
@@ -2169,7 +2186,6 @@ function M.open(ctx)
             end
 
             if chipText then
-                local chipH = math.max(S(21), subLineH + S(4))
                 local chipY2 = cursor + math.floor((rowH - chipH) / 2)
                 local actTone = tone((item.action == "remove") and "caution"
                     or ((verdict.class == "models_invalid" or verdict.class == "verification_failed") and "bad" or "neutral"))
@@ -2177,12 +2193,14 @@ function M.open(ctx)
                 surf.drawThemeSurfaceBox(chipX2, chipY2, chipW, chipH, panelBg, actTone, 0.95, 1,
                     utility and 0 or S(4), 1, 0, "button")
                 setFont(captionFont, true)
-                local fittedChip, _, chipFont = uiDraw.fitTextToBox(chipText, chipW - S(6), captionFont, 11)
-                setFont(chipFont, true)
                 gfx.set(fg[1], fg[2], fg[3], 1)
-                gfx.x = chipX2 + math.floor((chipW - measure(fittedChip)) / 2)
-                gfx.y = chipY2 + math.floor((chipH - textHeight(chipFont)) / 2)
-                gfx.drawstr(fittedChip)
+                local chipTextY = chipY2 + math.floor((chipH - #chipLines * subLineH) / 2)
+                for _, line in ipairs(chipLines) do
+                    gfx.x = chipX2 + math.floor((chipW - measure(line)) / 2)
+                    gfx.y = chipTextY
+                    gfx.drawstr(line)
+                    chipTextY = chipTextY + subLineH
+                end
             end
             setHoverTooltip(statusX, cursor, statusW, rowH,
                 table.concat({verdictText, subStatus or "", chipText or ""}, "\n"))

@@ -515,3 +515,13 @@ def test_component_setup_runs_on_the_python_of_the_existing_runtime(tmp_path):
     source = BOOTSTRAP.read_text(encoding="utf-8-sig")
     ensure = source.split('if ($Mode -eq "ensure-python") {', 1)[1].split("\n}\n", 1)[0]
     assert "@(Get-RuntimeBasePython $RuntimeBase) + $candidates" in ensure
+
+
+@pytest.mark.skipif(shutil.which("lua") is None, reason="Lua required")
+def test_german_component_rows_keep_the_noun_capitalised(tmp_path):
+    repo = ROOT.parents[1]
+    output = tmp_path / "de.svg"
+    subprocess.run([shutil.which("lua"), str(repo / "tests/support/run_modular_setup_headless.lua"),
+                    str(repo), "de", "reaper_native", "dark", str(output), ""], check=True, capture_output=True)
+    drawn = output.read_text(encoding="utf-8")
+    assert "Modell-Download" in drawn and "modell-download" not in drawn
