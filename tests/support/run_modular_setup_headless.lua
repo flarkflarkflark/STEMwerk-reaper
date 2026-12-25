@@ -183,8 +183,8 @@ end
 local estimates = {
     normal_stems = { download_bytes = 475703513, local_bytes = 0, model_bytes = 475703513 },
     drum_separation = { download_bytes = 437655116, local_bytes = 0, model_bytes = 437655116 },
-    vocals_hq = { download_bytes = 0, local_bytes = 639333486, model_bytes = 639333486 },
-    vocal_dereverb = { download_bytes = 0, local_bytes = 706113609, model_bytes = 706113609 },
+    vocals_hq = { download_bytes = 639333486, local_bytes = 0, model_bytes = 639333486 },
+    vocal_dereverb = { download_bytes = 706113609, local_bytes = 0, model_bytes = 706113609 },
 }
 
 local dispatched = {}
@@ -204,10 +204,11 @@ local function makeView(selectedCsv, backendArg)
         if cid == "vocal_dereverb" then hasDr = true end
     end
     if hasDrum then dl = dl + 437655116 end
-    if hasDr then
-        loc = 706113609
-    elseif hasHq then
-        loc = 639333486
+    local assets = {}
+    if hasHq or hasDr then
+        dl = dl + (hasDr and 706113609 or 639333486)
+        assets["model_bs_roformer_ep_317_sdr_12.9755.ckpt"] = { state = "missing", source = "download",
+            url = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model.ckpt" }
     end
     local rocmSupported = (scenario ~= "cpu_only" and scenario ~= "other_navi48")
     local supported = rocmSupported and {"auto", "cpu", "rocm"} or {"auto", "cpu"}
@@ -254,6 +255,7 @@ local function makeView(selectedCsv, backendArg)
             local_bytes = scenario == "installed_ready" and 0 or loc,
             model_bytes = scenario == "installed_ready" and 0 or (dl + loc),
             free_model_bytes = 99435646976,
+            assets = assets,
         },
         paths = {
             runtime_base = "/home/flark/.local/share/STEMwerk",
@@ -633,10 +635,10 @@ else
         and not settled:find(text("components_st_ready"), 1, true), "clean install must never claim Installed · Ready")
 
     if not output or output == "" then
-        -- Exercise optional component toggle -> still Not installed (selected to install), prompts for local folder
+        -- Exercise optional component toggle -> still Not installed (selected to install), no folder needed
         clickLabel(text("components_vocal_dereverb"))
         assert(dispatched[#dispatched].selection == "normal_stems,vocal_dereverb")
-        assert(allText():find(text("components_idle_need_source"), 1, true), "Plus selection without folder must prompt for Model folder")
+        assert(allText():find(text("components_idle_ready_install"), 1, true), "Plus models are downloaded, so no folder is asked for")
         assert(not allText():find(text("components_installed_ready"), 1, true), "selected unverified component must not say Ready")
 
         -- Exercise explicit runtime choices: CPU -> ROCm -> Auto (right pane of hardware card, x >= 450)

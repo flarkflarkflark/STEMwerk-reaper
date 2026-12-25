@@ -152,6 +152,28 @@ M.ACTION_KEY = {
 -- Plan / estimate presentation (acquisition vs installed storage kept apart)
 -- ---------------------------------------------------------------------------
 
+-- Where the pending downloads come from, as short names a person recognises.
+function M.downloadSources(view)
+    local seen, sources = {}, {}
+    local assets = type(view) == "table" and type(view.plan) == "table" and view.plan.assets
+    if type(assets) ~= "table" then return sources end
+    for _, asset in pairs(assets) do
+        if asset.state ~= "ok" and asset.source == "download" then
+            local url = tostring(asset.url or (type(asset.urls) == "table" and asset.urls[1]) or "")
+            local host, owner = url:match("^https?://([^/]+)/([^/]*)")
+            if host == "github.com" or host == "raw.githubusercontent.com" then
+                host = "github.com/" .. owner
+            end
+            if host and not seen[host] then
+                seen[host] = true
+                sources[#sources + 1] = host
+            end
+        end
+    end
+    table.sort(sources)
+    return sources
+end
+
 -- Returns an ordered list of {id, value, known, estimate, group}. `value` is a
 -- byte count or nil (Unknown). Values come verbatim from view.storage_estimate
 -- and view.plan; a runtime figure the helper marks unknown stays unknown.

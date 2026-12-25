@@ -11533,7 +11533,7 @@ do
             operation_in_progress = true, verification_failed = true, runtime_provision_failed = true,
             backend_unverified = true, probe_timeout = true, apply_timeout = true,
             apply_interrupted = true, helper_failed = true, wheelcache_offline_miss = true, model_download_offline = true,
-            model_asset_missing = true,
+            model_asset_missing = true, model_source_unavailable = true, model_download_invalid = true,
         }
         local function reason(code)
             local raw = tostring(code or "")
@@ -11678,10 +11678,10 @@ do
                 args[#args + 1] = "--plan-id"
                 args[#args + 1] = planId
                 if verifyOnly then args[#args + 1] = "--verify-only" end
-                if source then
-                    args[#args + 1] = "--local-source"
-                    args[#args + 1] = source
-                end
+            end
+            if source and (action == "inspect" or action == "plan" or action == "apply") then
+                args[#args + 1] = "--local-source"
+                args[#args + 1] = source
             end
             local stateAtLaunch = {}
             if action == "apply" then
@@ -11883,6 +11883,10 @@ do
                 if not reaper.GetUserInputs then return nil end
                 local ok, value = reaper.GetUserInputs(T("components_source"), 1, T("components_source_path"), seed or "")
                 value = ok and trim(value) or ""
+                if ok and value == "" then
+                    if setExt then setExt("lastLocalModelSource", "", true) end
+                    return ""
+                end
                 if value:sub(1, 1) == "/" then
                     if setExt then setExt("lastLocalModelSource", value, true) end
                     return value

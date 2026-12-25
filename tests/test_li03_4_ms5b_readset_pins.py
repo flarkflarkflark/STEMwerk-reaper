@@ -155,9 +155,7 @@ def test_the_setup_entry_point_consumes_the_same_composition():
     # The Setup UI's view is the same composition as L3's, from the same single source file.
     assert setup.CATALOG.REGISTRY_SOURCE_PATH == CORE_MODELS_PATH
     assert setup.MODELS == cat.model_registry() == {**SOURCE, **cat.MODEL_CATALOG}
-    assert setup.LOCAL_ONLY == {
-        logical_id for logical_id, model in cat.MODEL_CATALOG.items() if model.get("provisioning_source") == "local"
-    }
+    assert setup.IMPORTABLE == set(cat.MODEL_CATALOG)
 
 
 def test_the_registry_source_is_read_when_pins_are_resolved_not_at_import(tmp_path):

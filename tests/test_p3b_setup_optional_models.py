@@ -391,12 +391,15 @@ def test_real_provisioner_through_the_bootstrap_refuses_without_consent_and_in_a
     assert not models.exists(), "refused before the models directory was even created"
 
 
-def test_real_provisioner_through_the_bootstrap_reports_local_only_without_network(tmp_path):
+def test_real_provisioner_through_the_bootstrap_reports_an_unreachable_source(tmp_path):
     box = _sandbox(tmp_path, "linux", tool="real")
     models = tmp_path / "models"
-    proc = _run_bootstrap(box, "--model", "dereverb", "--consent", "dereverb", env_extra={"AUDIO_SEPARATOR_MODEL_DIR": str(models)})
-    assert (_state(box)["OPTIONAL_MODEL_EXIT"], _state(box)["OPTIONAL_MODEL_STATUS"]) == ("20", "declined_no_consent")
-    assert "local_source_required" in box["log"].read_text()
+    # A dead proxy: the real provisioner must not reach the internet from a test.
+    dead = "http://127.0.0.1:9"
+    proc = _run_bootstrap(box, "--model", "dereverb", "--consent", "dereverb", env_extra={
+        "AUDIO_SEPARATOR_MODEL_DIR": str(models), "HTTPS_PROXY": dead, "https_proxy": dead,
+        "HTTP_PROXY": dead, "http_proxy": dead, "NO_PROXY": "", "no_proxy": ""})
+    assert (_state(box)["OPTIONAL_MODEL_EXIT"], _state(box)["OPTIONAL_MODEL_STATUS"]) == ("30", "network_error")
     assert proc.returncode == 1
     assert not any(models.iterdir()) if models.exists() else True, "no model file and no .part left behind"
     assert not (models / "Reverb_HQ_By_FoxJoy.onnx").exists()

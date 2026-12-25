@@ -32,7 +32,8 @@ MODELS = {
     **json.loads((HERE / "stemwerk_core_models.json").read_text(encoding="utf-8")),
     **CATALOG.MODEL_CATALOG,
 }
-LOCAL_ONLY = {model_id for model_id, model in MODELS.items() if model.get("provisioning_source") == "local"}
+# Models the user may also supply from a folder of their own instead of downloading them.
+IMPORTABLE = frozenset(CATALOG.MODEL_CATALOG)
 CUDA_PROFILE = REGISTRY["cuda_profile"]
 CUDA_PROFILE_NON_TORCH_PINS = (
     "audio-separator", "numpy", "onnx", "onnxruntime", "onnx2torch",
@@ -362,7 +363,7 @@ def resolve(selected, system, machine):
             for asset in MODELS[model_id]["assets"]:
                 entry = assets.setdefault(asset["file"], {
                     **asset, "model": model_id,
-                    "source": "local" if model_id in LOCAL_ONLY else "download",
+                    "source": "download",
                     "owners": [],
                 })
                 if entry["sha256"] != asset["sha256"]:
@@ -386,7 +387,12 @@ def bundled_models(model):
     return HERE.parent / "_bundled" / folder
 
 
-def make_plan(selected, cache, system, machine, *, status_cache=None):
+def supplied_by_user(folder, model_id, filename):
+    """The user's own folder holds this file, so it is imported rather than downloaded."""
+    return folder is not None and model_id in IMPORTABLE and (folder / filename).is_file()
+
+
+def make_plan(selected, cache, system, machine, *, status_cache=None, local_source=None):
     plan = resolve(selected, system, machine)
     def check_asset(path, entry):
         if status_cache is None:
@@ -398,7 +404,9 @@ def make_plan(selected, cache, system, machine, *, status_cache=None):
     for filename, asset in plan["assets"].items():
         asset["state"] = check_asset(cache / filename, asset)
         if asset["state"] != "ok" and asset["source"] == "download":
-            if check_asset(bundled_models(asset["model"]) / filename, asset) == "ok":
+            if supplied_by_user(local_source, asset["model"], filename):
+                asset["source"] = "local"
+            elif check_asset(bundled_models(asset["model"]) / filename, asset) == "ok":
                 asset["source"] = "bundled"
     missing = [asset for asset in plan["assets"].values() if asset["state"] != "ok"]
     plan["model_bytes"] = sum(asset["size"] for asset in missing)
@@ -1524,8 +1532,12 @@ def import_local(model_id, missing, cache, source):
         provision._fsync_dir(str(cache))
 
 
+# How a failed download is reported to the person running Setup.
+DOWNLOAD_FAILURES = {"network_error": "model_source_unavailable", "verification_failed": "model_download_invalid"}
+
+
 def verify_models(plan, cache, component, local_source, emit, owned, approved=None):
-    """Use package-managed sources for Normal/Drum and explicit files for Plus."""
+    """Reuse, import or download every model file the component needs."""
     for model_id, owners in plan["models"].items():
         if component not in owners:
             continue
@@ -1540,41 +1552,39 @@ def verify_models(plan, cache, component, local_source, emit, owned, approved=No
                 missing.append(asset)
         if not missing:
             continue
-        bundled = [] if model_id in LOCAL_ONLY else [
-            asset for asset in missing if asset_status(
-                bundled_models(model_id) / asset["file"], {**asset, "model": model_id}) == "ok"]
+        imported = [a for a in missing if supplied_by_user(local_source, model_id, a["file"])]
+        bundled = [a for a in missing if a not in imported and asset_status(
+            bundled_models(model_id) / a["file"], {**a, "model": model_id}) == "ok"]
+        downloading = [a["file"] for a in missing if a not in imported and a not in bundled]
         if approved is not None:
-            sources = {asset["file"]: "bundled" for asset in bundled}
-            fallback = "local" if model_id in LOCAL_ONLY else "download"
-            if any(approved[a["file"]]["source"] != sources.get(a["file"], fallback) for a in missing):
+            sources = {**{a["file"]: "local" for a in imported}, **{a["file"]: "bundled" for a in bundled}}
+            if any(approved[a["file"]]["source"] != sources.get(a["file"], "download") for a in missing):
                 raise ReplanRequired("model_source_changed", component)
-        emit({"event": "stage", "stage": "model_import" if model_id in LOCAL_ONLY or len(bundled) == len(missing) else "model_download",
+        emit({"event": "stage", "stage": "model_download" if downloading else "model_import",
               "component": component, "model": model_id})
         emit({"event": "model", "component": component, "model": model_id})
-        if model_id in LOCAL_ONLY:
-            import_local(model_id, missing, cache, local_source)
-        else:
-            unbundled = {a["file"] for a in missing} - {a["file"] for a in bundled}
-            if unbundled and wheel_cache.is_offline_env():
-                raise ValueError("model_download_offline")
-            import_local(model_id, bundled, cache, bundled_models(model_id))
-            owned.update(asset["file"] for asset in bundled)
-            for asset in missing:
-                target = cache / asset["file"]
-                if is_link(target) or (target.exists() and not target.is_file()):
-                    raise ValueError("unsafe_model_target")
-            if unbundled:
-                catalog = SimpleNamespace(**{**vars(CATALOG), "MODEL_CATALOG": MODELS})
-                outcome = provision.install_model(
-                    model_id, model_id, catalog=catalog, models_dir=str(cache),
-                    emit=lambda ev, cid=component: emit({**ev, "component": cid}) if isinstance(ev, dict) else None,
-                    approved_downloads={name: approved[name]["state"] for name in unbundled}
-                    if approved is not None else None,
-                )
-                if outcome["status"] == "declined_no_consent" and outcome.get("reason") == "models_changed":
-                    raise ReplanRequired("models_changed", component)
-                if outcome["status"] not in {"installed", "already_installed"}:
-                    raise ValueError(outcome["status"])
+        if downloading and wheel_cache.is_offline_env():
+            raise ValueError("model_download_offline")
+        import_local(model_id, imported, cache, local_source)
+        import_local(model_id, bundled, cache, bundled_models(model_id))
+        owned.update(a["file"] for a in imported + bundled)
+        for asset in missing:
+            target = cache / asset["file"]
+            if is_link(target) or (target.exists() and not target.is_file()):
+                raise ValueError("unsafe_model_target")
+        if downloading:
+            catalog = SimpleNamespace(**{**vars(CATALOG), "MODEL_CATALOG": MODELS})
+            outcome = provision.install_model(
+                model_id, model_id, catalog=catalog, models_dir=str(cache),
+                emit=lambda ev, cid=component: emit({**ev, "component": cid}) if isinstance(ev, dict) else None,
+                approved_downloads={name: approved[name]["state"] for name in downloading}
+                if approved is not None else None,
+            )
+            if outcome["status"] == "declined_no_consent" and outcome.get("reason") == "models_changed":
+                raise ReplanRequired("models_changed", component)
+            if outcome["status"] not in {"installed", "already_installed"}:
+                cause = outcome.get("cause") or outcome["status"]
+                raise ValueError(DOWNLOAD_FAILURES.get(cause, outcome["status"]))
         owned.update(a["file"] for a in missing)
 
 
@@ -2933,7 +2943,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         emit({"event": "stage", "stage": "resolve"})
         before = make_plan(state["selected"], cache, system, machine)
         emit({"event": "stage", "stage": "model_check"})
-        plan = make_plan(plan["components"], cache, system, machine)
+        plan = make_plan(plan["components"], cache, system, machine, local_source=source)
         if not verify_only and (plan["free_model_bytes"] is None or plan["free_model_bytes"] < plan["model_space_peak_bytes"]):
             raise ValueError("insufficient_space")
         emit({"event": "stage", "stage": "runtime_check", "backend": effective_backend})
@@ -3380,12 +3390,14 @@ def main(argv=None):
         available = [entry["id"] for entry in REGISTRY["components"] if supported(entry, system, machine)]
         # Hash the model files while the runtime probes run. Every later plan reuses these results.
         with ThreadPoolExecutor(1) as pool:
-            hashed = pool.submit(make_plan, available, args.models, system, machine, status_cache=asset_cache)
+            hashed = pool.submit(make_plan, available, args.models, system, machine, status_cache=asset_cache,
+                                 local_source=args.local_source)
             probes = runtime_probes(args.base, system, machine)
             stage_emit({"event": "stage", "stage": "model_check"})
             inventory = hashed.result()
         hardware = detected_hardware(system, machine, probes)
-        plan = make_plan(desired, args.models, system, machine, status_cache=asset_cache)
+        plan = make_plan(desired, args.models, system, machine, status_cache=asset_cache,
+                         local_source=args.local_source)
         estimates = {}
         for cid in available:
             missing = [asset for asset in inventory["assets"].values()

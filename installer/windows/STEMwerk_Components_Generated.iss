@@ -18,22 +18,22 @@ begin
   Result := 0;
   if Key = 'normal_stems' then Result := 475703513;
   if Key = 'drum_separation' then Result := 437655116;
-  if Key = 'vocals_hq' then Result := 0;
-  if Key = 'vocal_dereverb' then Result := 0;
-end;
-function ComponentLocalBytes(const Key: string): Int64;
-begin
-  Result := 0;
-  if Key = 'normal_stems' then Result := 0;
-  if Key = 'drum_separation' then Result := 0;
   if Key = 'vocals_hq' then Result := 639333486;
   if Key = 'vocal_dereverb' then Result := 706113609;
 end;
-function ComponentLocalFiles(const Key: string): string;
+function ComponentFiles(const Key: string): string;
+begin
+  Result := '';
+  if Key = 'normal_stems' then Result := '04573f0d-f3cf25b2.th/84141271/dl.fbaipublicfiles.com|5c90dfd2-34c22ccb.th/54996327/dl.fbaipublicfiles.com|92cfc3b6-ef3bcb9c.th/84141271/dl.fbaipublicfiles.com|955717e8-8726e21a.th/84141911/dl.fbaipublicfiles.com|d12395a8-e57c48e6.th/84141271/dl.fbaipublicfiles.com|f7e0c4bc-ba3fe64a.th/84141271/dl.fbaipublicfiles.com|htdemucs.yaml/21/github.com/TRvlvr|htdemucs_6s.yaml/21/github.com/TRvlvr|htdemucs_ft.yaml/149/github.com/TRvlvr|';
+  if Key = 'drum_separation' then Result := 'aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt/437652699/huggingface.co|aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.yaml/2417/github.com/TRvlvr|';
+  if Key = 'vocals_hq' then Result := 'model_bs_roformer_ep_317_sdr_12.9755.ckpt/639331213/github.com/TRvlvr|model_bs_roformer_ep_317_sdr_12.9755.yaml/2273/github.com/TRvlvr|';
+  if Key = 'vocal_dereverb' then Result := 'Reverb_HQ_By_FoxJoy.onnx/66780123/github.com/TRvlvr|model_bs_roformer_ep_317_sdr_12.9755.ckpt/639331213/github.com/TRvlvr|model_bs_roformer_ep_317_sdr_12.9755.yaml/2273/github.com/TRvlvr|';
+end;
+function ComponentImportFiles(const Key: string): string;
 begin
   Result := '';
   if Key = 'normal_stems' then Result := '';
   if Key = 'drum_separation' then Result := '';
-  if Key = 'vocals_hq' then Result := 'model_bs_roformer_ep_317_sdr_12.9755.ckpt|model_bs_roformer_ep_317_sdr_12.9755.yaml';
-  if Key = 'vocal_dereverb' then Result := 'Reverb_HQ_By_FoxJoy.onnx|model_bs_roformer_ep_317_sdr_12.9755.ckpt|model_bs_roformer_ep_317_sdr_12.9755.yaml';
+  if Key = 'vocals_hq' then Result := 'model_bs_roformer_ep_317_sdr_12.9755.ckpt|model_bs_roformer_ep_317_sdr_12.9755.yaml|';
+  if Key = 'vocal_dereverb' then Result := 'Reverb_HQ_By_FoxJoy.onnx|model_bs_roformer_ep_317_sdr_12.9755.ckpt|model_bs_roformer_ep_317_sdr_12.9755.yaml|';
 end;

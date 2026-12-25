@@ -740,7 +740,10 @@ function M.open(ctx)
             model.logStartRun(activity, tr("components_activity_run") .. ": " .. action
                 .. " [" .. requested() .. "] · " .. backendDisplayName(effectiveBackend()))
         end
-        job = ctx.launch(action, requested(), backendMode, confirmed and confirmed.source, verifyOnly,
+        -- The check gets the folder too, so the plan shows which files come from it.
+        local folder = source
+        if confirmed then folder = confirmed.source end
+        job = ctx.launch(action, requested(), backendMode, folder, verifyOnly,
             confirmed and confirmed.planId, effectiveBackend() == "cuda" and drumRuntime or nil)
         if not job then
             activeProgress = nil
@@ -761,6 +764,16 @@ function M.open(ctx)
         if lastOutcome and lastOutcome.kind ~= "error" and not lastOutcome.retryable then lastOutcome = nil end
     end
 
+    -- A chosen folder changes where files come from, so the plan is rebuilt. An empty
+    -- choice forgets the folder.
+    local function useSource(chosen)
+        if not chosen then return end
+        source = chosen ~= "" and chosen or nil
+        clearStatusAfterUserChange()
+        lastOutcome = source and { kind = "info", key = "components_source_chosen", source = source } or nil
+        launch(view and "plan" or "inspect", false)
+    end
+
     local function computeIdleMessage()
         if not inspects then
             return tr("components_platform_note"), "info"
@@ -769,9 +782,6 @@ function M.open(ctx)
             return tr("components_stage_hardware_detect"), "info"
         end
         local plan = view.plan or {}
-        if not external and (plan.local_bytes or 0) > 0 and not source then
-            return tr("components_idle_need_source"), "warning"
-        end
         local eff = effectiveBackend()
         local allReady = true
         for _, id in ipairs(ids) do
@@ -1033,13 +1043,6 @@ function M.open(ctx)
     -- Builds the integrated confirmation from the actual plan; nothing starts here.
     local function apply()
         if not planCurrent or job or not ctx.canApply or confirmState then return end
-        if (view.plan and view.plan.local_bytes or 0) > 0 and not source then
-            lastOutcome = {
-                kind = "warning",
-                key = "components_local_source_required",
-            }
-            return
-        end
         local actions = plannedActions()
         local pending = classifyPendingOperations()
         local hasInstall, hasRepair, removals = pending.hasInstall, pending.hasRepair, {}
@@ -1073,6 +1076,7 @@ function M.open(ctx)
             removals = removals,
             backend = backendDisplayName(effectiveBackend()),
             source = ((view.plan and view.plan.local_bytes or 0) > 0) and source or nil,
+            downloadSources = model.downloadSources(view),
             rows = model.planRows(view),
         }
         focus = 1
@@ -1583,7 +1587,7 @@ function M.open(ctx)
         for _, name in ipairs(assets) do
             local asset = plan.assets[name]
             local key = asset.state == "ok" and "components_plan_asset_reuse"
-                or ({bundled = "components_plan_asset_bundled", ["local"] = "components_source_local_only",
+                or ({bundled = "components_plan_asset_bundled", ["local"] = "components_source_folder",
                      download = "components_source_download"})[asset.source] or "components_plan_unknown"
             local owners = {}
             for _, owner in ipairs(asset.owners or {}) do owners[#owners + 1] = componentName(owner) end
@@ -1599,14 +1603,17 @@ function M.open(ctx)
 
     local function componentDocument(id, fg, muted, faint)
         local doc = {}
-        local isLocalComp = (id == "vocals_hq" or id == "vocal_dereverb")
-        local policyTag = isLocalComp and tr("components_source_local_only") or tr("components_source_download")
+        local isPlusComp = (id == "vocals_hq" or id == "vocal_dereverb")
+        local policyTag = tr("components_source_download")
         doc[#doc + 1] = { text = componentName(id) .. "  ·  " .. policyTag, font = FONT.title, bold = true, color = fg }
         doc[#doc + 1] = { text = tr("components_" .. id .. "_description"), color = fg }
         doc[#doc + 1] = { gap = 3 }
         doc[#doc + 1] = { text = tr("components_uses") .. ": " .. tr("components_" .. id .. "_uses"), color = muted }
         doc[#doc + 1] = { text = tr("components_benefits") .. ": " .. tr("components_" .. id .. "_benefits"), color = muted }
         doc[#doc + 1] = { text = tr("components_limits") .. ": " .. tr("components_" .. id .. "_limits"), color = muted }
+        if isPlusComp then
+            doc[#doc + 1] = { text = tr("components_" .. id .. "_credit"), font = FONT.caption, color = muted }
+        end
         local est = view and view.estimates and view.estimates[id]
         local row = view and view.readiness and view.readiness[id]
         doc[#doc + 1] = { gap = 5 }
@@ -1617,8 +1624,8 @@ function M.open(ctx)
                 labelColor = faint, valueColor = fg, font = FONT.small }
             doc[#doc + 1] = { kv = true, label = tr("components_storage"), value = sizeOrUnknown(est.model_bytes),
                 labelColor = faint, valueColor = fg, font = FONT.small }
-            if isLocalComp and not external then
-                doc[#doc + 1] = { kv = true, label = tr("components_source"), value = source or tr("components_source_unset"),
+            if isPlusComp and not external then
+                doc[#doc + 1] = { kv = true, label = tr("components_source"), value = source or tr("components_source_online"),
                     labelColor = faint, valueColor = fg, font = FONT.small }
             end
         end
@@ -1770,6 +1777,10 @@ function M.open(ctx)
         end
         if confirmState.source then
             doc[#doc + 1] = { text = tr("components_confirm_source") .. ": " .. tostring(confirmState.source),
+                font = FONT.small, color = muted }
+        end
+        if #(confirmState.downloadSources or {}) > 0 then
+            doc[#doc + 1] = { text = tr("components_download_from") .. ": " .. table.concat(confirmState.downloadSources, ", "),
                 font = FONT.small, color = muted }
         end
         for _, row in ipairs(confirmState.rows) do
@@ -2063,7 +2074,7 @@ function M.open(ctx)
             local mandatory = id == "normal_stems"
             local rowState = view and view.readiness and view.readiness[id]
             local isSel = selected[id] and true or false
-            local policy = (id == "vocals_hq" or id == "vocal_dereverb") and tr("components_source_local_only") or tr("components_source_download")
+            local policy = tr("components_source_download")
             local caption = (mandatory and tr("components_required") or tr("components_optional"))
                 .. " · " .. (isSel and tr("components_sel_on") or tr("components_sel_off"))
             local toggleTip = (mandatory and tr("components_tooltip_toggle_required") or tr("components_tooltip_toggle_optional"))
@@ -2491,23 +2502,13 @@ function M.open(ctx)
             refreshW = math.floor(refreshW * fit) + extra
             bundleW = math.floor(bundleW * fit) + extra
             local utilStartX = isClosePrimary and pad or (pad + leftCloseW + gap)
-            local needsLocalSource = (view and view.plan and (view.plan.local_bytes or 0) > 0) and not source
             local ux = utilStartX
 
             drawPillControl("source", tr("components_source"), ux, btnRowY, sourceW, btnRowH,
-                needsLocalSource and "attention" or "secondary", focus == (#buttons + 1), function()
-                    local chosen = ctx.chooseSource(source, false)
-                    if chosen then
-                        source = chosen
-                        clearStatusAfterUserChange()
-                        lastOutcome = { kind = "info", key = "components_source_chosen", source = chosen }
-                    end
+                "secondary", focus == (#buttons + 1), function()
+                    useSource(ctx.chooseSource(source, false))
                 end, function()
-                    local chosen = ctx.chooseSource(source, true)
-                    if chosen then
-                        source = chosen
-                        lastOutcome = { kind = "info", key = "components_source_chosen", source = chosen }
-                    end
+                    useSource(ctx.chooseSource(source, true))
                 end, tr("components_tooltip_source") .. (source and ("\n" .. source) or ""), job ~= nil)
             ux = ux + sourceW + gap
 

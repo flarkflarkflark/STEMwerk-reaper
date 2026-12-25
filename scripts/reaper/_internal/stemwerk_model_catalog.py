@@ -55,7 +55,6 @@ _VIPERX_YAML_URL = (
 )
 
 VOCALS_HQ_MODEL = {
-    "provisioning_source": "local",
     "logical_id": "vocals_hq",
     "display_name": "Vocals HQ (BS-Roformer-Viperx-1297)",
     "catalog_group": "MDXC",
@@ -85,7 +84,6 @@ VOCALS_HQ_MODEL = {
 }
 
 DEREVERB_MODEL = {
-    "provisioning_source": "local",
     "logical_id": "dereverb",
     "display_name": "De-Reverb (Reverb HQ By FoxJoy)",
     "catalog_group": "MDX",

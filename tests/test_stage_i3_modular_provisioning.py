@@ -354,7 +354,7 @@ def test_incremental_all_eight_combinations_and_shared_viperx_removal(chosen, tm
             asset_hashes[a["file"]] = (content, len(content), sha)
             monkeypatch.setitem(a, "size", len(content))
             monkeypatch.setitem(a, "sha256", sha)
-            if mid in setup.LOCAL_ONLY:
+            if mid in setup.IMPORTABLE:
                 (local_src / a["file"]).write_bytes(content)
 
     plan = setup.resolve(sel, "Linux", "x86_64")

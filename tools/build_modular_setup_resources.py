@@ -36,18 +36,31 @@ def component_assets():
             for cid, assets in rows.items()}
 
 
+def source_name(url):
+    """The short name of a download source that a person recognises."""
+    host, _, path = url.split("://", 1)[1].partition("/")
+    if host in ("github.com", "raw.githubusercontent.com"):
+        return "github.com/" + path.split("/", 1)[0]
+    return host
+
+
 def asset_functions():
     assets = component_assets()
-    downloads, local_bytes, local_files = [], [], []
+    sys.path.insert(0, str(INTERNAL))
+    import stemwerk_component_setup as setup
+
+    downloads, files, importable = [], [], []
     for cid, rows in assets.items():
-        local = sorted(name for name, row in rows.items() if row["source"] == "local")
-        downloads.append(sum(row["size"] for row in rows.values() if row["source"] == "download"))
-        local_bytes.append(sum(rows[name]["size"] for name in local))
-        local_files.append("|".join(local))
+        names = sorted(rows)
+        downloads.append(sum(rows[name]["size"] for name in names))
+        files.append("".join(
+            f"{name}/{rows[name]['size']}/{source_name(rows[name].get('url') or rows[name]['urls'][0])}|"
+            for name in names))
+        importable.append("".join(f"{name}|" for name in names if rows[name]["model"] in setup.IMPORTABLE))
     lines = []
     for name, kind, values in (("ComponentDownloadBytes", "Int64", downloads),
-                               ("ComponentLocalBytes", "Int64", local_bytes),
-                               ("ComponentLocalFiles", "string", local_files)):
+                               ("ComponentFiles", "string", files),
+                               ("ComponentImportFiles", "string", importable)):
         empty = "''" if kind == "string" else "0"
         lines.extend([f"function {name}(const Key: string): {kind};", "begin", f"  Result := {empty};"])
         for cid, value in zip(assets, values):

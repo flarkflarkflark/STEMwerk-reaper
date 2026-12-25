@@ -247,7 +247,7 @@ def test_catalog_completeness_and_vocals_hq_opt_in_metadata():
     assert cat.model_disk_bytes("dereverb") == 66780123
 
 
-def test_vocals_hq_network_provisioning_refuses_even_with_consent(env):
+def test_vocals_hq_is_downloaded_only_with_consent(env):
     model = cat.get_model("vocals_hq")
     fixtures = (b"mock weights", b"audio: {}")
     pinned_assets = []
@@ -261,8 +261,10 @@ def test_vocals_hq_network_provisioning_refuses_even_with_consent(env):
     rc, _ = _run_main(env, ["install", "--model", "vocals_hq"], catalog)
     assert rc == 20 and not env.server.hits
     rc, events = _run_main(env, ["install", "--model", "vocals_hq", "--consent", "vocals_hq"], catalog)
-    assert rc == 20 and events[-1]["reason"] == "local_source_required"
-    assert not env.server.hits and not env.dir.exists()
+    assert rc == 0 and events[-1]["status"] == "installed", events[-1]
+    for actual, payload in zip(model["assets"], fixtures):
+        assert (env.dir / actual["file"]).read_bytes() == payload
+    assert not list(env.dir.glob("*.part"))
 
 
 def test_catalog_completeness_flags_a_broken_optional_entry(monkeypatch):

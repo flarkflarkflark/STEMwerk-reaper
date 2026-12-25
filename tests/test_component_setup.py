@@ -41,12 +41,117 @@ def test_manifest_has_full_normal_preset_coverage():
             assert info["sha256"].startswith(filename.split("-")[1].split(".")[0])
 
 
-def test_plan_distinguishes_local_assets_from_downloads(tmp_path):
-    plan = setup.make_plan(["vocals_hq", "vocal_dereverb"], tmp_path, "Linux", "x86_64")
-    assert plan["local_bytes"] == 706_113_609
-    assert plan["download_bytes"] == 475_703_513
-    assert plan["model_bytes"] == plan["local_bytes"] + plan["download_bytes"]
-    assert len(plan["assets"]["model_bs_roformer_ep_317_sdr_12.9755.ckpt"]["owners"]) == 2
+PLUS = ["vocals_hq", "vocal_dereverb"]
+VIPERX = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+FOXJOY = "Reverb_HQ_By_FoxJoy.onnx"
+
+
+def test_plan_downloads_plus_models_and_counts_the_shared_one_once(tmp_path):
+    plan = setup.make_plan(PLUS, tmp_path, "Linux", "x86_64")
+    assert (plan["download_bytes"], plan["local_bytes"]) == (706_113_609 + 475_703_513, 0)
+    assert len(plan["assets"][VIPERX]["owners"]) == 2
+
+
+def test_plan_takes_only_the_files_the_user_folder_holds(tmp_path):
+    folder = tmp_path / "mine"
+    folder.mkdir()
+    (folder / FOXJOY).write_bytes(b"checked in full only when it is imported")
+    plan = setup.make_plan(PLUS, tmp_path / "cache", "Linux", "x86_64", local_source=folder)
+    assert plan["assets"][FOXJOY]["source"] == "local"
+    assert plan["assets"][VIPERX]["source"] == "download"
+    assert plan["local_bytes"] == 66_780_123
+    assert plan["download_bytes"] == 706_113_609 - 66_780_123 + 475_703_513
+
+
+def test_a_user_folder_never_replaces_models_outside_the_plus_catalog(tmp_path):
+    folder = tmp_path / "mine"
+    folder.mkdir()
+    name = next(iter(setup.resolve(["normal_stems"], "Linux", "x86_64")["assets"]))
+    (folder / name).write_bytes(b"x")
+    plan = setup.make_plan(["normal_stems"], tmp_path / "cache", "Linux", "x86_64", local_source=folder)
+    assert plan["assets"][name]["source"] == "download"
+
+
+def _plus_fixture(monkeypatch, outcome=None):
+    """Small stand-ins for the pinned Plus files, and a downloader that records its calls."""
+    contents = {}
+    for model_id in ("vocals_hq", "dereverb"):
+        for asset in setup.MODELS[model_id]["assets"]:
+            contents[asset["file"]] = asset["file"].encode()
+    monkeypatch.setattr(setup, "asset_status", lambda path, entry: "missing" if not path.is_file()
+                        else "ok" if path.read_bytes() == contents[entry["file"]] else "invalid")
+    for model_id in ("vocals_hq", "dereverb"):
+        for asset in setup.MODELS[model_id]["assets"]:
+            monkeypatch.setitem(asset, "size", len(contents[asset["file"]]))
+    calls = []
+
+    def install_model(model_id, consent, *, models_dir, **_kwargs):
+        calls.append(model_id)
+        if outcome:
+            return outcome
+        for asset in setup.MODELS[model_id]["assets"]:
+            target = Path(models_dir) / asset["file"]
+            if not target.is_file():
+                target.write_bytes(contents[asset["file"]])
+        return {"status": "installed"}
+
+    monkeypatch.setattr(setup.provision, "install_model", install_model)
+    monkeypatch.setattr(setup.wheel_cache, "is_offline_env", lambda: False)
+    return contents, calls
+
+
+def test_both_plus_components_download_the_shared_model_once(tmp_path, monkeypatch):
+    contents, calls = _plus_fixture(monkeypatch)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    plan = setup.make_plan(PLUS, cache, "Linux", "x86_64")
+    for component in PLUS:
+        setup.verify_models(plan, cache, component, None, lambda _: None, set())
+    assert calls == ["vocals_hq", "dereverb"]
+    assert sorted(path.name for path in cache.iterdir()) == sorted(contents)
+    # Valid files are reused: a second run asks for nothing.
+    calls.clear()
+    plan = setup.make_plan(PLUS, cache, "Linux", "x86_64")
+    for component in PLUS:
+        setup.verify_models(plan, cache, component, None, lambda _: None, set())
+    assert calls == []
+
+
+def test_files_from_the_user_folder_are_copied_and_only_the_rest_is_downloaded(tmp_path, monkeypatch):
+    contents, calls = _plus_fixture(monkeypatch)
+    cache, folder = tmp_path / "cache", tmp_path / "mine"
+    cache.mkdir()
+    folder.mkdir()
+    for asset in setup.MODELS["vocals_hq"]["assets"]:
+        (folder / asset["file"]).write_bytes(contents[asset["file"]])
+    plan = setup.make_plan(["vocal_dereverb"], cache, "Linux", "x86_64", local_source=folder)
+    owned = set()
+    setup.verify_models(plan, cache, "vocal_dereverb", folder, lambda _: None, owned)
+    assert calls == ["dereverb"]
+    assert set(contents) <= owned | {path.name for path in cache.iterdir()}
+
+
+@pytest.mark.parametrize("cause, reason", [
+    ("network_error", "model_source_unavailable"),
+    ("verification_failed", "model_download_invalid"),
+    ("insufficient_space", "insufficient_space"),
+])
+def test_a_failed_download_has_a_readable_reason(tmp_path, monkeypatch, cause, reason):
+    _plus_fixture(monkeypatch, outcome={"status": cause, "cause": cause})
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    plan = setup.make_plan(["vocals_hq"], cache, "Linux", "x86_64")
+    with pytest.raises(ValueError, match=f"^{reason}$"):
+        setup.verify_models(plan, cache, "vocals_hq", None, lambda _: None, set())
+
+
+def test_offline_setup_does_not_try_to_download(tmp_path, monkeypatch):
+    _, calls = _plus_fixture(monkeypatch)
+    monkeypatch.setattr(setup.wheel_cache, "is_offline_env", lambda: True)
+    plan = setup.make_plan(["vocals_hq"], tmp_path, "Linux", "x86_64")
+    with pytest.raises(ValueError, match="model_download_offline"):
+        setup.verify_models(plan, tmp_path, "vocals_hq", None, lambda _: None, set())
+    assert calls == []
 
 
 def test_optional_failure_does_not_affect_normal(tmp_path, monkeypatch):
@@ -115,7 +220,8 @@ def test_dry_plan_neither_creates_cache_nor_runs_runtime(tmp_path):
                         "--base", str(base), "--models", str(cache)], capture_output=True, text=True, check=True)
     result = json.loads(p.stdout)
     assert result["plan"]["components"] == ["normal_stems", "vocal_dereverb"]
-    assert result["plan"]["local_bytes"] == 706_113_609
+    assert result["plan"]["download_bytes"] == 706_113_609 + 475_703_513
+    assert result["plan"]["local_bytes"] == 0
     assert not base.exists() and not cache.exists()
 
 

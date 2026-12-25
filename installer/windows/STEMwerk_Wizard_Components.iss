@@ -205,30 +205,77 @@ begin
     Result := Result + 768;
 end;
 
-function MissingLocalFiles: string;
+// Takes the next "a|b|c|" entry off Rest.
+function NextEntry(var Rest: string; const Separator: string): string;
 var
-  i, P: Integer;
-  Rest, Name, Listed: string;
+  P: Integer;
 begin
-  Result := '';
+  P := Pos(Separator, Rest);
+  if P = 0 then
+    P := Length(Rest) + 1;
+  Result := Copy(Rest, 1, P - 1);
+  Delete(Rest, 1, P);
+end;
+
+function FileHasSize(const Path: string; Size: Int64): Boolean;
+var
+  Actual: Integer;
+begin
+  Result := FileSize(Path, Actual) and (Actual = Size);
+end;
+
+// Some builds carry model files inside the installer itself.
+function ComponentIsBundled(const Id: string): Boolean;
+begin
+  Result := False;
+  #if ModelPayloadSubdir != ""
+  Result := Result or (Id = 'normal_stems');
+  #endif
+  #if DrumsepModelPayloadSubdir != ""
+  Result := Result or (Id = 'drum_separation');
+  #endif
+end;
+
+// What Setup still has to fetch, and what it can copy from the user's folder. A file that
+// two components share counts once, and a file already in the model folder is reused.
+// Setup itself checks every file in full; this is the figure shown before confirming.
+procedure PlannedModelTransfers(var Download, Imported: Int64; var Sources: string);
+var
+  i: Integer;
+  Rest, Entry, Name, Source, Listed: string;
+  Size: Int64;
+begin
+  Download := 0;
+  Imported := 0;
+  Sources := '';
   Listed := '|';
   for i := 0 to 3 do
-    if ComponentList.Checked[i] then
+    if ComponentList.Checked[i] and not ComponentIsBundled(ComponentId(i)) then
     begin
-      Rest := ComponentLocalFiles(ComponentId(i));
+      Rest := ComponentFiles(ComponentId(i));
       while Rest <> '' do
       begin
-        P := Pos('|', Rest);
-        if P = 0 then
-          P := Length(Rest) + 1;
-        Name := Copy(Rest, 1, P - 1);
-        Delete(Rest, 1, P);
+        Entry := NextEntry(Rest, '|');
+        Name := NextEntry(Entry, '/');
+        Size := StrToInt64Def(NextEntry(Entry, '/'), 0);
+        Source := Entry;
         if (Pos('|' + Name + '|', Listed) = 0) and
-           not FileExists(AddBackslash(ChosenModelDir) + Name) and
-           ((ChosenImportDir = '') or not FileExists(AddBackslash(ChosenImportDir) + Name)) then
+           not FileHasSize(AddBackslash(ChosenModelDir) + Name, Size) then
         begin
           Listed := Listed + Name + '|';
-          Result := Result + '  ' + Name + #13#10;
+          if (ChosenImportDir <> '') and (Pos(Name + '|', ComponentImportFiles(ComponentId(i))) > 0) and
+             FileExists(AddBackslash(ChosenImportDir) + Name) then
+            Imported := Imported + Size
+          else
+          begin
+            Download := Download + Size;
+            if Pos(Source, Sources) = 0 then
+            begin
+              if Sources <> '' then
+                Sources := Sources + ', ';
+              Sources := Sources + Source;
+            end;
+          end;
         end;
       end;
     end;
@@ -240,9 +287,6 @@ begin
   if ComponentDownloadBytes(Id) > 0 then
     Result := FormatApproxInstalledSize(ComponentDownloadBytes(Id)) + ' ' +
       LText('download', 'download', 'Download');
-  if ComponentLocalBytes(Id) > 0 then
-    Result := FormatApproxInstalledSize(ComponentLocalBytes(Id)) + ' ' +
-      LText('local files', 'lokale bestanden', 'lokale Dateien');
   if Pos(',' + Id + ',', InstalledComponents) > 0 then
     Result := LText('installed', 'geïnstalleerd', 'installiert');
 end;
@@ -255,11 +299,23 @@ begin
     Exit;
   Id := ComponentId(ComponentList.ItemIndex);
   ComponentInfo.Caption := ComponentCopy(Id + '_description');
-  if ComponentLocalFiles(Id) <> '' then
+  if ComponentImportFiles(Id) <> '' then
+  begin
     ComponentInfo.Caption := ComponentInfo.Caption + #13#10 + #13#10 +
-      LText('Uses model files you already have; STEMwerk does not download them. You can choose their folder on the next page.',
-        'Gebruikt modelbestanden die je al hebt; STEMwerk downloadt ze niet. Op de volgende pagina kies je de map.',
-        'Verwendet vorhandene Modelldateien; STEMwerk lädt sie nicht herunter. Den Ordner wählst du auf der nächsten Seite.');
+      LText('Model files are downloaded from github.com/TRvlvr, or copied from a folder you choose on the next page.',
+        'Modelbestanden worden gedownload van github.com/TRvlvr, of gekopieerd uit een map die je op de volgende pagina kiest.',
+        'Modelldateien werden von github.com/TRvlvr geladen oder aus einem Ordner kopiert, den du auf der nächsten Seite wählst.') + #13#10;
+    if Id = 'vocals_hq' then
+      ComponentInfo.Caption := ComponentInfo.Caption +
+        LText('Model by ViperX (Ultimate Vocal Remover project); no licence stated.',
+          'Model van ViperX (project Ultimate Vocal Remover); geen licentie opgegeven.',
+          'Modell von ViperX (Projekt Ultimate Vocal Remover); keine Lizenz angegeben.')
+    else
+      ComponentInfo.Caption := ComponentInfo.Caption +
+        LText('Models by ViperX and FoxJoy (Ultimate Vocal Remover project); no licence stated. The ViperX model is shared with Vocals HQ.',
+          'Modellen van ViperX en FoxJoy (project Ultimate Vocal Remover); geen licentie opgegeven. Het ViperX-model wordt gedeeld met Vocals HQ.',
+          'Modelle von ViperX und FoxJoy (Projekt Ultimate Vocal Remover); keine Lizenz angegeben. Das ViperX-Modell wird mit Vocals HQ geteilt.');
+  end;
 end;
 
 procedure BrowseModelDirClick(Sender: TObject);
@@ -385,15 +441,18 @@ begin
   ModelDirButton.OnClick := @BrowseModelDirClick;
 
   CreatePageText(OptionsPage,
-    LText('Folder with your own model files (only needed for Vocals HQ and Vocal De-Reverb)',
-      'Map met je eigen modelbestanden (alleen nodig voor Vocals HQ en Vocal De-Reverb)',
-      'Ordner mit eigenen Modelldateien (nur für Vocals HQ und Vocal De-Reverb)'), ScaleY(120), ScaleY(32));
+    LText('Optional: a folder with Vocals HQ or De-Reverb files you already downloaded. Leave empty to download them.',
+      'Optioneel: een map met Vocals HQ- of De-Reverb-bestanden die je al hebt. Leeg laten om ze te downloaden.',
+      'Optional: Ordner mit bereits geladenen Vocals-HQ- oder De-Reverb-Dateien. Leer lassen, um sie zu laden.'), ScaleY(120), ScaleY(32));
   Value := ExpandConstant('{param:IMPORTDIR|}');
   if Value = '' then
     Value := GetPreviousData('StemImportDir', '');
   ImportDirEdit := CreateFolderEdit(OptionsPage, Value, ScaleY(154));
   ImportDirButton := CreateBrowseButton(OptionsPage, ImportDirEdit);
   ImportDirButton.OnClick := @BrowseImportDirClick;
+  // The exact names a folder of one's own must use.
+  CreatePageText(OptionsPage, 'model_bs_roformer_ep_317_sdr_12.9755.ckpt, model_bs_roformer_ep_317_sdr_12.9755.yaml, Reverb_HQ_By_FoxJoy.onnx',
+    ScaleY(208), ScaleY(28)).Font.Size := 7;
 
   ReverifyCheck := TNewCheckBox.Create(OptionsPage);
   ReverifyCheck.Parent := OptionsPage.Surface;
@@ -480,7 +539,7 @@ end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
-  Dir, Missing: string;
+  Dir: string;
 begin
   Result := True;
   if CurPageID = ReaperDirPage.ID then
@@ -500,21 +559,9 @@ begin
   end
   else if CurPageID = OptionsPage.ID then
   begin
-    Missing := MissingLocalFiles;
     if ExtractFileDrive(ChosenModelDir) = '' then
     begin
       SuppressibleMsgBox(LText('Enter a full path for the model folder.', 'Geef een volledig pad voor de modelmap.', 'Gib einen vollständigen Pfad für den Modellordner an.'), mbError, MB_OK, IDOK);
-      Result := False;
-    end
-    else if Missing <> '' then
-    begin
-      SuppressibleMsgBox(
-        LText('These model files were not found:', 'Deze modelbestanden zijn niet gevonden:', 'Diese Modelldateien wurden nicht gefunden:') + #13#10 + #13#10 +
-        Missing + #13#10 +
-        LText('Choose the folder that contains them, or go back and clear Vocals HQ and Vocal De-Reverb.',
-          'Kies de map waarin ze staan, of ga terug en vink Vocals HQ en Vocal De-Reverb uit.',
-          'Wähle den Ordner, der sie enthält, oder gehe zurück und wähle Vocals HQ und Vocal De-Reverb ab.'),
-        mbError, MB_OK, IDOK);
       Result := False;
     end;
     NothingToChange := Result and ChoicesUnchanged;
@@ -540,7 +587,8 @@ function ComponentReadyMemo(const NewLine: string): string;
 var
   i: Integer;
   Installed: Boolean;
-  Line: string;
+  Line, Sources: string;
+  Download, Imported: Int64;
 begin
   Result := ComponentCopy('title') + ':';
   for i := 0 to 3 do
@@ -563,5 +611,21 @@ begin
     LText('Model folder: ', 'Modelmap: ', 'Modellordner: ') + ChosenModelDir;
   if ChosenImportDir <> '' then
     Result := Result + NewLine +
-      LText('Model files imported from: ', 'Modelbestanden importeren uit: ', 'Modelldateien importieren aus: ') + ChosenImportDir;
+      LText('Your model folder: ', 'Jouw modelmap: ', 'Dein Modellordner: ') + ChosenImportDir;
+  if not NothingToChange then
+  begin
+    PlannedModelTransfers(Download, Imported, Sources);
+    if Download > 0 then
+      Result := Result + NewLine + NewLine +
+        LText('Model download: ', 'Modellen downloaden: ', 'Modell-Download: ') + FormatApproxInstalledSize(Download) +
+        LText(' from ', ' van ', ' von ') + Sources;
+    if Imported > 0 then
+      Result := Result + NewLine +
+        LText('Copied from your folder: ', 'Gekopieerd uit je map: ', 'Aus deinem Ordner kopiert: ') + FormatApproxInstalledSize(Imported);
+    if (Download > 0) and ComponentList.Checked[2] and ComponentList.Checked[3] then
+      Result := Result + NewLine +
+        LText('The ViperX model shared by Vocals HQ and Vocal De-Reverb is counted once.',
+          'Het ViperX-model dat Vocals HQ en Vocal De-Reverb delen, telt één keer.',
+          'Das gemeinsame ViperX-Modell von Vocals HQ und Vocal De-Reverb zählt einmal.');
+  end;
 end;
