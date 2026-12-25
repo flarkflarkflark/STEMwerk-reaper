@@ -53,14 +53,17 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     $env:STEMWERK_TEST_BOOTSTRAP, [ref]$tokens, [ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$function = $ast.FindAll({
-    param($node)
-    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-    $node.Name -eq 'WriteReadyToGoState'
-}, $true) | Select-Object -First 1
-if ($null -eq $function) { throw 'WriteReadyToGoState not found' }
-Invoke-Expression $function.Extent.Text
+foreach ($name in 'Test-DrumSeparationDeselected', 'WriteReadyToGoState') {
+    $function = $ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq $name
+    }, $true) | Select-Object -First 1
+    if ($null -eq $function) { throw "$name not found" }
+    Invoke-Expression $function.Extent.Text
+}
 $script:FfmpegValidated = $true
+$RuntimeBase = Split-Path -Parent $env:STEMWERK_TEST_READY_FILE
 function GetReadyToGoStatePath { return $env:STEMWERK_TEST_READY_FILE }
 $core = @{ model_dir = $env:STEMWERK_TEST_MODEL_DIR;
            fast = 'ok'; quality = 'ok'; sixstem = 'ok' }

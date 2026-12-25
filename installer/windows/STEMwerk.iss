@@ -85,6 +85,8 @@ WizardSmallImageFileDynamicDark=..\assets\stemwerk.png
 DefaultDirName={userappdata}\REAPER\Scripts\STEMwerk-reaper
 DefaultGroupName=STEMwerk
 DisableProgramGroupPage=yes
+; The target follows the REAPER resource folder page (see STEMwerk_Wizard_Components.iss).
+DisableDirPage=yes
 OutputDir=dist
 OutputBaseFilename=STEMwerk-Setup-{#MyAppVersion}{#OutputSuffix}
 Compression=lzma
@@ -112,6 +114,10 @@ ShowLanguageDialog=auto
 LanguageDetectionMethod=uilanguage
 UsePreviousLanguage=yes
 ExtraDiskSpaceRequired={#ExtraDiskSpaceRequiredBytes}
+; Up to 2.3.1.3 the uninstaller removed all of {localappdata}\STEMwerk, models
+; included. Appending to the old uninstall log (the default) would keep that
+; entry alive after an upgrade, so the log is replaced instead.
+UninstallLogMode=overwrite
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -135,11 +141,24 @@ german.RunOpenLog=Setup-Log öffnen
 Name: "cleanup_runtime"; Description: "{cm:TaskCleanupRuntime}"; Flags: unchecked
 
 [InstallDelete]
-; {app} is the fully STEMwerk-owned REAPER Scripts\STEMwerk-reaper root.
-; Replace its contents before staging so upgrades cannot retain files that are
-; absent from the current Windows payload manifest. Runtime/models live under
-; {localappdata}\STEMwerk and are deliberately outside this cleanup boundary.
-Type: filesandordirs; Name: "{app}\*"
+; Replace STEMwerk-owned items only, so upgrades cannot retain files that are
+; absent from the current payload, while unrelated files in a folder chosen
+; with /DIR= are never touched. Runtime and models live outside {app}.
+Type: filesandordirs; Name: "{app}\_internal"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\_bundled"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\__pycache__"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\assets"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\constraints"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\i18n"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\vendor"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.lua"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.ps1"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.sh"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.py"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.md"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.txt"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\audio_separator_process.py"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\BUILD_INFO"; Check: IsOwnedAppDir
 
 [Files]
 ; Platform-aware allowlist for the normal Windows payload.
@@ -171,7 +190,7 @@ Source: "payload\{#DrumsepWheelPayloadSubdir}\*"; DestDir: "{app}\_bundled\drums
 Source: "payload\{#DrumsepModelPayloadSubdir}\*"; DestDir: "{app}\_bundled\drumsep-models"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
 #endif
 #if ModelPayloadSubdir != ""
-Source: "payload\{#ModelPayloadSubdir}\*"; DestDir: "{localappdata}\STEMwerk\models"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
+Source: "payload\{#ModelPayloadSubdir}\*"; DestDir: "{localappdata}\STEMwerk\models"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist uninsneveruninstall
 #endif
 #endif
 
@@ -185,8 +204,38 @@ Source: "STEMwerk_License_Agreement.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "STEMwerk_Installer_Windows.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{localappdata}\STEMwerk"
-Type: filesandordirs; Name: "{userappdata}\REAPER\Scripts\STEMwerk-reaper"
+; Only folders STEMwerk creates. Models are removed in [Code] on request and a
+; custom model folder is never touched.
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv-gpu"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv-drumsep"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv-drumsep-cuda"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv-drumsep-directml"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv-drumsep-rocm"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\python"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\bin"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\ffmpeg"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\wheelcache"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\cache"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\tmp"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\temp"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\logs"
+; Not the whole state folder: model_dir.txt records the user's model folder.
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\state\provisioning_attempts"
+Type: files; Name: "{localappdata}\STEMwerk\state\*.env"
+Type: files; Name: "{localappdata}\STEMwerk\state\*.json"
+Type: files; Name: "{localappdata}\STEMwerk\state\bootstrap.guard"
+Type: files; Name: "{localappdata}\STEMwerk\state\device_probe_cache.txt"
+Type: files; Name: "{localappdata}\STEMwerk\state\main_runtime_ready_probe.txt"
+Type: files; Name: "{localappdata}\STEMwerk\state\torch_audio_probe.txt"
+Type: dirifempty; Name: "{localappdata}\STEMwerk\state"
+Type: files; Name: "{localappdata}\STEMwerk\installer\STEMwerk-Setup.exe"
+Type: dirifempty; Name: "{localappdata}\STEMwerk\installer"
+Type: dirifempty; Name: "{localappdata}\STEMwerk"
+Type: filesandordirs; Name: "{app}\_internal"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\_bundled"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\vendor"; Check: IsOwnedAppDir
+Type: dirifempty; Name: "{app}"
 Type: files; Name: "{userappdata}\REAPER\Scripts\STEMwerk.lua"
 Type: files; Name: "{userappdata}\REAPER\Scripts\STEMwerk_Drum_Kit_Split.lua"
 Type: files; Name: "{userappdata}\REAPER\Scripts\STEMwerk_Save_Support_Bundle.lua"
@@ -384,11 +433,6 @@ begin
   Result := Trim(Tail);
 end;
 
-function ResolveBootstrapSucceeded: Boolean;
-begin
-  Result := ReadBootstrapStatus = 'ok';
-end;
-
 // Generic reader for bootstrap.env, separate from ReadBootstrapStatus above
 // (left untouched: its exact shape is pinned by an existing regression test).
 // Matches at the START of a line only, so e.g. "BACKEND=" can never match
@@ -426,8 +470,6 @@ var
 begin
   RuntimeBase := GetRuntimeBasePath;
 
-  if DirExists(RuntimeBase + '\state') then
-    DelTree(RuntimeBase + '\state', True, True, True);
   if DirExists(RuntimeBase + '\logs') then
     DelTree(RuntimeBase + '\logs', True, True, True);
   if DirExists(RuntimeBase + '\.venv') then
@@ -449,21 +491,6 @@ begin
 
   if RemoveModels and DirExists(RuntimeBase + '\models') then
     DelTree(RuntimeBase + '\models', True, True, True);
-end;
-
-function GetInstallerScriptArgs(Param: string): string;
-begin
-  Result := '';
-  if WizardIsTaskSelected('cleanup_runtime') then
-    Result := Result + ' -CleanRuntime';
-  #if BundleRuntime == "1"
-  Result := Result + ' -BundledRuntime';
-  #if DrumsepWheelPayloadSubdir != ""
-  #if DrumsepModelPayloadSubdir != ""
-  Result := Result + ' -OfflineBundledAllmodels';
-  #endif
-  #endif
-  #endif
 end;
 
 function LText(const EnText, NlText, DeText: string): string;
@@ -560,6 +587,42 @@ begin
   Result := 'v{#MyAppVersion}';
 end;
 
+#include "STEMwerk_Components_Generated.iss"
+#include "STEMwerk_Wizard_Components.iss"
+
+// {app} may be user-chosen with /DIR=; only clear a folder STEMwerk owns.
+function IsOwnedAppDir: Boolean;
+var
+  App: string;
+begin
+  App := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  Result := (CompareText(ExtractFileName(App), 'STEMwerk-reaper') = 0) or
+    (FileExists(App + '\STEMwerk.lua') and FileExists(App + '\_internal\STEMwerk_System.lua'));
+end;
+
+function ResolveBootstrapSucceeded: Boolean;
+begin
+  // Written by the installer script after Component Setup verified every
+  // selected component; removed before each run.
+  Result := ReadInstallerResult('STATUS') = 'ok';
+end;
+
+function GetInstallerScriptArgs(Param: string): string;
+begin
+  Result := '';
+  if WizardIsTaskSelected('cleanup_runtime') then
+    Result := Result + ' -CleanRuntime';
+  #if BundleRuntime == "1"
+  Result := Result + ' -BundledRuntime';
+  #if DrumsepWheelPayloadSubdir != ""
+  #if DrumsepModelPayloadSubdir != ""
+  Result := Result + ' -OfflineBundledAllmodels';
+  #endif
+  #endif
+  #endif
+  Result := Result + ComponentScriptArgs;
+end;
+
 procedure ApplyUnifiedWizardBranding;
 begin
   if WizardForm.WizardBitmapImage <> nil then
@@ -602,7 +665,7 @@ end;
 // scans the multi-GB runtime tree.
 function FinishedModelsDir: string;
 begin
-  Result := GetRuntimeBasePath + '\models';
+  Result := ChosenModelDir;
 end;
 
 function FinishedScriptsStatusText: string;
@@ -665,17 +728,23 @@ begin
     LText('- Use STEMwerk: Setup to check the runtime (Check only). If it reports a problem, re-run this STEMwerk installer to repair it.', '- Gebruik STEMwerk: Setup om de runtime te controleren (Check only). Meldt dat een probleem, voer deze STEMwerk-installer opnieuw uit om te herstellen.', '- Nutze STEMwerk: Setup, um die Runtime zu pruefen (Check only). Meldet das ein Problem, fuehre diesen STEMwerk-Installer erneut aus, um sie zu reparieren.');
 end;
 
+function FailedComponentsLine: string;
+begin
+  Result := FailedComponentsText;
+  if Result <> '' then
+    Result := LText('Not ready: ', 'Niet gereed: ', 'Nicht bereit: ') + Result + #13#10 + #13#10;
+end;
+
 function BuildFinishedFailureSummaryText: string;
 begin
   Result :=
     LText('STEMwerk setup did not complete successfully.', 'STEMwerk setup is niet succesvol voltooid.', 'STEMwerk Setup wurde nicht erfolgreich abgeschlossen.') +
     ' (' + VersionTag + ')' + #13#10 + #13#10 +
+    FailedComponentsLine +
     LText('The STEMwerk runtime, required audio tools, and any offline model/runtime payload were not confirmed installed. Do not assume any of them are ready to use.', 'De STEMwerk-runtime, vereiste audiotools en eventuele offline model-/runtime-payload zijn niet bevestigd geinstalleerd. Ga er niet van uit dat een van deze klaar is voor gebruik.', 'Die STEMwerk-Runtime, erforderliche Audiotools und eine eventuelle Offline-Modell-/Runtime-Payload wurden nicht als installiert bestaetigt. Gehe nicht davon aus, dass eines davon einsatzbereit ist.') + #13#10 + #13#10 +
     LText('What you can do:', 'Wat je kunt doen:', 'Was du tun kannst:') + #13#10 +
-    LText('- Check the setup log for the specific failure reason.', '- Controleer het setup-log voor de exacte foutreden.', '- Pruefe das Setup-Log auf den genauen Fehlergrund.') + #13#10 +
-    LText('- Re-run this STEMwerk installer to try again.', '- Voer deze STEMwerk-installer opnieuw uit om het nogmaals te proberen.', '- Fuehre diesen STEMwerk-Installer erneut aus, um es erneut zu versuchen.') + #13#10 + #13#10 +
-    LText('Setup log:', 'Setup-log:', 'Setup-Log:') + #13#10 +
-    '  ' + GetLogPath;
+    LText('- Check the setup log for the specific failure reason: ', '- Controleer het setup-log voor de exacte foutreden: ', '- Pruefe das Setup-Log auf den genauen Fehlergrund: ') + ExtractFileName(GetLogPath) + #13#10 +
+    LText('- Re-run this STEMwerk installer to try again.', '- Voer deze STEMwerk-installer opnieuw uit om het nogmaals te proberen.', '- Fuehre diesen STEMwerk-Installer erneut aus, um es erneut zu versuchen.');
 end;
 
 function BuildFinishedSummaryText: string;
@@ -746,6 +815,27 @@ begin
   if EolPos > 0 then
     Tail := Copy(Tail, 1, EolPos - 1);
   Result := Trim(Tail);
+end;
+
+function LocalizeSetupDetail(const Detail: string): string;
+begin
+  Result := Detail;
+  if Detail = 'Detecting graphics adapters.' then
+    Result := LText(Detail, 'Grafische kaarten detecteren.', 'Grafikkarten werden erkannt.');
+  if Pos('Downloading models: ', Detail) = 1 then
+    Result := LText('Downloading models: ', 'Modellen downloaden: ', 'Modelle werden heruntergeladen: ') + Copy(Detail, 21, MaxInt);
+  if Pos('Importing local models: ', Detail) = 1 then
+    Result := LText('Importing local models: ', 'Lokale modellen importeren: ', 'Lokale Modelle werden importiert: ') + Copy(Detail, 25, MaxInt);
+  if Pos('Installing runtime: ', Detail) = 1 then
+    Result := LText('Installing runtime: ', 'Runtime installeren: ', 'Runtime wird installiert: ') + Copy(Detail, 21, MaxInt);
+  if Pos('Verifying: ', Detail) = 1 then
+    Result := LText('Verifying: ', 'Controleren: ', 'Wird geprüft: ') + Copy(Detail, 12, MaxInt);
+  if Pos('Ready: ', Detail) = 1 then
+    Result := LText('Ready: ', 'Gereed: ', 'Bereit: ') + Copy(Detail, 8, MaxInt);
+  if Pos('Selected processing backend: ', Detail) = 1 then
+    Result := LText('Selected processing backend: ', 'Gekozen verwerkingsapparaat: ', 'Gewähltes Verarbeitungsgerät: ') + Copy(Detail, 30, MaxInt);
+  if Pos('Failed: ', Detail) = 1 then
+    Result := LText('Failed: ', 'Mislukt: ', 'Fehlgeschlagen: ') + Copy(Detail, 9, MaxInt);
 end;
 
 function LocalizeStatusDetail(const Detail: string): string;
@@ -863,6 +953,7 @@ begin
       'samplerate fehlt weiterhin. Die Separation kann bei einigen Modellen fehlschlagen; siehe bootstrap.log fuer Details.')
   else
   begin
+    Result := LocalizeSetupDetail(Detail);
     Prefix := 'PowerShell policy is restrictive (';
     Suffix := '). Manual script runs may need CurrentUser RemoteSigned.';
     if (Pos(Prefix, Detail) = 1) and
@@ -1237,35 +1328,6 @@ begin
       ShellExec('', FinishedPathEdits[i].Text, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
 end;
 
-#include "STEMwerk_Components_Generated.iss"
-
-procedure CreateComponentOverview;
-var
-  Page: TWizardPage;
-  Overview: TNewMemo;
-begin
-  Page := CreateCustomPage(wpSelectTasks, ComponentCopy('title'), '');
-  Overview := TNewMemo.Create(Page);
-  Overview.Parent := Page.Surface;
-  Overview.SetBounds(0, 0, Page.SurfaceWidth, Page.SurfaceHeight);
-  Overview.ReadOnly := True;
-  Overview.WordWrap := True;
-  Overview.ScrollBars := ssVertical;
-  Overview.Lines.Add(ComponentCopy('normal_stems'));
-  Overview.Lines.Add(ComponentCopy('normal_stems_description'));
-  Overview.Lines.Add('');
-  Overview.Lines.Add(ComponentCopy('drum_separation'));
-  Overview.Lines.Add(ComponentCopy('drum_separation_description'));
-  Overview.Lines.Add('');
-  Overview.Lines.Add(ComponentCopy('vocals_hq'));
-  Overview.Lines.Add(ComponentCopy('vocals_hq_description'));
-  Overview.Lines.Add('');
-  Overview.Lines.Add(ComponentCopy('vocal_dereverb'));
-  Overview.Lines.Add(ComponentCopy('vocal_dereverb_description'));
-  Overview.Lines.Add('');
-  Overview.Lines.Add(ComponentCopy('platform_note'));
-end;
-
 procedure InitializeWizard;
 var
   PageW: Integer;
@@ -1293,7 +1355,7 @@ begin
   WelcomeTitleY := ScaleY(16);
   WizardForm.Caption := '{#MyAppName} Setup ' + VersionTag;
   ApplyUnifiedWizardBranding;
-  CreateComponentOverview;
+  CreateComponentPages;
   FixLicenseVersionDisplay;
 
   if WizardForm.WelcomeLabel1 <> nil then
@@ -1850,10 +1912,48 @@ begin
   end;
 end;
 
+// REAPER's component screen reopens this copy to add, repair or remove components.
+procedure KeepInstallerCopy;
+var
+  Target: string;
+begin
+  Target := GetRuntimeBasePath + '\installer\STEMwerk-Setup.exe';
+  if CompareText(ExpandConstant('{srcexe}'), Target) = 0 then
+    exit;
+  if not ForceDirectories(ExtractFileDir(Target)) or
+     not FileCopy(ExpandConstant('{srcexe}'), Target, False) then
+    Log('Could not keep an installer copy at ' + Target);
+end;
+
+// Torch and ONNX Runtime cannot load without it, and only the log said so.
+procedure ReportVisualCppRuntime;
+var
+  State: string;
+begin
+  State := ReadInstallerResult('VCPP_RUNTIME_STATUS');
+  if (State <> 'missing') and (State <> 'stale') then
+    exit;
+  SuppressibleMsgBox(LText(
+    'The Microsoft Visual C++ x64 Redistributable is missing or outdated. STEMwerk needs it.' + #13#10 + #13#10 +
+    'Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe and then run this installer again.',
+    'De Microsoft Visual C++ x64 Redistributable ontbreekt of is verouderd. STEMwerk heeft die nodig.' + #13#10 + #13#10 +
+    'Installeer hem via https://aka.ms/vs/17/release/vc_redist.x64.exe en voer daarna deze installer opnieuw uit.',
+    'Das Microsoft Visual C++ x64 Redistributable fehlt oder ist veraltet. STEMwerk braucht es.' + #13#10 + #13#10 +
+    'Installiere es von https://aka.ms/vs/17/release/vc_redist.x64.exe und starte danach diesen Installer erneut.'),
+    mbError, MB_OK, IDOK);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then
+    DeleteFile(GetRuntimeBasePath + '\state\installer_result.env');
   if CurStep = ssPostInstall then
+  begin
+    KeepInstallerCopy;
     BootstrapSucceeded := ResolveBootstrapSucceeded;
+    if not BootstrapSucceeded then
+      ReportVisualCppRuntime;
+  end;
 end;
 
 function IsBootstrapSucceeded: Boolean;
@@ -1909,6 +2009,7 @@ var
   ComponentW, SystemW, NameW, StatusW, SystemNameW: Integer;
   RowH, Gap, FieldH, BtnW, LabelW, EditX, EditW: Integer;
   RunListTop: Integer;
+  Room: Integer;
 begin
   WizardForm.FinishedLabel.Visible := False;
   WizardForm.FinishedLabel.Caption := '';
@@ -1925,11 +2026,20 @@ begin
   // TNewStaticText.AdjustHeight is present in RTTI (and therefore compiles)
   // but raises "Could not call proc" in the live Inno 6.7.1 wizard. Reserve
   // the compact wrapped-line height explicitly instead: three lines for the
-  // normal EN/NL/DE success outcome, four for the longer failure outcome.
+  // normal EN/NL/DE success outcome. The longer failure outcome gets all the
+  // room that the path rows and the RunList below it leave free.
   if BootstrapSucceeded then
     FinishedOutcomeLabel.Height := ScaleY(54)
   else
+  begin
+    Room := WizardForm.FinishedPage.ClientHeight - y - FinishedPathsHeading.Height -
+      (4 * (FinishedPathEdits[0].Height + ScaleY(1))) - ScaleY(16);
+    if (WizardForm.RunList <> nil) and (WizardForm.RunList.Items.Count > 0) then
+      Room := Room - (RunListRowHeight(WizardForm.RunList) * WizardForm.RunList.Items.Count) - ScaleY(14);
     FinishedOutcomeLabel.Height := ScaleY(84);
+    if Room > FinishedOutcomeLabel.Height then
+      FinishedOutcomeLabel.Height := Room;
+  end;
   y := FinishedOutcomeLabel.Top + FinishedOutcomeLabel.Height + ScaleY(2);
 
   // Component/system status is only truthful after a successful bootstrap;
@@ -2023,6 +2133,23 @@ end;
 procedure CurPageChanged(CurPageID: Integer);
 begin
   ApplyUnifiedWizardBranding;
+  if (CurPageID = wpReady) and NothingToChange then
+  begin
+    // One primary button, focused so that Enter closes.
+    WizardForm.PageNameLabel.Caption := LText('Nothing to change', 'Niets te wijzigen', 'Nichts zu ändern');
+    WizardForm.PageDescriptionLabel.Caption := LText('STEMwerk is ready.', 'STEMwerk is klaar voor gebruik.', 'STEMwerk ist bereit.');
+    WizardForm.ReadyLabel.Visible := False;
+    WizardForm.NextButton.Caption := LText('Close', 'Sluiten', 'Schließen');
+    WizardForm.ActiveControl := WizardForm.NextButton;
+  end
+  else if CurPageID = wpReady then
+  begin
+    WizardForm.ReadyLabel.Visible := True;
+    if (InstalledComponents <> '') and SelectionChanged then
+      WizardForm.NextButton.Caption := LText('Apply changes', 'Wijzigingen toepassen', 'Änderungen anwenden')
+    else if InstalledComponents <> '' then
+      WizardForm.NextButton.Caption := LText('Verify and repair', 'Controleren en herstellen', 'Prüfen und reparieren');
+  end;
   if CurPageID = wpInstalling then
   begin
     LastLogText := '';
@@ -2074,6 +2201,7 @@ end;
 function GetRuntimeDiskSpaceStatus(var RequiredMB: Cardinal; var FreeMB: Cardinal; var TotalMB: Cardinal): Boolean;
 begin
   RequiredMB := {#MinimumFreeSpaceMB};
+  RequiredMB := RequiredMB + AddedComponentsMB;
   Result := GetSpaceOnDisk(GetRuntimeBasePath, True, FreeMB, TotalMB);
 end;
 
@@ -2092,11 +2220,21 @@ var
   DiskLine: string;
   StatusText: string;
 begin
+  if NothingToChange then
+  begin
+    Result := LText('All selected components are installed and verified.',
+        'Alle gekozen onderdelen zijn geïnstalleerd en gecontroleerd.',
+        'Alle ausgewählten Komponenten sind installiert und geprüft.') + NewLine + NewLine +
+      ComponentReadyMemo(NewLine);
+    Exit;
+  end;
   Result := MemoDirInfo;
   if MemoGroupInfo <> '' then
     Result := Result + NewLine + NewLine + MemoGroupInfo;
   if MemoTasksInfo <> '' then
     Result := Result + NewLine + NewLine + MemoTasksInfo;
+  // The folder page is hidden, so the sections above are usually all empty.
+  Result := Trim(Result);
 
   if GetRuntimeDiskSpaceStatus(RequiredMB, FreeMB, TotalMB) then
   begin
@@ -2116,7 +2254,9 @@ begin
       'Schijfruimte (STEMwerk-runtime): kan niet worden bepaald.',
       'Speicherplatz (STEMwerk-Runtime): kann nicht ermittelt werden.');
 
-  Result := Result + NewLine + NewLine + DiskLine;
+  if Result <> '' then
+    Result := Result + NewLine + NewLine;
+  Result := Result + ComponentReadyMemo(NewLine) + NewLine + NewLine + DiskLine;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -2173,18 +2313,18 @@ function InitializeUninstall: Boolean;
 begin
   Result := True;
 
-  MsgBox(
-    LText(
-      'Uninstall removes STEMwerk-owned runtime data under %LOCALAPPDATA%\\STEMwerk and the STEMwerk REAPER scripts folder.' + #13#10 + #13#10 +
-      'Generic REAPER configuration and unrelated user files are left intact.',
-      'De-installatie verwijdert STEMwerk-eigen runtimedata onder %LOCALAPPDATA%\\STEMwerk en de STEMwerk REAPER Scripts-map.' + #13#10 + #13#10 +
-      'Algemene REAPER-configuratie en niet-gerelateerde gebruikersbestanden blijven intact.',
-      'Die Deinstallation entfernt STEMwerk-eigene Runtime-Daten unter %LOCALAPPDATA%\\STEMwerk und den STEMwerk-REAPER-Scripts-Ordner.' + #13#10 + #13#10 +
-      'Allgemeine REAPER-Konfiguration und nicht zugehoerige Benutzerdaten bleiben erhalten.'),
-    mbInformation, MB_OK);
-
-  UninstallCleanupRuntime := False;
+  // Only the default model folder is offered; a custom folder may be shared.
   UninstallCleanupModels := False;
+  UninstallCleanupModels := SuppressibleMsgBox(
+    LText(
+      'Uninstall removes the STEMwerk scripts and runtime. Your projects, REAPER settings and a custom model folder are kept.' + #13#10 + #13#10 +
+      'Also delete the models in %LOCALAPPDATA%\STEMwerk\models? Choose No to keep them for a later installation.',
+      'De-installatie verwijdert de STEMwerk-scripts en runtime. Je projecten, REAPER-instellingen en een eigen modelmap blijven behouden.' + #13#10 + #13#10 +
+      'Ook de modellen in %LOCALAPPDATA%\STEMwerk\models verwijderen? Kies Nee om ze voor een latere installatie te bewaren.',
+      'Die Deinstallation entfernt die STEMwerk-Skripte und die Runtime. Projekte, REAPER-Einstellungen und ein eigener Modellordner bleiben erhalten.' + #13#10 + #13#10 +
+      'Auch die Modelle in %LOCALAPPDATA%\STEMwerk\models löschen? Mit Nein bleiben sie für eine spätere Installation erhalten.'),
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+  UninstallCleanupRuntime := UninstallCleanupModels;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

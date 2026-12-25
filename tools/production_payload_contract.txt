@@ -110,6 +110,7 @@ required	common	scripts/reaper/_internal/STEMwerk_UI_Tokens.lua
 required	common	scripts/reaper/_internal/STEMwerk_UI_Window.lua
 required	common	scripts/reaper/_internal/STEMwerk_Window.lua
 required	common	scripts/reaper/_internal/STEMwerk_Workflow.lua
+required	common	scripts/reaper/_internal/stemwerk_drumsep_launcher.py
 required	common	scripts/reaper/_internal/stemwerk_drumsep_process.py
 required	common	scripts/reaper/_internal/stemwerk_model_catalog.py
 required	common	scripts/reaper/_internal/stemwerk_model_provision.py
@@ -144,6 +145,7 @@ required	linux	scripts/reaper/STEMwerk_Bootstrap_Linux.sh
 required	linux	scripts/reaper/STEMwerk_Bootstrap_Linux_Launcher.sh
 required	linux	scripts/reaper/_internal/STEMwerk_Linux_Setup_Guide.txt
 required	linux	scripts/reaper/_internal/STEMwerk_Managed_Python.sh
+required	linux	scripts/reaper/_internal/stemwerk_drum_identity.py
 required	linux	scripts/reaper/vendor/wheels/linux-x86_64-cp312/diffq-0.2.4-cp312-cp312-linux_x86_64.whl
 required	macos	scripts/reaper/STEMwerk_Bootstrap_macOS.sh
 required	macos	scripts/reaper/_internal/STEMwerk_Managed_Python.sh

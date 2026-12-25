@@ -385,9 +385,12 @@ function M.open(ctx)
     local sessionProvisionedOk = false
     local failedReadiness = {}
     local source = ctx.initialSource
+    -- Windows: REAPER only reads the installation; the external installer changes it.
+    local external = not ctx.canApply and ctx.openInstaller ~= nil
+    local inspects = ctx.canApply or external
     local details = ids[1] or "normal_stems"
     local viewMode = "plan" -- plan | component | diagnostics
-    local backendMode = ctx.canApply and "auto" or "cpu"
+    local backendMode = inspects and "auto" or "cpu"
     -- nil keeps the saved DrumSep runtime choice; "cpu" or "cuda" is an explicit choice in this session.
     local drumRuntime = nil
     local lastClosePrimary = false
@@ -458,7 +461,7 @@ function M.open(ctx)
     end
 
     local function supportedBackends()
-        if not ctx.canApply then return {"cpu"} end
+        if not inspects then return {"cpu"} end
         if view and type(view.supported_backends) == "table" and #view.supported_backends > 0 then
             return view.supported_backends
         end
@@ -504,6 +507,7 @@ function M.open(ctx)
     local function backendDisplayName(code)
         if code == "auto" then return tr("components_runtime_auto") end
         if code == "rocm" then return tr("components_runtime_rocm") end
+        if code == "directml" then return tr("components_runtime_directml") end
         if code == "cuda" then return tr("components_backend_cuda_label") end
         if code == "mps" then return tr("components_runtime_mps") or "Apple MPS" end
         return tr("components_runtime_cpu")
@@ -717,6 +721,10 @@ function M.open(ctx)
 
     local function launch(action, clearOutcome, confirmed)
         if job then return end
+        if external and ctx.platformNeedsInstall and ctx.platformNeedsInstall() then
+            lastOutcome = { kind = "warning", key = "components_external_not_installed" }
+            return
+        end
         local verifyOnly = confirmed and confirmed.verifyOnly
         if clearOutcome then lastOutcome = nil end
         activeProgress = { stage = "hardware_detect" }
@@ -754,14 +762,14 @@ function M.open(ctx)
     end
 
     local function computeIdleMessage()
-        if not ctx.canApply then
+        if not inspects then
             return tr("components_platform_note"), "info"
         end
         if not view then
             return tr("components_stage_hardware_detect"), "info"
         end
         local plan = view.plan or {}
-        if (plan.local_bytes or 0) > 0 and not source then
+        if not external and (plan.local_bytes or 0) > 0 and not source then
             return tr("components_idle_need_source"), "warning"
         end
         local eff = effectiveBackend()
@@ -778,6 +786,9 @@ function M.open(ctx)
         local removableCount = tonumber(view.removable_count or 0) or 0
         if allReady and removableCount == 0 then
             return tr("components_idle_all_ready"), "ready"
+        end
+        if external then
+            return tr("components_external_changes"), "warning"
         end
         if view.verify_only then
             return tr("components_idle_verify_only"), "idle"
@@ -1489,7 +1500,7 @@ function M.open(ctx)
         local actions = plannedActions()
         doc[#doc + 1] = { text = tr("components_plan_actions"), font = FONT.body, bold = true, color = fg }
         if not planCurrent then
-            local key = not ctx.canApply and "components_platform_note"
+            local key = not inspects and "components_platform_note"
                 or (job and "components_status_checking" or "components_plan_unavailable")
             doc[#doc + 1] = { text = tr(key), color = muted }
             return doc
@@ -1579,6 +1590,10 @@ function M.open(ctx)
             doc[#doc + 1] = { kv = true, label = name .. " · " .. table.concat(owners, ", "), value = tr(key),
                 labelColor = muted, valueColor = fg, indent = 6 }
         end
+        if external then
+            doc[#doc + 1] = { gap = 6 }
+            doc[#doc + 1] = { text = tr("components_platform_note"), font = FONT.caption, color = muted }
+        end
         return doc
     end
 
@@ -1602,7 +1617,7 @@ function M.open(ctx)
                 labelColor = faint, valueColor = fg, font = FONT.small }
             doc[#doc + 1] = { kv = true, label = tr("components_storage"), value = sizeOrUnknown(est.model_bytes),
                 labelColor = faint, valueColor = fg, font = FONT.small }
-            if isLocalComp then
+            if isLocalComp and not external then
                 doc[#doc + 1] = { kv = true, label = tr("components_source"), value = source or tr("components_source_unset"),
                     labelColor = faint, valueColor = fg, font = FONT.small }
             end
@@ -1621,6 +1636,11 @@ function M.open(ctx)
             local cpuLine = backendStateText(row, "cpu")
             if runtimeDetails.cpu then cpuLine = cpuLine .. " (" .. tostring(runtimeDetails.cpu) .. ")" end
             doc[#doc + 1] = { kv = true, label = "CPU", value = cpuLine, labelColor = faint, valueColor = fg, font = FONT.small }
+            if contains(supportedBackends(), "directml") then
+                local dmlLine = backendStateText(row, "directml")
+                if runtimeDetails.directml then dmlLine = dmlLine .. " (" .. tostring(runtimeDetails.directml) .. ")" end
+                doc[#doc + 1] = { kv = true, label = "DirectML", value = dmlLine, labelColor = faint, valueColor = fg, font = FONT.small }
+            end
             if contains(supportedBackends(), "cuda") then
                 local cudaLine = backendStateText(row, "cuda")
                 if runtimeDetails.cuda then cudaLine = cudaLine .. " (" .. tostring(runtimeDetails.cuda) .. ")" end
@@ -1930,7 +1950,7 @@ function M.open(ctx)
         local hwCardH = S(geometry.hardware)
         local hwY0 = cursor
         surf.drawThemeSurfaceBox(pad, hwY0, contentW, hwCardH, cardBg, border, 0.94, 0.85, cardRadius, borderW, 0.65, "card")
-        local leftPaneW = ctx.canApply and math.floor(contentW * 0.58) or (contentW - S(20))
+        local leftPaneW = inspects and math.floor(contentW * 0.58) or (contentW - S(20))
         local hwX = pad + S(12)
         local hwY = hwY0 + S(7)
         drawSectionHeader(tr("components_hardware") .. ":", hwX, hwY, leftPaneW, tr("components_tooltip_hardware"))
@@ -1960,10 +1980,11 @@ function M.open(ctx)
         drawHwChip("CPU", false, tr("components_hardware_cpu"))
         for _, dev in ipairs(view and view.hardware or {}) do
             local isQual = (dev.rocm_qualified == true and not dev.gfx_override) or dev.cuda_qualified == true
+                or dev.backend == "directml"
             drawHwChip(deviceDisplayName(dev), isQual, deviceTooltip(dev, tr))
         end
 
-        if ctx.canApply then
+        if inspects then
             local rtX = pad + leftPaneW + S(14)
             local rtW = contentW - leftPaneW - S(26)
             drawSectionHeader(tr("components_section_runtime"), rtX, hwY, rtW, tr("components_tooltip_runtime_section"))
@@ -1987,6 +2008,9 @@ function M.open(ctx)
                             break
                         end
                     end
+                elseif mode == "directml" then
+                    optLabel = tr("components_runtime_directml")
+                    optTip = tr("components_tooltip_runtime_directml")
                 elseif mode == "rocm" then
                     optLabel = tr("components_runtime_rocm")
                     optTip = tr("components_tooltip_runtime_rocm")
@@ -2044,6 +2068,7 @@ function M.open(ctx)
                 .. " · " .. (isSel and tr("components_sel_on") or tr("components_sel_off"))
             local toggleTip = (mandatory and tr("components_tooltip_toggle_required") or tr("components_tooltip_toggle_optional"))
                 .. "\n" .. policy
+            if external then toggleTip = tr("components_platform_note") end
             local verdict = model.componentVerdict(view, id, isSel, effectiveBackend())
             local cls = model.CLASS[verdict.class] or model.CLASS.unknown
             local verdictText = tr(cls.key)
@@ -2064,6 +2089,9 @@ function M.open(ctx)
             local subStatus
             if rowState then
                 local parts = { "CPU: " .. backendStateText(rowState, "cpu") }
+                if contains(supportedBackends(), "directml") then
+                    parts[#parts + 1] = "DirectML: " .. backendStateText(rowState, "directml")
+                end
                 if contains(supportedBackends(), "cuda") then
                     parts[#parts + 1] = backendDisplayName("cuda") .. ": " .. backendStateText(rowState, "cuda")
                 end
@@ -2512,6 +2540,59 @@ function M.open(ctx)
                     tr("components_tooltip_apply") .. "\n" .. tr("components_hint"), job ~= nil or not planCurrent)
             end
             lastClosePrimary = isClosePrimary
+        elseif external then
+            -- Same action row. All ready: green Close keeps the default focus; otherwise
+            -- the installer is the primary action.
+            local pending = classifyPendingOperations()
+            local allReady = planCurrent and not job and not pending.hasPlanOps
+                and select(2, computeIdleMessage()) == "ready"
+            local gap = S(6)
+            setFont(math.max(11, S(FONT.small)), false)
+            local refreshW = math.max(measure(tr("components_refresh")), measure(tr("components_retry"))) + S(24)
+            local bundleW = ctx.supportBundle and (measure(tr("save_support_bundle")) + S(24)) or 0
+            setFont(math.max(11, S(FONT.small)), true)
+            local installW = math.max(S(150), measure(tr("components_installer_action")) + S(28))
+            local closeW = math.max(S(allReady and 125 or 75), measure(tr("close")) + S(20))
+            local function installer(x, role)
+                drawPillControl("installer", tr("components_installer_action"), x, btnRowY, installW, btnRowH, role,
+                    focus == (#buttons + 1), function()
+                        local opened = ctx.openInstaller()
+                        lastOutcome = { kind = "info", key = opened == "installer"
+                            and "components_installer_opened" or "components_installer_download" }
+                        model.logPush(activity, "info", outcomeText(lastOutcome))
+                    end, nil, tr("components_tooltip_installer"))
+            end
+            local ux = pad
+            if not allReady then
+                drawPillControl("close", tr("close"), ux, btnRowY, closeW, btnRowH, "close",
+                    focus == (#buttons + 1), close, nil, tr("close"), false)
+                ux = ux + closeW + gap
+            end
+            local isRetryState = lastOutcome and lastOutcome.kind == "error"
+            drawPillControl("refresh", isRetryState and tr("components_retry") or tr("components_refresh"),
+                ux, btnRowY, refreshW, btnRowH, isRetryState and "attention" or "secondary",
+                focus == (#buttons + 1), function() launch(view and "plan" or "inspect", true) end,
+                nil, tr("components_tooltip_refresh"), job ~= nil)
+            ux = ux + refreshW + gap
+            if ctx.supportBundle then
+                drawPillControl("support_bundle", tr("save_support_bundle"), ux, btnRowY, bundleW, btnRowH, "secondary",
+                    focus == (#buttons + 1), function() ctx.supportBundle() end, nil,
+                    tr("save_support_bundle_tooltip") .. "\n" .. tr("components_support_bundle_note"))
+                ux = ux + bundleW + gap
+            end
+            if allReady then
+                installer(ux, "secondary")
+                primaryBtnIdx = #buttons + 1
+                drawPillControl("close", tr("close"), pad + contentW - closeW, btnRowY, closeW, btnRowH,
+                    "primary", focus == primaryBtnIdx, close, nil, tr("close"), false)
+                if not lastClosePrimary then focus = primaryBtnIdx end
+            else
+                primaryBtnIdx = #buttons + 1
+                installer(pad + contentW - installW, "primary")
+                -- Leaving the all-ready state must not leave Enter on a button that moved.
+                if lastClosePrimary then focus = primaryBtnIdx end
+            end
+            lastClosePrimary = allReady
         else
             drawPillControl("close", tr("close"), pad, btnRowY, S(120), btnRowH, "close",
                 focus == (#buttons + 1), close, nil, tr("close"))
@@ -2634,7 +2715,7 @@ function M.open(ctx)
     local defaultH = math.floor(model.GEOMETRY.defaultH * userScale + 0.5)
     windowTitle = setupTitle()
     gfx.init(windowTitle, defaultW, defaultH)
-    if ctx.canApply then launch("inspect", true) end
+    if inspects then launch("inspect", true) end
     tick()
 end
 

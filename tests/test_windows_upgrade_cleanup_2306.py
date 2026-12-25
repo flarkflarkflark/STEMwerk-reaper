@@ -85,14 +85,20 @@ def _current_payload_names() -> set[str]:
     return {match["source"].rsplit("\\", 1)[-1] for match in mappings}
 
 
+def _install_delete_rules() -> list[tuple[str, str]]:
+    section = ISS.read_text(encoding="utf-8").split("[InstallDelete]", 1)[1].split("[Files]", 1)[0]
+    return re.findall(r'^Type: (\w+); Name: "\{app\}\\([^"]+)"', section, re.MULTILINE)
+
+
 def _simulate_owned_root_upgrade(root: Path, bundled: bool) -> None:
-    # Mirrors the installer contract: clear only the fully STEMwerk-owned app root,
-    # then stage the current manifest. Runtime/models live outside this root.
-    for child in root.iterdir():
-        if child.is_dir():
-            shutil.rmtree(child)
-        else:
-            child.unlink()
+    # Mirrors the installer contract: apply the real [InstallDelete] rules to the
+    # app root, then stage the current manifest. Runtime/models live outside it.
+    for kind, pattern in _install_delete_rules():
+        for child in list(root.glob(pattern)):
+            if child.is_dir() and kind == "filesandordirs":
+                shutil.rmtree(child)
+            elif child.is_file():
+                child.unlink()
     for name in _current_payload_names():
         (root / name).write_text("current", encoding="utf-8")
     if bundled:
@@ -103,14 +109,30 @@ def _simulate_owned_root_upgrade(root: Path, bundled: bool) -> None:
         (bundled_root / "ffmpeg" / "ffmpeg-release-essentials.zip").write_bytes(b"ffmpeg")
 
 
-def test_installer_replaces_only_the_owned_application_root() -> None:
+def test_installer_replaces_only_the_owned_application_root(tmp_path: Path) -> None:
     text = ISS.read_text(encoding="utf-8")
-    assert "[InstallDelete]" in text
-    assert 'Type: filesandordirs; Name: "{app}\\*"' in text
+    rules = _install_delete_rules()
+    assert rules
+    # Never a catch-all: /DIR= can point {app} at a folder with other scripts.
+    assert not [pattern for _, pattern in rules if pattern.startswith("*")]
+    install_delete = text.split("[InstallDelete]", 1)[1].split("[Files]", 1)[0]
+    assert install_delete.count("Check: IsOwnedAppDir") == len(rules)
+    uninstall_delete = text.split("[UninstallDelete]", 1)[1].split("[Icons]", 1)[0]
+    app_rules = [line for line in uninstall_delete.splitlines() if "{app}\\" in line]
+    assert app_rules and all(line.endswith("Check: IsOwnedAppDir") for line in app_rules)
     assert 'Type: filesandordirs; Name: "{userappdata}\\REAPER\\Scripts\\*"' not in text
-    assert 'Type: filesandordirs; Name: "{localappdata}\\STEMwerk"' not in text.split(
-        "[InstallDelete]", 1
-    )[1].split("[", 1)[0]
+
+    app = tmp_path / "STEMwerk-reaper"
+    (app / "Data").mkdir(parents=True)
+    (app / "my_own_script.lua").write_text("user", encoding="utf-8")
+    (app / "Data" / "notes.ini").write_text("user", encoding="utf-8")
+    (app / "_internal").mkdir()
+    (app / "_internal" / "STEMwerk_Old_Module.lua").write_text("stale", encoding="utf-8")
+    _simulate_owned_root_upgrade(app, bundled=False)
+
+    assert (app / "my_own_script.lua").read_text(encoding="utf-8") == "user"
+    assert (app / "Data" / "notes.ini").exists()
+    assert not (app / "_internal" / "STEMwerk_Old_Module.lua").exists()
 
 
 def test_online_upgrade_removes_legacy_platform_files_and_stale_bundle(tmp_path: Path) -> None:
@@ -275,3 +297,47 @@ def test_upgrade_contract_keeps_windows_payload_allowlist_narrow() -> None:
     assert "stemwerk_bootstrap_macos" not in text
     assert "update-patch" not in text
     assert "allmodels" not in text
+
+
+def test_uninstall_keeps_models_and_user_data(tmp_path: Path) -> None:
+    """Apply the real [UninstallDelete] rules: only what STEMwerk can recreate goes."""
+    text = ISS.read_text(encoding="utf-8")
+    # The 2.3.1.3 uninstall log deletes the whole runtime folder; appending to it would keep that rule.
+    assert re.search(r"^UninstallLogMode=overwrite\s*$", text, re.M)
+    bundled = [line for line in text.splitlines() if 'DestDir: "{localappdata}\\STEMwerk\\models"' in line]
+    assert bundled and all("uninsneveruninstall" in line for line in bundled)
+
+    roots = {"{localappdata}": tmp_path / "local", "{userappdata}": tmp_path / "roaming", "{app}": tmp_path / "app"}
+    runtime = roots["{localappdata}"] / "STEMwerk"
+    keep = [runtime / "models" / "model.ckpt", runtime / "state" / "model_dir.txt", runtime / "my-notes.txt",
+            runtime / "presets" / "mine.txt", roots["{app}"] / "my_script.lua"]
+    drop = [runtime / ".venv" / "python.exe", runtime / "state" / "bootstrap.env",
+            runtime / "state" / "components.json", runtime / "logs" / "bootstrap.log",
+            runtime / "installer" / "STEMwerk-Setup.exe",
+            roots["{app}"] / "_internal" / "helper.lua"]
+    for path in keep + drop:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+
+    section = text.split("[UninstallDelete]", 1)[1].split("[Icons]", 1)[0]
+    rules = re.findall(r'^Type: (\w+); Name: "([^"]+)"', section, re.M)
+    assert rules
+    for kind, name in rules:
+        token = name.split("}", 1)[0] + "}"
+        relative = name[len(token):].strip("\\").replace("\\", "/")
+        base = roots[token]
+        matches = list(base.glob(relative)) if relative else [base]
+        for match in matches:
+            if kind == "filesandordirs" and match.is_dir():
+                shutil.rmtree(match)
+            elif kind in ("files", "filesandordirs") and match.is_file():
+                match.unlink()
+            elif kind == "dirifempty" and match.is_dir() and not any(match.iterdir()):
+                match.rmdir()
+
+    assert [path for path in keep if not path.is_file()] == []
+    assert [path for path in drop if path.exists()] == []
+
+    cleanup = text[text.index("procedure CleanupRuntimeArtifacts(RemoveModels: Boolean);"):]
+    cleanup = cleanup[: cleanup.index("\nend;")]
+    assert "'\\state'" not in cleanup

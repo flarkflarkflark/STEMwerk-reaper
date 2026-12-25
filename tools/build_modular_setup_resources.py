@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import sys
 from urllib.parse import quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
@@ -13,12 +14,47 @@ WINDOWS = ROOT / "installer/windows/STEMwerk_Components_Generated.iss"
 SHARED = ("STEMwerk_Setup_Components.lua", "STEMwerk_Setup_Model.lua", "stemwerk_components.json",
           "stemwerk_component_setup.py", "stemwerk_core_models.json",
           "stemwerk_wheel_cache.py")
-DEVELOPMENT_PAYLOAD = (*SHARED, "STEMwerk_Source_State.lua", "STEMwerk_Main_Context.lua")
+DEVELOPMENT_PAYLOAD = (*SHARED, "STEMwerk_Source_State.lua", "STEMwerk_Main_Context.lua",
+                       "stemwerk_drumsep_launcher.py", "stemwerk_drum_identity.py")
 
 
 def component_ids():
     registry = json.loads((INTERNAL / "stemwerk_components.json").read_text(encoding="utf-8"))
     return [row["id"] for row in registry["components"]]
+
+
+def component_assets():
+    """Pinned model files per component, from the same resolver Component Setup uses."""
+    sys.path.insert(0, str(INTERNAL))
+    import stemwerk_component_setup as setup
+
+    rows = {cid: setup.resolve([cid], "Windows", "AMD64")["assets"] for cid in component_ids()}
+    # Every selection includes the required component, so list only what each adds.
+    required = rows["normal_stems"]
+    return {cid: assets if cid == "normal_stems" else
+            {name: row for name, row in assets.items() if name not in required}
+            for cid, assets in rows.items()}
+
+
+def asset_functions():
+    assets = component_assets()
+    downloads, local_bytes, local_files = [], [], []
+    for cid, rows in assets.items():
+        local = sorted(name for name, row in rows.items() if row["source"] == "local")
+        downloads.append(sum(row["size"] for row in rows.values() if row["source"] == "download"))
+        local_bytes.append(sum(rows[name]["size"] for name in local))
+        local_files.append("|".join(local))
+    lines = []
+    for name, kind, values in (("ComponentDownloadBytes", "Int64", downloads),
+                               ("ComponentLocalBytes", "Int64", local_bytes),
+                               ("ComponentLocalFiles", "string", local_files)):
+        empty = "''" if kind == "string" else "0"
+        lines.extend([f"function {name}(const Key: string): {kind};", "begin", f"  Result := {empty};"])
+        for cid, value in zip(assets, values):
+            literal = f"'{value}'" if kind == "string" else str(value)
+            lines.append(f"  if Key = '{cid}' then Result := {literal};")
+        lines.append("end;")
+    return lines
 
 
 def windows_text():
@@ -43,7 +79,7 @@ end
     for i, key in enumerate(keys):
         pascal = ["'" + value.replace("'", "''") + "'" for value in values[3*i:3*i+3]]
         lines.append(f"  if Key = '{key}' then Result := LText({', '.join(pascal)});")
-    lines.extend(["end;", ""])
+    lines.extend(["end;", *asset_functions(), ""])
     return "\n".join(lines)
 
 

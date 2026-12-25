@@ -12,9 +12,11 @@ Als de setup zonder fouten is voltooid, heeft de Windows-installer:
 - FFmpeg en de kernpakketten van de runtime gecontroleerd
 - meegeleverde Drum Kit-runtime en offline modelpayloads geinstalleerd wanneer die in deze installer zitten
 
-Als er tijdens de setup een fout is opgetreden, of als STEMwerk Setup -> Check in REAPER een probleem meldt, is het mogelijk dat niet elk van deze stappen daadwerkelijk is voltooid. Controleer `%LOCALAPPDATA%\STEMwerk\logs\bootstrap.log` voordat je ervan uitgaat dat het bovenstaande gelukt is.
+Als er tijdens de setup een fout is opgetreden, of als STEMwerk Setup in REAPER een probleem meldt, is het mogelijk dat niet elk van deze stappen daadwerkelijk is voltooid. Controleer `%LOCALAPPDATA%\STEMwerk\logs\bootstrap.log` voordat je ervan uitgaat dat het bovenstaande gelukt is.
 
 De Windows-installer blijft de aanbevolen route voor een eerste installatie en voor herstel op Windows.
+
+Werk je een oudere installatie bij, voer dan de nieuwe installer er gewoon overheen uit. De-installeer niet eerst: de installer werkt de scripts en de runtime ter plekke bij en houdt je modellen.
 
 ## Installertypen
 
@@ -36,25 +38,47 @@ Deze installers zijn bedoeld om volledig offline te kunnen afronden met alleen d
 
 1. Start REAPER.
 2. Als de `STEMwerk`-acties al zichtbaar zijn, voer dan `STEMwerk: Setup` uit als je de runtime wilt controleren.
-3. Gebruik `Check only` om de runtime te verifieren.
+3. Het onderdelenscherm controleert de installatie bij het openen; met `Vernieuwen` controleer je opnieuw.
 4. Start `Stemwerk: Main` vanuit het Actions-menu voor normaal gebruik.
 5. Als `STEMwerk`-acties ontbreken, open dan `Actions -> Show action list -> ReaScript: Add...`.
 6. Voorkeurshelper voor eenmalige registratie:
    `C:\Users\<Username>\AppData\Roaming\REAPER\Scripts\STEMwerk-reaper\STEMwerk_Setup_Toolbar.lua`
 7. Die helper registreert de normale STEMwerk-acties in REAPER. Als je alleen de acties nodig hebt, kun je de latere toolbar-prompt annuleren.
 
+## Onderdelen
+
+De installer richt de onderdelen in die je selecteert. Voer hem op elk moment opnieuw uit om er een toe te voegen, te herstellen of te verwijderen.
+
+| Onderdeel | Wat je krijgt | Modelbestanden |
+| --- | --- | --- |
+| Normale stemscheiding | Fast, Quality en 6-Stem | de installer downloadt ze |
+| Drumscheiding | Direct Kit en Kit Split | de installer downloadt ze |
+| Vocals HQ | zang en instrumentaal, ViperX-model | lever je zelf aan |
+| Vocal De-Reverb (in de installer: Zanggalm verwijderen) | droge zang, zanggalm en instrumentaal | lever je zelf aan |
+
+STEMwerk downloadt de modellen voor Vocals HQ en Vocal De-Reverb niet. Kies in de installer de map waarin ze staan; ze worden vanuit die map gekopieerd. Beide onderdelen hebben de eerste twee bestanden nodig, Vocal De-Reverb ook het derde:
+
+- `model_bs_roformer_ep_317_sdr_12.9755.ckpt`
+- `model_bs_roformer_ep_317_sdr_12.9755.yaml`
+- `Reverb_HQ_By_FoxJoy.onnx`
+
+### Grafische kaarten voor Vocals HQ en Vocal De-Reverb
+
+- Deze twee draaien op een AMD Radeon RX-kaart of op de CPU. Op andere grafische kaarten, ook NVIDIA en geintegreerde Radeon-graphics, gebruiken ze de CPU; dat is veel trager.
+- Op een Radeon 780M staan ze als niet beschikbaar, omdat DirectML bij deze modellen crasht. `Auto` gebruikt dan de CPU. De andere workflows kunnen de 780M wel gebruiken.
+- Alleen de Radeon RX 9070 is getest. STEMwerk vergelijkt op elke kaart het eerste blok met de CPU. Verschilt dat, dan stopt het en wordt er niets geimporteerd; kies dan `CPU`.
+
 ## Setup en herstel
 
-Op Windows worden installatie, update en herstel afgehandeld door de STEMwerk-installer, niet door `STEMwerk: Setup` binnen REAPER. Gebruik `STEMwerk: Setup` alleen voor:
+Op Windows worden installatie, update en herstel afgehandeld door de STEMwerk-installer, niet door `STEMwerk: Setup` binnen REAPER. `STEMwerk: Setup` toont hetzelfde onderdelenscherm als op Linux en macOS: welke onderdelen geinstalleerd en geverifieerd zijn, per runtime. Het installeert niets. Op dat scherm:
 
-- `Check only`
-- `Save Support Bundle`
-- `Open logs folder`
-- `Open runtime folder`
+- `Vernieuwen` controleert de installatie opnieuw
+- `Supportbundel opslaan` verzamelt diagnosegegevens
+- `Wijzigen of repareren…` opent de STEMwerk-installer die bewaard is in `%LOCALAPPDATA%\STEMwerk\installer`, of anders de downloadpagina
 
-Als `Check only` een probleem meldt, voer dan dezelfde STEMwerk-installer (online of bundled) opnieuw uit die je eerder gebruikte; die herstelt de runtime ter plekke. Voer de installer ook opnieuw uit als de geinstalleerde scriptpayload ontbreekt of beschadigd is, of als je meegeleverde payloads opnieuw wilt installeren.
+Als het scherm een probleem meldt, voer dan dezelfde STEMwerk-installer (online of bundled) opnieuw uit die je eerder gebruikte; die herstelt de runtime ter plekke. Voer de installer ook opnieuw uit als de geinstalleerde scriptpayload ontbreekt of beschadigd is, of als je meegeleverde payloads opnieuw wilt installeren.
 
-De-installeren verwijdert STEMwerk-runtime-data en geinstalleerde STEMwerk REAPER-scripts.
+De-installeren verwijdert STEMwerk-runtime-data en geinstalleerde STEMwerk REAPER-scripts. Er wordt gevraagd of ook de gedownloade modellen in `%LOCALAPPDATA%\STEMwerk\models` weg mogen; standaard is Nee. Je projecten, REAPER-instellingen en een eigen modelmap blijven behouden.
 
 ## Wanneer er iets ontbreekt
 
@@ -69,9 +93,12 @@ De-installeren verwijdert STEMwerk-runtime-data en geinstalleerde STEMwerk REAPE
 6. Laad niet zomaar elk `.lua`-bestand in deze map.
 7. Laad geen bestanden uit `_internal\`.
 8. `STEMwerk_AI_Separate.lua` is alleen een compatibiliteitswrapper voor oudere installs en is niet nodig bij een verse installatie.
-9. Voer na registratie `STEMwerk: Setup` uit en klik op `Check only`. Meldt dat een probleem, voer dan de STEMwerk-installer opnieuw uit om de runtime te herstellen.
-10. Gebruik `Open logs folder` of `Save Support Bundle` als je hulp vraagt.
-11. Voer de installer alleen opnieuw uit als de installatiepayload zelf ontbreekt of beschadigd is.
+9. Voer na registratie `STEMwerk: Setup` uit en bekijk het onderdelenscherm. Meldt dat een probleem, voer dan de STEMwerk-installer opnieuw uit om de runtime te herstellen.
+10. Gebruik `Supportbundel opslaan` als je hulp vraagt.
+
+## Oude STEMwerk-vermeldingen in de actielijst
+
+Eerdere installaties en testkopieen kunnen meerdere `STEMwerk`-vermeldingen in de actielijst van REAPER achterlaten. Ze lijken op elkaar maar starten andere bestanden. De huidige scripts staan in `%APPDATA%\REAPER\Scripts\STEMwerk-reaper`. Verwijder de vermeldingen die ergens anders naar wijzen; de installer past je actielijst niet aan.
 
 ## Support bundles
 

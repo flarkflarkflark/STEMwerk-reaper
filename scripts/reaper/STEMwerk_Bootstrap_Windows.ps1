@@ -2,7 +2,11 @@ param(
     [string]$RuntimeBase = "",
     [string]$StateFile = "",
     [string]$LogFile = "",
-    [string]$Mode = "repair"
+    [string]$Mode = "repair",
+    # Set by Component Setup: the selected backend and, for verification, the DrumSep runtime.
+    [string]$ComponentBackend = "",
+    [string]$DrumsepSource = "",
+    [switch]$VerifyDrumsepCpu
 )
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -290,12 +294,50 @@ function WriteState([string]$State, [string]$Reason) {
     $lines | Out-File -FilePath $StateFile -Encoding ascii
 }
 
+function Remove-RuntimeTree([string]$Path) {
+    # Windows PowerShell follows junctions in Remove-Item -Recurse. Links are
+    # removed as links so nothing outside this tree is ever touched.
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    try {
+        if ($item.PSIsContainer) {
+            if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                foreach ($child in Get-ChildItem -LiteralPath $item.FullName -Force) {
+                    Remove-RuntimeTree $child.FullName
+                }
+            }
+            [IO.Directory]::Delete($item.FullName, $false)
+        } else {
+            if ($item.IsReadOnly) { $item.IsReadOnly = $false }
+            [IO.File]::Delete($item.FullName)
+        }
+    } catch {
+        LogLine ("Could not remove " + $item.FullName + ": " + $_.Exception.Message)
+    }
+}
+
+function Test-DrumSeparationDeselected {
+    $path = Join-Path $RuntimeBase "state\components.json"
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    try {
+        $data = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    return (@($data.selected) -notcontains "drum_separation")
+}
+
+function Write-Verdict([string]$Value) {
+    [Console]::Out.WriteLine("STEMWERK_VERDICT=" + $Value)
+}
+
 function Set-Status([string]$State, [string]$Reason) {
-    if ($status -eq "ok") {
-        $status = $State
-        $statusReason = $Reason
-        LogLine "STATUS=$status REASON=$statusReason"
-        WriteState $status $statusReason
+    # The first failure wins and must outlive this function's scope.
+    if ($script:status -eq "ok") {
+        $script:status = $State
+        $script:statusReason = $Reason
+        LogLine "STATUS=$State REASON=$Reason"
+        WriteState $State $Reason
     }
 }
 
@@ -405,6 +447,7 @@ function LogVisualCppRuntimeStatus {
     }
 
     if (-not $installed) {
+        $script:VcppRuntimeStatus = "missing"
         LogProgress "VCPP_RUNTIME_STATUS=missing"
         LogStatusDetail "Microsoft Visual C++ x64 Redistributable was not detected. If Torch/ONNX Runtime fail to initialize (DLL errors, silent CPU fallback), install the latest VC++ x64 redistributable and retry."
         return
@@ -413,6 +456,7 @@ function LogVisualCppRuntimeStatus {
     try {
         $parsed = [version]($versionString -replace '^v', '')
         if ($parsed -lt $minVersion) {
+            $script:VcppRuntimeStatus = "stale"
             LogProgress ("VCPP_RUNTIME_STATUS=stale version=" + $versionString)
             LogStatusDetail ("Installed Visual C++ x64 Redistributable (" + $versionString + ") appears outdated. If Torch/ONNX Runtime fail to initialize (DLL errors, silent CPU fallback), install the latest VC++ x64 redistributable and retry.")
         } else {
@@ -561,10 +605,24 @@ function RunHidden([string]$File, [string[]]$Arguments, [string]$Description) {
         $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
+        $stdinSource = $null
         if ($Arguments) {
-            $quoted = @($Arguments | ForEach-Object { ConvertTo-WindowsCrtArgument $_ })
+            # Multi-line "python -c" source travels over stdin, so no command-line
+            # argument ever carries CR or LF.
+            $launchArguments = @()
+            for ($index = 0; $index -lt $Arguments.Count; $index++) {
+                if ($null -eq $stdinSource -and $Arguments[$index] -ceq "-c" -and ($index + 1) -lt $Arguments.Count -and $Arguments[$index + 1] -match "[\r\n]") {
+                    $stdinSource = $Arguments[$index + 1]
+                    $launchArguments += "-"
+                    $index++
+                } else {
+                    $launchArguments += $Arguments[$index]
+                }
+            }
+            $quoted = @($launchArguments | ForEach-Object { ConvertTo-WindowsCrtArgument $_ })
             $psi.Arguments = ($quoted -join " ")
         }
+        $psi.RedirectStandardInput = ($null -ne $stdinSource)
         if (-not [string]::IsNullOrWhiteSpace($Description)) {
             LogProgress ("Starting: " + $Description)
             $initialTaskDetail = GetTaskDetailMessage $Description 0
@@ -598,6 +656,11 @@ function RunHidden([string]$File, [string[]]$Arguments, [string]$Description) {
 
         $p.BeginOutputReadLine()
         $p.BeginErrorReadLine()
+        if ($null -ne $stdinSource) {
+            $sourceBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($stdinSource)
+            $p.StandardInput.BaseStream.Write($sourceBytes, 0, $sourceBytes.Length)
+            $p.StandardInput.BaseStream.Close()
+        }
 
         try {
             while (-not $p.WaitForExit(1000)) {
@@ -629,6 +692,7 @@ function RunHidden([string]$File, [string[]]$Arguments, [string]$Description) {
         $global:LASTEXITCODE = $p.ExitCode
         return $p.ExitCode
     } catch {
+        LogLine ("Process launch failed (" + $Description + "): " + $_.Exception.Message)
         $global:LASTEXITCODE = 1
         return 1
     }
@@ -638,7 +702,20 @@ function RunHidden([string]$File, [string[]]$Arguments, [string]$Description) {
 function IsWindowsStorePython([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
     $p = $Path.ToLowerInvariant()
-    return ($p -like "*\\microsoft\\windowsapps\\python.exe" -or $p -like "*\\microsoft\\windowsapps\\python3.exe")
+    return ($p -like "*\microsoft\windowsapps\python.exe" -or $p -like "*\microsoft\windowsapps\python3.exe")
+}
+
+# The interpreter the main runtime was created from, or "" without a runtime.
+function Get-RuntimeBasePython([string]$BasePath) {
+    $config = Join-Path $BasePath ".venv\pyvenv.cfg"
+    $values = @{}
+    foreach ($line in Get-Content -LiteralPath $config -Encoding UTF8 -ErrorAction SilentlyContinue) {
+        $parts = $line -split "=", 2
+        if ($parts.Count -eq 2) { $values[$parts[0].Trim()] = $parts[1].Trim() }
+    }
+    if ($values["executable"]) { return $values["executable"] }
+    if ($values["home"]) { return (Join-Path $values["home"] "python.exe") }
+    return ""
 }
 
 function TestPython([string]$Path) {
@@ -1648,9 +1725,13 @@ function WriteReadyToGoState([string]$RuntimeKind, [string]$RuntimeStatus, [stri
     $runtimeStatusValue = if ([string]::IsNullOrWhiteSpace($RuntimeStatus)) { "missing" } else { $RuntimeStatus }
     $drumsepModelValue = if ([string]::IsNullOrWhiteSpace($DrumsepModelStatus)) { "missing" } else { $DrumsepModelStatus }
     $detailValue = if ([string]::IsNullOrWhiteSpace($Detail)) { "" } else { $Detail }
+    if (Test-DrumSeparationDeselected) {
+        $runtimeStatusValue = "skipped"
+        $drumsepModelValue = "skipped"
+    }
     $mainRuntimeStatus = if ([string]::IsNullOrWhiteSpace($MainRuntimeStatus)) { $runtimeStatusValue } else { $MainRuntimeStatus }
     $readyStatus = "ok"
-    if ($fastStatus -ne "ok" -or $qualityStatus -ne "ok" -or $sixStemStatus -ne "ok" -or $drumsepModelValue -ne "ok") {
+    if ($fastStatus -ne "ok" -or $qualityStatus -ne "ok" -or $sixStemStatus -ne "ok" -or ($drumsepModelValue -ne "ok" -and $drumsepModelValue -ne "skipped")) {
         $readyStatus = "missing"
     }
     if ($runtimeStatusValue -eq "broken") {
@@ -1931,7 +2012,11 @@ function RunReadyToGoVerifyOnly {
         $mainReadyDetail = $script:FfmpegValidationReason
     }
 
-    $readyRuntimeState = VerifyExistingReadyRuntime $readyBackend
+    $readyRuntimeState = if (Test-DrumSeparationDeselected) {
+        @{ RuntimeKind = $readyBackend; RuntimeStatus = "skipped"; DrumsepModelStatus = "skipped"; Detail = "" }
+    } else {
+        VerifyExistingReadyRuntime $readyBackend
+    }
     $readyRuntime = [string]$readyRuntimeState.RuntimeKind
     $readyRuntimeStatus = [string]$readyRuntimeState.RuntimeStatus
     $readyDrumsepModelStatus = [string]$readyRuntimeState.DrumsepModelStatus
@@ -1944,7 +2029,7 @@ function RunReadyToGoVerifyOnly {
     $readyCoreStatus = VerifyCoreModelCache (GetDrumsepModelDir)
 
     Step "ready_to_go_write" "Writing ready-to-go state"
-    if ($mainReadyStatus -eq "ok" -and $readyRuntimeStatus -eq "ok") {
+    if ($mainReadyStatus -eq "ok" -and ($readyRuntimeStatus -eq "ok" -or $readyRuntimeStatus -eq "skipped")) {
         $status = "ok"
         $statusReason = ""
     } else {
@@ -2134,6 +2219,15 @@ function GetDrumsepCudaRuntimePythonPath {
 }
 
 function GetDrumsepModelDir {
+    # Component Setup passes the model directory it verified.
+    if (-not [string]::IsNullOrWhiteSpace($env:STEMWERK_COMPONENT_MODEL_DIR)) {
+        return $env:STEMWERK_COMPONENT_MODEL_DIR
+    }
+    $saved = Join-Path $RuntimeBase "state\model_dir.txt"
+    if (Test-Path -LiteralPath $saved) {
+        $value = ([string](Get-Content -LiteralPath $saved -Raw -Encoding UTF8)).Trim()
+        if ($value) { return $value }
+    }
     return Join-Path $RuntimeBase "models"
 }
 
@@ -2467,9 +2561,40 @@ function EnsureSharedModelDownloadChecks([string]$ModelDir) {
                 }
             }
         }
-        $json = $checks | ConvertTo-Json -Depth 8
+        # Keep entries other components or tools added; only ours are updated.
+        $merged = [ordered]@{}
+        if (Test-Path -LiteralPath $checksPath) {
+            try {
+                $existing = Get-Content -LiteralPath $checksPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                foreach ($property in $existing.PSObject.Properties) { $merged[$property.Name] = $property.Value }
+            } catch {
+                $backup = $checksPath + ".invalid-" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmss")
+                Copy-Item -LiteralPath $checksPath -Destination $backup -Force
+                LogLine ("Unreadable download_checks.json preserved as " + $backup)
+                $merged = [ordered]@{}
+            }
+        }
+        foreach ($key in $checks.Keys) {
+            if ($checks[$key] -is [hashtable]) {
+                $entries = [ordered]@{}
+                if ($merged.Contains($key) -and $merged[$key]) {
+                    foreach ($property in $merged[$key].PSObject.Properties) { $entries[$property.Name] = $property.Value }
+                }
+                foreach ($name in $checks[$key].Keys) { $entries[$name] = $checks[$key][$name] }
+                $merged[$key] = $entries
+            } elseif (-not $merged.Contains($key)) {
+                $merged[$key] = $checks[$key]
+            }
+        }
+        $json = $merged | ConvertTo-Json -Depth 8
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($checksPath, $json, $utf8NoBom)
+        $tempPath = $checksPath + ".tmp"
+        [System.IO.File]::WriteAllText($tempPath, $json, $utf8NoBom)
+        if (Test-Path -LiteralPath $checksPath) {
+            [System.IO.File]::Replace($tempPath, $checksPath, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tempPath, $checksPath)
+        }
         return $true
     } catch {
         LogLine ("Shared download_checks.json write failed: " + $_.Exception.Message)
@@ -2704,6 +2829,24 @@ print("DRUMSEP_VERIFY ok")
     return "verify_failed"
 }
 
+function VerifyDrumsepCpuLoad([string]$PythonPath) {
+    # CPU use of a GPU DrumSep runtime: the pinned model must load on the CPU.
+    if (-not (Test-Path -LiteralPath $PythonPath)) { return "python_missing" }
+    $modelDir = GetDrumsepModelDir
+    $resolvedFfmpeg = ResolveWindowsFfmpegPath
+    if ([string]::IsNullOrWhiteSpace($resolvedFfmpeg)) { return "verify_failed" }
+    $code = @"
+from audio_separator.separator import Separator
+sep = Separator(model_file_dir=r"$modelDir", output_dir=".", output_format="wav")
+sep.load_model("$drumsepModelFileName")
+"@
+    InvokeWithResolvedFfmpegEnvironment $resolvedFfmpeg {
+        RunHidden $PythonPath @("-c", $code) "Verify DrumSep CPU use" | Out-Null
+    } | Out-Null
+    if ($LASTEXITCODE -eq 0) { return "ok" }
+    return "verify_failed"
+}
+
 function VerifyDrumsepDirectmlRuntime([string]$PythonPath, [switch]$AllowInstall) {
     if ([string]::IsNullOrWhiteSpace($PythonPath)) { return "python_missing" }
     if (-not (Test-Path $PythonPath)) { return "python_missing" }
@@ -2921,7 +3064,7 @@ function InstallDrumsepRuntime([string]$BasePythonPath) {
 
     WriteDrumsepState "running" "missing" "creating_venv"
     LogProgress ("DrumSep runtime path: " + (Join-Path $RuntimeBase ".venv-drumsep"))
-    Remove-Item -Path (Join-Path $RuntimeBase ".venv-drumsep") -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-RuntimeTree (Join-Path $RuntimeBase ".venv-drumsep")
     RunHidden $BasePythonPath @("-m", "venv", (Join-Path $RuntimeBase ".venv-drumsep")) "Create DrumSep virtual environment" | Out-Null
     if (-not (Test-Path $drumsepPython)) {
         WriteDrumsepState "install_failed" "missing" "venv_create_failed"
@@ -3013,7 +3156,7 @@ function InstallDrumsepDirectmlRuntime([string]$BasePythonPath) {
 
     WriteDrumsepDirectmlState "running" "missing" "creating_venv"
     LogProgress ("DrumSep DirectML runtime path: " + (Join-Path $RuntimeBase ".venv-drumsep-directml"))
-    Remove-Item -Path (Join-Path $RuntimeBase ".venv-drumsep-directml") -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-RuntimeTree (Join-Path $RuntimeBase ".venv-drumsep-directml")
     RunHidden $BasePythonPath @("-m", "venv", (Join-Path $RuntimeBase ".venv-drumsep-directml")) "Create DrumSep DirectML virtual environment" | Out-Null
     if (-not (Test-Path $drumsepPython)) {
         WriteDrumsepDirectmlState "install_failed" "missing" "venv_create_failed"
@@ -3121,7 +3264,7 @@ function InstallDrumsepCudaRuntime([string]$BasePythonPath) {
 
     WriteDrumsepCudaState "running" "missing" "creating_venv"
     LogProgress ("DrumSep CUDA runtime path: " + (Join-Path $RuntimeBase ".venv-drumsep-cuda"))
-    Remove-Item -Path (Join-Path $RuntimeBase ".venv-drumsep-cuda") -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-RuntimeTree (Join-Path $RuntimeBase ".venv-drumsep-cuda")
     RunHidden $BasePythonPath @("-m", "venv", (Join-Path $RuntimeBase ".venv-drumsep-cuda")) "Create DrumSep CUDA virtual environment" | Out-Null
     if (-not (Test-Path $drumsepPython)) {
         WriteDrumsepCudaState "error" "missing" "venv_create_failed"
@@ -3300,9 +3443,100 @@ if ($Mode -eq "drumsep-runtime" -or $Mode -eq "drumsep-cuda-runtime" -or $Mode -
     exit 0
 }
 
+if ($Mode -eq "ensure-python") {
+    # A base interpreter outside this runtime, used to run Component Setup. An
+    # existing runtime's own comes first: processing checks the DrumSep receipts
+    # from inside .venv, and file stamps differ between Python versions.
+    $baseCandidates = @(@(Get-RuntimeBasePython $RuntimeBase) + $candidates |
+        Where-Object { $_ -and $_ -notlike (Join-Path $RuntimeBase "*") })
+    # This mode runs on every installer run, so the installer learns of a missing runtime here.
+    LogVisualCppRuntimeStatus
+    if ($script:VcppRuntimeStatus) { Write-Host ("STEMWERK_VCPP=" + $script:VcppRuntimeStatus) }
+    $found = ResolveSupportedWindowsPython $baseCandidates
+    if (-not $found) { $found = InstallPythonDirect }
+    if ($found -and (TestSupportedPython $found)) {
+        Write-Verdict $found
+        exit 0
+    }
+    Write-Verdict "python_missing"
+    exit 1
+}
+
+if ($Mode -eq "measure-footprint") {
+    # Record the size of the whole installation after every component is in place.
+    if (-not (Test-Path -LiteralPath $StateFile)) {
+        Write-Verdict "footprint_unavailable"
+        exit 1
+    }
+    # Earlier figures describe a partial installation; never leave them behind.
+    $lines = @(Get-Content -LiteralPath $StateFile | Where-Object { $_ -notmatch '^(INSTALLED_(SCRIPTS|RUNTIME|MODELS|TOTAL)_BYTES|STEMWERK_SETUP_VERSION)=' })
+    # The version that set up this runtime, from the VERSION file installed beside this script.
+    $setupVersion = Get-Content -LiteralPath (Join-Path $scriptRoot "VERSION") -TotalCount 1 -ErrorAction SilentlyContinue
+    if ($setupVersion) { $lines += "STEMWERK_SETUP_VERSION=" + $setupVersion.Trim() }
+    $footprint = Measure-StemwerkInstalledFootprint $scriptRoot $RuntimeBase
+    if ($null -ne $footprint) {
+        $lines += "INSTALLED_SCRIPTS_BYTES=$($footprint.ScriptsBytes)"
+        $lines += "INSTALLED_RUNTIME_BYTES=$($footprint.RuntimeBytes)"
+        # A custom model folder may be shared with other tools, so neither its
+        # size nor a total that would silently leave it out is reported.
+        $defaultModels = Join-NormalizedWindowsPath $RuntimeBase @("models")
+        if ((Normalize-WindowsPath (GetDrumsepModelDir)) -ieq $defaultModels) {
+            $lines += "INSTALLED_MODELS_BYTES=$($footprint.ModelsBytes)"
+            $lines += "INSTALLED_TOTAL_BYTES=$($footprint.TotalBytes)"
+        }
+    }
+    $lines | Out-File -FilePath $StateFile -Encoding ascii
+    if ($null -eq $footprint) {
+        Write-Verdict "footprint_unavailable"
+        exit 1
+    }
+    Write-Verdict "ok"
+    exit 0
+}
+
+if ($Mode -eq "drumsep-verify-only") {
+    # Verify an existing DrumSep runtime. Never installs or repairs.
+    $source = if ($DrumsepSource) { $DrumsepSource } else { $ComponentBackend }
+    $sourcePaths = @{
+        "cpu" = (GetDrumsepRuntimePythonPath)
+        "directml" = (GetDrumsepDirectmlRuntimePythonPath)
+        "cuda" = (GetDrumsepCudaRuntimePythonPath)
+    }
+    if (-not $sourcePaths.ContainsKey($source)) {
+        Write-Verdict "verify_failed"
+        exit 1
+    }
+    $sourcePython = $sourcePaths[$source]
+    [void](EnsureSharedModelDownloadChecks (GetDrumsepModelDir))
+    if ($ComponentBackend -eq $source) {
+        $result = switch ($source) {
+            "directml" { VerifyDrumsepDirectmlRuntime $sourcePython }
+            "cuda" { (VerifyDrumsepCudaRuntime $sourcePython).Status }
+            default { VerifyDrumsepRuntime $sourcePython }
+        }
+        $state = if ($result -eq "ok") { "ok" } else { "error" }
+        $reason = if ($result -eq "ok") { "ok" } else { [string]$result }
+        switch ($source) {
+            "directml" { WriteDrumsepDirectmlState $state "ok" $reason }
+            "cuda" { WriteDrumsepCudaState $state "ok" $reason }
+            default { WriteDrumsepState $state "ok" $reason }
+        }
+    } elseif ($ComponentBackend -eq "cpu") {
+        $result = VerifyDrumsepCpuLoad $sourcePython
+    } else {
+        $result = "verify_failed"
+    }
+    Write-Verdict ([string]$result)
+    if ($result -ne "ok") { exit 1 }
+    if ($VerifyDrumsepCpu) { Write-Verdict ([string](VerifyDrumsepCpuLoad $sourcePython)) }
+    exit 0
+}
+
 if ($Mode -eq "ready-to-go-verify") {
     RunReadyToGoVerifyOnly
 }
+
+$componentMode = ($Mode -eq "component-main")
 
 Step "step_1_runtime" "runtime initialization"
 LogProgress "Runtime directories prepared"
@@ -3334,7 +3568,7 @@ LogProgress "Looking for existing Python installations"
 if ((Test-Path $venvPy) -and -not (TestSupportedPython $venvPy)) {
     LogUnsupportedPython $venvPy
     LogProgress "Removing incompatible virtual environment"
-    Remove-Item -Path (Join-Path $RuntimeBase ".venv") -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-RuntimeTree (Join-Path $RuntimeBase ".venv")
 }
 foreach ($p in $candidates) {
     if ($p -and (Test-Path $p) -and -not (IsWindowsStorePython $p)) {
@@ -3402,6 +3636,13 @@ if ($hasNvidia) {
     $coreExtra = "[directml]"
 }
 
+if ($componentMode -and ($ComponentBackend -eq "cuda" -or $ComponentBackend -eq "directml")) {
+    $backend = $ComponentBackend
+    $profile = "windows-" + $ComponentBackend
+    $coreExtra = if ($ComponentBackend -eq "cuda") { "[gpu]" } else { "[directml]" }
+    $package = if ($ComponentBackend -eq "cuda") { "audio-separator[gpu]==$audioSeparatorVersion" } else { "audio-separator==$audioSeparatorVersion" }
+}
+
 if (-not $python) {
     Set-Status "missing_python" "python_install_failed"
 } else {
@@ -3417,7 +3658,8 @@ if (-not $python) {
         $pipBootstrap = @("--upgrade", "pip", "setuptools", "wheel")
         InstallWithPip $python $pipBootstrap "Upgrade pip"
         if ($LASTEXITCODE -ne 0) {
-            Set-Status "pip_failed" "pip_upgrade_failed"
+            # Not fatal by itself: the import checks below decide whether the runtime works.
+            LogLine "WARN: pip upgrade failed; continuing with the installed pip"
         }
     }
 }
@@ -3545,14 +3787,19 @@ if (Test-Path $venvPy) {
     $readyRuntimeStatus = "missing"
     $readyDrumsepModelStatus = "missing"
     $readyDetail = ""
-    if ($status -eq "ok") {
+    if ($componentMode) {
+        # Component Setup provisions the models; only the shared index is needed here.
+        if (-not (EnsureSharedModelDownloadChecks $readyModelDir)) {
+            Set-Status "deps_failed" "download_checks_write_failed"
+        }
+    } elseif ($status -eq "ok") {
         if (-not (EnsureCoreModelCache $python $readyModelDir)) {
             Set-Status "deps_failed" "core_model_prefetch_failed"
         } else {
             $readyCoreStatus = VerifyCoreModelCache $readyModelDir
         }
     }
-    if ($status -eq "ok") {
+    if ($status -eq "ok" -and -not $componentMode) {
         Step "step_5_drumkit" "drum kit runtime and offline models"
         LogStatusDetail "Preparing Drum Kit separation runtime and offline models. This can take several minutes..."
         $drumsepReadyOk = switch ($readyRuntime) {
@@ -3622,6 +3869,7 @@ if ($script:FfprobePath) { $lines += "FFPROBE_PATH=$script:FfprobePath" }
 if ($script:FfmpegSource) { $lines += "FFMPEG_SOURCE=$script:FfmpegSource" }
 if ($installerMode) { $lines += "INSTALLER=1" }
 if ($RuntimeBase) { $lines += "RUNTIME_BASE=$RuntimeBase" }
+if ($env:STEMWERK_PROVISIONING_ATTEMPT_ID) { $lines += "PROVISIONING_ATTEMPT_ID=$env:STEMWERK_PROVISIONING_ATTEMPT_ID" }
 if ($null -ne $installedFootprint) {
     $lines += "INSTALLED_SCRIPTS_BYTES=$($installedFootprint.ScriptsBytes)"
     $lines += "INSTALLED_RUNTIME_BYTES=$($installedFootprint.RuntimeBytes)"

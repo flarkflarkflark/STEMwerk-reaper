@@ -3,7 +3,7 @@ function ComponentCopy(const Key: string): string;
 begin
   Result := '';
   if Key = 'title' then Result := LText('Component setup', 'Componenten instellen', 'Komponenten einrichten');
-  if Key = 'platform_note' then Result := LText('Availability here follows the existing Windows installer and runtime checks. Plus installation awaits a qualified Windows profile.', 'De bestaande Windows-installer en runtimecontroles bepalen de beschikbaarheid. Plus-installatie wacht op een gekwalificeerd Windows-profiel.', 'Die Verfügbarkeit richtet sich nach dem vorhandenen Windows-Installer und den Laufzeitprüfungen. Plus benötigt ein qualifiziertes Windows-Profil.');
+  if Key = 'platform_note' then Result := LText('On Windows, add, repair or remove components with the STEMwerk installer; you can run it again at any time. REAPER shows the verified state.', 'Op Windows voeg je onderdelen toe, herstel of verwijder je ze met de STEMwerk-installer; die kun je altijd opnieuw uitvoeren. REAPER toont de geverifieerde status.', 'Unter Windows werden Komponenten mit dem STEMwerk-Installer hinzugefügt, repariert oder entfernt; er kann jederzeit erneut ausgeführt werden. REAPER zeigt den geprüften Stand.');
   if Key = 'normal_stems' then Result := LText('Normal Stem Separation', 'Normale stemscheiding', 'Normale Stem-Trennung');
   if Key = 'normal_stems_description' then Result := LText('Separates vocals and instruments into stems using the existing presets.', 'Scheidt zang en instrumenten in stems met de bestaande presets.', 'Trennt Gesang und Instrumente mit den vorhandenen Presets in Stems.');
   if Key = 'drum_separation' then Result := LText('Drum Separation', 'Drumscheiding', 'Schlagzeugtrennung');
@@ -12,4 +12,28 @@ begin
   if Key = 'vocals_hq_description' then Result := LText('Separates vocals and instrumental audio with the pinned ViperX model.', 'Scheidt zang en instrumentale audio met het vastgelegde ViperX-model.', 'Trennt Gesang und Instrumental mit dem festgelegten ViperX-Modell.');
   if Key = 'vocal_dereverb' then Result := LText('Vocal De-Reverb', 'Zanggalm verwijderen', 'Gesangsenthallung');
   if Key = 'vocal_dereverb_description' then Result := LText('Separates vocals, then isolates their dry signal and reverb while retaining the instrumental.', 'Scheidt zang en splitst daarna het droge signaal en de galm, met behoud van het instrumentaal.', 'Trennt Gesang und isoliert anschließend Direktsignal und Hall bei Erhalt der Instrumentalspur.');
+end;
+function ComponentDownloadBytes(const Key: string): Int64;
+begin
+  Result := 0;
+  if Key = 'normal_stems' then Result := 475703513;
+  if Key = 'drum_separation' then Result := 437655116;
+  if Key = 'vocals_hq' then Result := 0;
+  if Key = 'vocal_dereverb' then Result := 0;
+end;
+function ComponentLocalBytes(const Key: string): Int64;
+begin
+  Result := 0;
+  if Key = 'normal_stems' then Result := 0;
+  if Key = 'drum_separation' then Result := 0;
+  if Key = 'vocals_hq' then Result := 639333486;
+  if Key = 'vocal_dereverb' then Result := 706113609;
+end;
+function ComponentLocalFiles(const Key: string): string;
+begin
+  Result := '';
+  if Key = 'normal_stems' then Result := '';
+  if Key = 'drum_separation' then Result := '';
+  if Key = 'vocals_hq' then Result := 'model_bs_roformer_ep_317_sdr_12.9755.ckpt|model_bs_roformer_ep_317_sdr_12.9755.yaml';
+  if Key = 'vocal_dereverb' then Result := 'Reverb_HQ_By_FoxJoy.onnx|model_bs_roformer_ep_317_sdr_12.9755.ckpt|model_bs_roformer_ep_317_sdr_12.9755.yaml';
 end;

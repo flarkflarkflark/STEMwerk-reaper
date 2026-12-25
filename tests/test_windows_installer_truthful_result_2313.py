@@ -82,7 +82,10 @@ def test_bootstrap_result_is_resolved_from_the_authoritative_state_file():
     assert "LoadStringFromFile(GetBootstrapStatePath, RawContent)" in text
     assert "Marker := 'STATUS=';" in text
     assert "function ResolveBootstrapSucceeded: Boolean;" in text
-    assert "Result := ReadBootstrapStatus = 'ok';" in text
+    # Component Setup may verify without rewriting bootstrap.env, so success is
+    # the per-run installer result, which is removed before the run starts.
+    assert "Result := ReadInstallerResult('STATUS') = 'ok';" in text
+    assert "DeleteFile(GetRuntimeBasePath + '\\state\\installer_result.env');" in text
 
 
 def test_bootstrap_succeeded_is_a_single_resolved_result():

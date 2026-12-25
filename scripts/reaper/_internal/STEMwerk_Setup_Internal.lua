@@ -553,6 +553,10 @@ end
 
 function setupDirectoryExists(path)
     if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+    -- The "/." postcondition below is inverted on a Windows host.
+    if package.config:sub(1, 1) == "\\" then
+        return dofile(RAW_SCRIPT_DIR .. "STEMwerk_System.lua").directoryExists(path)
+    end
     -- A /.-suffix can be opened only through a directory, never a regular file.
     -- This read-only postcondition needs neither a shell nor a probe write.
     local f = io.open(path .. "/.", "r")
@@ -703,10 +707,15 @@ local function getModelCacheDir()
     local home = getHome()
     if OS == "Windows" then
         local localAppData = os.getenv("LOCALAPPDATA") or ""
-        if localAppData ~= "" then
-            return normalizePlatformPath(localAppData .. "\\STEMwerk\\models", false)
+        if localAppData == "" then localAppData = home .. "\\AppData\\Local" end
+        -- A model folder chosen in Windows Setup is recorded here. Lua never deletes models on Windows.
+        local f = io.open(localAppData .. "\\STEMwerk\\state\\model_dir.txt", "rb")
+        if f then
+            local saved = (f:read(4096) or ""):gsub("^\239\187\191", ""):gsub("^%s+", ""):gsub("%s+$", "")
+            f:close()
+            if saved ~= "" then return normalizePlatformPath(saved, false) end
         end
-        return normalizePlatformPath(home .. "\\AppData\\Local\\STEMwerk\\models", false)
+        return normalizePlatformPath(localAppData .. "\\STEMwerk\\models", false)
     elseif OS == "macOS" then
         return home .. "/Library/Application Support/STEMwerk/models"
     else
@@ -11459,6 +11468,57 @@ do
         local registry = OptionalModels.decodeJson(readComponentText(RAW_SCRIPT_DIR .. "stemwerk_components.json"))
         local path = RAW_SCRIPT_DIR .. "STEMwerk_Setup_Components.lua"
         local tool = RAW_SCRIPT_DIR .. "stemwerk_component_setup.py"
+
+        -- Windows has no POSIX shell: the helper writes its own job files and REAPER
+        -- only runs its read-only actions. The external installer makes every change.
+        local windowsHost = OS == "Windows"
+        local windowsJobs = 0
+        local function jobFile(job, name)
+            if job.prefix then return job.prefix .. "." .. name end
+            return job.dir .. "/" .. name
+        end
+        -- One argument under the Windows C runtime quoting rules.
+        local function windowsArg(value)
+            value = tostring(value or "")
+            if value:find('["%z\r\n]') then return nil end
+            return '"' .. value .. (value:match("(\\*)$") or "") .. '"'
+        end
+        local function windowsPython()
+            local candidate = runtime and runtime.venvPython or ""
+            if candidate ~= "" and fileExists(candidate) then return candidate end
+            return nil
+        end
+        local function launchWindows(action, helperArgs)
+            if action ~= "inspect" and action ~= "plan" then return nil end
+            local python, temp = windowsPython(), os.getenv("TEMP") or os.getenv("TMP") or ""
+            if not python or temp == "" then return nil end
+            local folder = temp .. "\\STEMwerk-components"
+            if reaper.RecursiveCreateDirectory then reaper.RecursiveCreateDirectory(folder, 0) end
+            windowsJobs = windowsJobs + 1
+            local prefix = folder .. "\\" .. string.format("%x-%x-%d", os.time(), math.random(0, 0xffffff), windowsJobs)
+            local parts = {windowsArg(python), "-I", "-B", windowsArg(tool), "--job-prefix", windowsArg(prefix)}
+            for _, value in ipairs(helperArgs) do
+                local quoted = windowsArg(value)
+                if not quoted then return nil end
+                parts[#parts + 1] = quoted
+            end
+            reaper.ExecProcess(table.concat(parts, " "), -1)
+            return prefix
+        end
+        -- The installer keeps a copy of itself; without one (for example a ReaPack
+        -- install) the download page is the way to get it.
+        local function openWindowsInstaller()
+            local localAppData = os.getenv("LOCALAPPDATA") or ""
+            local saved = localAppData ~= "" and (localAppData .. "\\STEMwerk\\installer\\STEMwerk-Setup.exe") or ""
+            local target, result = "https://github.com/flarkflarkflark/STEMwerk-reaper/releases/latest", "download"
+            if saved ~= "" and fileExists(saved) then target, result = saved, "installer" end
+            if reaper.CF_ShellExecute then
+                reaper.CF_ShellExecute(target)
+            else
+                reaper.ExecProcess('explorer.exe "' .. target .. '"', -1)
+            end
+            return result
+        end
         if not registry or registry.schema ~= 1 or not fileExists(tool) or not fileExists(path) then
             msgBox("STEMwerk", T("components_generic_error"), 0)
             return
@@ -11511,6 +11571,18 @@ do
             return os.clock()
         end
         local function cleanupComponentJob(job, terminate)
+            if job and job.prefix then
+                if terminate and not fileExists(jobFile(job, "done")) then
+                    local pid = tonumber(trim(readComponentText(jobFile(job, "pid")) or ""))
+                    if pid and pid > 1 then
+                        reaper.ExecProcess("taskkill /PID " .. math.floor(pid) .. " /T /F", 5000)
+                    end
+                end
+                for _, name in ipairs({"events", "errors", "done", "pid"}) do
+                    os.remove(jobFile(job, name))
+                end
+                return
+            end
             if not job or not job.dir then return end
             if terminate and job.pid and job.pid > 1 then
                 local killCmd = setupPosixArgvCommand(componentTerminateOwned, { tostring(job.pid), tostring(job.dir) })
@@ -11583,7 +11655,9 @@ do
             end
             return next(summary) and summary or nil
         end
-        local PROBE_TIMEOUT_S = 45
+        -- A cold model cache is hashed during the check; Windows gets more room for it.
+        local PROBE_TIMEOUT_S = windowsHost and 120 or 45
+        local WINDOWS_START_TIMEOUT_S = 30
         local DEAD_QUIET_GRACE_S = 2.0
         local function launch(action, selected, backend, source, verifyOnly, planId, drumRuntime)
             local cache = os.getenv("AUDIO_SEPARATOR_MODEL_DIR")
@@ -11612,17 +11686,25 @@ do
                     stateAtLaunch[name] = readComponentText(runtime.runtimeState .. PATH_SEP .. name)
                 end
             end
-            local command = setupPosixArgvCommand(componentLaunch, args)
-            if not command then return nil end
-            local rc, output = setupPosixCapture(command, 5000)
-            local dir = trim(output)
-            if rc ~= 0 or not dir:match("^/[^%c]*/stemwerk%-components%.%w+$") then return nil end
+            local dir, prefix
+            if windowsHost then
+                -- args[1] and args[2] are the POSIX wrapper's own operands.
+                prefix = launchWindows(action, {table.unpack(args, 3)})
+                if not prefix then return nil end
+            else
+                local command = setupPosixArgvCommand(componentLaunch, args)
+                if not command then return nil end
+                local rc, output = setupPosixCapture(command, 5000)
+                dir = trim(output)
+                if rc ~= 0 or not dir:match("^/[^%c]*/stemwerk%-components%.%w+$") then return nil end
+            end
             local nowTs = componentNow()
             return {
                 action = action,
                 stateAtLaunch = stateAtLaunch,
                 dir = dir,
-                pid = tonumber(trim(readComponentText(dir .. "/pid") or "")),
+                prefix = prefix,
+                pid = dir and tonumber(trim(readComponentText(dir .. "/pid") or "")) or nil,
                 startedAt = nowTs,
                 lastActivityAt = nowTs,
                 lastAliveCheckAt = nowTs,
@@ -11634,16 +11716,16 @@ do
         local function poll(job)
             local nowTs = componentNow()
             if not job.pid then
-                job.pid = tonumber(trim(readComponentText(job.dir .. "/pid") or ""))
+                job.pid = tonumber(trim(readComponentText(jobFile(job, "pid")) or ""))
             end
-            local done = readComponentText(job.dir .. "/done")
-            local eventsSize = componentFileSize(job.dir .. "/events")
-            local eventsRaw = readComponentText(job.dir .. "/events", 65536) or ""
+            local done = readComponentText(jobFile(job, "done"))
+            local eventsSize = componentFileSize(jobFile(job, "events"))
+            local eventsRaw = readComponentText(jobFile(job, "events"), 65536) or ""
             local events = OptionalModels.parseLines(eventsRaw)
             local summary = summarizeProgress(events, job.action, job)
             job.progress = summary
             if job.action == "apply" then
-                local usage = readComponentText(job.dir .. "/wheel-usage") or ""
+                local usage = readComponentText(jobFile(job, "wheel-usage")) or ""
                 local wheels = 0
                 for count in usage:gmatch("(%d+)\n") do wheels = wheels + tonumber(count) end
                 if wheels > 0 then
@@ -11666,7 +11748,7 @@ do
             end
             if done then
                 local exitCode = tonumber(trim(done))
-                local errTail = trim(readComponentText(job.dir .. "/errors", 4096) or "")
+                local errTail = trim(readComponentText(jobFile(job, "errors"), 4096) or "")
                 local result = OptionalModels.lastResult(events)
                 cleanupComponentJob(job, false)
                 if not result then
@@ -11685,20 +11767,25 @@ do
             -- Live apply installations (multi-GB downloads / ROCm wheel extraction) are
             -- never killed on wall-clock duration while the owned subprocess is alive.
             if job.action ~= "apply" and (nowTs - job.startedAt) > PROBE_TIMEOUT_S then
-                local errTail = trim(readComponentText(job.dir .. "/errors", 4096) or "")
+                local errTail = trim(readComponentText(jobFile(job, "errors"), 4096) or "")
                 cleanupComponentJob(job, true)
                 return { ok = false, reason = "probe_timeout", detail = errTail }, nil, true
             end
+            if job.prefix and not job.pid and (nowTs - job.startedAt) > WINDOWS_START_TIMEOUT_S then
+                cleanupComponentJob(job, false)
+                return { ok = false, reason = "helper_failed" }, nil, true
+            end
             if job.pid and (nowTs - (job.lastAliveCheckAt or 0)) >= 1.5 then
                 job.lastAliveCheckAt = nowTs
-                if componentPidAlive(job.pid, job.dir) then
+                -- On Windows the done file and the timeout decide; a tasklist call would stall the UI.
+                if job.prefix or componentPidAlive(job.pid, job.dir) then
                     job.deadSince = nil
                 else
-                    local lateDone = readComponentText(job.dir .. "/done")
+                    local lateDone = readComponentText(jobFile(job, "done"))
                     if not lateDone then
                         job.deadSince = job.deadSince or nowTs
                         if (nowTs - job.deadSince) >= DEAD_QUIET_GRACE_S then
-                            local errTail = trim(readComponentText(job.dir .. "/errors", 4096) or "")
+                            local errTail = trim(readComponentText(jobFile(job, "errors"), 4096) or "")
                             cleanupComponentJob(job, false)
                             local code = job.action == "apply" and "apply_interrupted" or "helper_failed"
                             return { ok = false, reason = code, detail = errTail }, nil, true
@@ -11715,7 +11802,7 @@ do
             runtimeBase = runtime and runtime.base or "",
             modelCacheDir = getModelCacheDir(),
             allowed = function(entry)
-                return OS == "Linux" or entry.required or
+                return OS == "Linux" or windowsHost or entry.required or
                     (OS == "macOS" and (MAC_ARCH == "arm64" or MAC_ARCH == "aarch64"))
             end,
             text = T, reason = reason, size = linuxFontSize, color = setupThemeColor,
@@ -11799,7 +11886,11 @@ do
                 end
                 return nil
             end,
-            platformNeedsInstall = function() return not runtimeLooksPresent(runtime) end,
+            platformNeedsInstall = function()
+                if windowsHost then return windowsPython() == nil end
+                return not runtimeLooksPresent(runtime)
+            end,
+            openInstaller = windowsHost and openWindowsInstaller or nil,
             legacy = function()
                 if runtimeLooksPresent(runtime) then
                     startExistingRuntimeSetupMenu(runtime, separatorScript)
@@ -11945,12 +12036,8 @@ do
         setExt("separatorScript", separatorScript)
     end
 
-    if OS == "Linux" or OS == "macOS" then
+    if OS == "Linux" or OS == "macOS" or OS == "Windows" then
         startModularComponentSetup(runtime, separatorScript)
-        return
-    end
-    if OS == "Windows" then
-        startExistingRuntimeSetupMenu(runtime, separatorScript)
         return
     end
     finishBootstrapAndShow(runtime, separatorScript)

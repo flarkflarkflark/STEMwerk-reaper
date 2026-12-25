@@ -62,6 +62,7 @@ Source: "..\..\scripts\reaper\_internal\STEMwerk_UI_Tokens.lua"; DestDir: "{app}
 Source: "..\..\scripts\reaper\_internal\STEMwerk_UI_Window.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Window.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Workflow.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\stemwerk_drumsep_launcher.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\stemwerk_drumsep_process.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\stemwerk_samplerate_guard.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Setup_Components.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion

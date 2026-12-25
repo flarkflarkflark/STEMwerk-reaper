@@ -5091,8 +5091,13 @@ def test_windows_installers_remove_stemwerk_owned_runtime_and_reaper_scripts_on_
     online_ps1 = Path("installer/windows/build_online_installers.ps1").read_text(encoding="utf-8")
 
     assert "[UninstallDelete]" in iss
-    assert 'Type: filesandordirs; Name: "{localappdata}\\STEMwerk"' in iss
-    assert 'Type: filesandordirs; Name: "{userappdata}\\REAPER\\Scripts\\STEMwerk-reaper"' in iss
+    # Only STEMwerk-created folders are removed. Models stay unless the user asks,
+    # and a fixed profile path is not deleted when REAPER is installed elsewhere.
+    for owned in (".venv", ".venv-drumsep-directml", "python", "ffmpeg", "logs"):
+        assert f'Type: filesandordirs; Name: "{{localappdata}}\\STEMwerk\\{owned}"' in iss
+    assert 'Type: filesandordirs; Name: "{localappdata}\\STEMwerk"\n' not in iss.replace("\r\n", "\n")
+    assert 'STEMwerk\\models"' not in iss.split("[UninstallDelete]", 1)[1].split("[Icons]", 1)[0]
+    assert 'Type: dirifempty; Name: "{app}"' in iss
     assert 'Type: files; Name: "{userappdata}\\REAPER\\Scripts\\STEMwerk.lua"' in iss
     assert 'Type: files; Name: "{userappdata}\\REAPER\\Scripts\\STEMwerk_Drum_Kit_Split.lua"' in iss
     assert 'Type: files; Name: "{userappdata}\\REAPER\\Scripts\\STEMwerk_Save_Support_Bundle.lua"' in iss
@@ -5120,7 +5125,11 @@ def test_shipped_windows_docs_and_dialogs_do_not_advertise_stale_release_version
     assert "install `2.3.0.6` fresh" not in setup_guide
     assert "latest Windows setup/runtime fixes from `2.3.0.4`" not in setup_guide
     assert f"This guide is for the Windows installer build of STEMwerk {target_version}." in setup_guide
-    assert f"install `{target_version}` fresh" in setup_guide
+    # An update runs over the existing install; the guides must not ask to uninstall first.
+    assert "uninstall the old version first" not in setup_guide
+    assert "Do not uninstall first" in setup_guide
+    assert "De-installeer niet eerst" in setup_guide_nl
+    assert "Deinstalliere nicht zuerst" in setup_guide_de
     assert f"latest Windows setup/runtime fixes from `{target_version}`" in setup_guide
 
     assert "STEMwerk 2.3.0.6" not in setup_guide_de
@@ -8793,7 +8802,9 @@ def test_windows_update_patch_forces_current_runtime_repair_after_script_update(
     bootstrap = Path("scripts/reaper/STEMwerk_Bootstrap_Windows.ps1").read_text(encoding="utf-8")
     assert '$bootstrap = Join-NormalizedWindowsPath $scriptRoot @("STEMwerk_Bootstrap_Windows.ps1")' in installer
     assert '$env:STEMWERK_INSTALLER = "1"' in installer
-    assert 'if (Test-Path $stateFile) { Remove-Item $stateFile -Force -ErrorAction SilentlyContinue }' in installer
+    # bootstrap.env keeps the installed backend and FFmpeg path across a component
+    # change. A stale success is prevented by the per-run installer result instead.
+    assert 'if (Test-Path -LiteralPath $resultFile) { Remove-Item -LiteralPath $resultFile -Force }' in installer
     assert 'if (Test-Path $logFile) { Remove-Item $logFile -Force -ErrorAction SilentlyContinue }' in installer
     assert 'Step "step_5_drumkit" "drum kit runtime and offline models"' in bootstrap
     assert 'WriteReadyToGoState $readyRuntime $readyRuntimeStatus $readyDrumsepModelStatus $readyCoreStatus $readyDetail $mainRuntimeStatus' in bootstrap

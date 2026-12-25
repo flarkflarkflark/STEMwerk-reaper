@@ -1,5 +1,6 @@
 """Shared STEMwerk setup selection and verified resource planning."""
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -10,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -115,8 +118,14 @@ MAIN_GROUP_DISTRIBUTIONS = frozenset(
 )
 MAIN_CORE_IMPORTS = tuple(name for name in MAIN_RUNTIME_IMPORTS if name not in MAIN_GROUP_IMPORTS)
 
-DRUM_VENVS = {"cpu": ".venv-drumsep", "rocm": ".venv-drumsep-rocm", "cuda": ".venv-drumsep-cuda"}
-DRUM_INSTALL_MODES = {"cpu": "drumsep-runtime", "rocm": "drumsep-rocm-runtime", "cuda": "drumsep-cuda-runtime"}
+DRUM_VENVS = {"cpu": ".venv-drumsep", "rocm": ".venv-drumsep-rocm", "cuda": ".venv-drumsep-cuda",
+              "directml": ".venv-drumsep-directml"}
+DRUM_INSTALL_MODES = {"cpu": "drumsep-runtime", "rocm": "drumsep-rocm-runtime", "cuda": "drumsep-cuda-runtime",
+                      "directml": "drumsep-directml-runtime"}
+WINDOWS_AUDIO_SEPARATOR_VERSION = "0.24.4"
+WINDOWS_DRUMSEP_AUDIO_SEPARATOR_VERSION = "0.34.1"
+# DirectML runs the Plus models only on a discrete Radeon RX (see stemwerk_core.devices).
+DIRECTML_PLUS_COMPONENTS = frozenset({"vocals_hq", "vocal_dereverb"})
 DRUM_FAILURES = {
     "python_missing", "verify_failed", "pip_check_failed", "model_missing",
     "model_load_failed", "model_integrity_failed", "runtime_changed",
@@ -297,12 +306,38 @@ PCI_FAMILIES = {
 }
 
 
+def is_windows(system=None):
+    return (system or platform.system()) == "Windows"
+
+
+def venv_python(venv):
+    """A venv interpreter: the layout present on disk, otherwise the host layout."""
+    layouts = [venv / "Scripts" / "python.exe", venv / "bin" / "python"]
+    if not is_windows():
+        layouts.reverse()
+    return next((path for path in layouts if path.exists()), layouts[0])
+
+
+def is_link(path):
+    """Symlink, or on Windows also a junction: both redirect to another tree."""
+    if path.is_symlink():
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return tag in (0xA000000C, 0xA0000003)  # IO_REPARSE_TAG_SYMLINK, MOUNT_POINT
+
+
 def is_apple_silicon(system, machine=None):
     return system == "Darwin" and (machine or platform.machine()) in {"arm64", "aarch64"}
 
 
 def supported(component, system, machine):
-    return component["required"] or system == "Linux" or is_apple_silicon(system, machine)
+    return (component["required"] or system in ("Linux", "Windows")
+            or is_apple_silicon(system, machine))
 
 
 def resolve(selected, system, machine):
@@ -341,7 +376,7 @@ def resolve(selected, system, machine):
 
 
 def asset_status(path, entry):
-    if path.is_symlink():
+    if is_link(path):
         return "invalid"
     return provision.verify_file(CATALOG, MODELS[entry["model"]], entry, str(path))["state"]
 
@@ -399,6 +434,32 @@ def is_cuda_qualified_adapter(record):
     # Mirror the existing native-Linux Plus allowlist; never infer qualification
     # from a driver version, CUDA namespace or an AMD integrated adapter.
     return [record.get("name"), record.get("compute_capability")] in CUDA_PROFILE["qualified_adapters"]
+
+
+def windows_adapter_record(name):
+    """Classify one Windows video controller the way the Windows bootstrap does."""
+    name = str(name).split("\x00")[0].strip()
+    record = {"name": name, "marketing_name": name, "label": name}
+    if re.search(r"\bnvidia\b", name, re.IGNORECASE):
+        return {**record, "vendor": "nvidia", "backend": "cuda"}
+    match = re.search(r"\b(amd|radeon|intel)\b", name, re.IGNORECASE)
+    if not match:
+        return None
+    return {**record, "vendor": "intel" if match[1].lower() == "intel" else "amd",
+            "backend": "directml",
+            "plus_qualified": bool(re.search(r"\bradeon\s+rx\b", name, re.IGNORECASE))}
+
+
+def detected_windows():
+    if not is_windows():
+        return []
+    command = "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }"
+    try:
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                                capture_output=True, text=True, errors="replace", timeout=60, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [record for record in map(windows_adapter_record, result.stdout.splitlines()) if record]
 
 
 def detected_cuda():
@@ -605,6 +666,8 @@ def _expected_main_pins(profile=None, scope="main"):
         return {"audio-separator": "0.23.0"}
     if profile == "cuda":
         return {name: CUDA_PROFILE[name] for name in CUDA_PROFILE_NON_TORCH_PINS}
+    if str(profile).startswith("windows-"):
+        return {"audio-separator": WINDOWS_AUDIO_SEPARATOR_VERSION}
     return {"audio-separator": "0.23.0", "numpy": "1.26.4"}
 
 
@@ -626,6 +689,11 @@ def evaluate_main_runtime_dependencies(
         if scope == "audio_separator" else MAIN_CORE_IMPORTS
     )
     required_roots = ("audio-separator",) if scope == "audio_separator" else MAIN_REQUIRED_DISTRIBUTIONS
+    if str(profile).startswith("windows-"):
+        # ONNX Runtime ships under a different distribution name per Windows backend.
+        onnxruntime = {"windows-directml": "onnxruntime-directml",
+                       "windows-cuda": "onnxruntime-gpu"}.get(profile, "onnxruntime")
+        required_roots = tuple(onnxruntime if name == "onnxruntime" else name for name in required_roots)
     expected_pins = {
         name: version for name, version in _expected_main_pins(profile=profile, scope=scope).items()
         if name not in MAIN_GROUP_DISTRIBUTIONS
@@ -1009,11 +1077,20 @@ def is_apple_mps_qualified_adapter(row):
     return isinstance(row, dict) and row.get("vendor") == "apple" and bool(row.get("mps_available"))
 
 
+def windows_backend(hardware):
+    """The GPU backend the Windows bootstrap provisions; NVIDIA takes precedence."""
+    backends = {row.get("backend") for row in (hardware or [])}
+    return next((name for name in ("cuda", "directml") if name in backends), "cpu")
+
+
 def supported_backends_for_host(system, hardware, environ=None, machine=None):
     if is_apple_silicon(system, machine):
         if any(is_apple_mps_qualified_adapter(row) for row in (hardware or [])):
             return ["auto", "cpu", "mps"]
         return ["auto", "cpu"]
+    if system == "Windows":
+        gpu = windows_backend(hardware)
+        return ["auto", "cpu"] + ([gpu] if gpu != "cpu" else [])
     if system != "Linux":
         return ["cpu"]
     if any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
@@ -1026,6 +1103,8 @@ def supported_backends_for_host(system, hardware, environ=None, machine=None):
 def recommended_backend_for_host(system, hardware, environ=None, machine=None):
     if is_apple_silicon(system, machine) and any(is_apple_mps_qualified_adapter(row) for row in (hardware or [])):
         return "mps"
+    if system == "Windows":
+        return windows_backend(hardware)
     if system == "Linux" and any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
         return "rocm"
     if system == "Linux" and any(is_cuda_qualified_adapter(row) for row in (hardware or [])):
@@ -1039,6 +1118,10 @@ def resolve_backend(requested, system, hardware, environ=None, machine=None):
     if requested == "mps":
         if is_apple_silicon(system, machine) and any(is_apple_mps_qualified_adapter(row) for row in (hardware or [])):
             return "mps"
+        raise ValueError("backend_unverified")
+    if requested == "directml":
+        if system == "Windows" and windows_backend(hardware) == "directml":
+            return "directml"
         raise ValueError("backend_unverified")
     if requested in {"cpu", "rocm", "cuda"}:
         return requested
@@ -1085,7 +1168,7 @@ def check_drum_runtime_request(requested, effective_backend):
 
 
 def drum_python(base, source):
-    return base / DRUM_VENVS[source] / "bin/python"
+    return venv_python(base / DRUM_VENVS[source])
 
 
 def drum_marker_path(base, source):
@@ -1106,7 +1189,7 @@ def drum_identity(base, cache, source, *, stage_g=False, stable=False, legacy_se
     python = drum_python(base, source)
     venv = python.parent.parent
     files = [python, venv, venv / "pyvenv.cfg"]
-    for site in sorted(venv.glob("lib/python*/site-packages")):
+    for site in sorted({*venv.glob("Lib/site-packages"), *venv.glob("lib/python*/site-packages")}):
         for pattern in ("*.dist-info/METADATA", "*.dist-info/RECORD"):
             files.extend(sorted(site.glob(pattern)))
         files.extend(site / module for module in (
@@ -1137,7 +1220,8 @@ def drum_identity(base, cache, source, *, stage_g=False, stable=False, legacy_se
 
 def _drum_identity_digest(pins, stamps, *, stage_g=False, source="cpu", legacy_setup=None):
     digest = hashlib.sha256(json.dumps([pins, stamps]).encode("utf-8"))
-    source_files = (HERE / "stemwerk_drumsep_process.py", HERE.parent / "STEMwerk_Bootstrap_Linux.sh",
+    bootstrap_script = "STEMwerk_Bootstrap_Windows.ps1" if is_windows() else "STEMwerk_Bootstrap_Linux.sh"
+    source_files = (HERE / "stemwerk_drumsep_process.py", HERE.parent / bootstrap_script,
                     HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py")
     if source == "cuda":
         source_files += (HERE / "stemwerk_component_setup.py", HERE / "stemwerk_wheel_cache.py",
@@ -1148,8 +1232,10 @@ def _drum_identity_digest(pins, stamps, *, stage_g=False, source="cpu", legacy_s
             contents = legacy_setup
         # NV provisioning edits do not change either DrumSep verifier. Only
         # the exact reviewed source may be normalized for existing receipts.
+        # Windows has no receipts from before these edits, and its checkouts may
+        # carry CRLF line endings that never match the LF-reviewed hashes.
         previous = REGISTRY.get("nvidia_provisioning_identity", {}).get(source_file.name)
-        if previous and source != "cuda":
+        if previous and source != "cuda" and not is_windows():
             if hashlib.sha256(contents).hexdigest() != previous["current_sha256"]:
                 return None
             lines = contents.decode("utf-8").splitlines(keepends=True)
@@ -1180,7 +1266,7 @@ def verified_drum_source(base, cache, state, backend, *, legacy_setup=None):
         return None, failure.get("reason") or "verify_failed"
     receipt = state.get("drum_verification", {}).get(backend, {})
     source = receipt.get("source")
-    allowed = ("cpu", "rocm", "cuda") if backend == "cpu" else (backend,)
+    allowed = ("cpu", "rocm", "cuda", "directml") if backend == "cpu" else (backend,)
     if not any(drum_python(base, candidate).is_file() for candidate in allowed):
         return None, "drum_runtime_missing"
     if not receipt:
@@ -1215,7 +1301,7 @@ def verified_drum_source(base, cache, state, backend, *, legacy_setup=None):
                 return None, "runtime_changed"
     if source == backend:
         marker = drum_marker(base, source)
-        prefix = "DRUMSEP_ROCM_" if source == "rocm" else "DRUMSEP_"
+        prefix = {"rocm": "DRUMSEP_ROCM_", "directml": "DRUMSEP_DIRECTML_"}.get(source, "DRUMSEP_")
         if marker.get("STATUS") != "ok" or marker.get(prefix + "MODEL_STATUS") != "ok":
             return None, marker.get("STATUS_REASON") or "verify_failed"
         marker_python = marker.get(prefix + "PYTHON")
@@ -1251,7 +1337,7 @@ def component_dependency_reason(runtime, probes):
 
 
 def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None, drum_runtime="cpu"):
-    main_present = base is not None and (base / ".venv/bin/python").is_file()
+    main_present = base is not None and venv_python(base / ".venv").is_file()
     drum_present = {source: base is not None and drum_python(base, source).is_file()
                     for source in DRUM_VENVS}
     rocm_hw = any(is_rocm_qualified_adapter(row) for row in (hardware or []))
@@ -1260,7 +1346,14 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
     mps_hw = any(is_apple_mps_qualified_adapter(row) for row in (hardware or [])) or (
         apple_mps_probe and bool(probes.get("mps_available"))
     )
-    backends = ("cpu", "mps") if apple_mps_probe else ("cpu", "rocm", "cuda")
+    windows_probe = probes.get("platform") == "windows"
+    backends = (("cpu", "mps") if apple_mps_probe
+                else ("cpu", "directml", "cuda", "rocm") if windows_probe else ("cpu", "rocm", "cuda"))
+    directml_hw = plus_directml_hw = False
+    if windows_probe:
+        cuda_hw = any(row.get("backend") == "cuda" for row in (hardware or []))
+        directml_hw = any(row.get("backend") == "directml" for row in (hardware or []))
+        plus_directml_hw = any(row.get("plus_qualified") for row in (hardware or []))
     result = {}
     for cid in plan["components"]:
         owned_assets = [asset for asset in plan["assets"].values() if cid in asset["owners"]]
@@ -1287,11 +1380,27 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
             if apple_mps_probe
             else {"cuda": drum_target("cuda", drum_runtime) if cid == "drum_separation" else "cuda"}
         )
+        if windows_probe and cid in DIRECTML_PLUS_COMPONENTS:
+            # No GPU on this PC can run the Plus models: set them up and verify them on the CPU.
+            if directml_hw and not plus_directml_hw:
+                row["backend_map"]["directml"] = "cpu"
+            if cuda_hw:
+                row["backend_map"]["cuda"] = "cpu"
         for backend in backends:
+            if backend == "rocm" and windows_probe:
+                row[backend] = "unsupported"
+                continue
             if backend == "cuda" and not cuda_hw:
                 row[backend] = "unsupported"
                 continue
             if backend == "mps" and not mps_hw:
+                row[backend] = "unsupported"
+                continue
+            if windows_probe and (
+                (backend == "directml" and (not directml_hw
+                 or (cid in DIRECTML_PLUS_COMPONENTS and not plus_directml_hw)))
+                or (backend == "cuda" and cid in DIRECTML_PLUS_COMPONENTS)
+            ):
                 row[backend] = "unsupported"
                 continue
             drum_ok = True
@@ -1387,7 +1496,7 @@ def import_local(model_id, missing, cache, source):
             name = asset["file"]
             origin = source / name
             staged = Path(tmp) / name
-            if origin.is_symlink() or not origin.is_file() or origin.stat().st_size != asset["size"]:
+            if is_link(origin) or not origin.is_file() or origin.stat().st_size != asset["size"]:
                 raise ValueError("local_source_invalid")
             with origin.open("rb") as reader, staged.open("xb") as writer:
                 remaining = asset["size"]
@@ -1405,7 +1514,7 @@ def import_local(model_id, missing, cache, source):
                 raise ValueError("local_source_invalid")
         for asset in missing:
             target = cache / asset["file"]
-            if target.is_symlink() or (target.exists() and not target.is_file()):
+            if is_link(target) or (target.exists() and not target.is_file()):
                 raise ValueError("unsafe_model_target")
         for asset in missing:
             target = cache / asset["file"]
@@ -1452,7 +1561,7 @@ def verify_models(plan, cache, component, local_source, emit, owned, approved=No
             owned.update(asset["file"] for asset in bundled)
             for asset in missing:
                 target = cache / asset["file"]
-                if target.is_symlink() or (target.exists() and not target.is_file()):
+                if is_link(target) or (target.exists() and not target.is_file()):
                     raise ValueError("unsafe_model_target")
             if unbundled:
                 catalog = SimpleNamespace(**{**vars(CATALOG), "MODEL_CATALOG": MODELS})
@@ -1599,6 +1708,89 @@ print(json.dumps({
 """
 
 
+WINDOWS_MAIN_PROBE = """
+import importlib, importlib.util, json, pathlib, sys
+import torch
+sys.path.insert(0, sys.argv[2])
+from stemwerk_component_setup import evaluate_main_runtime_dependencies
+spec = importlib.util.spec_from_file_location(
+    "_stemwerk_setup_devices", str(pathlib.Path(sys.argv[1]) / "stemwerk_core/devices.py"))
+devices = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(devices)
+names, directml_installed = [], False
+try:
+    import torch_directml
+    directml_installed = True
+    names = [str(torch_directml.device_name(i)).split(chr(0))[0].strip()
+             for i in range(torch_directml.device_count())]
+except Exception:
+    pass
+cuda_build = bool(torch.version.cuda)
+variant = "directml" if directml_installed else ("cuda" if cuda_build else "cpu")
+deps = evaluate_main_runtime_dependencies(profile="windows-" + variant, scope="main")
+groups = deps["component_dependencies"]
+version = torch.__version__.split("+")[0]
+cpu_stack = version in (("2.7.1",) if cuda_build else ("2.4.1",))
+cpu = cpu_stack and deps["ok"] and groups["demucs"]["ok"]
+cuda = cpu and cuda_build and bool(torch.cuda.is_available())
+directml = False
+if cpu and names:
+    try:
+        import onnxruntime
+        value = torch.ones((2, 2), device=torch_directml.device()).sum().item()
+        directml = value == 4 and "DmlExecutionProvider" in onnxruntime.get_available_providers()
+    except Exception:
+        directml = False
+plus_directml = directml and any(devices.directml_capability_error(n) is None for n in names)
+viperx, foxjoy = groups["roformer"]["ok"], groups["foxjoy"]["ok"]
+print(json.dumps({
+    "python_abi": f"cp{sys.version_info.major}{sys.version_info.minor}",
+    "torch_stack": {"cpu": cpu_stack, "cuda": cuda_build},
+    "device_qualified": {"cuda": cuda, "directml": directml},
+    "directml_adapters": names,
+    "dependency_consistency": {"ok": deps["ok"], "errors": deps["errors"]},
+    "component_dependency_consistency": groups,
+    "main": {"cpu": cpu, "directml": directml, "cuda": cuda},
+    "viperx": {"cpu": cpu and viperx, "directml": plus_directml and viperx, "cuda": False},
+    "foxjoy": {"cpu": cpu and foxjoy, "directml": plus_directml and foxjoy, "cuda": False},
+}))
+"""
+WINDOWS_DRUM_PROBE = """
+import importlib, importlib.metadata as md, json, sys
+source, expected = sys.argv[1], sys.argv[2]
+errors = []
+for name in ("audio_separator.separator.architectures.mdxc_separator", "torch", "numpy",
+             "onnxruntime", "onnx2torch", "librosa", "samplerate", "soundfile"):
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        errors.append("import_failed:%s:%s" % (name, type(exc).__name__))
+try:
+    found = md.version("audio-separator")
+    if found != expected:
+        errors.append("pin_mismatch:audio-separator:%s!=%s" % (found, expected))
+except Exception:
+    errors.append("missing_pinned_distribution:audio-separator")
+ok = not errors
+directml = cuda = False
+if ok:
+    import torch
+    if source == "cuda":
+        cuda = bool(torch.cuda.is_available())
+    if source == "directml":
+        try:
+            import torch_directml
+            directml = torch_directml.device_count() > 0
+        except Exception:
+            directml = False
+print(json.dumps({
+    "drum": {"cpu": ok, "directml": directml, "cuda": cuda},
+    "dependency_consistency": {"ok": ok, "errors": errors, "legacy_julius_candidate": False,
+                               "dependency_contract": "drumsep-mdxc", "python_optimize": 0},
+}))
+"""
+
+
 # A cold start on a busy disk can take well over 25 seconds. Giving up early
 # reports an intact environment as broken.
 PROBE_TIMEOUT_SECONDS = 120
@@ -1728,10 +1920,55 @@ def detected_apple_mps(probes=None, system=None, machine=None):
     return []
 
 
+def _windows_ffmpeg_ready(base):
+    candidates = [base / "bin/ffmpeg.exe", base / "ffmpeg/ffmpeg.exe"]
+    try:
+        for line in (base / "state/bootstrap.env").read_text(encoding="utf-8", errors="replace").splitlines():
+            key, _, value = line.partition("=")
+            if key == "FFMPEG_PATH" and value:
+                candidates.insert(0, Path(value.strip()))
+    except OSError:
+        pass
+    candidates.append(shutil.which("ffmpeg"))
+    for candidate in candidates:
+        if not candidate or not Path(candidate).is_file():
+            continue
+        try:
+            if subprocess.run([str(candidate), "-version"], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=30).returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return False
+
+
+def windows_runtime_probes(base):
+    vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
+    with ThreadPoolExecutor() as pool:
+        main = pool.submit(run_probe, venv_python(base / ".venv"), WINDOWS_MAIN_PROBE, vendor_core, str(HERE))
+        drums = {source: pool.submit(run_probe, drum_python(base, source), WINDOWS_DRUM_PROBE, source,
+                                     WINDOWS_DRUMSEP_AUDIO_SEPARATOR_VERSION)
+                 for source in ("cpu", "directml", "cuda")}
+    probes = {**main.result(), "platform": "windows"}
+    for source, future in drums.items():
+        result = future.result()
+        if result.get("probe_timeout"):
+            probes.setdefault("drum_timeouts", []).append(source)
+        if "drum" in result:
+            probes.setdefault("drum_sources", {})[source] = result["drum"]
+        if "dependency_consistency" in result:
+            probes.setdefault("drum_dependency_consistency", {})[source] = result["dependency_consistency"]
+    if not _windows_ffmpeg_ready(base):
+        probes.pop("main", None)
+    return probes
+
+
 def runtime_probes(base, system, machine=None):
+    if system == "Windows":
+        return windows_runtime_probes(base)
     if is_apple_silicon(system, machine):
         vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
-        result = run_probe(base / ".venv/bin/python", APPLE_MPS_PROBE, vendor_core)
+        result = run_probe(venv_python(base / ".venv"), APPLE_MPS_PROBE, vendor_core)
         if not result or result.get("probe_timeout"):
             return result or {}
         if not _ffmpeg_pair_ready(base):
@@ -1742,7 +1979,7 @@ def runtime_probes(base, system, machine=None):
     vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
     # Each probe imports torch in its own environment. Run them side by side.
     with ThreadPoolExecutor() as pool:
-        main = pool.submit(run_probe, base / ".venv/bin/python", MAIN_PROBE, vendor_core, str(HERE))
+        main = pool.submit(run_probe, venv_python(base / ".venv"), MAIN_PROBE, vendor_core, str(HERE))
         drums = {source: pool.submit(run_probe, drum_python(base, source), DRUM_PROBE, vendor_core, source, str(HERE))
                  for source in DRUM_VENVS}
     probes = main.result()
@@ -1963,7 +2200,7 @@ STATE_NAME = "components.json"
 
 def load_state(base, cache, system, machine, *, status_cache=None):
     path = base / "state" / STATE_NAME
-    if path.is_symlink():
+    if is_link(path):
         raise ValueError("unsafe_setup_path")
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
@@ -1975,25 +2212,42 @@ def load_state(base, cache, system, machine, *, status_cache=None):
     return state
 
 
-def save_state(base, state):
-    folder = base / "state"
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False) as f:
-        temp = Path(f.name)
-        try:
-            json.dump(state, f)
-            f.write("\n")
+def publish_text(target, content):
+    """Atomically replace target with content.
+
+    The temporary file is closed before the rename: Windows refuses to replace
+    from an open handle. A reader or scanner can also hold the old target open
+    for a moment there, so that case is retried briefly.
+    """
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as f:
+            temp = Path(f.name)
+            f.write(content)
             f.flush()
             os.fsync(f.fileno())
-            os.replace(temp, folder / STATE_NAME)
-            provision._fsync_dir(str(folder))
-        finally:
+        for attempt in range(20):
+            try:
+                os.replace(temp, target)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 19:
+                    raise
+                time.sleep(0.05)
+        provision._fsync_dir(str(target.parent))
+    finally:
+        if temp is not None:
             temp.unlink(missing_ok=True)
+
+
+def save_state(base, state):
+    publish_text(base / "state" / STATE_NAME, json.dumps(state) + "\n")
 
 
 def migrate_drum_receipts(base, cache, legacy_setup):
     """Upgrade verified successes in one state transaction under the Apply lock."""
     import fcntl
-    if (base / "state").is_symlink() or base.is_symlink():
+    if is_link(base / "state") or is_link(base):
         raise ValueError("unsafe_setup_path")
     directory = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -2002,7 +2256,7 @@ def migrate_drum_receipts(base, cache, legacy_setup):
         except BlockingIOError as exc:
             raise ValueError("operation_in_progress") from exc
         state_path = base / "state" / STATE_NAME
-        if state_path.is_symlink() or not state_path.is_file():
+        if is_link(state_path) or not state_path.is_file():
             raise ValueError("existing_state_required")
         original = state_path.read_bytes()
         state = load_state(base, cache, "Linux", platform.machine())
@@ -2062,7 +2316,7 @@ def write_provisioning_attempt(base, record, *, publish_latest=True):
     """Publish the latest attempt and retain its exact per-attempt provenance."""
     state = base / "state"
     history = state / "provisioning_attempts"
-    if state.is_symlink() or history.is_symlink():
+    if is_link(state) or is_link(history):
         raise ValueError("unsafe_setup_path")
     history.mkdir(parents=True, exist_ok=True)
     content = "".join(f"{key}={str(value).replace(chr(10), ' ').replace(chr(13), ' ')}\n"
@@ -2072,21 +2326,12 @@ def write_provisioning_attempt(base, record, *, publish_latest=True):
     if publish_latest:
         targets.append(state / "provisioning_attempt.env")
     for target in targets:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as f:
-            temp = Path(f.name)
-            try:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-                os.replace(temp, target)
-                provision._fsync_dir(str(target.parent))
-            finally:
-                temp.unlink(missing_ok=True)
+        publish_text(target, content)
 
 
 def new_provisioning_attempt(base, mode, backend, component):
     log = base / "logs/components.log"
-    if log.parent.is_symlink() or log.is_symlink():
+    if is_link(log.parent) or is_link(log):
         raise ValueError("unsafe_setup_path")
     log.parent.mkdir(parents=True, exist_ok=True)
     log.touch(exist_ok=True)
@@ -2098,7 +2343,7 @@ def new_provisioning_attempt(base, mode, backend, component):
               "LOG_NAME": "components.log", "LOG_START_BYTES": log.stat().st_size if log.exists() else 0,
               "LOG_END_BYTES": ""}
     for key, path in {
-        "SOURCE_SHA256": HERE.parent / "STEMwerk_Bootstrap_Linux.sh",
+        "SOURCE_SHA256": HERE.parent / bootstrap_script_name(),
         "SETUP_SOURCE_SHA256": Path(__file__),
         "POLICY_SOURCE_SHA256": HERE / "stemwerk_components.json",
         "WHEEL_CACHE_SOURCE_SHA256": HERE / "stemwerk_wheel_cache.py",
@@ -2113,7 +2358,7 @@ def new_provisioning_attempt(base, mode, backend, component):
 
 
 def read_attempt(path):
-    if path.is_symlink() or path.parent.is_symlink():
+    if is_link(path) or is_link(path.parent):
         raise ValueError("unsafe_setup_path")
     try:
         return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line)
@@ -2134,6 +2379,10 @@ def supersede_unselected_attempts(base, selected, backend):
                       SUPERSEDES_ATTEMPT_ID=old.get("ATTEMPT_ID", "unknown"),
                       FINISHED_UTC=record["STARTED_UTC"], LOG_END_BYTES=record["LOG_START_BYTES"])
         write_provisioning_attempt(base, record, publish_latest=False)
+
+
+def bootstrap_script_name():
+    return "STEMwerk_Bootstrap_Windows.ps1" if is_windows() else "STEMwerk_Bootstrap_Linux.sh"
 
 
 def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False):
@@ -2175,7 +2424,7 @@ def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False)
         if mode == "component-main":
             try:
                 state = dict(line.split("=", 1) for line in (base / "state/bootstrap.env").read_text(
-                    encoding="utf-8").splitlines() if "=" in line)
+                    encoding="utf-8", errors="replace").splitlines() if "=" in line)
             except (OSError, UnicodeError):
                 state = {}
             if state.get("PROVISIONING_ATTEMPT_ID") == record["ATTEMPT_ID"]:
@@ -2196,7 +2445,56 @@ def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False)
         write_provisioning_attempt(base, record)
 
 
+def _windows_bootstrap_process(base, cache, mode, backend, *, drum_source=None, verify_cpu=False,
+                               attempt_id=""):
+    env = {**os.environ, "STEMWERK_COMPONENT_MODEL_DIR": str(cache),
+           "PYTHONDONTWRITEBYTECODE": "1",
+           "STEMWERK_PROVISIONING_ATTEMPT_ID": attempt_id}
+    for name in ("PIP_NO_CACHE_DIR", "PYTHONHOME", "PYTHONPATH", "AUDIO_SEPARATOR_MODEL_DIR"):
+        env.pop(name, None)
+    log = base / "logs" / "components.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    state_name = {"component-main": "bootstrap.env", "ready-to-go-verify": "ready_to_go_verify.env"}.get(
+        mode, "components-drum.env")
+    # The script appends to its own log file; keeping that file open here would
+    # make those appends fail on Windows.
+    args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(HERE.parent / bootstrap_script_name()),
+            "-RuntimeBase", str(base), "-StateFile", str(base / "state" / state_name),
+            "-LogFile", str(log), "-Mode", mode, "-ComponentBackend", backend]
+    if drum_source is not None:
+        args.extend(("-DrumsepSource", drum_source))
+    if verify_cpu:
+        args.append("-VerifyDrumsepCpu")
+    console = base / "logs" / "components-console.log"
+    with console.open("ab") as stream:
+        start = stream.tell()
+        result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=stream,
+                                timeout=900 if drum_source else None)
+    with console.open("rb") as stream:
+        stream.seek(start)
+        output = stream.read().decode("utf-8", "replace")
+    verdicts = [line.split("=", 1)[1].strip() for line in output.splitlines()
+                if line.startswith("STEMWERK_VERDICT=")]
+    if result.returncode:
+        reason = verdicts[0] if verdicts else None
+        if reason is None and mode in DRUM_INSTALL_MODES.values():
+            reason = drum_marker(base, backend).get("STATUS_REASON")
+        if reason in DRUM_FAILURES:
+            raise ValueError(reason)
+        failure = ValueError("verify_failed" if drum_source else "runtime_provision_failed")
+        failure.returncode = result.returncode
+        raise failure
+    if drum_source and (not verdicts or verdicts[0] != "ok"):
+        raise ValueError("verify_failed")
+    if verify_cpu:
+        return verdicts[1] if len(verdicts) == 2 else "verify_failed"
+
+
 def _bootstrap_process(base, cache, mode, backend, *, drum_source=None, verify_cpu=False, attempt_id=""):
+    if is_windows():
+        return _windows_bootstrap_process(base, cache, mode, backend, drum_source=drum_source,
+                                          verify_cpu=verify_cpu, attempt_id=attempt_id)
 
     wc_root = wheel_cache.cache_root(base)
     env = {**os.environ, "AUDIO_SEPARATOR_MODEL_DIR": str(cache),
@@ -2242,17 +2540,25 @@ COMPONENT_RUNTIME_PROBES = {
 }
 
 
+def component_backend(readiness_map, cid, backend):
+    """The backend a component is verified on when the installation uses ``backend``."""
+    return readiness_map.get(cid, {}).get("backend_map", {}).get(backend, backend)
+
+
 def component_runtime_ready(cid, backend, probes):
     return all(probes.get(name, {}).get(backend) for name in COMPONENT_RUNTIME_PROBES[cid])
 
 
-def ensure_runtime(cid, base, cache, backend, probes, emit, *, permit=None):
-    if cid in COMPONENT_RUNTIME_PROBES and not component_runtime_ready(cid, backend, probes):
+def ensure_runtime(cid, base, cache, backend, probes, emit, *, permit=None, verify_backend=None):
+    if cid in COMPONENT_RUNTIME_PROBES and not component_runtime_ready(cid, verify_backend or backend, probes):
         if permit:
-            permit(cid, "component-main", backend, (base / ".venv/bin/python").is_file())
+            permit(cid, "component-main", backend, venv_python(base / ".venv").is_file())
         emit({"event": "stage", "stage": "runtime_install", "component": cid, "backend": backend})
         emit({"event": "runtime", "component": cid, "backend": backend})
         bootstrap(base, cache, "component-main", backend)
+
+
+CPU_AUXILIARY_SOURCES = ("rocm", "directml")
 
 
 _UNRECOVERABLE_DRUM_VERIFY_REASONS = frozenset({
@@ -2265,12 +2571,12 @@ _DRUM_TERMINAL_PRECEDENCE = ("model_integrity_failed", "model_load_failed", "mod
 
 
 def existing_drum_sources(base, backend):
-    sources = ("cpu", "rocm", "cuda") if backend == "cpu" else (backend,)
+    sources = ("cpu", "rocm", "cuda", "directml") if backend == "cpu" else (backend,)
     return [source for source in sources if drum_python(base, source).is_file()]
 
 
 def _successful_drum_receipt(base, source, backend, identity, verification_mode, *, stable=True):
-    probes = runtime_probes(base, "Linux")
+    probes = runtime_probes(base, platform.system())
     dependency = probes.get("drum_dependency_consistency", {}).get(source, {})
     receipt = {
         "status": "ok",
@@ -2297,6 +2603,9 @@ def audited_drum_identity(base, cache, source):
 
 def drum_receipt_identity(base, cache, source, *, existing=None):
     """Return (identity, is_stable). Falls back to legacy v1 only on unsupported FS and non-v2 state."""
+    if not sys.platform.startswith("linux"):
+        # Stable v2 identities use Linux filesystem identifiers.
+        return drum_identity(base, cache, source), False
     try:
         return audited_drum_identity(base, cache, source), True
     except drum_v2.UnsupportedFilesystemError as exc:
@@ -2334,7 +2643,7 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
     per_source = {}
     failures = []
     healthy = []
-    verify_cpu = backend == "rocm" and not drum_python(base, "cpu").exists()
+    verify_cpu = backend in CPU_AUXILIARY_SOURCES and not drum_python(base, "cpu").exists()
     for source in existing:
         identity, is_stable = drum_receipt_identity(base, cache, source, existing=prior_receipt)
         try:
@@ -2391,15 +2700,15 @@ def ensure_drum_runtime(base, cache, backend, receipts, emit, *, verify_only, pe
 
     identity, is_stable = drum_receipt_identity(base, cache, backend, existing=prior_receipt)
     receipts[backend] = _successful_drum_receipt(base, backend, backend, identity, "primary", stable=is_stable)
-    if backend == "rocm" and not drum_python(base, "cpu").exists():
+    if backend in CPU_AUXILIARY_SOURCES and not drum_python(base, "cpu").exists():
         try:
-            # A CPU-backend verify of the ROCm source succeeds only on an "ok" verdict.
-            bootstrap(base, cache, "drumsep-verify-only", "cpu", drum_source="rocm", verify_cpu=False)
+            # A CPU-backend verify of the GPU source succeeds only on an "ok" verdict.
+            bootstrap(base, cache, "drumsep-verify-only", "cpu", drum_source=backend, verify_cpu=False)
             cpu_reason = "ok"
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             cpu_reason = str(exc) if isinstance(exc, ValueError) else (
                 "probe_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "io_error")
-        _record_auxiliary_cpu(base, receipts, "rocm", identity, cpu_reason, emit, stable=is_stable)
+        _record_auxiliary_cpu(base, receipts, backend, identity, cpu_reason, emit, stable=is_stable)
     if backend == "cuda":
         _verify_cuda_drum_cpu(base, cache, receipts, identity, emit, stable=is_stable)
 
@@ -2461,6 +2770,55 @@ def runtime_operation(mode, backend, exists):
     return {"mode": mode, "backend": backend, "action": "repair" if exists else "install"}
 
 
+@contextlib.contextmanager
+def setup_lock(base):
+    """Exclusive per-runtime lock that cannot survive the holding process."""
+    base.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        key = os.path.normcase(os.path.abspath(base)).encode("utf-8", "surrogatepass")
+        handle = kernel32.CreateMutexW(None, False, "Local\\STEMwerkSetup-" + hashlib.sha256(key).hexdigest())
+        if not handle:
+            raise ValueError("unsafe_setup_path")
+        try:
+            # WAIT_OBJECT_0, or WAIT_ABANDONED after an interrupted holder.
+            if kernel32.WaitForSingleObject(handle, 0) not in (0x0, 0x80):
+                raise ValueError("operation_in_progress")
+            try:
+                yield
+            finally:
+                kernel32.ReleaseMutex(handle)
+        finally:
+            kernel32.CloseHandle(handle)
+        return
+    import fcntl
+    # Lock on the runtime directory itself; no lock file survives interruptions.
+    directory = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("operation_in_progress") from exc
+        yield
+    finally:
+        os.close(directory)
+
+
+def detected_hardware(system, machine, probes):
+    if is_apple_silicon(system, machine):
+        return detected_apple_mps(probes, system, machine)
+    if is_windows(system):
+        return detected_windows()
+    return detected_amd() + detected_cuda()
+
+
 def bootstrap_macos(base, backend, emit):
     script = HERE.parent / "STEMwerk_Bootstrap_macOS.sh"
     if not script.is_file():
@@ -2491,7 +2849,7 @@ def planned_operations(base, plan, before, state, backend, probes, ready, *, ver
     if verify_only:
         return operations
     if is_apple_silicon(system, machine):
-        exists = (base / ".venv/bin/python").is_file()
+        exists = venv_python(base / ".venv").is_file()
         needs_runtime = any(
             (not probes.get("drum_sources", {}).get(backend))
             if cid == "drum_separation"
@@ -2503,8 +2861,9 @@ def planned_operations(base, plan, before, state, backend, probes, ready, *, ver
     else:
         runtime = operations["runtime"]
         for cid in COMPONENT_RUNTIME_PROBES:
-            if cid in plan["components"] and not component_runtime_ready(cid, backend, probes):
-                runtime[cid] = runtime_operation("component-main", backend, (base / ".venv/bin/python").is_file())
+            if cid in plan["components"] and not component_runtime_ready(
+                    cid, component_backend(ready, cid, backend), probes):
+                runtime[cid] = runtime_operation("component-main", backend, venv_python(base / ".venv").is_file())
         if "drum_separation" in plan["components"]:
             target = drum_target(backend, drum_runtime)
             existing = existing_drum_sources(base, target)
@@ -2540,32 +2899,28 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                     verify_only=False, plan_only=False, plan_id=None, drum_runtime="saved"):
     verify_only = verify_only or plan_only
     apple_silicon = is_apple_silicon(system, machine)
-    if system != "Linux" and not apple_silicon:
+    windows = is_windows(system)
+    if system != "Linux" and not windows and not apple_silicon:
         raise ValueError("platform_provision_unavailable")
     if provision.processing_downloads_disabled(os.environ):
         raise ValueError("blocked_processing_context")
     managed = (base, base / "state", base / "logs", base / "wheelcache", cache, base / STATE_NAME,
                base / "state" / STATE_NAME, base / ".venv", *(base / name for name in DRUM_VENVS.values()),
                *(drum_marker_path(base, name) for name in DRUM_VENVS))
-    if base.is_symlink():
+    if is_link(base):
         raise ValueError("unsafe_setup_path")
-    # Lock on the runtime directory itself; no lock file survives interruptions.
-    import fcntl
-    base.mkdir(parents=True, exist_ok=True)
-    directory = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        try:
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ValueError("operation_in_progress") from exc
-        if any(path.is_symlink() for path in managed):
+    with setup_lock(base):
+        if any(is_link(path) for path in managed):
             raise ValueError("unsafe_setup_path")
         emit({"event": "stage", "stage": "hardware_detect"})
         probes = runtime_probes(base, system, machine) if apple_silicon else None
-        hardware = detected_apple_mps(probes, system, machine) if apple_silicon else (detected_amd() + detected_cuda())
+        hardware = detected_hardware(system, machine, probes)
         requested_backend = backend
         effective_backend = resolve_backend(backend, system, hardware, machine=machine)
-        if ((effective_backend == "cuda" and not any(is_cuda_qualified_adapter(row) for row in hardware))
+        if ((effective_backend == "cuda" and not windows
+                and not any(is_cuda_qualified_adapter(row) for row in hardware))
+                or (windows and effective_backend in ("cuda", "directml")
+                    and windows_backend(hardware) != effective_backend)
                 or (effective_backend == "rocm" and not any(is_rocm_qualified_adapter(row) for row in hardware))
                 or (effective_backend == "mps" and not any(is_apple_mps_qualified_adapter(row) for row in hardware))):
             if plan_id is not None:
@@ -2609,7 +2964,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             # Resolve unplanned repair before any model publication or removal.
             target = drum_backend
             preverified_drum = dict(state.get("drum_verification", {}))
-            for key in (("cpu", "rocm") if target == "rocm" else (target,)):
+            for key in (("cpu", target) if target in CPU_AUXILIARY_SOURCES else (target,)):
                 preverified_drum.pop(key, None)
             try:
                 ensure_drum_runtime(base, cache, target, preverified_drum, emit,
@@ -2630,14 +2985,16 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         selected = set(state["selected"])
         owned = set(state["owned"])
         targets = ["drum_separation"] if plan_only else plan["components"]
+        component_targets = {cid: component_backend(current, cid, effective_backend) for cid in targets}
         for cid in targets:
-            target_backend = drum_backend if cid == "drum_separation" else effective_backend
+            target_backend = drum_backend if cid == "drum_separation" else component_targets[cid]
             attempt = new_provisioning_attempt(base, "component-verify" if verify_only else "component-apply", target_backend, cid)
             write_provisioning_attempt(base, attempt)
             try:
                 if cid == "drum_separation":
                     receipts = dict(state.get("drum_verification", {}))
-                    attempted = ("cpu", "rocm") if target_backend == "rocm" else (target_backend,)
+                    attempted = (("cpu", target_backend) if target_backend in CPU_AUXILIARY_SOURCES
+                                 else (target_backend,))
                     for target in attempted:
                         receipts.pop(target, None)
                     state = {**state, "drum_verification": receipts}
@@ -2650,7 +3007,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                         else not component_runtime_ready(cid, target_backend, probes)
                     )
                     if runtime_missing:
-                        exists = (base / ".venv/bin/python").is_file()
+                        exists = venv_python(base / ".venv").is_file()
                         permit_runtime("normal_stems", "macos-bootstrap", target_backend, exists)
                         bootstrap_macos(base, target_backend, emit)
                         probes = runtime_probes(base, system, machine)
@@ -2681,7 +3038,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                         receipts.update(preverified_drum)
                         if drum_precheck_error:
                             raise drum_precheck_error
-                    if not apple_silicon and target_backend == "rocm" and "cpu" not in receipts:
+                    if not apple_silicon and target_backend in CPU_AUXILIARY_SOURCES and "cpu" not in receipts:
                         try:
                             ensure_drum_runtime(base, cache, "cpu", receipts, emit, verify_only=True)
                         except ValueError as exc:
@@ -2690,7 +3047,8 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                             emit({"event": "backend_unverified", "component": cid, "backend": "cpu", "reason": str(exc)})
                 else:
                     if not verify_only and not apple_silicon:
-                        ensure_runtime(cid, base, cache, effective_backend, probes, emit, permit=permit_runtime)
+                        ensure_runtime(cid, base, cache, effective_backend, probes, emit, permit=permit_runtime,
+                                       verify_backend=target_backend)
                     emit({"event": "stage", "stage": "verify", "component": cid, "backend": target_backend})
                 if cid in COMPONENT_RUNTIME_PROBES or cid == "drum_separation":
                     probes = runtime_probes(base, system, machine)
@@ -2793,9 +3151,17 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             save_state(base, state)
             retire_assets(cache, retired)
             supersede_unselected_attempts(base, selected, effective_backend)
+        if windows and not plan_only:
+            refresh_windows_ready_state(base, cache, effective_backend)
         return errors
-    finally:
-        os.close(directory)
+
+
+def refresh_windows_ready_state(base, cache, backend):
+    """Republish the Windows readiness snapshot that older REAPER screens read."""
+    try:
+        bootstrap(base, cache, "ready-to-go-verify", backend)
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        pass  # Diagnostic only: component receipts remain authoritative.
 
 
 def can_verify_drum_only(plan, state, readiness_map, backend, drum_runtime="cpu"):
@@ -2809,7 +3175,7 @@ def can_verify_drum_only(plan, state, readiness_map, backend, drum_runtime="cpu"
         and "drum_separation" in plan["components"]
         and plan["model_bytes"] == 0
         and drum_row.get(target) in {"runtime_unverified", "backend_unverified"}
-        and all(readiness_map.get(cid, {}).get(backend) == "ready"
+        and all(readiness_map.get(cid, {}).get(component_backend(readiness_map, cid, backend)) == "ready"
                 for cid in plan["components"] if cid != "drum_separation")
     )
 
@@ -2855,23 +3221,54 @@ def _initial_preferred_backend(state, probes, base, supported_backends):
         return saved_mode
     if probes.get("main", {}).get("cuda") and "cuda" in supported_backends:
         return "cuda"
+    if probes.get("main", {}).get("directml") and "directml" in supported_backends:
+        return "directml"
     if probes.get("main", {}).get("rocm") and "rocm" in supported_backends:
         return "rocm"
     if probes.get("main", {}).get("mps") and "mps" in supported_backends:
         return "mps"
-    if (base / ".venv/bin/python").is_file() and probes.get("main", {}).get("cpu") and not probes.get("main", {}).get("rocm"):
+    if venv_python(base / ".venv").is_file() and probes.get("main", {}).get("cpu") and not probes.get("main", {}).get("rocm"):
         return "cpu"
     return "auto" if "auto" in supported_backends else "cpu"
 
 
-def main():
+def run_job(prefix, argv):
+    """Write one read-only run's events, errors, process id and exit code to files.
+
+    The Windows REAPER host starts this helper without a shell, so it cannot
+    redirect output itself. REAPER installs nothing there, so only inspect and
+    plan are accepted.
+    """
+    code = 2
+    with open(prefix + ".events", "w", encoding="utf-8", newline="\n") as events, \
+            open(prefix + ".errors", "w", encoding="utf-8", newline="\n") as errors:
+        Path(prefix + ".pid").write_text(str(os.getpid()), encoding="ascii")
+        with contextlib.redirect_stdout(events), contextlib.redirect_stderr(errors):
+            try:
+                if argv[:1] not in (["inspect"], ["plan"]):
+                    print("job mode is read-only", file=sys.stderr)
+                else:
+                    code = main(argv)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+            except Exception:
+                traceback.print_exc()
+                code = 1
+    Path(prefix + ".done").write_text(str(code), encoding="ascii")
+    return code
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["--job-prefix"] and len(argv) >= 2:
+        return run_job(argv[1], argv[2:])
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("inspect", "plan", "apply", "verify-models", "recover-drum", "drum-status", "migrate-drum-receipts"))
     parser.add_argument("--legacy-setup", type=Path, help="cebf23bb Setup source for legacy CUDA receipts")
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--selected", default="")
-    parser.add_argument("--backend", choices=("auto", "cpu", "rocm", "cuda", "mps"), default="auto")
+    parser.add_argument("--backend", choices=("auto", "cpu", "rocm", "cuda", "mps", "directml"), default="auto")
     parser.add_argument("--drum-runtime", choices=DRUM_RUNTIME_REQUESTS, default="saved",
                         help="DrumSep runtime for an NVIDIA CUDA main runtime: keep the saved choice (default), "
                              "cpu, or the optional CUDA DrumSep runtime")
@@ -2882,7 +3279,7 @@ def main():
     parser.add_argument("--progress-events", action="store_true")
     parser.add_argument("--wheelcache-compatibility", action="store_true",
                         help="Include full read-only wheelcache validation in inspect or plan output")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.wheelcache_compatibility and args.action not in {"inspect", "plan"}:
         parser.error("--wheelcache-compatibility requires inspect or plan")
     system, machine = platform.system(), platform.machine()
@@ -2946,7 +3343,7 @@ def main():
                 ready = [b for b in ("mps", "cpu") if p.get("drum_sources", {}).get(b)]
                 print(" ".join(ready))
                 return 0 if ready else 2
-            if system != "Linux":
+            if system not in ("Linux", "Windows"):
                 return 2
             ready = [backend for backend in DRUM_VENVS
                      if verified_drum_source(args.base, args.models, state, backend)[0]]
@@ -2963,7 +3360,7 @@ def main():
             probes = runtime_probes(args.base, system, machine)
             stage_emit({"event": "stage", "stage": "model_check"})
             inventory = hashed.result()
-        hardware = detected_apple_mps(probes, system, machine) if apple_silicon else (detected_amd() + detected_cuda())
+        hardware = detected_hardware(system, machine, probes)
         plan = make_plan(desired, args.models, system, machine, status_cache=asset_cache)
         estimates = {}
         for cid in available:
@@ -2996,10 +3393,11 @@ def main():
             wc_summary["compatibility"] = wheel_cache.inspect_wheelcache_compatibility(
                 Path(wc_summary["root"]), system, machine, py_abi=wc_summary["py_abi"],
             )
-        verify_only = ((system == "Linux" or apple_silicon)
+        managed_platform = system in ("Linux", "Windows") or apple_silicon
+        verify_only = (managed_platform
                        and can_verify_drum_only(plan, state, readiness_map, effective_backend, drum_preference))
         operations = approved_id = None
-        if system == "Linux" or apple_silicon:
+        if managed_platform:
             operations = planned_operations(args.base, plan, before_plan, state, effective_backend, probes, readiness_map,
                                             verify_only=verify_only, drum_runtime=drum_preference,
                                             system=system, machine=machine)
@@ -3028,7 +3426,7 @@ def main():
             "effective_backend": effective_backend,
             "drum_runtime": drum_preference,
             "removable_count": len(retired),
-            "runtime_present": (args.base / ".venv/bin/python").is_file(),
+            "runtime_present": venv_python(args.base / ".venv").is_file(),
             "wheelcache": wc_summary,
             "storage_estimate": storage_estimate,
             "verify_only": verify_only,

@@ -66,6 +66,7 @@ scripts/reaper/_internal/STEMwerk_UI_Tokens.lua	_internal/STEMwerk_UI_Tokens.lua
 scripts/reaper/_internal/STEMwerk_UI_Window.lua	_internal/STEMwerk_UI_Window.lua
 scripts/reaper/_internal/STEMwerk_Window.lua	_internal/STEMwerk_Window.lua
 scripts/reaper/_internal/STEMwerk_Workflow.lua	_internal/STEMwerk_Workflow.lua
+scripts/reaper/_internal/stemwerk_drumsep_launcher.py	_internal/stemwerk_drumsep_launcher.py
 scripts/reaper/_internal/stemwerk_drumsep_process.py	_internal/stemwerk_drumsep_process.py
 scripts/reaper/_internal/stemwerk_samplerate_guard.py	_internal/stemwerk_samplerate_guard.py
 scripts/reaper/_internal/stemwerk_model_catalog.py	_internal/stemwerk_model_catalog.py

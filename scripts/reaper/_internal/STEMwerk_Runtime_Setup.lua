@@ -1095,9 +1095,10 @@ function M.getComponentReadiness(component)
         end
     end
 
-    -- Non-Linux platforms without components.json retain native/legacy availability
-    -- while still verifying Normal Stems runtime presence when initialized.
-    if C.OS ~= "Linux" and not hasComponentsJson then
+    -- macOS without components.json retains native/legacy availability while still
+    -- verifying Normal Stems runtime presence. Windows keeps that for Normal Stems
+    -- only: optional workflows there are checked against their real files below.
+    if C.OS ~= "Linux" and not hasComponentsJson and (isMandatory or not isWin) then
         if isMandatory then
             local hasLegacyRuntime = mainPythonOk and bootstrapOk
             return {
@@ -1153,9 +1154,12 @@ function M.getComponentReadiness(component)
     local drumSection = extractJsonSection(raw, "drum_verification")
     local drumRocmPy = runtimeBase .. sep .. ".venv-drumsep-rocm" .. sep .. (isWin and "Scripts\\python.exe" or "bin/python")
     local drumCpuPy = runtimeBase .. sep .. ".venv-drumsep" .. sep .. (isWin and "Scripts\\python.exe" or "bin/python")
-    local drumCudaPy = runtimeBase .. sep .. ".venv-drumsep-cuda" .. sep .. "bin/python"
+    local drumCudaPy = runtimeBase .. sep .. ".venv-drumsep-cuda" .. sep .. (isWin and "Scripts\\python.exe" or "bin/python")
+    local drumDmlPy = runtimeBase .. sep .. ".venv-drumsep-directml" .. sep .. "Scripts\\python.exe"
     local drumInstalled = (isAppleSilicon and mainPythonOk)
-        or fileExists(drumRocmPy) or fileExists(drumCpuPy) or (C.OS == "Linux" and fileExists(drumCudaPy))
+        or fileExists(drumRocmPy) or fileExists(drumCpuPy)
+        or ((C.OS == "Linux" or isWin) and fileExists(drumCudaPy))
+        or (isWin and fileExists(drumDmlPy))
 
     local function drumVerified()
         if isAppleSilicon then
@@ -1192,6 +1196,10 @@ function M.getComponentReadiness(component)
             end
             drumReadinessCache = { raw = raw, cache = cache, python = mainPython, at = now, ready = ready }
             return next(ready) ~= nil, ready
+        end
+        if isWin and ((drumVerificationBackendOk(drumSection, "directml") and fileExists(drumDmlPy))
+                or (drumVerificationBackendOk(drumSection, "cuda") and fileExists(drumCudaPy))) then
+            return true
         end
         return (drumVerificationBackendOk(drumSection, "rocm") and fileExists(drumRocmPy))
             or (drumVerificationBackendOk(drumSection, "cpu") and (fileExists(drumCpuPy) or fileExists(drumRocmPy)))

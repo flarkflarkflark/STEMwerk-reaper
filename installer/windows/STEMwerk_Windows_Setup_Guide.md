@@ -12,11 +12,13 @@ If setup completed without errors, the Windows installer:
 - checked FFmpeg and the core runtime packages
 - installed bundled Drum Kit runtime and offline model payloads when included in the installer
 
-If you saw an error during setup, or REAPER's STEMwerk Setup -> Check reports a problem, one or more of these steps may not have actually completed. Check `%LOCALAPPDATA%\STEMwerk\logs\bootstrap.log` before assuming any of the above finished successfully.
+If you saw an error during setup, or the `STEMwerk: Setup` screen reports a problem, one or more of these steps may not have actually completed. Check `%LOCALAPPDATA%\STEMwerk\logs\bootstrap.log` before assuming any of the above finished successfully.
 
 The Windows installer remains the recommended fresh-install and repair route on Windows.
 
-If you are updating an older Windows STEMwerk install, uninstall the old version first and then install `2.3.1.3` fresh. This avoids stale runtime/backend state.
+On a computer that does not have STEMwerk yet, download the installer, then install `2.3.1.3` fresh.
+
+To update an older Windows STEMwerk install, run the new installer over it. Do not uninstall first: the installer updates the scripts and the runtime in place and keeps your models.
 
 ## Installer types
 
@@ -40,25 +42,47 @@ These installers are intended to complete setup fully offline from bundled wheel
 
 1. Start REAPER.
 2. If `STEMwerk` actions are already visible, run `STEMwerk: Setup` if you want to check the runtime.
-3. Use `Check only` to verify runtime health.
+3. The component screen checks the installation when it opens; use `Refresh` to check again.
 4. Run `Stemwerk: Main` from the Actions menu for normal use.
 5. If `STEMwerk` actions are missing, open `Actions -> Show action list -> ReaScript: Add...`.
 6. Preferred one-time registration helper:
    `C:\Users\<Username>\AppData\Roaming\REAPER\Scripts\STEMwerk-reaper\STEMwerk_Setup_Toolbar.lua`
 7. That helper registers the normal STEMwerk actions inside REAPER. If you only need the actions, you can cancel the later toolbar prompt.
 
+## Components
+
+The installer sets up the components you select. Run it again at any time to add, repair or remove one.
+
+| Component | What you get | Model files |
+| --- | --- | --- |
+| Normal Stem Separation | Fast, Quality and 6-Stem | downloaded by the installer |
+| Drum Separation | Direct Kit and Kit Split | downloaded by the installer |
+| Vocals HQ | vocals and instrumental, ViperX model | supplied by you |
+| Vocal De-Reverb | dry vocal, vocal reverb and instrumental | supplied by you |
+
+STEMwerk does not download the Vocals HQ and Vocal De-Reverb models. In the installer, select the folder that holds them; they are copied from there. Both components need the first two files, Vocal De-Reverb also needs the third:
+
+- `model_bs_roformer_ep_317_sdr_12.9755.ckpt`
+- `model_bs_roformer_ep_317_sdr_12.9755.yaml`
+- `Reverb_HQ_By_FoxJoy.onnx`
+
+### Graphics cards for Vocals HQ and Vocal De-Reverb
+
+- These two run on an AMD Radeon RX card or on the CPU. On other graphics cards, including NVIDIA and integrated Radeon graphics, they use the CPU, which is much slower.
+- On a Radeon 780M they are shown as not available, because DirectML crashes on these models. `Auto` uses the CPU. The other workflows can still use the 780M.
+- Only the Radeon RX 9070 was tested. On any card, STEMwerk compares the first block with the CPU. If they differ it stops and imports nothing; choose `CPU` then.
+
 ## Setup and repair
 
-On Windows, install, update, and repair are handled by the STEMwerk installer, not by `STEMwerk: Setup` inside REAPER. Use `STEMwerk: Setup` only for:
+On Windows, install, update, and repair are handled by the STEMwerk installer, not by `STEMwerk: Setup` inside REAPER. `STEMwerk: Setup` shows the same component screen as on Linux and macOS: which components are installed and verified, per runtime. It installs nothing. On that screen:
 
-- `Check only`
-- `Save Support Bundle`
-- `Open logs folder`
-- `Open runtime folder`
+- `Refresh` checks the installation again
+- `Save Support Bundle` collects diagnostics
+- `Change or repair…` opens the STEMwerk installer that was kept at `%LOCALAPPDATA%\STEMwerk\installer`, or the download page when there is none
 
-If `Check only` reports a problem, re-run the same STEMwerk installer (online or bundled) you used before; it repairs the runtime in place. Re-run it also when the installed script payload is missing or damaged, or when you want to reinstall bundled payloads.
+If the screen reports a problem, re-run the same STEMwerk installer (online or bundled) you used before; it repairs the runtime in place. Re-run it also when the installed script payload is missing or damaged, or when you want to reinstall bundled payloads.
 
-Uninstall removes STEMwerk runtime data and installed STEMwerk REAPER scripts.
+Uninstall removes STEMwerk runtime data and installed STEMwerk REAPER scripts. It asks whether to also delete the downloaded models in `%LOCALAPPDATA%\STEMwerk\models`; the default is No. Your projects, REAPER settings and a custom model folder are kept.
 
 ## When something is missing
 
@@ -73,9 +97,12 @@ Uninstall removes STEMwerk runtime data and installed STEMwerk REAPER scripts.
 6. Do not load every `.lua` file in the folder.
 7. Do not load files under `_internal\`.
 8. `STEMwerk_AI_Separate.lua` is a compatibility wrapper for older installs and is not needed on a fresh install.
-9. After registration, run `STEMwerk: Setup` and click `Check only`. If it reports a problem, re-run the STEMwerk installer to repair the runtime.
-10. Use `Open logs folder` or `Save Support Bundle` when asking for help.
-11. Re-run the installer only if the installation payload itself is missing or damaged.
+9. After registration, run `STEMwerk: Setup` and check the component screen. If it reports a problem, re-run the STEMwerk installer to repair the runtime.
+10. Use `Save Support Bundle` when asking for help.
+
+## Old STEMwerk entries in the action list
+
+Earlier installations and test copies can leave several `STEMwerk` entries in the REAPER action list. They look alike but start different files. Current scripts are in `%APPDATA%\REAPER\Scripts\STEMwerk-reaper`. Remove the entries that point somewhere else; the installer does not change your action list.
 
 ## Support bundles
 
@@ -114,7 +141,7 @@ Bootstrap/setup log:
 
 `%LOCALAPPDATA%\STEMwerk\logs\bootstrap.log`
 
-Use the Setup action buttons to open logs or runtime folders directly.
+`Save Support Bundle` includes it.
 
 ## What scripts are for normal use
 
