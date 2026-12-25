@@ -1051,6 +1051,9 @@ class SeparationResult:
 # advances after each split future is consumed and accumulated into the mix.
 _DEMUCS_APPLY_SHA256 = "f2831fafa0fd6ce068cf65be4ec20e214b7b2abe158db9cef56e22f53fe3af75"
 _DEMUCS_ARCH_SHA256 = "c5b5a552319724eff8f220fa2477cea256a0d2e9c087bf6c396c3d86bc6fe3c8"
+# The Windows DirectML runtime ships 0.24.4. Its apply.py is byte-identical to 0.23.0;
+# only the architecture module differs, and demix_demucs still calls apply_model once.
+_DEMUCS_ARCH_0244_SHA256 = "3361acb5e1a3f500bc93277b1ce7d0b8ca5535eac565784a937fa0a2023600d5"
 
 
 def _demucs_source_matches(function, expected):
@@ -1120,9 +1123,12 @@ def _demucs_progress_separator(separator, report):
     from copy import copy
     from types import FunctionType, MethodType
 
-    if _pkg_version("audio-separator") != "0.23.0":
+    arch_sha256 = _DEMUCS_ARCH_SHA256
+    if _pkg_version("audio-separator") == "0.24.4":
+        arch_sha256 = _DEMUCS_ARCH_0244_SHA256
+    elif _pkg_version("audio-separator") != "0.23.0":
         print(
-            "STEMWERK_DIAG demucs_progress_adapter=original reason=audio_separator_version:"
+            "STEMWERK_DIAG demucs_progress_adapter=original reason=audio_separator_version:"            "STEMWERK_DIAG demucs_progress_adapter=original reason=audio_separator_version:"
             + (_pkg_version("audio-separator") or "unknown"),
             file=sys.stderr,
             flush=True,
@@ -1130,7 +1136,7 @@ def _demucs_progress_separator(separator, report):
         return separator
     model = getattr(separator, "model_instance", None)
     demix = getattr(model, "demix_demucs", None)
-    if not _demucs_source_matches(demix, _DEMUCS_ARCH_SHA256):
+    if not _demucs_source_matches(demix, arch_sha256):
         print(
             "STEMWERK_DIAG demucs_progress_adapter=original reason=demucs_architecture_source_mismatch",
             file=sys.stderr,
