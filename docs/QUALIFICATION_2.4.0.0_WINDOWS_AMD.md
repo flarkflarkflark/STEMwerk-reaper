@@ -104,6 +104,39 @@ the current pass of a model that runs several passes (`htdemucs_ft`, and Quality
 
 Found and still open (minor): on the CPU the device is shown as its family and stepping string.
 
+## Upgrade and the last two repair rounds
+
+The user upgraded their own installation from 2.3.1.3 to 2.4.0.0 (`0add11d`) with the installer. It succeeded and that
+build is in daily use. This is the user's report; the installation was not inspected.
+
+First repair round (`de1e663`, `5052234`, `4596fba`):
+
+- Setup and paths: Component Setup applies the same Radeon memory rule as processing; a clean runtime rebuild keeps the
+  model folder and component choices; bundled models are unpacked where Setup looks for them; folders and Windows user
+  names with non-ASCII characters or `[ ]` work (at `0add11d` a user name such as "Jörg" could not process at all); a
+  drive root works as the model folder.
+- Support bundle: DirectML DrumSep records are no longer reported as invalid; media and project paths are hidden.
+- Stems are kept in the project folder by default. An unsaved project uses the Temp folder and says so. A stored Temp
+  choice is asked about once. A copy is verified before the original is removed and nothing is overwritten.
+- Run in the test REAPER on DirectML: Kit Split, Vocals HQ and De-Reverb with a saved and an unsaved project, with
+  Undo and Redo. After this round the user ran six check steps in the test REAPER; all passed.
+
+Second repair round, after that:
+
+- The storage question is answered only by one of its two buttons. Esc, the close button or a click outside changes
+  nothing and the question returns.
+- Stem file names no longer repeat the source's audio extension ("mix - Kick.wav"). Other dots stay, and an existing
+  file is not overwritten.
+- Folder chooser without js_ReaScriptAPI: only a marked, existing, full path is accepted. Cancelling and failing are
+  told apart; after a failure the old folder stays and the typed field opens with a message. A stored folder that is
+  not a folder is asked for again instead of failing the run. Tried in the test REAPER with a normal user profile
+  (non-ASCII folder and Cancel). The error text that had been stored as a folder came from the simulated test profile,
+  which had no Desktop folder.
+- Ctrl+V in the folder field works without SWS through the system clipboard. Copy and cut still need SWS.
+- An unsaved project is explained under "Project" in Advanced mode, before processing in Simple mode, and in the
+  warning colour on the result screen.
+- A passed DirectML output check is remembered (see "Silent wrong audio on DirectML").
+
 ## Vocals HQ and Vocal De-Reverb models
 
 Setup downloads these models when the component is selected and confirmed, never during processing. The sources are
@@ -151,9 +184,17 @@ agreement, or on a non-finite value or a different shape, the run stops, REAPER 
 imported. Verified from the installed copy with a deliberately corrupted GPU result (26 to 30 dB). Correct runs
 measured 120 to 133 dB. The check adds about 24 s (Vocals HQ) and 27 s (Vocal De-Reverb) on the RX 9070.
 
+A check that passes, in a run that also succeeds, is remembered per model and video card in
+`state/directml_selfcheck.json` in the STEMwerk runtime folder, and later runs skip it (they log
+`directml_selfcheck=skipped_verified_earlier`). It is repeated when the card name, driver version, Windows build,
+torch or torch-directml version, model file hash, check version or STEMwerk version differs or cannot be read. A failed
+check removes the remembered result, and an unreadable or read-only file never stops processing. Measured on the
+RX 9070 with 10 s clips: Vocals HQ 62.4 s the first time and 24.0 s the second, De-Reverb 60.5 s and 27.2 s, with
+identical output samples.
+
 ## Automated tests
 
-Full `tests` suite at the last code commit, compared by test id with the unchanged base `176f624` on the same host.
+Full `tests` suite before the two repair rounds, compared by test id with the unchanged base `176f624` on the same host.
 Both systems ran it with `audio-separator` 0.40.0, **not** the versions the product pins (0.23.0, 0.24.4, 0.34.1).
 
 | Windows, Python 3.11 | Total | Passed | Failed | Errors | Skipped |
@@ -196,12 +237,35 @@ had a defect of their own, made on this branch (a file written to the wrong driv
 Still hidden, on the base as well as here: 12 tests in `test_windows_normal_route_matrix.py` fail on an outdated
 stand-in (`model_cache`), and more generally nothing that fails on both can be trusted to guard its behaviour.
 
+### Last repair round
+
+Full suite at `9096e87`, compared by test id and failure message with `4596fba` (the start of the round) and `0add11d`
+(the build in use), on the same host and in the same test environments. After each test the environment is restored now: two test files left
+`AUDIO_SEPARATOR_MODEL_DIR` set, which made eleven main-window tests fail on the base and hid eight outdated ones.
+
+| Linux (Ubuntu 24.04, WSL2) | Total | Passed | Failed | Skipped |
+|---|---|---|---|---|
+| `0add11d` | 5548 | 4913 | 427 | 208 |
+| `4596fba` | 5659 | 4989 | 435 | 235 |
+| `9096e87` | 5740 | 5074 | 427 | 239 |
+
+On Linux no test fails on `9096e87` that passes on either base.
+
+On Windows (Python 3.11) the full suite on `9096e87` ran 5463 tests: 3596 passed, 1524 failed, 8 errors, 335 skipped.
+The two full base runs had a WSL distribution installed and this one did not, so the 29 test files with a difference
+were run again on all three without it. Of those 1489 tests, 635 fail on `0add11d`, 635 on `4596fba` and 634 on
+`9096e87`, with no new failure. 30 of the failures are tests that call `bash` and need a distribution; they run on
+Linux. The Python 3.12 module: 149 passed, 35 skipped.
+
 ## Limitations
 
 - Only the RX 9070 was tested as a discrete card. Other Radeon RX cards are allowed but untested.
 - Vocals HQ and Vocal De-Reverb used about 10 GB of video memory, also on 10 s clips. Cards with less than 12 GB are
   therefore not offered for them; the other workflows were not tested on such a card.
 - The CPU comparison covers the first block with signal only. A later block that goes wrong is not detected.
+- Once remembered, the comparison is not run again until something in its key changes. A card that starts to compute
+  wrong audio with the same driver and software is then not detected.
+- Removing the source extension from names also applies to `.mp4` and `.mov` sources.
 - Demucs and MDX23C DrumSep also run on torch-directml with no output comparison, so the same kind of silent error
   is possible there in principle. It was not observed (above 120 dB on both adapters, 10 s clips).
 - Vocals HQ and Vocal De-Reverb need their models to be downloaded by Setup, or supplied in a folder.
@@ -211,8 +275,11 @@ stand-in (`model_cache`), and more generally nothing that fails on both can be t
 ## Not yet proven
 
 - A fresh installation with the real installer, and a machine without Python or the Visual C++ runtime.
-- An upgrade from 2.3.1.3 with the current build. An earlier build upgraded successfully, but Drum Separation then
-  failed because a script was missing from the package. That is fixed and covered by a package completeness test.
+- An upgrade to the current build. The upgrade from 2.3.1.3 was done with `0add11d` (see above), not with the current
+  installers. An earlier rehearsal build lacked a Drum Separation script; that is fixed and covered by a package
+  completeness test.
+- Paste from the clipboard on a real macOS or Linux system, and with the real Windows clipboard (the automated test
+  replaces the clipboard command).
 - Behaviour on a real Radeon with less than 12 GB of video memory.
 - The installer at 150% display scaling (only imitated with a larger font; screenshots at 125% are real), and the
   component screen at 125% and 150%.
