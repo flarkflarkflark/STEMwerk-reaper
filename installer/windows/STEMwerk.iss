@@ -247,7 +247,8 @@ Name: "{userprograms}\STEMwerk\License agreement"; Filename: "{app}\STEMwerk_Lic
 
 [Run]
 Filename: "{code:GetLocalizedGuidePath}"; Description: "{cm:RunOpenGuide}"; Flags: postinstall shellexec skipifsilent; Check: IsBootstrapSucceeded
-Filename: "{sys}\notepad.exe"; Parameters: """{localappdata}\STEMwerk\logs\bootstrap.log"""; Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent unchecked
+Filename: "{sys}\notepad.exe"; Parameters: """{localappdata}\STEMwerk\logs\bootstrap.log"""; Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent unchecked; Check: IsBootstrapSucceeded
+Filename: "{sys}\notepad.exe"; Parameters: """{localappdata}\STEMwerk\logs\bootstrap.log"""; Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent; Check: IsBootstrapFailed
 Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -NoProfile -File ""{app}\STEMwerk_Installer_Windows.ps1""{code:GetInstallerScriptArgs}"; StatusMsg: "Preparing STEMwerk runtime..."; Flags: runhidden waituntilterminated
 
 [Code]
@@ -740,8 +741,9 @@ begin
   Result :=
     LText('STEMwerk setup did not complete successfully.', 'STEMwerk setup is niet succesvol voltooid.', 'STEMwerk Setup wurde nicht erfolgreich abgeschlossen.') +
     ' (' + VersionTag + ')' + #13#10 + #13#10 +
+    FailureCauseText + #13#10 + #13#10 +
     FailedComponentsLine +
-    LText('The STEMwerk runtime, required audio tools, and any offline model/runtime payload were not confirmed installed. Do not assume any of them are ready to use.', 'De STEMwerk-runtime, vereiste audiotools en eventuele offline model-/runtime-payload zijn niet bevestigd geinstalleerd. Ga er niet van uit dat een van deze klaar is voor gebruik.', 'Die STEMwerk-Runtime, erforderliche Audiotools und eine eventuelle Offline-Modell-/Runtime-Payload wurden nicht als installiert bestaetigt. Gehe nicht davon aus, dass eines davon einsatzbereit ist.') + #13#10 + #13#10 +
+    LText('Do not assume that any part is ready to use.', 'Ga er niet van uit dat een onderdeel klaar is voor gebruik.', 'Gehe nicht davon aus, dass ein Teil einsatzbereit ist.') + #13#10 + #13#10 +
     LText('What you can do:', 'Wat je kunt doen:', 'Was du tun kannst:') + #13#10 +
     LText('- Check the setup log for the specific failure reason: ', '- Controleer het setup-log voor de exacte foutreden: ', '- Pruefe das Setup-Log auf den genauen Fehlergrund: ') + ExtractFileName(GetLogPath) + #13#10 +
     LText('- Re-run this STEMwerk installer to try again.', '- Voer deze STEMwerk-installer opnieuw uit om het nogmaals te proberen.', '- Fuehre diesen STEMwerk-Installer erneut aus, um es erneut zu versuchen.');
@@ -1961,6 +1963,11 @@ begin
   Result := BootstrapSucceeded;
 end;
 
+function IsBootstrapFailed: Boolean;
+begin
+  Result := not BootstrapSucceeded;
+end;
+
 // The Finished page is a structured, non-scrolling layout: outcome text,
 // a two-column status block (success only), one single-line read-only field
 // per path with Open buttons, and the compact RunList at the bottom.
@@ -2130,6 +2137,18 @@ begin
     WizardForm.RunList.Visible := False;
 end;
 
+procedure NameTheReadyButton;
+var
+  ButtonText: string;
+begin
+  ButtonText := WizardForm.NextButton.Caption;
+  StringChangeEx(ButtonText, '&', '', True);
+  WizardForm.ReadyLabel.Caption := Format(LText(
+    'Click "%s" to continue, or click Back to change your choices.',
+    'Klik op "%s" om door te gaan, of op Vorige om je keuzes te wijzigen.',
+    'Klicke auf "%s", um fortzufahren, oder auf Zurück, um die Auswahl zu ändern.'), [ButtonText]);
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
   ApplyUnifiedWizardBranding;
@@ -2146,9 +2165,11 @@ begin
   begin
     WizardForm.ReadyLabel.Visible := True;
     if (InstalledComponents <> '') and SelectionChanged then
-      WizardForm.NextButton.Caption := LText('Apply changes', 'Wijzigingen toepassen', 'Änderungen anwenden')
+      // One word: the standard button cuts off anything longer.
+      WizardForm.NextButton.Caption := LText('Apply', 'Toepassen', 'Anwenden')
     else if InstalledComponents <> '' then
-      WizardForm.NextButton.Caption := LText('Verify and repair', 'Controleren en herstellen', 'Prüfen und reparieren');
+      WizardForm.NextButton.Caption := LText('Repair', 'Herstellen', 'Reparieren');
+    NameTheReadyButton;
   end;
   if CurPageID = wpInstalling then
   begin

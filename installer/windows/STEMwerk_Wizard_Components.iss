@@ -96,6 +96,103 @@ begin
   end;
 end;
 
+function FailedImportNames: string;
+var
+  Entry: string;
+  P, i: Integer;
+begin
+  Result := '';
+  Entry := ReadInstallerResult('COMPONENTS_FAILED');
+  P := Pos(':', Entry);
+  if P = 0 then
+    Exit;
+  Entry := Copy(Entry, 1, P - 1);
+  for i := 0 to 3 do
+    if ComponentId(i) = Entry then
+      Result := ComponentImportFiles(Entry);
+  while (Result <> '') and (Result[Length(Result)] = '|') do
+    Delete(Result, Length(Result), 1);
+  if Result = '' then
+    Exit;
+  StringChangeEx(Result, '|', ', ', True);
+  Result := #13#10 + LText('Files you can place in a folder of your own: ',
+    'Bestanden die je zelf in een eigen map kunt zetten: ',
+    'Dateien, die du selbst in einen Ordner legen kannst: ') + Result;
+end;
+
+// The first failed component decides; otherwise the reason of the whole setup.
+function FailureCode: string;
+var
+  P: Integer;
+begin
+  Result := ReadInstallerResult('COMPONENTS_FAILED');
+  P := Pos(',', Result);
+  if P > 0 then
+    Result := Copy(Result, 1, P - 1);
+  P := Pos(':', Result);
+  if P > 0 then
+    Result := Copy(Result, P + 1, MaxInt)
+  else
+    Result := ReadInstallerResult('STATUS_REASON');
+end;
+
+function FailureCauseText: string;
+var
+  Code: string;
+begin
+  Code := FailureCode;
+  if Code = 'model_download_offline' then
+    Result := LText('The model files are not here yet and downloading is switched off.',
+      'De modelbestanden ontbreken nog en downloaden staat uit.',
+      'Die Modelldateien fehlen noch und das Herunterladen ist ausgeschaltet.')
+  else if Code = 'model_source_unavailable' then
+    Result := LText('The download source of a model could not be reached; check your internet connection and run Setup again.',
+      'De downloadbron van een model was niet bereikbaar; controleer je internetverbinding en start Setup opnieuw.',
+      'Die Downloadquelle eines Modells war nicht erreichbar; prüfe die Internetverbindung und starte Setup erneut.')
+  else if Code = 'model_download_invalid' then
+    Result := LText('A downloaded model file did not have the expected size and checksum, so it was not used.',
+      'Een gedownload modelbestand had niet de verwachte grootte en controlesom en is daarom niet gebruikt.',
+      'Eine geladene Modelldatei hatte nicht die erwartete Größe und Prüfsumme und wurde nicht verwendet.')
+  else if Code = 'local_source_invalid' then
+    Result := LText('A model file in your folder is not the expected file.',
+      'Een modelbestand in jouw map is niet het verwachte bestand.',
+      'Eine Modelldatei in deinem Ordner ist nicht die erwartete Datei.')
+  else if Code = 'insufficient_space' then
+    Result := LText('There is not enough free disk space for the selected components.',
+      'Er is niet genoeg vrije schijfruimte voor de gekozen onderdelen.',
+      'Für die gewählten Komponenten ist nicht genug Speicherplatz frei.')
+  else if Code = 'io_error' then
+    Result := LText('A model file could not be written; check the model folder and the free disk space.',
+      'Een modelbestand kon niet worden geschreven; controleer de modelmap en de vrije schijfruimte.',
+      'Eine Modelldatei konnte nicht geschrieben werden; prüfe den Modellordner und den freien Speicherplatz.')
+  else if (Code = 'operation_in_progress') then
+    Result := LText('Another STEMwerk setup is still running.',
+      'Er draait nog een andere STEMwerk-setup.',
+      'Eine andere STEMwerk-Einrichtung läuft noch.')
+  else if Code = 'python_missing' then
+    Result := LText('Python could not be found or installed.',
+      'Python kon niet worden gevonden of geïnstalleerd.',
+      'Python konnte weder gefunden noch installiert werden.')
+  else if Code = 'setup_interrupted' then
+    Result := LText('Setup stopped before it had finished.',
+      'Setup is gestopt voordat die klaar was.',
+      'Setup wurde beendet, bevor es fertig war.')
+  else if (Code = 'missing_bootstrap') or (Code = 'missing_component_setup') then
+    Result := LText('Installer files are missing; download the installer again.',
+      'Er ontbreken installerbestanden; download de installer opnieuw.',
+      'Installationsdateien fehlen; lade den Installer erneut herunter.')
+  else if (Pos('component_', Code) = 1) or (Pos('runtime_', Code) = 1) or (Code = 'verify_failed') then
+    Result := LText('The installed Python packages did not pass verification.',
+      'De geïnstalleerde Python-pakketten kwamen niet door de controle.',
+      'Die installierten Python-Pakete haben die Prüfung nicht bestanden.')
+  else
+    Result := LText('The setup log names the cause.',
+      'Het setup-log noemt de oorzaak.',
+      'Das Setup-Log nennt die Ursache.');
+  if (Code = 'model_source_unavailable') or (Code = 'model_download_offline') or (Code = 'local_source_invalid') then
+    Result := Result + FailedImportNames;
+end;
+
 function ReadInstalledComponents: string;
 var
   Text, Block: string;

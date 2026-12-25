@@ -184,15 +184,13 @@ def test_guide_action_is_gated_on_bootstrap_success():
 
 def test_setup_log_action_remains_unconditionally_available():
     text = _text()
-    log_line = next(
+    succeeded, failed = [
         line for line in text.splitlines()
         if "bootstrap.log" in line and line.strip().startswith("Filename:")
-    )
-    assert "Check:" not in log_line, (
-        "the 'Open setup log' action must remain available regardless of "
-        "bootstrap outcome -- it is particularly useful after a failure"
-    )
-    assert "unchecked" in log_line, "the log action's existing unchecked default must be preserved"
+    ]
+    # Offered after either outcome, and preselected only after a failure.
+    assert "Check: IsBootstrapSucceeded" in succeeded and "unchecked" in succeeded
+    assert "Check: IsBootstrapFailed" in failed and "unchecked" not in failed
 
 
 def test_bootstrap_installer_run_entry_is_unmodified():
