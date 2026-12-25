@@ -7493,10 +7493,11 @@ def test_lua_wav_render_path_guards_unsigned_pack_overflow_and_invalid_samples()
     # Re-anchored per test-debt row 14 to the equivalent guard form that the
     # actual render path executes (equivalence demonstrated behaviourally by
     # the tests below and the review record; intent unchanged, strengthened).
-    assert 'local sample = buf[i] or 0.0' in script
+    # 2.4.0.0 packs a block per call; the same guards, written so that NaN and the infinities fail them.
+    assert 'local sample = values[i] or 0.0' in script
     assert 'sample = clampSampleFloat(sample)' in script
-    assert 'parts[i] = string.pack("<f", sample)' in script
-    assert 'if not isFiniteNumber(sample) or math.abs(sample) > 3.4028234663852886e38 then' in script
+    assert 'parts[#parts + 1] = string.pack(packFormat, table.unpack(values, first, last))' in script
+    assert 'if not (sample >= -3.4028234663852886e38 and sample <= 3.4028234663852886e38) then' in script
     assert 'closeWithError(f, acc, "non-finite float32 sample")' in script
     assert "WAV render failed:" in script
     assert "out of range for uint%d" in script

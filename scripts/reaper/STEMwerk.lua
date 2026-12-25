@@ -15636,6 +15636,7 @@ local function renderTakeAccessorToWav(take, startTime, endTime, outputPath, exa
 
     local blockFrames = 8192
     local buf = reaper.new_array(blockFrames * ch)
+    local packSize, packFormat = 0, ""
     local framesWritten = 0
     local curTime = sampleStart
 
@@ -15649,18 +15650,30 @@ local function renderTakeAccessorToWav(take, startTime, endTime, outputPath, exa
         if not ok or ok == 0 or (exactFloat and ok ~= 1 and ok ~= true) then
             break
         end
-        -- Write interleaved float32 samples
-        local parts = {}
-        for i = 1, need * ch do
-            local sample = buf[i] or 0.0
+        -- Write interleaved float32 samples. A whole block is read into a Lua table and packed
+        -- in groups: one reaper.array access and one string.pack per sample took seconds per song.
+        local count = need * ch
+        local values = type(buf.table) == "function" and buf.table(1, count) or buf
+        for i = 1, count do
+            local sample = values[i] or 0.0
             if exactFloat then
-                if not isFiniteNumber(sample) or math.abs(sample) > 3.4028234663852886e38 then
+                -- Also false for NaN and the infinities.
+                if not (sample >= -3.4028234663852886e38 and sample <= 3.4028234663852886e38) then
                     return closeWithError(f, acc, "non-finite float32 sample")
                 end
-            else
+            elseif not (sample >= -1.0 and sample <= 1.0) then
                 sample = clampSampleFloat(sample)
             end
-            parts[i] = string.pack("<f", sample)
+            values[i] = sample
+        end
+        local parts = {}
+        for first = 1, count, 1024 do
+            local last = math.min(first + 1023, count)
+            if last - first + 1 ~= packSize then
+                packSize = last - first + 1
+                packFormat = "<" .. string.rep("f", packSize)
+            end
+            parts[#parts + 1] = string.pack(packFormat, table.unpack(values, first, last))
         end
         if not f:write(table.concat(parts)) and exactFloat then
             return closeWithError(f, acc, "sample write failed")
