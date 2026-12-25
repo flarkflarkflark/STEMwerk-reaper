@@ -201,6 +201,12 @@ function M.plusActivityText(run, stage, percent, elapsed, translate)
     if stage:find("processing FoxJoy audio", 1, true) or stage:find("separating vocals and instrumental on ", 1, true) then
         return translate("plus_progress_audio_active") .. " · " .. elapsed
     end
+    if stage:find("digital silence", 1, true) then
+        return translate("plus_progress_silence") .. " · " .. elapsed
+    end
+    if stage:find("checking the vocal stem", 1, true) or stage:find("validat", 1, true) then
+        return translate("plus_progress_validating") .. " · " .. elapsed
+    end
 end
 
 function M.plusProgressLabel(mode, percent, translate, rawStage)

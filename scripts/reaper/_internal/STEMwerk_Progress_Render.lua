@@ -841,13 +841,16 @@ local function buildSingleActivityText(opts)
         local out = counterText .. " · " .. elapsed
         local etaSec = tonumber(opts.counterEta)
         local fmt = opts.etaFormatter
+        local singleStage = opts.plusRun and opts.plusRun.workflowMode == "vocals_hq"
         if etaSec and etaSec > 0 and type(fmt) == "function" then
             out = out .. " · " .. string.format(
-                progressUiLabel("progress_stage_eta_short", "Stage ETA %s"),
+                singleStage and progressUiLabel("progress_run_eta_short", "ETA %s")
+                    or progressUiLabel("progress_stage_eta_short", "Stage ETA %s"),
                 tostring(fmt(etaSec))
             )
         elseif tonumber(counter.count) and tonumber(counter.total) and counter.count < counter.total then
-            out = out .. " · " .. progressUiLabel("progress_stage_eta_estimating", "Stage ETA: estimating")
+            out = out .. " · " .. (singleStage and progressUiLabel("progress_run_eta_estimating", "ETA: estimating")
+                or progressUiLabel("progress_stage_eta_estimating", "Stage ETA: estimating"))
         end
         return out
     end

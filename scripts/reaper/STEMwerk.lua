@@ -11234,7 +11234,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
                 end
             else
                 label = row.name
-                if row.type == "rocm" or row.type == "cuda" then
+                if row.id ~= "cpu" then
                     label = MAIN_CONTEXT.shortGpuName(row.name)
                 end
             end
@@ -11264,14 +11264,20 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
             local label = string.format(T("plus_row_unavailable"), MAIN_CONTEXT.shortGpuName(row.name))
             local reason = T(DEREVERB_WORKFLOW.plusBlockedReasonKey(row))
             local top = deviceY
+            gfx.setfont(1, "Arial", S(10))
+            local labelLines = _wrapTextToWidth(label, deviceBoxW - S(8))
+            local boxH = math.max(S(20), #labelLines * gfx.texth + S(6))
             gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 0.55)
-            gfx.rect(col4X, deviceY, deviceBoxW, S(20), 0)
-            gfx.setfont(1, "Arial", deviceFont(label))
+            gfx.rect(col4X, deviceY, deviceBoxW, boxH, 0)
             gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 0.8)
-            gfx.x = col4X + math.max(S(4), (deviceBoxW - gfx.measurestr(label)) / 2)
-            gfx.y = deviceY + (S(20) - gfx.texth) / 2
-            gfx.drawstr(label)
-            deviceY = deviceY + S(22)
+            local lineY = deviceY + (boxH - #labelLines * gfx.texth) / 2
+            for _, line in ipairs(labelLines) do
+                gfx.x = col4X + math.max(S(4), (deviceBoxW - gfx.measurestr(line)) / 2)
+                gfx.y = lineY
+                gfx.drawstr(line)
+                lineY = lineY + gfx.texth
+            end
+            deviceY = deviceY + boxH + S(2)
             gfx.setfont(1, "Arial", S(9))
             for _, line in ipairs(_wrapTextToWidth(reason, deviceBoxW)) do
                 gfx.x, gfx.y = col4X, deviceY
@@ -17771,9 +17777,7 @@ function drawProgressWindow()
     gfx.setfont(1, "Arial", PS(14), string.byte('b'))
     local percentText = "…"
     if detPct ~= nil then
-        if isExtractDrumKitWorkflowActive()
-            or (progressState.plusRun and progressState.plusRun.workflowMode == "vocal_dereverb")
-        then
+        if isExtractDrumKitWorkflowActive() or progressState.plusRun then
             percentText = string.format("%d%%", detPct)
         else
             percentText = string.format(trSafeValue("progress_stage_pct", "Stage %d%%"), detPct)
