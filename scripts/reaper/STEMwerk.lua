@@ -17248,6 +17248,7 @@ function ensureProcessingWindowOpen()
     progressState.nextFrameAt = 0
     progressState.nextPollAt = 0
     progressState.doneDetected = false
+    progressState.cancelRect, progressState.tickWasMouseDown = nil, nil
 end
 
 function showProcessingPlaceholderWindow(stage)
@@ -18308,6 +18309,7 @@ function drawProgressWindow()
     local cancelBtnW = math.max(PS(96), gfx.measurestr(cancelBtnText) + PS(26))
     local cancelBtnX = w - PS(12) - cancelBtnW
     local cancelBtnY = statusBlockY - cancelBtnH - PS(10)
+    progressState.cancelRect = {cancelBtnX, cancelBtnY, cancelBtnW, cancelBtnH}
     local cancelHover = mx >= cancelBtnX and mx <= cancelBtnX + cancelBtnW and my >= cancelBtnY and my <= cancelBtnY + cancelBtnH
     local cancelFill = cancelHover and {0.85, 0.24, 0.24} or {0.72, 0.20, 0.20}
     drawThemeSurfaceBox(cancelBtnX, cancelBtnY, cancelBtnW, cancelBtnH, cancelFill, THEME.border, 1, 0.98, getThemeRadius(PS, math.floor(cancelBtnH / 2), math.floor(cancelBtnH / 2)), getThemeBorderWeight(PS, 1), 0.35, "button")
@@ -18442,6 +18444,7 @@ WORKFLOW.configure({
     cleanupTempWorkDir            = cleanupTempWorkDir,
     discardCancelledRun           = function(dir) HELPERS.discardCancelledRun(dir, getTempDir(), PATH_SEP) end,
     drawProgressWindow            = drawProgressWindow,
+    cancelPressed                 = UI_PROGRESS.cancelPressed,
     refreshPythonPathFromExtState = refreshPythonPathFromExtState,
     refreshRuntimeDevices         = refreshRuntimeDevices,
     recordTimingEvent             = writeTimingEvent,
@@ -24824,6 +24827,7 @@ function drawMultiTrackProgressWindow()
     local cancelBtnW = math.max(PS(96), gfx.measurestr(cancelBtnText) + PS(26))
     local cancelBtnX = w - PS(12) - cancelBtnW
     local cancelBtnY = statusBlockY - cancelBtnH - PS(10)
+    multiTrackQueue.cancelRect = {cancelBtnX, cancelBtnY, cancelBtnW, cancelBtnH}
     local cancelHover = mx >= cancelBtnX and mx <= cancelBtnX + cancelBtnW and my >= cancelBtnY and my <= cancelBtnY + cancelBtnH
     local cancelFill = cancelHover and {0.85, 0.24, 0.24} or {0.72, 0.20, 0.20}
     drawThemeSurfaceBox(cancelBtnX, cancelBtnY, cancelBtnW, cancelBtnH, cancelFill, THEME.border, 1, 0.98, getThemeRadius(PS, math.floor(cancelBtnH / 2), math.floor(cancelBtnH / 2)), getThemeBorderWeight(PS, 1), 0.35, "button")
@@ -24914,6 +24918,7 @@ function multiTrackProgressLoop()
         multiTrackQueue.nextFrameAt = loopNow + pacingFrameInterval("multiTrackFrameInterval", "multiTrackFrameIntervalFx")
         result = drawMultiTrackProgressWindow()
     end
+    if UI_PROGRESS.cancelPressed(multiTrackQueue) then result = "cancel" end
 
     if result == "cancel" then
         local validating = multiTrackQueue.jobs[multiTrackQueue.plusValidationIndex or 0]
@@ -25025,6 +25030,7 @@ _sep.showMultiTrackProgressWindow = function()
     multiTrackQueue.lastMouseWheel = gfx.mouse_wheel or 0
     multiTrackQueue.nextFrameAt = 0
     multiTrackQueue.nextPollAt = 0
+    multiTrackQueue.cancelRect, multiTrackQueue.tickWasMouseDown = nil, nil
     multiTrackQueue.windowTitle = getMultiTrackWindowTitle()
     gfx.init(multiTrackQueue.windowTitle, winW, winH, 0, winX, winY)
     if OS == "Windows" then

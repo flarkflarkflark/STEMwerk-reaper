@@ -1033,6 +1033,7 @@ function WORKFLOW.progressLoop()
     local char = gfx.getchar()
     local mouseDown = gfx.mouse_cap & 1 == 1
     C.handleArtAdvance(C.progressState, mouseDown, char)
+    if C.cancelPressed and C.cancelPressed(state) then cancelClicked = true end
     if char == 26161 then  -- F1 key code
         -- Reserved (no-op for now). Keep input handling centralized here so ESC is never consumed elsewhere.
     end

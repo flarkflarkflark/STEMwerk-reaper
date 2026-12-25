@@ -22,6 +22,21 @@ function M.configure(deps)
     _deps.truncateUtf8ToWidth         = deps.truncateUtf8ToWidth
 end
 
+-- ── Cancel button ─────────────────────────────────────────────────────────────
+
+-- The progress windows redraw 8 to 20 times a second, so a short click can start
+-- and end between two frames. This watches the button on every defer tick. A
+-- button still held from "Process" does not count: it must have been up first.
+function M.cancelPressed(state)
+    local down = ((tonumber(gfx.mouse_cap) or 0) & 1) == 1
+    local pressed = down and state.tickWasMouseDown == false
+    state.tickWasMouseDown = down
+    local r = state.cancelRect
+    if not pressed or not r then return false end
+    local x, y = gfx.mouse_x, gfx.mouse_y
+    return x >= r[1] and x <= r[1] + r[3] and y >= r[2] and y <= r[2] + r[4]
+end
+
 -- ── Text helpers ──────────────────────────────────────────────────────────────
 
 local function progressUiLabel(key, fallback)
