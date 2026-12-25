@@ -11188,7 +11188,8 @@ function drawMainDialogModalOverlay()
         GUI.modal = nil
         if onSubmit then onSubmit(value) end
     elseif clickedCancel or clickedOutside or keyCancel or keyClose then
-        local onCancel = modal.onCancel
+        -- Esc is no answer to a two-answer question: nothing changes and it is asked again.
+        local onCancel = (clickedCancel or not isChoice) and modal.onCancel or nil
         GUI.modal = nil
         if onCancel then onCancel() end
     end
@@ -19612,13 +19613,13 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
         if take and not info.sourceItemName then
             local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
             if takeName and takeName ~= "" then
-                sourceItemName = takeName:match("([^/\\]+)%.[^.]*$") or takeName
+                sourceItemName = HELPERS.stripAudioExtension(takeName)
             else
                 local source = reaper.GetMediaItemTake_Source(take)
                 if source then
                     local sourcePath = reaper.GetMediaSourceFileName(source, "")
                     if sourcePath and sourcePath ~= "" then
-                        sourceItemName = sourcePath:match("([^/\\]+)%.[^.]*$") or sourcePath
+                        sourceItemName = HELPERS.stripAudioExtension(sourcePath:match("([^/\\]+)$") or sourcePath)
                     end
                 end
             end
@@ -20743,7 +20744,7 @@ end
 -- Helper: normalize item name for display/file
 function normalizeItemName(name)
     if not name or name == "" then return nil end
-    return name:match("([^/\\]+)%.[^.]*$") or name
+    return HELPERS.stripAudioExtension(name)
 end
 
 -- Helper: get item name fields

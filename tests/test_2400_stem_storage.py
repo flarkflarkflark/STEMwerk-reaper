@@ -429,3 +429,117 @@ end
     assert len(lines) == 3
     for line, word in zip(lines, ("Warning", "Let op", "Achtung")):
         assert word in line, line
+
+
+# ---------------------------------------------------------------------------
+# The question is only answered by one of its two buttons
+# ---------------------------------------------------------------------------
+
+def _prompt_driver(tmp_path, action):
+    return _main_prelude(tmp_path) + f"""
+local ext = {{ stemFileDestination = "temp" }}
+methods.GetExtState = function(_, key) return ext[key] or "" end
+methods.SetExtState = function(_, key, value) ext[key] = value end
+SETTINGS.stemFileDestination = "temp"
+local drawn, keys = {{}}, {{}}
+gfx.w, gfx.h, gfx.x, gfx.y, gfx.texth, gfx.mouse_x, gfx.mouse_y = 840, 600, 0, 0, 12, -100, -100
+gfx.measurestr = function(s) return #tostring(s or "") * 6, 12 end
+gfx.drawstr = function(s) drawn[#drawn + 1] = {{ text = tostring(s), x = gfx.x, y = gfx.y }} end
+gfx.getchar = function() return table.remove(keys, 1) or 0 end
+local function open()
+    GUI.modal, GUI.modalWasMouseDown = HELPERS.storagePromptModal(), false
+    return GUI.modal
+end
+assert(open(), "no question")
+local result = drawMainDialogModalOverlay()
+local function button(word)
+    for i = #drawn, 1, -1 do
+        if drawn[i].text:lower():find(word, 1, true) and #drawn[i].text < 30 then return drawn[i] end
+    end
+    error("button not drawn: " .. word)
+end
+local action = "{action}"
+if action == "esc" then
+    keys[1] = 27
+    result = drawMainDialogModalOverlay()
+elseif action == "close" then
+    keys[1] = -1
+    result = drawMainDialogModalOverlay()
+    assert(result == "close", tostring(result))
+elseif action == "enter" or action == "outside" then
+    if action == "enter" then keys[1] = 13
+    else
+        gfx.mouse_x, gfx.mouse_y, gfx.mouse_cap = 2, 2, 1
+        drawMainDialogModalOverlay()
+        gfx.mouse_cap = 0
+    end
+    drawMainDialogModalOverlay()
+    assert(GUI.modal, action .. " closed the question")
+else
+    local target = button(action)
+    gfx.mouse_x, gfx.mouse_y, gfx.mouse_cap = target.x + 30, target.y + 3, 1
+    drawMainDialogModalOverlay()
+    gfx.mouse_cap = 0
+    drawMainDialogModalOverlay()
+end
+if action == "esc" or action == "close" then
+    assert(GUI.modal == nil, "question still open")
+    assert(ext.stemStorageChoiceMade == nil, "dismissing counted as an answer")
+    assert(ext.stemFileDestination == "temp" and SETTINGS.stemFileDestination == "temp", "choice changed")
+    assert(open(), "not asked again")
+elseif action == "switch" or action == "keep" then
+    local expected = action == "switch" and "project_media" or "temp"
+    assert(ext.stemStorageChoiceMade == "1", "click not remembered")
+    assert(ext.stemFileDestination == expected, ext.stemFileDestination)
+    assert(open() == nil, "asked again after an answer")
+end
+"""
+
+
+@pytest.mark.parametrize("action", ["esc", "close", "enter", "outside", "switch", "keep"])
+def test_only_a_button_click_answers_the_storage_question(tmp_path, action):
+    _run(tmp_path, _prompt_driver(tmp_path, action))
+
+
+# ---------------------------------------------------------------------------
+# File names lose a real audio extension, and nothing else
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("source,base", [
+    ("mix.wav", "mix"), ("Mix.WAV", "Mix"), ("song.flac", "song"), ("a.b.mp3", "a.b"),
+    ("Track 1.5", "Track 1.5"), ("Verse v2.final", "Verse v2.final"), ("mix.wavy", "mix.wavy"),
+    (".wav", ".wav"),
+])
+def test_only_audio_extensions_are_removed_from_names(tmp_path, source, base):
+    _run(tmp_path, _helpers_prelude(tmp_path) + f"""
+local names = HELPERS.buildStemOutputNames("Lead", "{source}", "Kick")
+assert(names.takeName == "{base} - Kick", names.takeName)
+reaper.GetMediaItem_Track = function() return "track" end
+reaper.GetSetMediaTrackInfo_String = function() return true, "Lead" end
+reaper.GetActiveTake = function() return "take" end
+reaper.GetSetMediaItemTakeInfo_String = function() return true, "{source}" end
+local _, sourceName = HELPERS.stemSourceNames("item")
+assert(HELPERS.buildStemOutputNames("Lead", sourceName, "Kick").takeName == "{base} - Kick", sourceName)
+""")
+
+
+def test_stem_files_are_named_like_the_items_and_never_overwrite(tmp_path):
+    _run(tmp_path, _helpers_prelude(tmp_path) + """
+write(PROJECT .. "/mix - Vocals.wav", "older take")
+local out = HELPERS.finalizeStemFiles(stems(), "Lead", "mix.wav", STEMS)
+assert(out.vocals == PROJECT .. "/mix - Vocals_2.wav", out.vocals)
+assert(out.drums == PROJECT .. "/mix - Drums.wav", out.drums)
+assert(read(PROJECT .. "/mix - Vocals.wav") == "older take")
+""")
+
+
+def test_item_names_from_the_main_script_keep_dotted_names(tmp_path):
+    _run(tmp_path, _main_prelude(tmp_path) + """
+assert(normalizeItemName("Track 1.5") == "Track 1.5", normalizeItemName("Track 1.5"))
+assert(normalizeItemName("mix.wav") == "mix", normalizeItemName("mix.wav"))
+""")
+
+
+def test_no_name_is_cut_at_just_any_dot():
+    for path in (MAIN, HELPERS):
+        assert '%.[^.]*$' not in path.read_text(encoding="utf-8"), path.name

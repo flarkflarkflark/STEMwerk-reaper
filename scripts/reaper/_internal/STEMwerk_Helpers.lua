@@ -27,12 +27,29 @@ function HELPERS.configure(ctx)
     for k, v in pairs(ctx) do C[k] = v end
 end
 
+-- "mix.wav" names the same thing as "mix"; "Track 1.5" does not end in an extension.
+HELPERS.MEDIA_EXTENSIONS = {}
+for ext in ([[wav wave bwf rf64 w64 aif aiff aifc flac mp3 mp2 ogg oga opus m4a m4b aac caf wv wma ape alac
+    au snd mka mp4 mov]]):gmatch("%S+") do
+    HELPERS.MEDIA_EXTENSIONS[ext] = true
+end
+
+function HELPERS.stripAudioExtension(name)
+    local stem, ext = tostring(name or ""):match("^(.-)%.(%w+)$")
+    if stem and HELPERS.MEDIA_EXTENSIONS[ext:lower()] then
+        local base = stem:match("([^/\\]+)$")
+        if base then return base end
+    end
+    return name
+end
+
 function HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, stemName)
     local trackBase = tostring(sourceTrackName or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local itemBase = tostring(sourceItemName or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local stemBase = tostring(stemName or ""):gsub("^%s+", ""):gsub("%s+$", "")
 
     if trackBase == "" then trackBase = "Track" end
+    itemBase = HELPERS.stripAudioExtension(itemBase)
     if itemBase == "" then itemBase = trackBase end
     if stemBase == "" then stemBase = "Stem" end
 
@@ -61,13 +78,13 @@ function HELPERS.stemSourceNames(item)
     if take then
         local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
         if takeName and takeName ~= "" then
-            sourceName = takeName:match("([^/\\]+)%.[^.]*$") or takeName
+            sourceName = HELPERS.stripAudioExtension(takeName)
         else
             local source = reaper.GetMediaItemTake_Source(take)
             if source then
                 local sourcePath = reaper.GetMediaSourceFileName(source, "")
                 if sourcePath and sourcePath ~= "" then
-                    sourceName = sourcePath:match("([^/\\]+)%.[^.]*$") or sourcePath
+                    sourceName = HELPERS.stripAudioExtension(sourcePath:match("([^/\\]+)$") or sourcePath)
                 end
             end
         end
