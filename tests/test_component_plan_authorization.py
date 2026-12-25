@@ -114,14 +114,17 @@ class SetupFixture:
         payload = [json.loads(row) for row in self.capsys.readouterr().out.splitlines()]
         return code, payload[-1]
 
+    def folder(self):
+        """The check and the apply are given the same folder, as every real caller does."""
+        return ["--local-source", str(self.source) + "/"]
+
     def plan(self, **kwargs):
-        code, result = self.command("plan", **kwargs)
+        code, result = self.command("plan", *self.folder(), **kwargs)
         assert code == 0, result
         return result
 
     def apply(self, plan, **kwargs):
-        return self.command("apply", "--consent", "--plan-id", plan["plan_id"], "--local-source",
-                            str(self.source) + "/", **kwargs)
+        return self.command("apply", "--consent", "--plan-id", plan["plan_id"], *self.folder(), **kwargs)
 
     def contents(self, *folders):
         return {str(path.relative_to(self.base)): path.read_bytes()
@@ -211,6 +214,19 @@ def test_explicit_main_runtime_authorization(fixture, operation):
     assert fixture.calls == []
     assert fixture.apply(approved, selected="normal_stems,drum_separation")[0] == 0
     assert fixture.calls == ["drumsep-verify-only", "component-main"]
+
+
+@pytest.mark.parametrize("planned_with_folder", [True, False])
+def test_apply_refuses_a_plan_made_for_another_model_folder(fixture, planned_with_folder):
+    """Copying from a folder and downloading are different plans; approval does not carry over."""
+    planned = fixture.folder() if planned_with_folder else []
+    code, approved = fixture.command("plan", *planned)
+    assert code == 0, approved
+    before = fixture.contents("models", "local")
+    code, result = fixture.command("apply", "--consent", "--plan-id", approved["plan_id"],
+                                   *([] if planned_with_folder else fixture.folder()))
+    assert code == 2 and result["replan"] == {"cause": "plan_changed"}
+    assert fixture.calls == [] and fixture.contents("models", "local") == before
 
 
 def test_healthy_model_import_and_no_change_verification(fixture):

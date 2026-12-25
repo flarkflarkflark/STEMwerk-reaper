@@ -89,10 +89,14 @@ class MacArm64Fixture:
         payload = [json.loads(row) for row in self.capsys.readouterr().out.splitlines()]
         return code, payload[-1]
 
+    def plan(self, **kwargs):
+        """A check for the folder that the apply will use, as every real caller does."""
+        return self.run("plan", "--local-source", str(self.source), **kwargs)
+
 
 def test_darwin_arm64_authorized_local_import_apply_and_empty_repeat(tmp_path, monkeypatch, capsys):
     fx = MacArm64Fixture(tmp_path / "base", monkeypatch, capsys)
-    code, plan = fx.run("plan")
+    code, plan = fx.plan()
     assert code == 0 and plan["ok"] is True
     assert plan["available"] == ["normal_stems", "drum_separation", "vocals_hq", "vocal_dereverb"]
     assert plan["supported_backends"] == ["auto", "cpu", "mps"]
@@ -113,7 +117,7 @@ def test_darwin_arm64_authorized_local_import_apply_and_empty_repeat(tmp_path, m
         assert (fx.cache / name).is_file()
 
     # Repeat plan must be empty.
-    code, repeat = fx.run("plan")
+    code, repeat = fx.plan()
     assert code == 0 and repeat["ok"] is True
     assert repeat["operations"] == {
         "runtime": {},
@@ -142,7 +146,7 @@ def test_darwin_arm64_missing_runtime_plans_macos_bootstrap_and_authorizes(tmp_p
         py.write_bytes(b"fake-python")
 
     monkeypatch.setattr(setup, "bootstrap_macos", fake_bootstrap)
-    code, plan = fx.run("plan", backend="cpu")
+    code, plan = fx.plan(backend="cpu")
     assert code == 0 and plan["ok"] is True
     assert plan["operations"]["runtime"] == {
         "normal_stems": {"mode": "macos-bootstrap", "backend": "cpu", "action": "install"}
@@ -158,7 +162,7 @@ def test_darwin_arm64_missing_runtime_plans_macos_bootstrap_and_authorizes(tmp_p
 def test_darwin_arm64_missing_runtime_fails_if_bootstrap_leaves_runtime_broken(tmp_path, monkeypatch, capsys):
     fx = MacArm64Fixture(tmp_path / "base", monkeypatch, capsys, runtime_ok=False)
     monkeypatch.setattr(setup, "bootstrap_macos", lambda *a, **k: None)
-    code, plan = fx.run("plan", backend="cpu")
+    code, plan = fx.plan(backend="cpu")
     assert code == 0 and plan["operations"]["runtime"]["normal_stems"]["mode"] == "macos-bootstrap"
     code, applied = fx.run("apply", "--consent", "--plan-id", plan["plan_id"], "--local-source", str(fx.source), backend="cpu")
     assert code == 2 and applied["ok"] is False
@@ -189,7 +193,7 @@ def test_darwin_arm64_verify_only_does_not_mutate_cache(tmp_path, monkeypatch, c
 
 def test_darwin_arm64_mps_unavailable_reports_cpu_only_and_rejects_mps(tmp_path, monkeypatch, capsys):
     fx = MacArm64Fixture(tmp_path / "base", monkeypatch, capsys, mps_available=False)
-    code, plan = fx.run("plan", backend="auto")
+    code, plan = fx.plan(backend="auto")
     assert code == 0 and plan["supported_backends"] == ["auto", "cpu"]
     assert plan["recommended_backend"] == "cpu"
     assert plan["effective_backend"] == "cpu"
