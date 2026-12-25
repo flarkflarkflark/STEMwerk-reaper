@@ -270,3 +270,27 @@ def test_the_cpu_copy_is_freed_after_the_comparison():
     checked(torch.ones(1, 2, 1024))
     gc.collect()
     assert alive() is None
+
+
+@pytest.mark.parametrize(
+    "result_data, expected",
+    [
+        ({"effective_device": "privateuseone:0"}, "gpu_device_name=AMD Radeon RX 9070"),
+        ({"effective_device": "privateuseone:1"}, "gpu_device_name=AMD Radeon 780M Graphics"),
+        ({"effective_device": "privateuseone:7"}, ""),
+        ({"effective_device": "cpu"}, ""),
+        ({"effective_device": "privateuseone:0", "gpu_device_name": "already reported"}, ""),
+    ],
+)
+def test_direct_kit_names_the_card_the_drumsep_helper_ran_on(worker, capsys, result_data, expected):
+    worker._emit_drumsep_directml_adapter_name(result_data)
+    assert capsys.readouterr().err.strip() == expected
+
+
+def test_direct_kit_adapter_name_never_fails_the_run(worker, capsys, monkeypatch):
+    def broken():
+        raise RuntimeError("adapter list unavailable")
+
+    monkeypatch.setattr(core_devices, "directml_adapters", broken)
+    worker._emit_drumsep_directml_adapter_name({"effective_device": "privateuseone:0"})
+    assert capsys.readouterr().err == ""

@@ -3431,6 +3431,27 @@ def _resolve_benchmark_drumsep_helper_device(
     return raw, ""
 
 
+def _emit_drumsep_directml_adapter_name(result_data: dict) -> None:
+    """Name the DirectML adapter the DrumSep helper ran on.
+
+    The helper reports its torch device (privateuseone:N) but not the card's
+    name, so Direct Kit had nothing to show on its completion screen. The name
+    is looked up here because the helper file is pinned by its runtime identity.
+    """
+    match = re.fullmatch(r"privateuseone:(\d+)", str(result_data.get("effective_device") or "").strip())
+    if not match or result_data.get("gpu_device_name"):
+        return
+    try:
+        from stemwerk_core.devices import directml_adapters
+
+        names = directml_adapters()
+    except Exception:  # a missing label must never fail a finished separation
+        return
+    index = int(match[1])
+    if index < len(names) and names[index]:
+        print(f"gpu_device_name={names[index]}", file=sys.stderr)
+
+
 def _run_direct_dks_drumsep_helper(
     input_path: Path,
     output_root: Path,
@@ -3727,6 +3748,7 @@ def _run_direct_dks_drumsep_helper(
             value = ",".join(str(item) for item in value)
         if value not in (None, ""):
             print(f"{key}={value}", file=sys.stderr)
+    _emit_drumsep_directml_adapter_name(result_data)
 
     print(f"timing_utc={_ts()} drumsep_helper_ok=true", file=sys.stderr)
     return True, reaper_stems, "", ""
