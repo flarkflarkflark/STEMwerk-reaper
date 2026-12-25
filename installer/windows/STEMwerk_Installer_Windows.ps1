@@ -235,7 +235,7 @@ function Get-InstalledSelection {
     return $selection
 }
 
-function Start-QuotedProcess([string]$FileName, [string[]]$Arguments, [string]$OutputFile) {
+function Start-QuotedProcess([string]$FileName, [string[]]$Arguments, [string]$OutputFile, [switch]$Optional) {
     $quoted = @($Arguments | ForEach-Object { ConvertTo-WindowsCrtArgument $_ }) -join " "
     # Not Start-Process: it reads [ ] in a redirect path as a wildcard and then starts nothing.
     $info = New-Object System.Diagnostics.ProcessStartInfo
@@ -253,6 +253,7 @@ function Start-QuotedProcess([string]$FileName, [string[]]$Arguments, [string]$O
         $process = [System.Diagnostics.Process]::Start($info)
     } catch {
         foreach ($stream in $streams) { $stream.Dispose() }
+        if ($Optional) { return $null }
         Stop-Installer "process_start_failed" ("Could not start " + $FileName + ": " + $_.Exception.Message)
     }
     $copies = @($process.StandardOutput.BaseStream.CopyToAsync($streams[0]),
@@ -408,6 +409,60 @@ function Stop-Cancelled([string[]]$Ready, [string]$EffectiveBackend) {
     Write-InstallerResult "cancelled" "cancelled" $Ready $remaining $EffectiveBackend
     Remove-Item -LiteralPath $cancelFile -Force -ErrorAction SilentlyContinue
     exit 1
+}
+
+# The first processing on a graphics card compares one block with the processor, which takes a while.
+# Doing that here means it need not. Never a reason to fail the installation: whatever does not finish
+# is simply done by the first processing.
+function Invoke-GraphicsCheck([string]$Python, [string]$Worker, [string[]]$Workflows, [int]$TimeoutSeconds) {
+    $script:progress.ACTIVITY = "gpu_check"
+    foreach ($key in "COMPONENT", "DETAIL") { $script:progress[$key] = "" }
+    $script:progress.PERCENT = [Math]::Max([int]$script:progress.PERCENT, 94)
+    Save-SetupProgress
+    LogLine "STEMWERK_STATUS detail=Checking the graphics card with the processor." $logFile
+    $env:STEMWERK_RUNTIME_BASE = $RuntimeBase
+    $env:AUDIO_SEPARATOR_MODEL_DIR = $ModelDir
+    $events = Join-Path $logDir "graphics_check.jsonl"
+    $outcome = "did not pass"
+    try {
+        $process = Start-QuotedProcess $Python @("-I", "-B", $Worker, "--directml-selfcheck", ($Workflows -join ",")) $events -Optional
+        if ($process) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $offset = 0
+            while ($true) {
+                $finished = $process.HasExited
+                if (-not $finished) {
+                    if (Test-CancelRequested) { $outcome = "skipped at your request" }
+                    elseif ($timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) { $outcome = "stopped after $TimeoutSeconds seconds" }
+                    if ($outcome -ne "did not pass") {
+                        try { $process.Kill() } catch {}
+                        break
+                    }
+                }
+                foreach ($line in (Read-NewLines $events ([ref]$offset))) {
+                    if ($line -notlike '{*') { continue }
+                    try { $parsed = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+                    if ($parsed.event -ne "graphics_check") { continue }
+                    $script:progress.COMPONENT = [string]$parsed.component
+                    $script:progress.INDEX = [int]$parsed.index
+                    $script:progress.COUNT = [int]$parsed.count
+                    Save-SetupProgress
+                }
+                if ($finished) { break }
+                Start-Sleep -Milliseconds 500
+            }
+            Wait-QuotedProcess $process
+            if ($outcome -eq "did not pass" -and $process.ExitCode -eq 0) { $outcome = "passed" }
+        }
+    } catch {
+        LogLine ("Graphics card check: " + $_.Exception.Message) $logFile
+    }
+    Remove-Item Env:STEMWERK_RUNTIME_BASE, Env:AUDIO_SEPARATOR_MODEL_DIR -ErrorAction SilentlyContinue
+    if ($outcome -eq "passed") {
+        LogLine "Graphics card check passed." $logFile
+    } else {
+        LogLine ("Graphics card check " + $outcome + "; the first processing in REAPER does it.") $logFile
+    }
 }
 
 function Get-StateValue([string]$Path, [string]$Key) {
@@ -615,7 +670,6 @@ if (-not $result) {
     Stop-Installer "setup_interrupted" "Component setup stopped before reporting a result."
 }
 if ([string]$result.reason -eq "cancelled") { Stop-Cancelled $ready $effectiveBackend }
-Remove-Item -LiteralPath $cancelFile -Force -ErrorAction SilentlyContinue
 if ($hasSetup -and ($result.ok -or $ready -contains "normal_stems")) { & $rememberModelDir }
 $failed = @()
 if ($result.errors) {
@@ -628,6 +682,13 @@ $process = Start-QuotedProcess "powershell.exe" @(
     "-RuntimeBase", $RuntimeBase, "-StateFile", $stateFile,
     "-LogFile", $componentLog, "-Mode", "measure-footprint") (Join-NormalizedWindowsPath $logDir @("footprint.txt"))
 Wait-SetupProcess $process
+
+$plusChosen = @("vocals_hq", "vocal_dereverb" | Where-Object {
+    $selection -contains $_ -and ($result.ok -or $ready -contains $_) })
+if ($effectiveBackend -eq "directml" -and $plusChosen.Count -gt 0 -and -not (Test-CancelRequested)) {
+    Invoke-GraphicsCheck $python (Join-NormalizedWindowsPath $scriptRoot @("audio_separator_process.py")) $plusChosen 300
+}
+Remove-Item -LiteralPath $cancelFile -Force -ErrorAction SilentlyContinue
 
 if ($result.ok) {
     LogLine "Bootstrap complete" $logFile

@@ -1123,6 +1123,11 @@ var
   Stage: Integer;
   Id, Detail: string;
 begin
+  if CancelRequested and (ProgressStage >= 4) then
+  begin
+    Result := LText('Skipping the graphics card check...', 'De videokaartcontrole overslaan...', 'Die Prüfung der Grafikkarte wird übersprungen...');
+    Exit;
+  end;
   if CancelRequested then
   begin
     Result := LText('Stopping after the current step...', 'Stoppen na de huidige stap...', 'Abbruch nach dem aktuellen Schritt...') + #13#10 +
@@ -1146,6 +1151,16 @@ begin
       SetupActivityText;
     if ProgressValue('ACTIVITY') = 'runtime' then
       Result := Result + #13#10 + Detail;
+  end
+  else if (Stage = 4) and (ProgressValue('ACTIVITY') = 'gpu_check') then
+  begin
+    Result := LText('Checking the graphics card with the processor.', 'De videokaart controleren met de processor.',
+      'Die Grafikkarte wird mit dem Prozessor geprüft.') + #13#10;
+    if Id <> '' then
+      Result := Result + ComponentCopy(Id) + ' (' + ProgressValue('INDEX') + LText(' of ', ' van ', ' von ') + ProgressValue('COUNT') + ')' + #13#10;
+    Result := Result + LText('Once per computer; the first processing then starts at once.',
+      'Eenmalig; de eerste verwerking begint dan meteen.',
+      'Nur einmal; die erste Verarbeitung beginnt dann sofort.');
   end
   else if Stage = 4 then
     Result := LText('Final check: measuring the installed size.', 'Eindcontrole: installatiegrootte bepalen.', 'Abschlussprüfung: installierte Größe wird ermittelt.')
@@ -1242,21 +1257,34 @@ begin
   end;
 end;
 
+// The last step only measures, except for the graphics card check, which may be skipped.
+function CanCancelNow: Boolean;
+begin
+  Result := (ProgressStage < 4) or (ProgressValue('ACTIVITY') = 'gpu_check');
+end;
+
 procedure InstallCancelClick(Sender: TObject);
 var
   Answer: Integer;
+  Question: string;
 begin
-  if CancelAsking or CancelRequested or (ProgressStage >= 4) then
+  if CancelAsking or CancelRequested or not CanCancelNow then
     Exit;
   // The page keeps updating behind the question. This stops a second click.
   CancelAsking := True;
-  Answer := SuppressibleMsgBox(LText(
+  if ProgressStage >= 4 then
+    Question := LText(
+       'Skip the graphics card check?' + #13#10 + #13#10 + 'STEMwerk is installed. The first processing in REAPER then does this check.',
+       'De videokaartcontrole overslaan?' + #13#10 + #13#10 + 'STEMwerk is geïnstalleerd. De eerste verwerking in REAPER doet de controle dan.',
+       'Die Prüfung der Grafikkarte überspringen?' + #13#10 + #13#10 + 'STEMwerk ist installiert. Die erste Verarbeitung in REAPER führt die Prüfung dann aus.')
+  else
+    Question := LText(
        'Stop the installation?' + #13#10 + #13#10 + 'Components that are already installed stay as they are. Unfinished downloads are removed. A software installation that is running is finished first. Run Setup again to continue.',
        'De installatie stoppen?' + #13#10 + #13#10 + 'Onderdelen die al geïnstalleerd zijn blijven zoals ze zijn. Onvolledige downloads worden verwijderd. Een lopende software-installatie wordt eerst afgemaakt. Start Setup opnieuw om verder te gaan.',
-       'Die Installation abbrechen?' + #13#10 + #13#10 + 'Bereits installierte Komponenten bleiben unverändert. Unvollständige Downloads werden entfernt. Eine laufende Software-Installation wird zuerst abgeschlossen. Starte Setup erneut, um fortzufahren.'),
-     mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO);
+       'Die Installation abbrechen?' + #13#10 + #13#10 + 'Bereits installierte Komponenten bleiben unverändert. Unvollständige Downloads werden entfernt. Eine laufende Software-Installation wird zuerst abgeschlossen. Starte Setup erneut, um fortzufahren.');
+  Answer := SuppressibleMsgBox(Question, mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO);
   CancelAsking := False;
-  if (Answer <> IDYES) or (ProgressStage >= 4) then
+  if (Answer <> IDYES) or not CanCancelNow then
     Exit;
   CancelRequested := True;
   SaveStringToFile(GetRuntimeBasePath + '\state\installer_cancel.flag', 'cancel', False);
@@ -1277,7 +1305,7 @@ begin
     WizardForm.CancelButton.OnClick := @InstallCancelClick;
   end;
   WizardForm.CancelButton.Visible := True;
-  WizardForm.CancelButton.Enabled := (not CancelRequested) and (ProgressStage < 4);
+  WizardForm.CancelButton.Enabled := (not CancelRequested) and CanCancelNow;
   // An enabled button in a disabled window still ignores the mouse.
   if WizardForm.CancelButton.Enabled then
     EnableWindow(WizardForm.Handle, True);

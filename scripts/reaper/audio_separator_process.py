@@ -6513,6 +6513,87 @@ def _run_vocal_dereverb_route(args):
     return _finish_benchmark_run(sampler, 0)
 
 
+def _directml_test_signal(frames):
+    """A fixed stereo signal made here: a sung-like tone with vibrato, in a reverberant room.
+
+    Both models must answer it with real audio. Plain tones or noise make the vocal model answer with
+    near-silence, and then an adapter that returns nothing would pass the check.
+    """
+    import numpy as np
+
+    rate = VOCALS_HQ_SAMPLE_RATE
+    seconds = np.arange(frames) / rate
+    phase = 2 * np.pi * np.cumsum(220 * (1 + 0.02 * np.sin(2 * np.pi * 5.5 * seconds))) / rate
+    voice = np.zeros(frames)
+    for harmonic in range(1, 25):
+        formants = sum(np.exp(-((220 * harmonic - centre) / width) ** 2)
+                       for centre, width in ((700, 150), (1200, 200), (2600, 300)))
+        voice += (formants + 0.03) / harmonic ** 0.5 * np.sin(harmonic * phase)
+    voice *= 0.5 * (1 - np.cos(2 * np.pi * 2 * seconds)) / np.abs(voice).max()  # two syllables a second
+    random = np.random.default_rng(0)
+    dry = 0.4 * voice + 0.02 * random.standard_normal((2, frames))  # without the noise: near-silence
+    room = np.random.default_rng(1).standard_normal((2, rate)) * np.exp(-6.9 * np.arange(rate) / rate)
+    room /= np.sqrt((room ** 2).sum(axis=1, keepdims=True))  # one second of reverb
+    size = frames + rate
+    reverb = np.fft.irfft(np.fft.rfft(dry, size) * np.fft.rfft(room, size), size)[:, :frames]
+    signal = dry + 0.7 * reverb
+    return (0.5 * signal / np.abs(signal).max()).astype(np.float32)
+
+
+def _run_directml_selfcheck(workflows):
+    """Check the graphics card at the end of Setup, so the first processing need not.
+
+    Each model is loaded as processing loads it, so a passed check lands in the same remembered file.
+    As after processing, it is written only when everything here succeeded.
+    """
+    wanted = [name for name in _split_list(workflows) if name in _PLUS_MODEL_IDS]
+    devices = sorted({device for workflow, device, *_rest in _plus_directml_device_records() if workflow in wanted})
+    if not devices:  # no adapter that is offered, so nothing that processing would check
+        return 0
+    os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = "no"
+    cache_dir = _default_model_cache_dir().resolve()
+    os.environ["AUDIO_SEPARATOR_MODEL_DIR"] = str(cache_dir)
+    _require_core()
+    _prefer_vendored_stemwerk_core()
+    from stemwerk_core import separator
+
+    def viperx(device):
+        import torch
+
+        engine, chunk_frames = separator.load_local_roformer(cache_dir, assets, device=device)
+        with torch.no_grad():
+            engine.model_run(torch.from_numpy(_directml_test_signal(chunk_frames))[None])
+        del engine
+        gc.collect()
+
+    def foxjoy(device):
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory(prefix="stemwerk-check-", ignore_cleanup_errors=True) as folder:
+            source = Path(folder) / "check.wav"
+            signal = _directml_test_signal(2 * VOCALS_HQ_SAMPLE_RATE)
+            sf.write(str(source), signal.T, VOCALS_HQ_SAMPLE_RATE, subtype="FLOAT")
+            output = Path(folder) / "out"
+            output.mkdir()
+            _run_vocal_dereverb_foxjoy(str(source), output, model, device)
+
+    # ViperX serves both workflows and is checked once.
+    assets = _load_plus_model_catalog().get_model(VOCALS_HQ_WORKFLOW_MODE)["assets"]
+    checks = [("vocals_hq", viperx, device) for device in devices
+              if separator.directml_selfcheck_remembered(
+                  separator.local_roformer_selfcheck_key(assets), device) is False]
+    if "vocal_dereverb" in wanted:
+        model = _verify_vocal_dereverb_foxjoy(cache_dir)
+        key = separator.local_mdx_selfcheck_key(model["primary"], model["spec"])
+        checks += [("vocal_dereverb", foxjoy, device) for device in devices
+                   if separator.directml_selfcheck_remembered(key, device) is False]
+    for index, (component, check, device) in enumerate(checks, start=1):
+        print(json.dumps({"event": "graphics_check", "component": component, "device": device,
+                          "index": index, "count": len(checks)}), flush=True)
+        check(device)
+    return 0
+
+
 def _remember_directml_selfchecks(code):
     """A passed graphics card check is kept only when the whole run succeeded."""
     separator = sys.modules.get("stemwerk_core.separator")
@@ -6568,12 +6649,20 @@ def main():
                         help="Optional stage2 model override for direct DKS")
 
     parser.add_argument("--plus-cuda-probe", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--directml-selfcheck", default="", help=argparse.SUPPRESS)  # run by Windows Setup
     parser.add_argument("--plus-preflight", choices=tuple(_PLUS_MODEL_IDS),
                         help="Verify local workflow assets and the selected REAPER device")
     parser.add_argument("--expected-workflow-adapter", default="",
                         help="Physical adapter identity reported by the workflow device probe")
     args = parser.parse_args()
     _disable_onnxruntime_telemetry()
+
+    if args.directml_selfcheck:
+        try:
+            return _run_directml_selfcheck(args.directml_selfcheck)
+        except Exception as exc:  # Setup carries on; the first processing checks as before
+            print(f"ERROR: {' '.join(str(exc).split())[:500]}", file=sys.stderr)
+            return 1
 
     if args.plus_cuda_probe:
         try:

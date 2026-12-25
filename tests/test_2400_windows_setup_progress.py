@@ -193,7 +193,7 @@ def test_cancel_and_the_title_bar_cross_ask_the_same_question():
     wizard = (REPO / "installer/windows/STEMwerk_Wizard_Components.iss").read_text(encoding="utf-8")
     # Setup disables its whole window while a script runs; a lit button alone ignores the mouse.
     assert "EnableWindow(WizardForm.Handle, True);" in page
-    assert "if CancelAsking or CancelRequested or (ProgressStage >= 4) then" in page
+    assert "if CancelAsking or CancelRequested or not CanCancelNow then" in page
     handler = wizard.split("procedure CancelButtonClick(", 1)[1].split("\nend;", 1)[0]
     assert "(CurPageID = wpInstalling) and CancelHooked" in handler
     assert "Cancel := False;" in handler and "InstallCancelClick(" in handler

@@ -482,6 +482,25 @@ def _directml_selfcheck_identity(label, model_name, model_hash, device):
         return None
 
 
+# What a remembered check is named after. Processing and the check at the end of Setup both use these.
+def local_roformer_selfcheck_key(assets):
+    checkpoint_pin, yaml_pin = assets
+    return "local_roformer", checkpoint_pin["file"], f"{checkpoint_pin['sha256']} {yaml_pin['sha256']}"
+
+
+def local_mdx_selfcheck_key(name, spec):
+    return "local_mdx", name, _validate_local_mdx_spec(spec)[0]
+
+
+def directml_selfcheck_remembered(key, device):
+    """Whether this check passed before and still counts, or None when it could not be remembered."""
+    identity = _directml_selfcheck_identity(*key, device)
+    if identity is None:
+        return None
+    known = _read_directml_checks().get(identity[0])
+    return isinstance(known, dict) and known.get("facts") == identity[1]
+
+
 def _read_directml_checks():
     try:
         entries = json.loads(_directml_selfcheck_file().read_text(encoding="utf-8"))["entries"]
@@ -628,7 +647,7 @@ def _load_local_mdx_asset(separator: Any, requested_model_name: str, spec: Any, 
                     model = onnx2torch.convert(onnx.load(self.model_path))
                 if str(gpu_device).startswith("privateuseone"):  # torch-directml
                     self.model_run = _directml_network(
-                        model, lambda network: network.to(gpu_device).eval(), "local_mdx", name, actual_md5,
+                        model, lambda network: network.to(gpu_device).eval(), *local_mdx_selfcheck_key(name, spec),
                         f"directml:{str(gpu_device).rpartition(':')[2]}").eval()
                     return
                 self.model_run = model.to(gpu_device).eval()
@@ -981,8 +1000,8 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
                 if directml:
                     self.chunk_device = torch.device("cpu")
                     self.model_run = _directml_network(
-                        model, lambda network: _bind_roformer_directml(network, gpu_device), "local_roformer",
-                        checkpoint_pin["file"], f"{checkpoint_pin['sha256']} {yaml_pin['sha256']}", str(device)).eval()
+                        model, lambda network: _bind_roformer_directml(network, gpu_device),
+                        *local_roformer_selfcheck_key(assets), str(device)).eval()
                     return
                 if gpu_device is not None:
                     from audio_separator.separator.uvr_lib_v5.roformer.attend import Attend
