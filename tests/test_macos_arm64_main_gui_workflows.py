@@ -11,14 +11,15 @@ MAIN_LUA = ROOT / "scripts/reaper/STEMwerk.lua"
 
 def _run_readiness_lua(runtime_base: Path, model_dir: Path, os_name: str, arch: str, state_obj=None):
     (runtime_base / "state").mkdir(parents=True, exist_ok=True)
+    # Written before the drive is dropped: a path without one points at this process's drive.
+    if state_obj is not None:
+        (runtime_base / "state/components.json").write_text(json.dumps(state_obj), encoding="utf-8")
     cwd = None
     if os.name == "nt":
         # A simulated macOS host only accepts POSIX absolute paths. Dropping the
         # drive keeps them valid on this host as long as cwd is on that drive.
         cwd = runtime_base.anchor
         runtime_base, model_dir = (Path(p.as_posix()[len(p.drive):]) for p in (runtime_base, model_dir))
-    if state_obj is not None:
-        (runtime_base / "state/components.json").write_text(json.dumps(state_obj), encoding="utf-8")
     lua_code = f"""
 local mod = dofile({json.dumps(str(RUNTIME_SETUP))})
 mod.configure({{
