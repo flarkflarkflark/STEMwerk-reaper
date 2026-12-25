@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(LUA is None, reason="no lua interpreter availabl
 def test_plus_multi_import_transaction_chain() -> None:
     result = subprocess.run([LUA, str(LUA_IMPORT_CHAIN)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "K-R2 PLUS MULTI IMPORT: 10 passed, 0 failed" in result.stdout
+    assert "K-R2 PLUS MULTI IMPORT: 15 passed, 0 failed" in result.stdout
 
 
 

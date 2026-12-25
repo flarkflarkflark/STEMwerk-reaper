@@ -51,6 +51,7 @@ local function mock(opts)
         for i=#state.tracks,1,-1 do if state.tracks[i]==tr then table.remove(state.tracks,i); return end end
     end
     function r.ValidatePtr(ptr) return ptr ~= nil end
+    function r.GetSetMediaItemTakeInfo_String(take, _, name) take.name=name; return true,name end
     return r, state
 end
 
@@ -148,6 +149,38 @@ do
 end
 ok1 = M.importPlusStems(r, stems1, snapshotFor(stems1, 'vocals', 'instrumental', 'Job 1'))
 check(ok1==true and s.undoBegin==1 and s.undoEnd==1, 'single-item path keeps its own undo block')
+
+-- Plus stems are named like the classic import: the source track and item,
+-- then the stem, on both the track and the take.
+r, s = mock()
+local askedFor = {}
+M.configure({stemOutputNames = function(item, stemName)
+    askedFor[#askedFor + 1] = item
+    return {trackName = 'Lead - Verse - ' .. stemName, takeName = 'Verse - ' .. stemName}
+end})
+stems1 = approvedMap('vocals', 'instrumental')
+do
+    local state = {outputDir='/job', inputFile='/job/input.wav', runId='run-1',
+        stdoutFile='/job/stdout.txt', doneFile='/job/done.txt', exitCodeFile='/job/exit_code.txt',
+        pythonPath='python', validatorScript='validator.py', quoteArg=function(x) return x end,
+        execProcess=function()
+            return 0, 'OK:' .. #stems1.vocals .. ':' .. stems1.vocals .. #stems1.instrumental .. ':' .. stems1.instrumental
+        end,
+        plusRun={workflowMode='vocals_hq', entries={{id='vocals'},{id='instrumental'}}}}
+    local ok, _, map = M.gateDereverbImport(state)
+    assert(ok)
+    stems1 = map
+end
+local sourceItem = {}
+local named = snapshotFor(stems1, 'vocals', 'instrumental', 'Job 1')
+named.sourceItem = sourceItem
+check(M.importPlusStems(r, stems1, named) == true, 'named import succeeds')
+check(s.tracks[1].name == 'Lead - Verse - vocals' and s.tracks[2].name == 'Lead - Verse - instrumental',
+    'plus tracks carry the source track and item name')
+check(s.tracks[1].items[1].take.name == 'Verse - vocals' and s.tracks[2].items[1].take.name == 'Verse - instrumental',
+    'plus takes carry the source item name')
+check(askedFor[1] == sourceItem and askedFor[2] == sourceItem, 'names come from the source item of the run')
+check(named.entries[1].trackName == nil, 'the run snapshot itself is not rewritten')
 
 print(string.format('K-R2 PLUS MULTI IMPORT: %d passed, %d failed', passed, failed))
 os.exit(failed==0 and 0 or 1)

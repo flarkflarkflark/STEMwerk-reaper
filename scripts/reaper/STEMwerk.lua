@@ -18377,6 +18377,13 @@ DEREVERB_IMPORT.configure({
     applyTrackColor = HELPERS.applyTrackColorIfEnabled,
     applyItemColor = HELPERS.applyItemColorIfEnabled,
     deferImportedPeakBuild = HELPERS.deferImportedPeakBuild,
+    stemOutputNames = function(item, stemName)
+        if not (item and reaper.ValidatePtr(item, "MediaItem*") and reaper.GetMediaItem_Track(item)) then
+            return nil
+        end
+        local trackName, sourceName = HELPERS.stemSourceNames(item)
+        return HELPERS.buildStemOutputNames(trackName, sourceName, stemName)
+    end,
     validationToken = function()
         return reaper.genGuid and reaper.genGuid():gsub("[{}]", "")
     end,
@@ -18877,26 +18884,7 @@ end
 function createStemTracks(item, stemPaths, itemPos, itemLen, options)
     local track = reaper.GetMediaItem_Track(item)
     local trackIdx = sourceStemInsertIndex(track)
-    local _, trackName = reaper.GetSetMediaTrackInfo_String(track, "P_NAME", "", false)
-    if trackName == "" then trackName = "Track " .. math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER")) end
-
-    local take = reaper.GetActiveTake(item)
-    local sourceTrackName = trackName
-    local sourceItemName = trackName
-    if take then
-        local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
-        if takeName and takeName ~= "" then
-            sourceItemName = takeName:match("([^/\\]+)%.[^.]*$") or takeName
-        else
-            local source = reaper.GetMediaItemTake_Source(take)
-            if source then
-                local sourcePath = reaper.GetMediaSourceFileName(source, "")
-                if sourcePath and sourcePath ~= "" then
-                    sourceItemName = sourcePath:match("([^/\\]+)%.[^.]*$") or sourcePath
-                end
-            end
-        end
-    end
+    local sourceTrackName, sourceItemName = HELPERS.stemSourceNames(item)
     local sourceState = captureSourceStateForStems(item, { start = itemPos, len = itemLen })
     local normalizedStemPaths = normalizeStemPathMap(stemPaths)
     local stemSet, drumKitOutput = resolveStemSetForPaths(normalizedStemPaths)

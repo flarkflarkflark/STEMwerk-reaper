@@ -253,7 +253,7 @@ local function importApprovedStems(reaper, stems, itemPos, itemLen, entries, tit
             local track = reaper.GetTrack(0, index)
             if not track then error("insert_track_pointer_missing") end
             table.insert(createdTracks, track)
-            reaper.GetSetMediaTrackInfo_String(track, "P_NAME", entry.name, true)
+            reaper.GetSetMediaTrackInfo_String(track, "P_NAME", entry.trackName or entry.name, true)
             if fidelity and fidelity.applyTrack then fidelity.applyTrack(track) end
             local item = reaper.AddMediaItemToTrack(track)
             if not item then error("add_item_failed") end
@@ -272,6 +272,7 @@ local function importApprovedStems(reaper, stems, itemPos, itemLen, entries, tit
                 end
             end
             reaper.SetMediaItemTake_Source(take, src)
+            if entry.takeName then reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", entry.takeName, true) end
             local attached = reaper.GetMediaItemTake_Source(take)
             if not attached then error("pcm_source_not_attached") end
             local sourcePath = reaper.GetMediaSourceFileName(attached, "")
@@ -373,7 +374,14 @@ end
 function M.importPlusStems(reaper, stems, snapshot, opts)
     local selected = {}
     for _, entry in ipairs(snapshot.entries) do
-        if entry.selected then selected[#selected + 1] = entry end
+        if entry.selected then
+            -- Same track and take names as the classic import.
+            local names = C.stemOutputNames and C.stemOutputNames(snapshot.sourceItem, entry.name)
+            selected[#selected + 1] = {
+                id = entry.id, name = entry.name, color = entry.color,
+                trackName = names and names.trackName, takeName = names and names.takeName,
+            }
+        end
     end
     if #selected ~= snapshot.selectedCount or #selected == 0 then
         return false, "plus_import_selection_invalid", 0

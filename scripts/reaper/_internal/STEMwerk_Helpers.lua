@@ -49,6 +49,32 @@ function HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, stemName)
     }
 end
 
+-- Track and source names used to name stem tracks: the track name (or its
+-- number), and the take or file name without extension.
+function HELPERS.stemSourceNames(item)
+    local track = reaper.GetMediaItem_Track(item)
+    local _, trackName = reaper.GetSetMediaTrackInfo_String(track, "P_NAME", "", false)
+    if trackName == "" then trackName = "Track " .. math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER")) end
+
+    local take = reaper.GetActiveTake(item)
+    local sourceName = trackName
+    if take then
+        local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
+        if takeName and takeName ~= "" then
+            sourceName = takeName:match("([^/\\]+)%.[^.]*$") or takeName
+        else
+            local source = reaper.GetMediaItemTake_Source(take)
+            if source then
+                local sourcePath = reaper.GetMediaSourceFileName(source, "")
+                if sourcePath and sourcePath ~= "" then
+                    sourceName = sourcePath:match("([^/\\]+)%.[^.]*$") or sourcePath
+                end
+            end
+        end
+    end
+    return trackName, sourceName
+end
+
 function HELPERS.trimString(s)
     s = tostring(s or "")
     return s:gsub("^%s+", ""):gsub("%s+$", "")
