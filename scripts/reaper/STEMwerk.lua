@@ -1504,7 +1504,7 @@ SETTINGS = {
     outputGrouping = "per_item", -- "per_item" (default) or "source_track" (New Tracks grouping)
     applyTrackColors = true,
     colorMode = "both", -- "both", "no_track", "no_media", "off"
-    stemFileDestination = "temp", -- "temp", "project_media", "custom"
+    stemFileDestination = "project_media", -- "temp", "project_media", "custom"
     customStemDir = "",
     -- Post-processing for in-place output (treat the resulting multi-take item)
     -- Values: "none", "explode_new_tracks", "explode_in_place", "explode_in_order"
@@ -11005,7 +11005,10 @@ function drawMainDialogModalOverlay()
     local btnW = S(110)
     local btnH = S(28)
     local isConfirmation = modal.mode == "source_confirmation"
-    local maxBoxW = S(isConfirmation and 540 or 400)
+    -- A question with two answers: clicking next to it answers nothing.
+    local isChoice = modal.mode == "storage_prompt"
+    if isChoice then btnW = S(140) end
+    local maxBoxW = S((isConfirmation or isChoice) and 540 or 400)
     local boxW = math.min(gfx.w - S(40), maxBoxW)
     local contentW = boxW - pad * 2
     local textX = pad + iconR * 2 + S(10)
@@ -11129,7 +11132,7 @@ function drawMainDialogModalOverlay()
         y = valueY + inputH
     end
 
-    local twoButtons = isInputModal or isConfirmation
+    local twoButtons = isInputModal or isConfirmation or isChoice
     if isConfirmation and char == 9 then modal.confirmFocused = not modal.confirmFocused end
     -- OK / Cancel buttons
     local btnGap = S(10)
@@ -11146,7 +11149,7 @@ function drawMainDialogModalOverlay()
 
     UI_DRAW.setContrastingText(col[1], col[2], col[3])
     gfx.setfont(1, "Arial", S(12), string.byte('b'))
-    local okText = isConfirmation and T("main_confirm_source_continue") or (T("ok") or "OK")
+    local okText = modal.okText or (isConfirmation and T("main_confirm_source_continue")) or (T("ok") or "OK")
     local okW = gfx.measurestr(okText)
     gfx.x = btnX + (btnW - okW) / 2
     gfx.y = btnY + (btnH - gfx.texth) / 2
@@ -11160,7 +11163,7 @@ function drawMainDialogModalOverlay()
         local cancelOutline = isConfirmation and not modal.confirmFocused and THEME.text or THEME.border
         drawThemeSurfaceBox(cancelX, btnY, btnW, btnH, cancelCol, cancelOutline, 1, 0.95, br, buttonBorderWeight, 0.95, "button")
 
-        local cancelText = T("cancel") or "Cancel"
+        local cancelText = modal.cancelText or T("cancel") or "Cancel"
         local cancelW = gfx.measurestr(cancelText)
         UI_DRAW.setContrastingText(cancelCol[1], cancelCol[2], cancelCol[3])
         gfx.x = cancelX + (btnW - cancelW) / 2
@@ -11170,15 +11173,15 @@ function drawMainDialogModalOverlay()
 
     local overBox = mx >= boxX and mx <= boxX + boxW and my >= boxY and my <= boxY + boxH
     local clickedOk = (not mouseDown) and GUI.modalWasMouseDown and hover
-    if isConfirmation then
+    if isConfirmation or isChoice then
         if mouseDown and not GUI.modalWasMouseDown then modal.pressedConfirm = hover end
         clickedOk = clickedOk and modal.pressedConfirm == true
     end
     local clickedCancel = twoButtons and (not mouseDown) and GUI.modalWasMouseDown and cancelHover
-    local clickedOutside = (not mouseDown) and GUI.modalWasMouseDown and (not overBox)
+    local clickedOutside = (not isChoice) and (not mouseDown) and GUI.modalWasMouseDown and (not overBox)
     local keyCancel = (char == 27)
     local keySubmit = (isInputModal or (isConfirmation and modal.confirmFocused)) and (char == 13)
-    local keyClose = (not isInputModal) and ((char == 27) or (char == 13))
+    local keyClose = (not isInputModal) and ((char == 27) or (char == 13 and not isChoice))
     if clickedOk or keySubmit then
         local onSubmit = modal.onSubmit
         local value = tostring(modal.inputValue or "")
@@ -13390,14 +13393,17 @@ function renderOutputSummary(ctx, x, y, w, wfId)
         if text and text ~= "" then rows[#rows + 1] = { text = text, warn = warn, tip = tip } end
     end
     local plusTip = family == "plus" and mainTrSafe("main_plus_output_fixed",
-        "Vocals HQ and Vocal De-Reverb always create new tracks with their stem files in Temp.") or nil
+        "Vocals HQ and Vocal De-Reverb always create new tracks.") or nil
     add(opts.createNewTracks and (T("new_tracks") or "New tracks") or (T("in_place") or "In-place"), false,
         plusTip or (opts.createNewTracks and T("tooltip_new_tracks") or T("tooltip_in_place")))
     local storage = opts.stemFileDestination
-    local storageLabel = (storage == "project_media" and HELPERS.getStemFileProjectLabel())
+    local unsaved = storage == "project_media" and not HELPERS.isProjectSaved()
+    local storageLabel = unsaved and T("main_temp_folder")
+        or (storage == "project_media" and HELPERS.getStemFileProjectLabel())
         or (storage == "custom" and HELPERS.getStemFileCustomLabel()) or T("main_temp_folder")
-    add(tostring(HELPERS.getStemFilesHeaderLabel()):gsub(":%s*$", "") .. ": " .. storageLabel, false,
-        plusTip or (storage == "custom" and HELPERS.trimString(SETTINGS.customStemDir) ~= "" and SETTINGS.customStemDir)
+    add(tostring(HELPERS.getStemFilesHeaderLabel()):gsub(":%s*$", "") .. ": " .. storageLabel, unsaved,
+        unsaved and T("stem_storage_unsaved_note")
+        or (storage == "custom" and HELPERS.trimString(SETTINGS.customStemDir) ~= "" and SETTINGS.customStemDir)
         or (storage == "project_media" and HELPERS.getStemFilesProjectTooltip()) or HELPERS.getStemFilesTempTooltip())
     local sourceKeys = {
         kept = { "summary_source_kept", "Original kept" },
@@ -13803,17 +13809,12 @@ function renderMainColumns(ctx)
     local outY = contentTop + S(20)
     if ctl.fixedOutput then
         local fixedTip = trSafe("main_plus_output_fixed",
-            "Vocals HQ and Vocal De-Reverb always create new tracks with their stem files in Temp.")
+            "Vocals HQ and Vocal De-Reverb always create new tracks.")
         setTooltip(col5X, contentTop, outBoxW, S(16), fixedTip)
         gfx.setfont(1, "Arial", S(13))
         drawRadio(col5X, outY, true, newTracksLabel, nil, outBoxW, nil, nil, outputBtnFontSize, true)
         setTooltip(col5X, outY, outBoxW, btnH, fixedTip)
         outY = outY + S(28)
-        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-        drawColumnHeader(HELPERS.getStemFilesHeaderLabel(), col5X, outBoxW, mainHeaderFont, outY)
-        outY = outY + S(20)
-        drawRadio(col5X, outY, true, T("main_temp_folder"), nil, outBoxW, nil, nil, outputBtnFontSize, true)
-        setTooltip(col5X, outY, outBoxW, btnH, fixedTip .. "\n\n" .. HELPERS.getStemFilesTempTooltip())
     elseif ctl.outputMode then
         setTooltip(col5X, contentTop, outBoxW, S(16), T("tooltip_section_output") or "Choose where STEMwerk imports the results in REAPER.")
         gfx.setfont(1, "Arial", S(13))
@@ -13853,8 +13854,9 @@ function renderMainColumns(ctx)
             SETTINGS.outputGrouping = "source_track"
         end
         setTooltip(col5X, outY, outBoxW, btnH, groupingEnabled and T("tooltip_grouping_per_source_track") or groupingTooltipBlocked)
-
         outY = outY + S(28)
+    end
+    if ctl.storage then
         gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
         drawColumnHeader(HELPERS.getStemFilesHeaderLabel(), col5X, outBoxW, mainHeaderFont, outY)
         setTooltip(col5X, outY, outBoxW, S(16), T("tooltip_section_storage") or "Choose where generated stem files are stored.")
@@ -13862,16 +13864,19 @@ function renderMainColumns(ctx)
         outY = outY + S(20)
         if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "temp", T("main_temp_folder"), nil, outBoxW, nil, nil, outputBtnFontSize) then
             SETTINGS.stemFileDestination = "temp"
+            HELPERS.markStorageChoiceMade()
         end
         setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesTempTooltip())
         outY = outY + S(22)
         if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "project_media", HELPERS.getStemFileProjectLabel(), nil, outBoxW, nil, nil, outputBtnFontSize) then
             SETTINGS.stemFileDestination = "project_media"
+            HELPERS.markStorageChoiceMade()
         end
         setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesProjectTooltip())
         outY = outY + S(22)
         if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "custom", HELPERS.getStemFileCustomLabel(), nil, outBoxW, nil, nil, outputBtnFontSize) then
             SETTINGS.stemFileDestination = "custom"
+            HELPERS.markStorageChoiceMade()
         end
         setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesCustomTooltip())
         if SETTINGS.stemFileDestination == "custom" then
@@ -14332,11 +14337,6 @@ canStartProcessingFromDialog = function()
         return false
     end
 
-    if tostring(startSettings.stemFileDestination or "temp") == "project_media" and not HELPERS.getProjectMediaDir() then
-        openDialogWarning(HELPERS.getStemFilesWarningTitle(), HELPERS.getStemFilesProjectUnavailableWarning())
-        return false
-    end
-
     return true
 end
 
@@ -14658,6 +14658,9 @@ showStemSelectionDialog = function()
     restoreDialogWorkflowSelection()
     PROCESS_AUDIBILITY_SOLO_ACTIVE = nil
     perfMark("showStemSelectionDialog(): loadSettings done")
+    if not GUI.modal then
+        GUI.modal, GUI.modalWasMouseDown = HELPERS.storagePromptModal(), false
+    end
     GUI.result = nil
     GUI.wasMouseDown = false
     GUI._nextFrameAt = 0
@@ -18749,7 +18752,7 @@ end
 function sourceFidelityNoteLines()
     local notes = SOURCE_FIDELITY_NOTES
     SOURCE_FIDELITY_NOTES = nil
-    local lines = {}
+    local lines = HELPERS.takeStorageNoteLines()
     if not notes then return lines end
     local keys = {
         track_fx = "fidelity_track_fx",
@@ -19798,6 +19801,7 @@ function processStemsResult(stems)
         if run.sourceItem and reaper.ValidatePtr(run.sourceItem, "MediaItem*") then
             run.fidelity = buildPlusFidelity(run)
             if run.fidelity then
+                HELPERS.relocateValidatedStems(stems, run.sourceItem, run.entries)
                 local job = { plusRunOptions = run, resolvedStems = stems }
                 local peaks
                 ok, reason, peaks = DEREVERB_IMPORT.importPlusOperation(reaper, 0, { job },
@@ -19943,6 +19947,8 @@ function processStemsResult(stems)
             showMessage("De-Reverb", "De-Reverb requires a valid selected item.", "error", false)
             return false, "dereverb_source_item_invalid_length"
         end
+        HELPERS.relocateValidatedStems(stems, sourceItem,
+            { { id = "dry", name = "Dry" }, { id = "reverb", name = "Reverb" } })
         local dereverbFidelity = buildDereverbFidelity(sourceItem, itemPos, itemLen)
         DEREVERB_IMPORT.setNextDereverbFidelity(dereverbFidelity)
         local ok, reason, count = DEREVERB_IMPORT.importDereverbStems(reaper, stems, itemPos, itemLen)
@@ -23040,6 +23046,10 @@ _sep.processAllPlusStemsResult = function()
         local run = job.plusRunOptions
         run.fidelity = buildPlusFidelity(run)
         if not run.fidelity then return fail("plus_multi_source_changed") end
+    end
+    for _, job in ipairs(successful) do
+        local run = job.plusRunOptions
+        HELPERS.relocateValidatedStems(job.resolvedStems, run.sourceItem, run.entries)
     end
     local ok, reason, peaks = DEREVERB_IMPORT.importPlusOperation(reaper, project, successful,
         "STEMwerk " .. workflowLabel, not partial, function(job)
@@ -26588,7 +26598,7 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
             or (reaper.GetMediaItemInfo_Value(item, "D_LENGTH") or 0) <= 0 or not safeSettings then
             SW_LOG.logExecResult("workflow_success=no", nil,
                 "workflow_failure_reason=" .. tostring((not safeSettings and settingReason) or "dereverb_single_full_audio_item_required"))
-            showMessage("De-Reverb", "Select one full audio item with new-track, temp output and source-preserving settings.", "warning", false)
+            showMessage("De-Reverb", "Select one full audio item with new-track output and source-preserving settings.", "warning", false)
             isProcessingActive = false
             return
         end
@@ -26741,7 +26751,9 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
         return
     end
 
-    -- Stage J1: storage checks follow the workflow-normalized options (Plus always uses Temp).
+    -- Stage J1: storage checks follow the workflow-normalized options.
+    -- A queued Plus continuation keeps the notes of its earlier jobs.
+    if not (PLUS_QUEUE and PLUS_QUEUE.pendingMode) then HELPERS.resetStorageNotes() end
     if tostring(MAIN_CONTEXT.effectiveSettings(SETTINGS, plusSpec and workflowModeState or nil).stemFileDestination or "temp") == "custom"
         and HELPERS.trimString(SETTINGS.customStemDir) == "" then
         if OS == "Windows" and progressState.windowOpen then
@@ -26752,17 +26764,6 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
         isProcessingActive = false
         return
     end
-    if tostring(MAIN_CONTEXT.effectiveSettings(SETTINGS, plusSpec and workflowModeState or nil).stemFileDestination or "temp") == "project_media"
-        and not HELPERS.getProjectMediaDir() then
-        if OS == "Windows" and progressState.windowOpen then
-            closeProcessingWindow()
-        end
-        showMessage(HELPERS.getStemFilesWarningTitle(), HELPERS.getStemFilesProjectUnavailableWarning(), "warning")
-        setWorkflowContextForRun(nil)
-        isProcessingActive = false
-        return
-    end
-
     -- Save playback state to restore after processing
     savedPlaybackState = reaper.GetPlayState()
     debugLog("Saved playback state: " .. tostring(savedPlaybackState))
@@ -27362,6 +27363,8 @@ main = function()
         reaper.GetExtState(EXT_SECTION, "quick_run") == "1" or
         reaper.GetExtState(EXT_SECTION, "quick_command") ~= ""
     ))
+
+    HELPERS.suppressStoragePrompt = quickRunRequested
 
     -- Check if STEMwerk window is already open - if so, just bring it to focus
     if not quickRunRequested and not skipExistingWindowCheckOnce and reaper.JS_Window_Find then

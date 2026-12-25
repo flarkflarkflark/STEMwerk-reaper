@@ -32,7 +32,7 @@ for _, setting in ipairs({'deleteOriginal','deleteOriginalTrack','muteOriginal',
     check(M.assertNewTracksOnly(s)==false, setting .. ' rejected')
 end
 check(M.assertNewTracksOnly({createNewTracks=false,stemFileDestination='temp'})==false, 'in place rejected')
-check(M.assertNewTracksOnly({createNewTracks=true,stemFileDestination='custom'})==false, 'custom destination rejected')
+check(M.assertNewTracksOnly({createNewTracks=true,stemFileDestination='custom'})==true, 'custom destination accepted')
 
 local function mock(opts)
     opts=opts or {}

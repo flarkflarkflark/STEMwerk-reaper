@@ -350,16 +350,16 @@ end
 
 function HELPERS.getStemFilesTempTooltip()
     local lang = HELPERS.getUiLanguageCode()
-    if lang == "nl" then return "Bewaar de gemaakte stemfiles in de tijdelijke STEMwerk-map." end
-    if lang == "de" then return "Speichert die erzeugten Stem-Dateien im temporären STEMwerk-Ordner." end
-    return "Keep generated stem files in STEMwerk temp folders."
+    if lang == "nl" then return "Bewaar de gemaakte stemfiles in de tijdelijke STEMwerk-map. Let op: Temp kan geleegd worden; het project is deze stems dan kwijt." end
+    if lang == "de" then return "Speichert die erzeugten Stem-Dateien im temporären STEMwerk-Ordner. Achtung: Temp kann geleert werden; dann fehlen dem Projekt diese Stems." end
+    return "Keep generated stem files in STEMwerk temp folders. Warning: Temp can be emptied; the project then loses these stems."
 end
 
 function HELPERS.getStemFilesProjectTooltip()
     local lang = HELPERS.getUiLanguageCode()
-    if lang == "nl" then return "Verplaats de gemaakte stemfiles eerst naar de huidige REAPER-projectmap en importeer ze daarna." end
-    if lang == "de" then return "Verschiebt die erzeugten Stem-Dateien zuerst in den aktuellen REAPER-Projektordner und importiert sie dann." end
-    return "Move generated stem files to the current REAPER project path before importing."
+    if lang == "nl" then return "Verplaats de gemaakte stemfiles eerst naar de huidige REAPER-projectmap en importeer ze daarna. Zolang het project niet is opgeslagen blijven ze in Temp." end
+    if lang == "de" then return "Verschiebt die erzeugten Stem-Dateien zuerst in den aktuellen REAPER-Projektordner und importiert sie dann. Solange das Projekt nicht gespeichert ist, bleiben sie in Temp." end
+    return "Move generated stem files to the current REAPER project path before importing. Until the project is saved they stay in Temp."
 end
 
 function HELPERS.getStemFilesCustomTooltip()
@@ -388,13 +388,6 @@ function HELPERS.getStemFilesMissingCustomWarning()
     if lang == "nl" then return "Stel eerst een eigen stemmap in, of zet Stem files terug op Temp/Project." end
     if lang == "de" then return "Zuerst einen eigenen Stem-Ordner festlegen, oder Stem-Dateien auf Temp/Projekt zurücksetzen." end
     return "Set a custom stem folder first, or switch Stem files back to Temp/Project."
-end
-
-function HELPERS.getStemFilesProjectUnavailableWarning()
-    local lang = HELPERS.getUiLanguageCode()
-    if lang == "nl" then return "Project is niet beschikbaar voor dit project. Sla het project eerst op, of gebruik Temp/Custom." end
-    if lang == "de" then return "Projekt ist für dieses Projekt nicht verfügbar. Projekt zuerst speichern, oder Temp/Custom verwenden." end
-    return "Project is unavailable for this project. Save the project first, or use Temp/Custom."
 end
 
 function HELPERS.getNoAudibleTargetsTitle()
@@ -447,7 +440,16 @@ function HELPERS.getSelectionMonitorPrompt()
     return "Start", "Select audio in REAPER"
 end
 
+-- REAPER reports its default recording folder as the path of a project that
+-- has never been saved, so only the project file name tells them apart.
+function HELPERS.isProjectSaved()
+    if not (reaper and reaper.EnumProjects) then return true end
+    local _, projectFile = reaper.EnumProjects(-1, "")
+    return type(projectFile) == "string" and projectFile ~= ""
+end
+
 function HELPERS.getProjectMediaDir()
+    if not HELPERS.isProjectSaved() then return nil end
     local projectPath = nil
     if reaper and reaper.GetProjectPathEx then
         local ok, result = pcall(reaper.GetProjectPathEx, 0, "")
@@ -505,7 +507,10 @@ function HELPERS.makeUniqueFilePath(dir, baseName, ext)
     return candidate
 end
 
+-- Copies to a new file only, and reports success only for a complete copy: a
+-- full disk can show up at write time, at close, or not at all.
 function HELPERS.copyFile(src, dst)
+    if helperFileExists(dst) then return false end
     local inFile = io.open(src, "rb")
     if not inFile then return false end
     local outFile = io.open(dst, "wb")
@@ -513,27 +518,126 @@ function HELPERS.copyFile(src, dst)
         inFile:close()
         return false
     end
-    local data = inFile:read("*all")
-    inFile:close()
-    if not data then
-        outFile:close()
-        os.remove(dst)
-        return false
+    local copied, complete = 0, true
+    while true do
+        local chunk = inFile:read(1048576)
+        if not chunk then break end
+        if not outFile:write(chunk) then
+            complete = false
+            break
+        end
+        copied = copied + #chunk
     end
-    outFile:write(data)
-    outFile:close()
-    return true
+    local size = inFile:seek("end")
+    inFile:close()
+    if not outFile:close() then complete = false end
+    if complete then
+        local written = io.open(dst, "rb")
+        complete = written ~= nil and copied == size and written:seek("end") == size
+        if written then written:close() end
+    end
+    if not complete then os.remove(dst) end
+    return complete
 end
 
+-- Never overwrites, and keeps the original unless the new file is complete.
 function HELPERS.moveFile(src, dst)
     if src == dst then return true end
-    local ok = os.rename(src, dst)
-    if ok then return true end
+    if helperFileExists(dst) then return false end
+    if os.rename(src, dst) then return true end
     if HELPERS.copyFile(src, dst) then
         os.remove(src)
         return true
     end
     return false
+end
+
+-- What the user has to know about where the stems of this run ended up.
+local storageNotes = {}
+
+function HELPERS.resetStorageNotes()
+    storageNotes = {}
+end
+
+function HELPERS.takeStorageNoteLines()
+    local notes = storageNotes
+    storageNotes = {}
+    local lines = {}
+    if notes.unsaved then lines[#lines + 1] = T("stem_storage_unsaved_note") end
+    if notes.failed then
+        lines[#lines + 1] = T("stem_storage_move_failed_note") .. " " .. table.concat(notes.failed, ", ")
+    end
+    return lines
+end
+
+-- Moves each listed stem to the chosen storage folder. Returns a complete map:
+-- a stem that could not be moved keeps the path it has now.
+function HELPERS.relocateStems(stems, entries, sourceTrackName, sourceItemName)
+    local relocated, moved = {}, {}
+    for key, path in pairs(stems) do relocated[key] = path end
+    local finalDir = HELPERS.resolveFinalStemOutputDir()
+    if not finalDir or finalDir == "" then
+        if tostring(SETTINGS.stemFileDestination) == "project_media" then storageNotes.unsaved = true end
+        return relocated, moved
+    end
+
+    C.makeDir(finalDir)
+    for _, entry in ipairs(entries) do
+        local src = stems[entry.key]
+        if src then
+            local names = HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, entry.name)
+            local dst = HELPERS.makeUniqueFilePath(finalDir, names.takeName, ".wav")
+            if HELPERS.moveFile(src, dst) then
+                relocated[entry.key] = dst
+                moved[#moved + 1] = dst
+            else
+                storageNotes.failed = storageNotes.failed or {}
+                table.insert(storageNotes.failed, src)
+                SW_LOG.logExecResult("stem_storage_move_failed", nil, "source=" .. tostring(src))
+            end
+        end
+    end
+    return relocated, moved
+end
+
+-- Vocals HQ and De-Reverb: move the validated stems before they are imported.
+function HELPERS.relocateValidatedStems(stems, sourceItem, entries)
+    local trackName, itemName = HELPERS.getStemNamingContextForItem(sourceItem, "Selection", "Selection")
+    local wanted = {}
+    for _, entry in ipairs(entries) do
+        if entry.selected ~= false then wanted[#wanted + 1] = { key = entry.id, name = entry.name } end
+    end
+    DEREVERB_IMPORT.relocateApprovedStems(stems, function(current)
+        return (HELPERS.relocateStems(current, wanted, trackName, itemName))
+    end)
+end
+
+-- A stored Temp choice is never changed without asking; it is asked once.
+function HELPERS.markStorageChoiceMade()
+    reaper.SetExtState(EXT_SECTION, "stemStorageChoiceMade", "1", true)
+end
+
+function HELPERS.storagePromptModal()
+    if HELPERS.suppressStoragePrompt
+        or reaper.GetExtState(EXT_SECTION, "stemFileDestination") ~= "temp"
+        or reaper.GetExtState(EXT_SECTION, "stemStorageChoiceMade") == "1" then
+        return nil
+    end
+    local function answer(destination)
+        SETTINGS.stemFileDestination = destination
+        reaper.SetExtState(EXT_SECTION, "stemFileDestination", destination, true)
+        HELPERS.markStorageChoiceMade()
+    end
+    return {
+        mode = "storage_prompt",
+        title = T("stem_storage_prompt_title"),
+        message = T("stem_storage_prompt_body"),
+        okText = T("stem_storage_prompt_switch"),
+        cancelText = T("stem_storage_prompt_keep"),
+        icon = "warning",
+        onSubmit = function() answer("project_media") end,
+        onCancel = function() answer("temp") end,
+    }
 end
 
 function HELPERS.getStemNamingContextForItem(item, fallbackTrackName, fallbackItemName)
@@ -556,34 +660,16 @@ function HELPERS.getStemNamingContextForItem(item, fallbackTrackName, fallbackIt
 end
 
 function HELPERS.finalizeStemFiles(stems, sourceTrackName, sourceItemName, stemSet)
-    local finalDir = HELPERS.resolveFinalStemOutputDir()
-    if not finalDir or finalDir == "" then
-        return stems, nil
-    end
-
-    C.makeDir(finalDir)
-    local moved = {}
-    local relocated = {}
     -- Iterate the stem set resolved from the validated output map when given,
     -- not the mutable global STEMS: a mid-run settings reload can swap the
     -- global set (e.g. drumkit -> standard), which would silently discard
     -- already validated output paths from the import handoff.
     local set = (type(stemSet) == "table" and #stemSet > 0) and stemSet or STEMS
+    local entries = {}
     for _, stem in ipairs(set) do
-        local key = stem.name:lower()
-        local src = stems[key]
-        if src then
-            local names = HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, stem.name)
-            local dst = HELPERS.makeUniqueFilePath(finalDir, names.takeName, ".wav")
-            if HELPERS.moveFile(src, dst) then
-                relocated[key] = dst
-                moved[#moved + 1] = dst
-            else
-                relocated[key] = src
-            end
-        end
+        entries[#entries + 1] = { key = stem.name:lower(), name = stem.name }
     end
-    return relocated, moved
+    return HELPERS.relocateStems(stems, entries, sourceTrackName, sourceItemName)
 end
 
 function HELPERS.refreshImportedMediaItems(items, sourcePaths)

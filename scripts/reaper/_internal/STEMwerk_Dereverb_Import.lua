@@ -193,10 +193,23 @@ function M.assertNewTracksOnly(settings)
         or settings.muteSelection or settings.deleteSelection then
         return false, "dereverb_destructive_mode_rejected"
     end
-    if settings.stemFileDestination ~= "temp" then
-        return false, "dereverb_destination_unsupported"
-    end
     return true, "ok"
+end
+
+-- Moves validated stems to the chosen storage folder. The single-use approval
+-- follows the files, so a map that was not approved is still refused.
+function M.relocateApprovedStems(stems, relocate)
+    local approval = approvedMaps[stems]
+    if not approval then return false end
+    for key, path in pairs(approval) do
+        if stems[key] ~= path then return false end
+    end
+    local moved = relocate(stems)
+    for key, path in pairs(approval) do
+        local target = moved and moved[key] or path
+        stems[key], approval[key] = target, target
+    end
+    return true
 end
 
 -- Transaction-safe import of exactly two stems onto two NEW tracks.

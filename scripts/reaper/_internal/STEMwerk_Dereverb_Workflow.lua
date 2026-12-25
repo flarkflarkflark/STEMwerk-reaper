@@ -245,7 +245,6 @@ M.PLUS_MIN_OVERLAP_SEC = 1 / 100
 function M.plusSettingsContract(settings)
     settings = settings or {}
     if settings.createNewTracks ~= true then return nil, "plus_requires_new_tracks" end
-    if settings.stemFileDestination ~= "temp" then return nil, "plus_requires_temp_storage" end
     local suppressed = {}
     for _, key in ipairs(M.PLUS_SUPPRESSED_SETTINGS) do
         if settings[key] then suppressed[#suppressed + 1] = key end

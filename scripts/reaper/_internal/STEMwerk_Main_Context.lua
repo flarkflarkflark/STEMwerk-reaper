@@ -105,7 +105,7 @@ function M.controls(id, uiMode)
         device = true,
         outputMode = advanced and normalLike,
         grouping = advanced and normalLike,
-        storage = advanced and normalLike,
+        storage = advanced,
         fixedOutput = advanced and (fam == "plus"),
         after = advanced,
         afterDestructive = advanced and normalLike,
@@ -125,8 +125,7 @@ local function normalizeGrouping(v)
 end
 
 -- Settings as the selected workflow will actually use them. The Plus importer
--- supports New Tracks with Temp storage only, one track set per job, and no
--- folder; those values are fixed here instead of being refused later or
+-- supports New Tracks only, one track set per job, and no folder; those values are fixed here instead of being refused later or
 -- silently ignored. Destructive Plus options are left for the existing Plus
 -- contract, which suppresses and reports them.
 function M.effectiveSettings(settings, id)
@@ -136,7 +135,6 @@ function M.effectiveSettings(settings, id)
     eff.outputGrouping = normalizeGrouping(eff.outputGrouping)
     if fam == "plus" then
         eff.createNewTracks = true
-        eff.stemFileDestination = "temp"
         eff.outputGrouping = "per_item"
         eff.createFolder = false
         eff.postProcessTakes = "none"

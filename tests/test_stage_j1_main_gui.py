@@ -436,7 +436,8 @@ def test_control_matrix(pure):
     for wf in ("vocals_hq", "vocal_dereverb"):
         adv = c[f"{wf}:advanced"]
         assert adv["fixedOutput"] and adv["modelInfo"] and adv["after"]
-        for key in ("outputMode", "grouping", "storage", "folder", "afterDestructive", "processing", "tempFiles",
+        assert adv["storage"], wf
+        for key in ("outputMode", "grouping", "folder", "afterDestructive", "processing", "tempFiles",
                     "modelChoice", "presets"):
             assert not adv[key], (wf, key)
 
@@ -444,7 +445,7 @@ def test_control_matrix(pure):
 def test_effective_options_normalize_only_plus(pure):
     for wf in ("vocals_hq", "vocal_dereverb"):
         eff = pure["eff"][wf]["eff"]
-        assert eff["createNewTracks"] is True and eff["stemFileDestination"] == "temp"
+        assert eff["createNewTracks"] is True and eff["stemFileDestination"] == "custom"
         assert eff["createFolder"] is False and eff["outputGrouping"] == "per_item" and eff["postProcessTakes"] == "none"
         assert eff["deleteOriginal"] is True  # left for the Plus contract, which suppresses and reports it
         assert pure["eff"][wf]["opts"]["source"] == "kept" and pure["eff"][wf]["rawUnchanged"]
@@ -612,7 +613,7 @@ def test_start_validation_uses_effective_workflow_options(tmp_path):
 def test_dispatch_and_footer_use_effective_settings():
     src = MAIN.read_text(encoding="utf-8")
     assert "DEREVERB_WORKFLOW.plusSettingsContract(\n                MAIN_CONTEXT.effectiveSettings(SETTINGS, workflowModeState))" in src
-    assert src.count("MAIN_CONTEXT.effectiveSettings(SETTINGS, plusSpec and workflowModeState or nil).stemFileDestination") == 2
+    assert src.count("MAIN_CONTEXT.effectiveSettings(SETTINGS, plusSpec and workflowModeState or nil).stemFileDestination") == 1
     assert "local footerSettings = MAIN_CONTEXT.effectiveSettings(SETTINGS)" in src
     assert '"Auto (GPU)"' not in src
     assert 'elseif char == 53 and SETTINGS.model == "htdemucs_6s"' not in src

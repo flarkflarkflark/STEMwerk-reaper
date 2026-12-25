@@ -36,10 +36,10 @@ check(c and #c.suppressed == 3 and not c.muteItems, 'destructive options suppres
 
 local _, r1 = W.plusSettingsContract({ createNewTracks = false, stemFileDestination = 'temp' })
 check(r1 == 'plus_requires_new_tracks', 'In-place gives a specific reason')
-local _, r2 = W.plusSettingsContract({ createNewTracks = true, stemFileDestination = 'custom' })
-check(r2 == 'plus_requires_temp_storage', 'custom storage gives a specific reason')
-local _, r3 = W.plusSettingsContract({ createNewTracks = true, stemFileDestination = 'project_media' })
-check(r3 == 'plus_requires_temp_storage', 'project storage gives a specific reason')
+local r2 = W.plusSettingsContract({ createNewTracks = true, stemFileDestination = 'custom' })
+check(r2 ~= nil, 'custom storage is accepted')
+local r3 = W.plusSettingsContract({ createNewTracks = true, stemFileDestination = 'project_media' })
+check(r3 ~= nil, 'project storage is accepted')
 
 local frozen = { createNewTracks = true, stemFileDestination = 'temp', deleteOriginal = true }
 W.plusSettingsContract(frozen)
