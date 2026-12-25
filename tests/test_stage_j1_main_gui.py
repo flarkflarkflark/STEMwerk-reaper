@@ -7,6 +7,7 @@ REAPER/gfx APIs, draw the real Main columns and record every drawn string.
 
 import itertools
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -239,6 +240,12 @@ elseif mode == "summary" then
     case("plus_hidden_inplace_delete", "vocals_hq", with({ createNewTracks = false, stemFileDestination = "custom",
         deleteOriginal = true, createFolder = true }))
     case("plus_mute_original", "vocal_dereverb", with({ muteOriginal = true }))
+    -- "Project" means the project folder only once the project has a file.
+    case("normal_project_unsaved", "normal_fast", with({ stemFileDestination = "project_media" }))
+    case("plus_project_unsaved", "vocals_hq", with({ stemFileDestination = "project_media" }))
+    reaper.EnumProjects = function() return 0, "/projects/song.rpp" end
+    case("normal_project_saved", "normal_fast", with({ stemFileDestination = "project_media" }))
+    case("plus_project_saved", "vocals_hq", with({ stemFileDestination = "project_media" }))
     out.cases = cases
 elseif mode == "source_actions" then
     local answer, prompts = 7, {}
@@ -346,12 +353,18 @@ elseif mode == "canstart" then
     clearDialogWorkflowSelection(); SETTINGS.model = "htdemucs"
     SETTINGS.createNewTracks, SETTINGS.stemFileDestination, SETTINGS.customStemDir = false, "custom", ""
     out.normal_custom_without_dir = canStartProcessingFromDialog()
+    out.normal_custom_modal = GUI.modal and GUI.modal.title or "none"
     GUI.modal = nil
     RUNTIME_PLUS_DEVICES = { vocals_hq = { { id = "cpu", name = "CPU", identity = "cpu", type = "cpu" } } }
     DEREVERB_WORKFLOW.selectPlusWorkflow("vocals_hq")
     out.plus_custom_without_dir = canStartProcessingFromDialog()
     out.plus_modal = GUI.modal and GUI.modal.title or "none"
     GUI.modal = nil
+    SETTINGS.customStemDir = stateDir
+    out.plus_custom_with_dir = canStartProcessingFromDialog()
+    out.plus_custom_with_dir_modal = GUI.modal and GUI.modal.title or "none"
+    GUI.modal = nil
+    SETTINGS.customStemDir = ""
     local _, reasonRaw = DEREVERB_WORKFLOW.plusSettingsContract(SETTINGS)
     local contractEff = DEREVERB_WORKFLOW.plusSettingsContract(MAIN_CONTEXT.effectiveSettings(SETTINGS, "vocals_hq"))
     out.plus_raw_reason = reasonRaw
@@ -365,7 +378,9 @@ print("J1RESULT " .. J1_JSON(out))
 def _lua(script: str, *args: str) -> str:
     if not LUA:
         pytest.skip("Lua interpreter unavailable")
-    res = subprocess.run([LUA, "-", *args], input=script, capture_output=True, text=True, timeout=60, check=False)
+    # Component readiness honours this variable; another test leaving it behind must not change what is drawn.
+    env = {k: v for k, v in os.environ.items() if k != "AUDIO_SEPARATOR_MODEL_DIR"}
+    res = subprocess.run([LUA, "-", *args], input=script, capture_output=True, text=True, timeout=60, check=False, env=env)
     assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
     return res.stdout
 
@@ -543,10 +558,11 @@ def test_rendered_main_matches_workflow_matrix(tmp_path, combo):
         if wf in ("vocals_hq", "vocal_dereverb"):
             assert "RoFormer HQ" in adv and "RoFormer HQ" not in simple
             assert ("De-Reverb HQ" in adv) is (wf == "vocal_dereverb")
-            for hidden in ("In-place", "Per item", "Per track", "Project", "Custom", "Folder", "Delete original",
+            for hidden in ("In-place", "Per item", "Per track", "Folder", "Delete original",
                            "Delete track", "Parallel", "Fast", "Karaoke (K)"):
                 assert hidden not in adv, (wf, hidden)
-            assert {"New tracks", "Temp folder", "Mute original", "Mute track"} <= adv
+            # Plus honors the same three storage choices as Normal.
+            assert {"New tracks", "Temp folder", "Project", "Custom", "Mute original", "Mute track"} <= adv
             assert "\u2022 Original kept" in simple and "\u2022 Folder" not in simple
 
 
@@ -562,15 +578,19 @@ def test_simple_summary_reflects_effective_configuration(tmp_path):
     assert not any("Folder" in x for x in lines("normal_inplace_explode"))
     dl = lines("normal_delete_track_folder_pertrack")
     assert {"New tracks", "Delete track", "Folder", "Per track", "Stem colours: off"} <= dl
-    assert any(x.startswith("Storage: ") and x != "Storage: Temp folder" for x in dl)
+    assert "Storage: Temp folder" in dl  # project storage, but the project has no file yet
     assert cases["normal_delete_track_folder_pertrack"]["opts"]["destructive"] is True
     assert {"New tracks", "Mute track"} <= lines("kit_mute_track_custom")
-    assert any(x.startswith("Storage: ") and x != "Storage: Temp folder" for x in lines("kit_mute_track_custom"))
-    # Plus: hidden In-place/Custom/Folder/Delete are not applied, so not listed;
-    # the Plus importer does honor the colour mode.
+    assert "Storage: Custom" in lines("kit_mute_track_custom")
+    # Plus: hidden In-place/Folder/Delete are not applied, so not listed; the
+    # Plus importer does honor the storage choice and the colour mode.
     pl = lines("plus_hidden_inplace_delete")
-    assert pl == {"New tracks", "Storage: Temp folder", "Original kept", "Stem colours: tracks + items"}
+    assert pl == {"New tracks", "Storage: Custom", "Original kept", "Stem colours: tracks + items"}
     assert lines("plus_mute_original") == {"New tracks", "Storage: Temp folder", "Mute original", "Stem colours: tracks + items"}
+    for name in ("normal_project_unsaved", "plus_project_unsaved"):
+        assert lines(name) == {"New tracks", "Storage: Temp folder", "Original kept", "Stem colours: tracks + items"}, name
+    for name in ("normal_project_saved", "plus_project_saved"):
+        assert lines(name) == {"New tracks", "Storage: Project", "Original kept", "Stem colours: tracks + items"}, name
 
 
 @pytest.mark.parametrize("ext,expected", [
@@ -605,7 +625,9 @@ def test_start_validation_uses_effective_workflow_options(tmp_path):
     assert out["direct_with_unavailable_normal_model"] is True and out.get("direct_modal") is None
     assert out["normal_with_unavailable_model"] is False
     assert out["normal_custom_without_dir"] is False
-    assert out["plus_custom_without_dir"] is True and out["plus_modal"] == "none"
+    # Plus now stores where the user chose, so it needs a folder for Custom too.
+    assert out["plus_custom_without_dir"] is False and out["plus_modal"] == out["normal_custom_modal"]
+    assert out["plus_custom_with_dir"] is True and out["plus_custom_with_dir_modal"] == "none"
     assert out["plus_raw_reason"] == "plus_requires_new_tracks"
     assert out["plus_effective_ok"] is True and out["plus_settings_preserved"] is True
 
