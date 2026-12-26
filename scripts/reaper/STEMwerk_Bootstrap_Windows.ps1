@@ -361,6 +361,249 @@ function LogStatusDetail([string]$Message) {
     LogProgress ("STEMWERK_STATUS detail=" + $Message)
 }
 
+function Test-SetupCancelRequested {
+    return [bool]($env:STEMWERK_CANCEL_FILE -and (Test-Path -LiteralPath $env:STEMWERK_CANCEL_FILE))
+}
+
+# What the install page shows while a file comes in: written whole, then moved into place.
+function Write-DownloadStatus([string]$Name, [long]$Received, [long]$Total) {
+    $path = $env:STEMWERK_DOWNLOAD_STATUS
+    if ([string]::IsNullOrWhiteSpace($path)) { return }
+    try {
+        [IO.File]::WriteAllText($path + ".tmp", ("FILE=$Name`r`nBYTES=$Received`r`nTOTAL=$Total`r`n"),
+            (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath ($path + ".tmp") -Destination $path -Force -ErrorAction Stop
+    } catch {
+    }
+}
+
+# Waits for one network operation; gives up when Setup is canceled or nothing arrives.
+function Wait-DownloadTask($Task, $Request, [int]$TimeoutSec) {
+    $quiet = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try { $done = $Task.Wait(200) } catch {
+            $inner = $_.Exception
+            while ($inner.InnerException -and -not ($inner -is [Net.WebException])) { $inner = $inner.InnerException }
+            throw $inner
+        }
+        if ($done) { return $Task.Result }
+        if (Test-SetupCancelRequested) {
+            $Request.Abort()
+            throw (New-Object OperationCanceledException("download_cancelled"))
+        }
+        if ($quiet.Elapsed.TotalSeconds -ge $TimeoutSec) {
+            $Request.Abort()
+            throw (New-Object Net.WebException("The download stopped responding.", [Net.WebExceptionStatus]::Timeout))
+        }
+    }
+}
+
+# Every file the bootstrap downloads itself comes through here. Invoke-WebRequest -OutFile in
+# Windows PowerShell is many times slower than the connection. The caller removes what a
+# failed or canceled download left behind.
+function Invoke-StemwerkDownload([string]$Url, [string]$TargetPath, [string]$Name, [int]$TimeoutSec = 120, [int]$MaximumRedirection = 5) {
+    if (Test-SetupCancelRequested) { throw (New-Object OperationCanceledException("download_cancelled")) }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $request = [Net.WebRequest]::Create($Url)
+    $request.UserAgent = "STEMwerk-Setup"
+    $request.MaximumAutomaticRedirections = $MaximumRedirection
+    $request.Proxy = [Net.WebRequest]::GetSystemWebProxy()
+    $request.Proxy.Credentials = [Net.CredentialCache]::DefaultCredentials
+    $response = $null
+    $source = $null
+    $target = $null
+    try {
+        $response = Wait-DownloadTask $request.GetResponseAsync() $request $TimeoutSec
+        $total = [long]$response.ContentLength
+        $source = $response.GetResponseStream()
+        $target = New-Object IO.FileStream($TargetPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        $buffer = New-Object byte[] 262144
+        $received = [long]0
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $shown = [Diagnostics.Stopwatch]::StartNew()
+        Write-DownloadStatus $Name 0 $total
+        while ($true) {
+            $count = Wait-DownloadTask $source.ReadAsync($buffer, 0, $buffer.Length) $request $TimeoutSec
+            if ($count -le 0) { break }
+            $target.Write($buffer, 0, $count)
+            $received += $count
+            if ($shown.ElapsedMilliseconds -ge 300) {
+                if (Test-SetupCancelRequested) {
+                    $request.Abort()
+                    throw (New-Object OperationCanceledException("download_cancelled"))
+                }
+                Write-DownloadStatus $Name $received $total
+                $shown.Restart()
+            }
+        }
+        if ($total -ge 0 -and $received -ne $total) {
+            throw (New-Object Net.WebException("The download ended early.", [Net.WebExceptionStatus]::ReceiveFailure))
+        }
+        $seconds = [Math]::Max(0.001, $clock.Elapsed.TotalSeconds)
+        LogLine ("Downloaded {0}: {1} bytes in {2:N1} s ({3:N1} MB/s)" -f $Name, $received, $seconds, ($received / 1e6 / $seconds))
+        return [int]$response.StatusCode
+    } finally {
+        if ($target) { $target.Dispose() }
+        if ($source) { $source.Dispose() }
+        if ($response) { $response.Dispose() }
+        if ($env:STEMWERK_DOWNLOAD_STATUS) {
+            Remove-Item -LiteralPath $env:STEMWERK_DOWNLOAD_STATUS -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# True only for a file with a valid signature from exactly this publisher.
+function Test-SignedBy([string]$Path, [string]$Publisher) {
+    try {
+        Import-Module (Join-Path $PSHOME "Modules\Microsoft.PowerShell.Security") -ErrorAction SilentlyContinue
+        $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+    } catch {
+        LogLine ("Signature check could not run: " + $_.Exception.Message)
+        return $false
+    }
+    $subject = if ($signature.SignerCertificate) { [string]$signature.SignerCertificate.Subject } else { "" }
+    LogLine ("Signature of " + (Split-Path -Leaf $Path) + ": " + $signature.Status + " " + $subject)
+    $pattern = '(^|,\s*)O="?' + [regex]::Escape($Publisher) + '"?(,|$)'
+    return ([string]$signature.Status -eq "Valid" -and $subject -cmatch $pattern)
+}
+
+# Loads the Visual C++ files themselves, the way PyTorch will. The registry has said "installed"
+# while all four files were filled with zeros; it is only extra information.
+function Test-VisualCppRuntime {
+    $directory = $env:STEMWERK_VCPP_DIR
+    if (-not $directory) {
+        # A 32-bit process is shown the 32-bit folder in place of System32.
+        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+            return @{ State = "unknown"; Version = ""; Files = "" }
+        }
+        $directory = Join-Path $env:windir "System32"
+    }
+    try {
+        Add-Type -Namespace StemwerkSetup -Name Loader -ErrorAction Stop -MemberDefinition @"
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern System.IntPtr LoadLibraryExW(string name, System.IntPtr reserved, uint flags);
+[DllImport("kernel32.dll")] public static extern bool FreeLibrary(System.IntPtr module);
+[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);
+"@
+    } catch {
+        LogLine ("Visual C++ load test could not run: " + $_.Exception.Message)
+        return @{ State = "unknown"; Version = ""; Files = "" }
+    }
+    # No Windows error box for a damaged file.
+    [void][StemwerkSetup.Loader]::SetErrorMode(0x8001)
+    $missing = @()
+    $damaged = @()
+    $version = [version]"0.0"
+    foreach ($name in "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "vcomp140.dll") {
+        $path = Join-Path $directory $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $missing += $name; continue }
+        $module = [StemwerkSetup.Loader]::LoadLibraryExW($path, [IntPtr]::Zero, 8)
+        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($module -eq [IntPtr]::Zero) {
+            LogLine ("Visual C++ file does not load: " + $name + " error=" + $code)
+            $damaged += $name
+            continue
+        }
+        [void][StemwerkSetup.Loader]::FreeLibrary($module)
+        if ($name -eq "msvcp140.dll") {
+            $info = (Get-Item -LiteralPath $path).VersionInfo
+            $version = New-Object Version($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+        }
+    }
+    $state = if ($damaged.Count -gt 0) { "damaged" }
+        elseif ($missing.Count -gt 0) { "missing" }
+        elseif ($version -lt [version]"14.40.0.0") { "old" }
+        else { "ok" }
+    return @{ State = $state; Version = [string]$version; Files = (@($damaged) + @($missing)) -join "," }
+}
+
+function Get-VisualCppRegistryVersion {
+    foreach ($path in "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64",
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\X64") {
+        try {
+            $entry = Get-ItemProperty -Path $path -ErrorAction Stop
+            if ($entry.Installed -eq 1) { return [version](([string]$entry.Version) -replace '^v', '') }
+        } catch {
+        }
+    }
+    return $null
+}
+
+# Repair when this version, or a newer one, is already registered but its files do not load.
+function Get-VisualCppAction([version]$Registered, [version]$Package) {
+    if ($Registered -and $Package -and $Registered -ge $Package) { return "/repair" }
+    return "/install"
+}
+
+function Get-VisualCppOutcome([int]$ExitCode) {
+    if ($ExitCode -eq 0 -or $ExitCode -eq 1638) { return "installed" }
+    if ($ExitCode -eq 3010 -or $ExitCode -eq 1641) { return "restart" }
+    # The person said no to Windows, or closed Microsoft's window.
+    if (@(1602, 1223, -2147023294, -2147023673) -contains $ExitCode) { return "refused" }
+    return "failed"
+}
+
+# Downloads Microsoft's package, checks who signed it and runs it. Only a new load test decides
+# whether it helped.
+function Install-VisualCppRuntime([string]$Url = "https://aka.ms/vc14/vc_redist.x64.exe") {
+    $folder = Join-Path $RuntimeBase "bin"
+    $partial = Join-Path $folder "vc_redist.x64.exe.partial"
+    $package = Join-Path $folder "vc_redist.x64.exe"
+    try {
+        [void][IO.Directory]::CreateDirectory($folder)
+        Invoke-StemwerkDownload $Url $partial "vc_redist.x64.exe" | Out-Null
+        if (-not (Test-SignedBy $partial "Microsoft Corporation")) { return "bad_signature" }
+        Move-Item -LiteralPath $partial -Destination $package -Force -ErrorAction Stop
+    } catch {
+        if ($_.Exception -is [OperationCanceledException]) { return "cancelled" }
+        LogLine ("Visual C++ download failed: " + $_.Exception.Message)
+        return "download_failed"
+    } finally {
+        Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+    }
+    $info = (Get-Item -LiteralPath $package).VersionInfo
+    $packageVersion = New-Object Version($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+    $action = Get-VisualCppAction (Get-VisualCppRegistryVersion) $packageVersion
+    LogLine ("Visual C++ package " + $packageVersion + ": " + $action)
+    Write-DownloadStatus "vc_redist.x64.exe /run" 0 0
+    try {
+        $process = Start-Process -FilePath $package -ArgumentList $action, "/passive", "/norestart" -PassThru -Wait -ErrorAction Stop
+        LogLine ("Visual C++ package exit=" + $process.ExitCode)
+        return (Get-VisualCppOutcome $process.ExitCode)
+    } catch {
+        LogLine ("Visual C++ package did not start: " + $_.Exception.Message)
+        return "refused"
+    } finally {
+        Remove-Item -LiteralPath $package -Force -ErrorAction SilentlyContinue
+        if ($env:STEMWERK_DOWNLOAD_STATUS) {
+            Remove-Item -LiteralPath $env:STEMWERK_DOWNLOAD_STATUS -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# Setup asks these two before it downloads anything; the answer goes to -StateFile.
+if ($Mode -eq "vcpp-check" -or $Mode -eq "vcpp-install") {
+    $lines = @()
+    # Setup waits for the answer file, so it is written whatever happens.
+    try {
+        if ($Mode -eq "vcpp-install") {
+            $env:STEMWERK_CANCEL_FILE = Join-Path $RuntimeBase "state\installer_cancel.flag"
+            $env:STEMWERK_DOWNLOAD_STATUS = Join-Path $RuntimeBase "logs\download_status.env"
+            $lines += "INSTALL=" + (Install-VisualCppRuntime)
+        }
+        $check = Test-VisualCppRuntime
+        $lines += "STATE=" + $check.State
+        $lines += "VERSION=" + $check.Version
+        $lines += "FILES=" + $check.Files
+    } catch {
+        LogLine ("Visual C++ step failed: " + $_.Exception.Message)
+    } finally {
+        LogLine ("Visual C++ check: " + ($lines -join " ") + " registry=" + (Get-VisualCppRegistryVersion))
+        [IO.File]::WriteAllLines($StateFile, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    exit 0
+}
+
 function WriteBootstrapGuard([string]$GuardStatus, [string]$GuardReason, [string]$GuardPid) {
     if ([string]::IsNullOrWhiteSpace($RuntimeBase)) { return }
     $guardPath = Join-NormalizedWindowsPath $RuntimeBase @("state", "bootstrap.guard")
@@ -809,16 +1052,25 @@ function InstallPythonDirect {
             return $null
         }
     } else {
+        $partial = $pyInstaller + ".partial"
         try {
             LogProgress ("Downloading Python installer: " + $pythonInstallerUrl)
-            # -OutFile reads [ ] in a path as a wildcard.
-            if ($pyInstaller -match '[\[\]]') { (New-Object Net.WebClient).DownloadFile($pythonInstallerUrl, $pyInstaller) }
-            else { Invoke-WebRequest -Uri $pythonInstallerUrl -OutFile $pyInstaller -UseBasicParsing | Out-Null }
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $pyInstaller))
+            Invoke-StemwerkDownload $pythonInstallerUrl $partial $pythonInstallerFileName | Out-Null
+            if (-not (Test-SignedBy $partial "Python Software Foundation")) {
+                LogProgress "PYTHON_INSTALLER_SIGNATURE=invalid"
+                LogStatusDetail "The downloaded Python installer is not signed by the Python Software Foundation."
+                Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+                return $null
+            }
+            Move-Item -LiteralPath $partial -Destination $pyInstaller -Force -ErrorAction Stop
         } catch {
-            LogLine "Python download failed"
+            LogLine ("Python download failed: " + $_.Exception.Message)
+            Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
             return $null
         }
     }
+    if (Test-SetupCancelRequested) { return $null }
     LogProgress "Installing Python silently (per-user)"
     RunHidden $pyInstaller @("/quiet","InstallAllUsers=0","Include_test=0","Include_pip=1","PrependPath=0","Shortcuts=0") "Python installer" | Out-Null
     $p11 = Join-NormalizedWindowsPath $localAppData @("Programs", "Python", "Python311", "python.exe")
@@ -910,10 +1162,7 @@ function DownloadFfmpegArchive([string]$Url, [string]$TargetPath) {
         Remove-Item -LiteralPath $partialPath -Force -ErrorAction SilentlyContinue
         LogProgress ("FFMPEG_DOWNLOAD_ATTEMPT=" + $attempt + "/" + $maxAttempts)
         try {
-            $response = $null
-            if ($partialPath -match '[\[\]]') { (New-Object Net.WebClient).DownloadFile($Url, $partialPath) }
-            else { $response = Invoke-WebRequest -Uri $Url -OutFile $partialPath -UseBasicParsing -TimeoutSec 120 -MaximumRedirection 5 }
-            $httpStatus = if ($response -and $response.StatusCode) { [int]$response.StatusCode } else { 200 }
+            $httpStatus = Invoke-StemwerkDownload $Url $partialPath (Split-Path -Leaf $TargetPath) -TimeoutSec 120 -MaximumRedirection 5
             LogProgress ("FFMPEG_DOWNLOAD_HTTP_STATUS=" + $httpStatus)
             if (-not (Test-Path -LiteralPath $partialPath -PathType Leaf) -or (Get-Item -LiteralPath $partialPath).Length -lt 1MB) {
                 LogProgress "FFMPEG_DOWNLOAD_FAILURE_CLASS=partial_download"
@@ -930,6 +1179,11 @@ function DownloadFfmpegArchive([string]$Url, [string]$TargetPath) {
             LogProgress "FFMPEG_DOWNLOAD_STATUS=ok"
             return $true
         } catch {
+            if ($_.Exception -is [OperationCanceledException]) {
+                LogProgress "FFMPEG_DOWNLOAD_STATUS=cancelled"
+                Remove-Item -LiteralPath $partialPath -Force -ErrorAction SilentlyContinue
+                return $false
+            }
             $failure = GetFfmpegDownloadFailure $_.Exception
             LogProgress ("FFMPEG_DOWNLOAD_FAILURE_CLASS=" + $failure.Class)
             LogProgress ("FFMPEG_DOWNLOAD_HTTP_STATUS=" + $failure.HttpStatus)
@@ -2658,66 +2912,29 @@ function DownloadFileWithRetry([string]$Url, [string]$TargetPath, [string]$Label
     if ([string]::IsNullOrWhiteSpace($Url) -or [string]::IsNullOrWhiteSpace($TargetPath)) { return $false }
     $tmpPath = $TargetPath + ".part"
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-    $preferCurl = ($curl -and $MinimumBytes -ge 104857600)
-
-    if ($preferCurl) {
-        try {
-            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
-            LogProgress ("Downloading " + $Label + " with curl (preferred for large assets): " + $Url)
-            $curlExit = RunHidden $curl.Source @(
-                "-L",
-                "--fail",
-                "--retry", "3",
-                "--retry-delay", "5",
-                "--retry-all-errors",
-                "--connect-timeout", "30",
-                "--max-time", "1800",
-                "-o", $tmpPath,
-                $Url
-            ) ("Download " + $Label + " via curl")
-            if ($curlExit -ne 0) {
-                LogLine ("curl download failed for " + $Label + " exit=" + $curlExit + " url=" + $Url)
-                Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
-                return $false
-            }
-            if (-not (Test-Path -LiteralPath $tmpPath)) {
-                LogLine ("curl download missing output for " + $Label + " url=" + $Url)
-                return $false
-            }
-            $curlBytes = (Get-Item -LiteralPath $tmpPath).Length
-            if ($curlBytes -lt $MinimumBytes) {
-                LogLine ("curl download too small for " + $Label + " bytes=" + $curlBytes + " minimum=" + $MinimumBytes + " url=" + $Url)
-                Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
-                return $false
-            }
-            Move-Item -LiteralPath $tmpPath -Destination $TargetPath -Force
-            return $true
-        } catch {
-            LogLine ("curl download exception for " + $Label + ": " + $_.Exception.Message + " url=" + $Url)
-            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
-            return $false
-        }
-    }
 
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
             Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
             LogProgress ("Downloading " + $Label + " (attempt " + $attempt + "/3): " + $Url)
-            if ($tmpPath -match '[\[\]]') { (New-Object Net.WebClient).DownloadFile($Url, $tmpPath) }
-            else { Invoke-WebRequest -Uri $Url -OutFile $tmpPath -UseBasicParsing | Out-Null }
+            Invoke-StemwerkDownload $Url $tmpPath (Split-Path -Leaf $TargetPath) | Out-Null
             if ((Get-Item -LiteralPath $tmpPath).Length -lt $MinimumBytes) {
                 throw ("download_too_small:" + (Get-Item -LiteralPath $tmpPath).Length)
             }
             Move-Item -LiteralPath $tmpPath -Destination $TargetPath -Force
             return $true
         } catch {
-            LogLine ("Invoke-WebRequest failed for " + $Label + " attempt " + $attempt + ": " + $_.Exception.Message + " url=" + $Url)
+            if ($_.Exception -is [OperationCanceledException]) {
+                Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+                return $false
+            }
+            LogLine ("Download failed for " + $Label + " attempt " + $attempt + ": " + $_.Exception.Message + " url=" + $Url)
             Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
             Start-Sleep -Seconds ([Math]::Min(5 * $attempt, 15))
         }
     }
 
-    if ($curl) {
+    if ($curl -and -not (Test-SetupCancelRequested)) {
         try {
             Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
             LogProgress ("Retrying " + $Label + " with curl: " + $Url)
@@ -2728,7 +2945,7 @@ function DownloadFileWithRetry([string]$Url, [string]$TargetPath, [string]$Label
                 "--retry-delay", "5",
                 "--retry-all-errors",
                 "--connect-timeout", "30",
-                "--max-time", "300",
+                "--max-time", "1800",
                 "-o", $tmpPath,
                 $Url
             ) ("Download " + $Label + " via curl")

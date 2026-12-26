@@ -5045,11 +5045,12 @@ def test_windows_bootstrap_has_drumsep_directml_runtime_mode_and_state_fields():
     assert '$env:IMAGEIO_FFMPEG_EXE = $FfmpegPath' in script
     assert 'WriteDrumsepDirectmlState "error" "ok" "ffmpeg_missing"' in script
     assert '$drumsepModelCkptMinimumBytes = 104857600' in script
-    assert 'Downloading " + $Label + " with curl (preferred for large assets): ' in script
+    assert 'Invoke-StemwerkDownload $Url $tmpPath (Split-Path -Leaf $TargetPath)' in script
+    assert 'Retrying " + $Label + " with curl: ' in script
     assert '"--connect-timeout", "30"' in script
     assert '"--max-time", "1800"' in script
     assert 'curl download failed for " + $Label + " exit=' in script
-    assert 'Invoke-WebRequest failed for " + $Label + " attempt " + $attempt + ": " + $_.Exception.Message + " url=" + $Url' in script
+    assert 'Download failed for " + $Label + " attempt " + $attempt + ": " + $_.Exception.Message + " url=" + $Url' in script
 
 
 def test_windows_offline_drumsep_payload_builder_and_inno_wiring_present():

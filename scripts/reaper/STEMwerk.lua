@@ -10290,7 +10290,7 @@ function buildResultMessageLines()
                         stemsCreated,
                         stemWord
                     )
-                    or string.format(T("result_time_selection_created") or "%d stem %s created from time selection.", stemsCreated, stemWord)
+                    or string.format(T("result_time_selection_created") or "%d %s created from time selection.", stemsCreated, stemWord)
             else
                 local srcWord = drumKitCopy
                     and trPlural(sourceCount, "drumkit_result_source_item_one", "drumkit_result_source_item_many", "source item", "source items")
@@ -10304,10 +10304,13 @@ function buildResultMessageLines()
                 local count = data.count or 0
                 local trackWord = drumKitCopyActive
                     and trPlural(count, "footer_drum_track", "footer_drum_tracks", "drum track", "drum tracks")
-                    or trPlural(count, "footer_track", "footer_tracks", "track", "tracks")
+                    -- The time selection sentence has no "stem" of its own.
+                    or (data.mainKey == "result_time_selection_created"
+                        and trPlural(count, "result_stem_track_one", "result_stem_track_many", "stem track", "stem tracks")
+                        or trPlural(count, "footer_track", "footer_tracks", "track", "tracks"))
                 line1 = drumKitCopyActive
                     and string.format(T("drumkit_result_created_generic") or "%d %s created.", count, trackWord)
-                    or string.format(T(data.mainKey) or "%d stem %s created.", count, trackWord)
+                    or string.format(T(data.mainKey) or "%d %s created.", count, trackWord)
             elseif drumKitCopyActive and data.mainKey == "result_stems_added_takes_hint" then
                 local partWord = trPlural((data.count or 0), "footer_drum_track", "footer_drum_tracks", "drum part", "drum parts")
                 line1 = string.format(

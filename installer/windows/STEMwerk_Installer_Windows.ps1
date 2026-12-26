@@ -306,7 +306,8 @@ function Get-ComponentLabel([string]$Id) {
 # The log gets the matching line at the same moment.
 $progressFile = Join-NormalizedWindowsPath $logDir @("installer_progress.env")
 $script:progress = [ordered]@{ STAGE = 0; PERCENT = 0; STEP_PERCENT = 0; COMPONENT = ""; INDEX = 0; COUNT = 0
-    ACTIVITY = ""; DONE_BYTES = [int64]0; TOTAL_BYTES = [int64]0; DETAIL = "" }
+    ACTIVITY = ""; DONE_BYTES = [int64]0; TOTAL_BYTES = [int64]0; DETAIL = ""
+    CURRENT_FILE = ""; FILE_BYTES = [int64]0; FILE_TOTAL = [int64]0 }
 $script:fileBytes = @{}
 
 function Save-SetupProgress {
@@ -323,6 +324,30 @@ function Enter-SetupStage([int]$Stage, [string]$Title, [int]$Percent) {
     $script:progress.STEP_PERCENT = 0
     foreach ($key in "COMPONENT", "ACTIVITY", "DETAIL") { $script:progress[$key] = "" }
     Save-SetupProgress
+}
+
+function Set-CurrentFile([string]$Name, [int64]$Bytes, [int64]$Total) {
+    $script:progress.CURRENT_FILE = $Name
+    $script:progress.FILE_BYTES = $Bytes
+    $script:progress.FILE_TOTAL = $Total
+}
+
+# The file the bootstrap is downloading now, or nothing.
+function Update-FromDownload {
+    $values = @{}
+    foreach ($line in Get-Content -LiteralPath $downloadStatus -Encoding UTF8 -ErrorAction SilentlyContinue) {
+        $pair = $line -split '=', 2
+        if ($pair.Count -eq 2) { $values[$pair[0]] = $pair[1] }
+    }
+    if ($values.FILE) {
+        $script:downloadShown = $true
+        Set-CurrentFile $values.FILE ([int64]$values.BYTES) ([Math]::Max([int64]0, [int64]$values.TOTAL))
+        Save-SetupProgress
+    } elseif ($script:downloadShown) {
+        $script:downloadShown = $false
+        Set-CurrentFile "" 0 0
+        Save-SetupProgress
+    }
 }
 
 # Share is how far the current component is; each component is one equal part.
@@ -369,9 +394,12 @@ function Write-ProgressEvent($Event) {
         $sum = [int64]0
         foreach ($value in $script:fileBytes.Values) { $sum += $value }
         $script:progress.DONE_BYTES = $sum
+        Set-CurrentFile ([string]$Event.file) ([int64]$Event.bytes) ([int64]$Event.total)
         $total = [int64]$script:progress.TOTAL_BYTES
         if ($total -gt 0) { Set-ComponentShare (0.1 + 0.5 * [Math]::Min(1.0, $sum / $total)) }
         Save-SetupProgress
+    } elseif ($Event.event -eq "download_failed") {
+        LogLine ("Download failed for " + $Event.model + " (" + $Event.reason + "): " + $Event.detail) $logFile
     } elseif ($Event.event -eq "component_ready") {
         Set-ComponentActivity "ready" "ready" 1.0
     }
@@ -393,10 +421,12 @@ function Update-FromComponentLog {
 function Wait-SetupProcess($Process) {
     while (-not $Process.HasExited) {
         Update-FromComponentLog
-        Start-Sleep -Milliseconds 500
+        Update-FromDownload
+        Start-Sleep -Milliseconds 250
     }
     Wait-QuotedProcess $Process
     Update-FromComponentLog
+    Update-FromDownload
 }
 
 # The wizard writes this file when the person confirms Cancel. Setup stops
@@ -618,6 +648,9 @@ if ($selection -notcontains "normal_stems") { $selection = @("normal_stems") + $
 
 $cancelFile = Join-NormalizedWindowsPath $stateDir @("installer_cancel.flag")
 $env:STEMWERK_CANCEL_FILE = $cancelFile
+$downloadStatus = Join-NormalizedWindowsPath $logDir @("download_status.env")
+Remove-Item -LiteralPath $downloadStatus -Force -ErrorAction SilentlyContinue
+$env:STEMWERK_DOWNLOAD_STATUS = $downloadStatus
 $installedBefore = @()
 if ((Test-Path -LiteralPath (Join-NormalizedWindowsPath $stateDir @("components.json"))) -or
     (Test-Path -LiteralPath (Join-NormalizedWindowsPath $RuntimeBase @(".venv", "Scripts", "python.exe")))) {
@@ -634,6 +667,7 @@ $process = Start-QuotedProcess "powershell.exe" @(
     "-RuntimeBase", $RuntimeBase, "-StateFile", (Join-NormalizedWindowsPath $stateDir @("python.env")),
     "-LogFile", $componentLog, "-Mode", "ensure-python") $pythonOutput
 Wait-SetupProcess $process
+if (Test-CancelRequested) { Stop-Cancelled @() "" }
 $python = ""
 foreach ($line in Get-Content -LiteralPath $pythonOutput -Encoding UTF8 -ErrorAction SilentlyContinue) {
     if ($line -like "STEMWERK_VERDICT=*") { $python = $line.Substring("STEMWERK_VERDICT=".Length) }
@@ -642,7 +676,6 @@ foreach ($line in Get-Content -LiteralPath $pythonOutput -Encoding UTF8 -ErrorAc
 if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $python)) {
     Stop-Installer "python_missing" "Python 3.11 or 3.12 could not be prepared."
 }
-if (Test-CancelRequested) { Stop-Cancelled @() "" }
 $process = Start-QuotedProcess "powershell.exe" @(
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $bootstrap,
     "-RuntimeBase", $RuntimeBase, "-StateFile", (Join-NormalizedWindowsPath $stateDir @("ffmpeg.env")),
@@ -690,6 +723,7 @@ foreach ($attempt in 1, 2) {
             if ($parsed.event -eq "component_ready") { $ready += [string]$parsed.component }
         }
         Update-FromComponentLog
+        Update-FromDownload
         if ($finished) { break }
         Start-Sleep -Milliseconds 500
     }

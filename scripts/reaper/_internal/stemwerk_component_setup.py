@@ -1597,6 +1597,10 @@ def verify_models(plan, cache, component, local_source, emit, owned, approved=No
                 raise ReplanRequired("models_changed", component)
             if outcome["status"] not in {"installed", "already_installed"}:
                 cause = outcome.get("cause") or outcome["status"]
+                emit({"event": "download_failed", "component": component, "model": model_id,
+                      "reason": outcome.get("reason", cause), "detail": outcome.get("detail", "")})
+                if outcome.get("reason") == "certificate_error":
+                    raise ValueError("model_certificate_invalid")
                 raise ValueError(DOWNLOAD_FAILURES.get(cause, outcome["status"]))
         owned.update(a["file"] for a in missing)
 

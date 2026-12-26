@@ -147,6 +147,10 @@ begin
     Result := LText('The download source of a model could not be reached; check your internet connection and run Setup again.',
       'De downloadbron van een model was niet bereikbaar; controleer je internetverbinding en start Setup opnieuw.',
       'Die Downloadquelle eines Modells war nicht erreichbar; prüfe die Internetverbindung und starte Setup erneut.')
+  else if Code = 'model_certificate_invalid' then
+    Result := LText('A model could not be downloaded because the security certificate of the download server could not be checked. Check the date and time of this computer and let Windows Update finish, or ask your network administrator. Then run Setup again.',
+      'Een model kon niet worden gedownload omdat het beveiligingscertificaat van de downloadserver niet kon worden gecontroleerd. Controleer de datum en tijd van deze computer en laat Windows Update afronden, of vraag je netwerkbeheerder. Start daarna Setup opnieuw.',
+      'Ein Modell konnte nicht heruntergeladen werden, weil das Sicherheitszertifikat des Download-Servers nicht geprüft werden konnte. Prüfe Datum und Uhrzeit dieses Computers und lass Windows Update fertig werden, oder frage deinen Netzwerkadministrator. Starte danach Setup erneut.')
   else if Code = 'model_download_invalid' then
     Result := LText('A downloaded model file did not have the expected size and checksum, so it was not used.',
       'Een gedownload modelbestand had niet de verwachte grootte en controlesom en is daarom niet gebruikt.',
@@ -191,7 +195,7 @@ begin
     Result := LText('The setup log names the cause.',
       'Het setup-log noemt de oorzaak.',
       'Das Setup-Log nennt die Ursache.');
-  if (Code = 'model_source_unavailable') or (Code = 'model_download_offline') or (Code = 'local_source_invalid') then
+  if (Code = 'model_source_unavailable') or (Code = 'model_certificate_invalid') or (Code = 'model_download_offline') or (Code = 'local_source_invalid') then
     Result := Result + FailedImportNames;
 end;
 
@@ -220,6 +224,11 @@ begin
        FileExists(GetRuntimeBasePath + '\.venv-drumsep\Scripts\python.exe') then
       Result := Result + ',drum_separation';
   end;
+  // The component state names normal_stems from the start. It is not installed while the
+  // runtime is missing, or when the last run could not finish it.
+  if (not FileExists(GetRuntimeBasePath + '\.venv\Scripts\python.exe')) or
+     (Pos('normal_stems:', ReadTextFile(GetRuntimeBasePath + '\state\installer_result.env')) > 0) then
+    StringChangeEx(Result, ',normal_stems', '', True);
   if Result <> '' then
     Result := Result + ',';
 end;

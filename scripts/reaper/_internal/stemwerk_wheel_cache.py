@@ -7,6 +7,7 @@ import email.policy
 import hashlib
 import html
 import http.client
+import importlib
 import json
 import os
 from pathlib import Path
@@ -2434,6 +2435,18 @@ class _OriginGuard:
 _PYPI_HOST = "pypi.org"
 
 
+def _verifying_context() -> ssl.SSLContext:
+    """The system store plus the roots pip itself ships with."""
+    context = ssl.create_default_context()
+    for name in ("certifi", "pip._vendor.certifi"):
+        try:
+            context.load_verify_locations(cafile=importlib.import_module(name).where())
+            break
+        except Exception:
+            continue
+    return context
+
+
 def _pypi_published_sha256(guard: _OriginGuard, name: str, filename: str) -> str | None:
     """SHA-256 that PyPI publishes for this exact wheel, or None if PyPI has no such file.
 
@@ -2443,7 +2456,7 @@ def _pypi_published_sha256(guard: _OriginGuard, name: str, filename: str) -> str
     redirect followed.
     """
     port = urlsplit(guard.url).port
-    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=60, context=ssl.create_default_context())
+    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=60, context=_verifying_context())
     conn.set_tunnel(_PYPI_HOST, 443)
     try:
         conn.request("GET", f"/simple/{quote(_canonicalize_name(name))}/",

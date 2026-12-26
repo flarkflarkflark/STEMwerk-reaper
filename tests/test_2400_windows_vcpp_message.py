@@ -71,7 +71,7 @@ def test_every_installer_run_checks_the_runtime_and_reports_it():
     text = INSTALLER.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
     body = text[text.index("procedure ReportVisualCppRuntime;"):text.index("procedure CurStepChanged(")]
     for expected in ("ReadInstallerResult('VCPP_RUNTIME_STATUS')", "'missing'", "'stale'", "SuppressibleMsgBox",
-                     "https://aka.ms/vs/17/release/vc_redist.x64.exe", "missing or outdated",
+                     "https://aka.ms/vc14/vc_redist.x64.exe", "missing or outdated",
                      "ontbreekt of is verouderd", "fehlt oder ist veraltet"):
         assert expected in body
     step = text[text.index("procedure CurStepChanged("):text.index("function IsBootstrapSucceeded")]

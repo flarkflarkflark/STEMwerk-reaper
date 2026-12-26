@@ -11270,7 +11270,11 @@ function OM.resultText(outcome, row, resultEvent, logFile)
     end
     tokens.need = resultEvent and resultEvent.needed_bytes and OM.formatSize(resultEvent.needed_bytes) or "?"
     tokens.free = resultEvent and resultEvent.free_bytes and OM.formatSize(resultEvent.free_bytes) or "?"
-    local body = OM.text(outcome.key, tokens)
+    local key = outcome.key
+    if outcome.name == "network_error" and resultEvent and resultEvent.reason == "certificate_error" then
+        key = "optmodel_result_certificate"
+    end
+    local body = OM.text(key, tokens)
     if outcome.kind ~= "success" then
         body = body .. "\n\n" .. OM.text("optmodel_result_footer", tokens)
     end
@@ -11534,6 +11538,7 @@ do
             backend_unverified = true, probe_timeout = true, apply_timeout = true,
             apply_interrupted = true, helper_failed = true, wheelcache_offline_miss = true, model_download_offline = true,
             model_asset_missing = true, model_source_unavailable = true, model_download_invalid = true,
+            model_certificate_invalid = true,
         }
         local function reason(code)
             local raw = tostring(code or "")

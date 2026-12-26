@@ -75,6 +75,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -232,13 +233,16 @@ def verify_file(catalog: Any, model: Dict, asset: Dict, path: str) -> Dict[str, 
 # ---------------------------------------------------------------------------
 
 class DownloadError(Exception):
-    """A failed download attempt. ``kind`` is a result status."""
+    """A failed download attempt. ``kind`` is a result status.
 
-    def __init__(self, kind: str, reason: str, retryable: bool = False):
+    ``detail`` is the full text of the underlying error, for the log."""
+
+    def __init__(self, kind: str, reason: str, retryable: bool = False, detail: str = ""):
         super().__init__("%s: %s" % (kind, reason))
         self.kind = kind
         self.reason = reason
         self.retryable = retryable
+        self.detail = detail
 
 
 def _free_bytes(path: str) -> Optional[int]:
@@ -258,6 +262,34 @@ def _utc_stamp() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def bundled_roots() -> Optional[str]:
+    """The list of root certificates that ships with the runtime, or None."""
+    for name in ("certifi", "pip._vendor.certifi"):
+        try:
+            path = importlib.import_module(name).where()
+        except Exception:
+            continue
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def build_ssl_context() -> ssl.SSLContext:
+    """Verifying TLS context that trusts the system store and the bundled roots.
+
+    Python on Windows knows only the roots already present in the Windows store,
+    and a fresh Windows adds them only when something else asked for them. The
+    system store stays for company networks that add their own root."""
+    context = ssl.create_default_context()
+    bundle = bundled_roots()
+    if bundle:
+        try:
+            context.load_verify_locations(cafile=bundle)
+        except (OSError, ssl.SSLError):
+            pass
+    return context
+
+
 def build_opener(allow_http: bool = False) -> urllib.request.OpenerDirector:
     """urllib opener that refuses redirects from https to anything but https."""
 
@@ -268,7 +300,7 @@ def build_opener(allow_http: bool = False) -> urllib.request.OpenerDirector:
                 raise DownloadError("error", "insecure_redirect", False)
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-    return urllib.request.build_opener(_Redirect)
+    return urllib.request.build_opener(_Redirect, urllib.request.HTTPSHandler(context=build_ssl_context()))
 
 
 def _download_once(
@@ -291,9 +323,11 @@ def _download_once(
     except urllib.error.HTTPError as exc:
         retry = exc.code in (408, 429) or exc.code >= 500
         exc.close()
-        raise DownloadError("network_error", "http_%d" % exc.code, retry)
+        raise DownloadError("network_error", "http_%d" % exc.code, retry, _error_text(exc))
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
-        raise DownloadError("network_error", _net_reason(exc), True)
+        reason = _net_reason(exc)
+        # Asking again cannot change which certificates this computer trusts.
+        raise DownloadError("network_error", reason, reason != "certificate_error", _error_text(exc))
     try:
         declared = response.headers.get("Content-Length")
         declared_len = int(declared) if declared and declared.isdigit() else None
@@ -307,7 +341,7 @@ def _download_once(
                 try:
                     chunk = response.read(min(CHUNK_BYTES, size + 1 - received))
                 except (OSError, http.client.HTTPException) as exc:
-                    raise DownloadError("network_error", _net_reason(exc), True)
+                    raise DownloadError("network_error", _net_reason(exc), True, _error_text(exc))
                 if not chunk:
                     break
                 try:
@@ -335,9 +369,18 @@ def _download_once(
             pass
 
 
+def _error_text(exc: BaseException) -> str:
+    inner = exc.reason if type(exc) is urllib.error.URLError else exc
+    return "%s: %s" % (inner.__class__.__name__, inner)
+
+
 def _net_reason(exc: BaseException) -> str:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "certificate_error"
     if isinstance(exc, urllib.error.URLError):
         inner = exc.reason
+        if isinstance(inner, ssl.SSLCertVerificationError):
+            return "certificate_error"
         if isinstance(inner, socket.timeout):
             return "timeout"
         return "url_error_%s" % inner.__class__.__name__
@@ -599,6 +642,9 @@ def _fetch_verified(catalog, model, asset, part, emit, opener, allow_http, attem
             except DownloadError as exc:
                 _remove_quietly(part)
                 last = {"status": exc.kind, "reason": exc.reason}
+                if exc.detail:
+                    last["detail"] = exc.detail
+                    print("download failed: %s: %s" % (asset["file"], exc.detail), file=sys.stderr)
                 if exc.retryable and attempt < tries:
                     delay = backoff[min(attempt - 1, len(backoff) - 1)] if backoff else 0.0
                     emit({"event": "retry", "file": asset["file"], "attempt": attempt, "reason": exc.reason,

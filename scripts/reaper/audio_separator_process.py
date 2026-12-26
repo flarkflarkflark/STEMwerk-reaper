@@ -21,11 +21,13 @@ import platform
 import re
 import shlex
 import shutil
+import ssl
 import subprocess
 import threading
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import yaml
 from pathlib import Path
@@ -1588,10 +1590,30 @@ def _catalog_has_required_audio_separator_sections(data: Any) -> bool:
     )
 
 
+def _open_url(url: str, timeout: int):
+    """urlopen that also accepts the bundled root certificates.
+
+    A fresh Windows, or a Python built without the system store, can miss the
+    root of a download host; verification itself stays on."""
+    try:
+        return urllib.request.urlopen(url, timeout=timeout)
+    except urllib.error.URLError as exc:
+        if not isinstance(exc.reason, ssl.SSLCertVerificationError):
+            raise
+        context = ssl.create_default_context()
+        for name in ("certifi", "pip._vendor.certifi"):
+            try:
+                context.load_verify_locations(cafile=importlib.import_module(name).where())
+                break
+            except Exception:
+                continue
+        return urllib.request.urlopen(url, timeout=timeout, context=context)
+
+
 def _fetch_authoritative_audio_separator_catalog(timeout: int = 120) -> Dict[str, Any]:
     # Same URL, same "just fetch the JSON" approach audio-separator's own
     # list_supported_model_files() uses -- not a STEMwerk-invented source.
-    with urllib.request.urlopen(AUDIO_SEPARATOR_CANONICAL_DOWNLOAD_CHECKS_URL, timeout=timeout) as response:
+    with _open_url(AUDIO_SEPARATOR_CANONICAL_DOWNLOAD_CHECKS_URL, timeout) as response:
         payload = response.read()
     return json.loads(payload.decode("utf-8"))
 
@@ -1981,7 +2003,7 @@ def _download_direct_dks_assets(model_cache_dir: Path, asset_map: Dict[str, str]
         print(f"drumsep_cache_source={url}", file=sys.stderr)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with urllib.request.urlopen(url, timeout=120) as response:
+            with _open_url(url, 120) as response:
                 data = response.read()
             digest = hashlib.sha256(data).hexdigest()
             expected = expected_by_file[filename]

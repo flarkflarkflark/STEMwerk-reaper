@@ -119,7 +119,7 @@ function LogProgress([string]$Message) {{ }}
 function LogLine([string]$Message) {{ }}
 function TestFfmpegArchive([string]$Path) {{ return $false }}
 function Start-Sleep {{ param([int]$Seconds) }}
-function Invoke-WebRequest {{
+function Invoke-StemwerkDownload {{
     $script:Attempts++
     throw [System.Net.WebException]::new('timeout fixture', [System.Net.WebExceptionStatus]::Timeout)
 }}

@@ -203,6 +203,8 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "STEMwerk_License_Agreement.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "STEMwerk_Installer_Windows.ps1"; DestDir: "{app}"; Flags: ignoreversion
+; Also unpacked before the installation, for the Visual C++ check.
+Source: "..\..\scripts\reaper\STEMwerk_Bootstrap_Windows.ps1"; Flags: dontcopy
 
 [UninstallDelete]
 ; Only folders STEMwerk creates. Models are removed in [Code] on request and a
@@ -312,6 +314,7 @@ const
   SB_BOTTOM = 7;
   EM_GETLINECOUNT = $00BA;
   EM_GETFIRSTVISIBLELINE = $00CE;
+  EM_LINESCROLL = $00B6;
 
 function SendMessage(hWnd: LongInt; Msg: LongInt; wParam: LongInt; lParam: LongInt): LongInt;
   external 'SendMessageW@user32.dll stdcall';
@@ -1397,20 +1400,13 @@ var
   Path, Text, VisibleText: string;
   WaitingForBootstrap: Boolean;
   WasAtBottom: Boolean;
+  Keep: Boolean;
+  FirstLine, SelectionStart, SelectionLength: Integer;
 begin
-  if (LogMemo <> nil) and LogMemo.Focused then
-  begin
-    ReadProgressFile;
-    UpdateProgressGauge(LastLogText);
-    UpdateStepLegend;
-    if (StatusDetailLabel <> nil) and (ProgressStage > 0) then
-      StatusDetailLabel.Caption := SetupStatusText;
-    OfferCancel;
-    Exit;
-  end;
   WasAtBottom := MemoIsAtBottom(LogMemo);
   Path := GetLogPath;
-  Text := ReadLogTail(Path, 12000);
+  // The whole log: with only its end, the lines somebody is reading would move.
+  Text := ReadLogTail(Path, 0);
   WaitingForBootstrap := Text = '';
   if Text = '' then
     Text := LText(
@@ -1429,12 +1425,21 @@ begin
   if VisibleText <> LastLogText then
   begin
     LastLogText := VisibleText;
-    if WasAtBottom or (LogMemo.Lines.Count = 0) then
+    // Somebody who scrolled up or selected text keeps that place.
+    Keep := (LogMemo.Lines.Count > 0) and ((not WasAtBottom) or (LogMemo.SelLength > 0));
+    FirstLine := SendMessage(LogMemo.Handle, EM_GETFIRSTVISIBLELINE, 0, 0);
+    SelectionStart := LogMemo.SelStart;
+    SelectionLength := LogMemo.SelLength;
+    LogMemo.Lines.Text := VisibleText;
+    if Keep then
     begin
-      LogMemo.Lines.Text := VisibleText;
-      if LogMemo.Handle <> 0 then
-        SendMessage(LogMemo.Handle, WM_VSCROLL, SB_BOTTOM, 0);
-    end;
+      LogMemo.SelStart := SelectionStart;
+      LogMemo.SelLength := SelectionLength;
+      SendMessage(LogMemo.Handle, EM_LINESCROLL, 0,
+        FirstLine - SendMessage(LogMemo.Handle, EM_GETFIRSTVISIBLELINE, 0, 0));
+    end
+    else
+      SendMessage(LogMemo.Handle, WM_VSCROLL, SB_BOTTOM, 0);
   end;
   ReadProgressFile;
   if StatusDetailLabel <> nil then
@@ -2103,11 +2108,11 @@ begin
     exit;
   SuppressibleMsgBox(LText(
     'The Microsoft Visual C++ x64 Redistributable is missing or outdated. STEMwerk needs it.' + #13#10 + #13#10 +
-    'Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe and then run this installer again.',
+    'Install it from https://aka.ms/vc14/vc_redist.x64.exe and then run this installer again.',
     'De Microsoft Visual C++ x64 Redistributable ontbreekt of is verouderd. STEMwerk heeft die nodig.' + #13#10 + #13#10 +
-    'Installeer hem via https://aka.ms/vs/17/release/vc_redist.x64.exe en voer daarna deze installer opnieuw uit.',
+    'Installeer hem via https://aka.ms/vc14/vc_redist.x64.exe en voer daarna deze installer opnieuw uit.',
     'Das Microsoft Visual C++ x64 Redistributable fehlt oder ist veraltet. STEMwerk braucht es.' + #13#10 + #13#10 +
-    'Installiere es von https://aka.ms/vs/17/release/vc_redist.x64.exe und starte danach diesen Installer erneut.'),
+    'Installiere es von https://aka.ms/vc14/vc_redist.x64.exe und starte danach diesen Installer erneut.'),
     mbError, MB_OK, IDOK);
 end;
 
@@ -2400,11 +2405,26 @@ end;
 // user-profile volume but are not guaranteed to be, since {app} is
 // user-choosable; the two checks are intentionally independent for that
 // reason, not merged into one figure.
+function NearestExistingFolder(const Path: string): string;
+var
+  Parent: string;
+begin
+  Result := Path;
+  while not DirExists(Result) do
+  begin
+    Parent := ExtractFileDir(Result);
+    if (Parent = '') or (Parent = Result) then
+      Exit;
+    Result := Parent;
+  end;
+end;
+
 function GetRuntimeDiskSpaceStatus(var RequiredMB: Cardinal; var FreeMB: Cardinal; var TotalMB: Cardinal): Boolean;
 begin
   RequiredMB := {#MinimumFreeSpaceMB};
   RequiredMB := RequiredMB + AddedComponentsMB;
-  Result := GetSpaceOnDisk(GetRuntimeBasePath, True, FreeMB, TotalMB);
+  // A first installation asks about a folder that does not exist yet.
+  Result := GetSpaceOnDisk(NearestExistingFolder(GetRuntimeBasePath), True, FreeMB, TotalMB);
 end;
 
 // The Ready page previously showed no disk-space information at all. An
@@ -2461,6 +2481,199 @@ begin
   Result := Result + ComponentReadyMemo(NewLine) + NewLine + NewLine + DiskLine;
 end;
 
+// Visual C++ runtime. PyTorch cannot load without these files, and what it says then explains
+// nothing. The bootstrap loads them in a 64-bit PowerShell; Setup itself is 32-bit.
+var
+  VcppCancelRequested: Boolean;
+
+function VcppValue(const Lines: TArrayOfString; const Key: string): string;
+var
+  i: Integer;
+begin
+  Result := '';
+  for i := 0 to GetArrayLength(Lines) - 1 do
+    if Pos(Key + '=', Lines[i]) = 1 then
+      Result := Copy(Lines[i], Length(Key) + 2, MaxInt);
+end;
+
+function VcppStepParameters(const Mode: string): string;
+begin
+  Result := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+    ExpandConstant('{tmp}\STEMwerk_Bootstrap_Windows.ps1') + '" -Mode ' + Mode +
+    ' -RuntimeBase "' + GetRuntimeBasePath + '" -StateFile "' + ExpandConstant('{tmp}\vcpp.env') +
+    '" -LogFile "' + GetRuntimeBasePath + '\logs\vcpp.log"';
+end;
+
+procedure VcppCancelClick(Sender: TObject);
+begin
+  VcppCancelRequested := True;
+  SaveStringToFile(GetRuntimeBasePath + '\state\installer_cancel.flag', 'cancel', False);
+  WizardForm.CancelButton.Enabled := False;
+end;
+
+// Runs the install step and shows what it is doing; the window stays usable so Cancel works.
+procedure RunVcppInstall;
+var
+  Page: TOutputProgressWizardPage;
+  Status: TArrayOfString;
+  Name, Seen: string;
+  Code, Waited, Bytes, Total: Integer;
+  Lines: TArrayOfString;
+begin
+  Page := CreateOutputProgressPage(
+    LText('Microsoft Visual C++', 'Microsoft Visual C++', 'Microsoft Visual C++'),
+    LText('STEMwerk needs this package from Microsoft.', 'STEMwerk heeft dit pakket van Microsoft nodig.',
+      'STEMwerk braucht dieses Paket von Microsoft.'));
+  VcppCancelRequested := False;
+  DeleteFile(GetRuntimeBasePath + '\state\installer_cancel.flag');
+  DeleteFile(GetRuntimeBasePath + '\logs\download_status.env');
+  Page.Show;
+  try
+    WizardForm.CancelButton.Visible := True;
+    WizardForm.CancelButton.Enabled := True;
+    WizardForm.CancelButton.OnClick := @VcppCancelClick;
+    if not Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'),
+         VcppStepParameters('vcpp-install'), '', SW_HIDE, ewNoWait, Code) then
+      Exit;
+    Waited := 0;
+    Seen := '';
+    // The script writes its answer when it is done; it has its own time limits.
+    while not FileExists(ExpandConstant('{tmp}\vcpp.env')) and (Waited < 3600000) do
+    begin
+      Name := '';
+      Bytes := 0;
+      Total := 0;
+      if LoadStringsFromFile(GetRuntimeBasePath + '\logs\download_status.env', Status) then
+      begin
+        Name := VcppValue(Status, 'FILE');
+        Bytes := StrToIntDef(VcppValue(Status, 'BYTES'), 0);
+        Total := StrToIntDef(VcppValue(Status, 'TOTAL'), 0);
+      end;
+      if Name <> '' then
+        Seen := Name;
+      if Pos('/run', Seen) > 0 then
+        Page.SetText(LText('Microsoft''s installer is running.', 'Het installatieprogramma van Microsoft is bezig.',
+          'Das Installationsprogramm von Microsoft läuft.'),
+          LText('Windows may ask for permission.', 'Windows kan om toestemming vragen.',
+          'Windows fragt eventuell um Erlaubnis.'))
+      else
+        Page.SetText(LText('Downloading Microsoft Visual C++', 'Microsoft Visual C++ downloaden',
+          'Microsoft Visual C++ wird heruntergeladen'), '');
+      if Total > 0 then
+        Page.SetProgress(Bytes div 1024, Total div 1024)
+      else
+        Page.SetProgress(0, 1);
+      Sleep(200);
+      Waited := Waited + 200;
+    end;
+  finally
+    WizardForm.CancelButton.Enabled := False;
+    Page.Hide;
+  end;
+  // Let the script finish writing the file it has just created.
+  Sleep(300);
+  if LoadStringsFromFile(ExpandConstant('{tmp}\vcpp.env'), Lines) then
+    Log('Visual C++ install: ' + VcppValue(Lines, 'INSTALL') + ', files: ' + VcppValue(Lines, 'STATE'));
+end;
+
+// State: ok, old, damaged, missing or unknown.
+function VcppState: string;
+var
+  Code: Integer;
+  Lines: TArrayOfString;
+begin
+  Result := 'unknown';
+  DeleteFile(ExpandConstant('{tmp}\vcpp.env'));
+  if Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'),
+       VcppStepParameters('vcpp-check'), '', SW_HIDE, ewWaitUntilTerminated, Code) and
+     LoadStringsFromFile(ExpandConstant('{tmp}\vcpp.env'), Lines) then
+  begin
+    Result := VcppValue(Lines, 'STATE');
+    Log('Visual C++ check: ' + Result + ' version=' + VcppValue(Lines, 'VERSION') + ' files=' + VcppValue(Lines, 'FILES'));
+  end;
+end;
+
+// Returns '' when Setup may go on, else why it stops.
+function CheckVisualCppBeforeDownloads(var NeedsRestart: Boolean): string;
+var
+  State, Outcome, Question, Why: string;
+  Lines: TArrayOfString;
+begin
+  Result := '';
+  ExtractTemporaryFile('STEMwerk_Bootstrap_Windows.ps1');
+  State := VcppState;
+  if (State <> 'old') and (State <> 'damaged') and (State <> 'missing') then
+    Exit;
+  if State = 'old' then
+    Question := LText(
+      'The Microsoft Visual C++ runtime on this computer is older than STEMwerk expects.' + #13#10 + #13#10 + 'Update it now? Choose No to continue with the present version.',
+      'De Microsoft Visual C++-runtime op deze computer is ouder dan STEMwerk verwacht.' + #13#10 + #13#10 + 'Nu bijwerken? Kies Nee om met de huidige versie verder te gaan.',
+      'Die Microsoft-Visual-C++-Laufzeit auf diesem Computer ist älter, als STEMwerk erwartet.' + #13#10 + #13#10 + 'Jetzt aktualisieren? Mit Nein geht es mit der vorhandenen Version weiter.')
+  else
+    Question := LText(
+      'Files of the Microsoft Visual C++ runtime are missing or damaged on this computer. STEMwerk cannot run without them.' + #13#10 + #13#10 + 'May Setup download and install Microsoft''s package? Windows asks for administrator rights.',
+      'Op deze computer ontbreken bestanden van de Microsoft Visual C++-runtime of zijn ze beschadigd. STEMwerk kan niet zonder.' + #13#10 + #13#10 + 'Mag Setup het pakket van Microsoft downloaden en installeren? Windows vraagt om beheerdersrechten.',
+      'Auf diesem Computer fehlen Dateien der Microsoft-Visual-C++-Laufzeit oder sie sind beschädigt. Ohne sie läuft STEMwerk nicht.' + #13#10 + #13#10 + 'Darf Setup das Paket von Microsoft herunterladen und installieren? Windows fragt nach Administratorrechten.');
+  Why := LText(
+    'Setup stopped before downloading anything: files of the Microsoft Visual C++ runtime are missing or damaged.' + #13#10 + #13#10 + 'Install or repair the package from https://aka.ms/vc14/vc_redist.x64.exe and run Setup again.',
+    'Setup is gestopt vóór het downloaden: bestanden van de Microsoft Visual C++-runtime ontbreken of zijn beschadigd.' + #13#10 + #13#10 + 'Installeer of herstel het pakket van https://aka.ms/vc14/vc_redist.x64.exe en start Setup opnieuw.',
+    'Setup wurde vor dem Herunterladen beendet: Dateien der Microsoft-Visual-C++-Laufzeit fehlen oder sind beschädigt.' + #13#10 + #13#10 + 'Installiere oder repariere das Paket von https://aka.ms/vc14/vc_redist.x64.exe und starte Setup erneut.');
+
+  // A silent installation never asks and never installs a system package on its own.
+  if WizardSilent then
+  begin
+    Log('Visual C++ runtime ' + State + '; silent installation does not install it.');
+    if State <> 'old' then
+      Result := Why;
+    Exit;
+  end;
+  if MsgBox(Question, mbConfirmation, MB_YESNO) = IDNO then
+  begin
+    if State <> 'old' then
+      Result := Why;
+    Exit;
+  end;
+
+  DeleteFile(ExpandConstant('{tmp}\vcpp.env'));
+  RunVcppInstall;
+  Outcome := '';
+  if LoadStringsFromFile(ExpandConstant('{tmp}\vcpp.env'), Lines) then
+    Outcome := VcppValue(Lines, 'INSTALL');
+  if VcppCancelRequested then
+  begin
+    Result := LText('Setup was canceled. Nothing was installed.', 'Setup is geannuleerd. Er is niets geïnstalleerd.',
+      'Setup wurde abgebrochen. Es wurde nichts installiert.');
+    Exit;
+  end;
+  // Only loading the files again decides.
+  State := VcppState;
+  if (State = 'ok') or (State = 'old') or (State = 'unknown') then
+    Exit;
+  if Outcome = 'restart' then
+  begin
+    NeedsRestart := True;
+    Result := LText('Windows must restart to finish the Microsoft Visual C++ package. Run Setup again after the restart.',
+      'Windows moet opnieuw opstarten om het Microsoft Visual C++-pakket af te ronden. Start Setup daarna opnieuw.',
+      'Windows muss neu starten, um das Microsoft-Visual-C++-Paket abzuschließen. Starte Setup danach erneut.');
+  end
+  else if Outcome = 'refused' then
+    Result := LText('The Microsoft package was not allowed to install.' + #13#10 + #13#10,
+      'Het Microsoft-pakket mocht niet worden geïnstalleerd.' + #13#10 + #13#10,
+      'Das Microsoft-Paket durfte nicht installiert werden.' + #13#10 + #13#10) + Why
+  else if Outcome = 'download_failed' then
+    Result := LText('The Microsoft package could not be downloaded.' + #13#10 + #13#10,
+      'Het Microsoft-pakket kon niet worden gedownload.' + #13#10 + #13#10,
+      'Das Microsoft-Paket konnte nicht heruntergeladen werden.' + #13#10 + #13#10) + Why
+  else if Outcome = 'bad_signature' then
+    Result := LText('The downloaded package was not signed by Microsoft and was not started.' + #13#10 + #13#10,
+      'Het gedownloade pakket was niet door Microsoft ondertekend en is niet gestart.' + #13#10 + #13#10,
+      'Das heruntergeladene Paket war nicht von Microsoft signiert und wurde nicht gestartet.' + #13#10 + #13#10) + Why
+  else
+    Result := LText('The Microsoft package did not repair the files.' + #13#10 + #13#10,
+      'Het Microsoft-pakket heeft de bestanden niet hersteld.' + #13#10 + #13#10,
+      'Das Microsoft-Paket hat die Dateien nicht repariert.' + #13#10 + #13#10) + Why;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   FreeMB: Cardinal;
@@ -2500,6 +2713,8 @@ begin
           'Installation wegen zu wenig freiem Speicherplatz abgebrochen.');
     end;
   end;
+  if Result = '' then
+    Result := CheckVisualCppBeforeDownloads(NeedsRestart);
 end;
 
 procedure DeinitializeSetup;
