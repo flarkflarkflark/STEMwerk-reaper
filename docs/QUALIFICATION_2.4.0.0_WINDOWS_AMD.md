@@ -254,6 +254,27 @@ Whether 2x sounds the same is for a listening test; the numbers say the differen
 such as "é" made REAPER refuse good Vocals HQ and De-Reverb stems, and a letter outside the code page made the check
 fail. Reproduced, and it writes UTF-8 now. The worker's own answer was already UTF-8.
 
+## Setup, names and first start round
+
+On top of `e6b4cee`.
+
+- **First installation on a clean Windows.** Downloads trust the system store and the bundled roots; the Visual C++
+  runtime is judged by loading its files and can be installed from Setup; disk space is asked for the nearest existing
+  folder. The bootstrap's own download function went from 1.62 to 12.3 MB/s on the test machine, with identical files.
+- **Names.** Stem Split, Kit Split, Direct Kit, Vocals HQ and Vocals De-Reverb in every language; ids, settings, script
+  names and Command IDs are unchanged.
+- **Setup pages.** One installation page with four steps, a success page and a failure page with `Try again` and a
+  Support Bundle that needs neither REAPER nor STEMwerk's Python.
+- **First start.** The success page has `Open REAPER` (`Get REAPER` when REAPER is missing or older than 7.0) and
+  `Close`. It starts REAPER with `-nonewinst`, so an open REAPER runs the script itself. The script registers the
+  actions, asks once about a toolbar, checks the components in the background and shows either the ready window or the
+  component screen. The background check is Windows only; elsewhere no readiness is claimed.
+
+Seen on the test machine: the Setup pages with the preview build (a recorded progress file through the real page code),
+in English, Dutch and German, dark and light, 150% imitated with a larger font; the toolbar script in a portable REAPER
+7.86 with the keyboard, where a new toolbar appeared without a restart. The mouse in that window is covered only by a
+test with a stand-in for `gfx`. Neither installer was run.
+
 ## Automated tests
 
 Full `tests` suite before the two repair rounds, compared by test id with the unchanged base `176f624` on the same host.
@@ -345,6 +366,13 @@ No new failure and no other failure message on either system. The Windows run br
 test that passes now and failed before is a scheduler test that this repair does not touch. The nine extra Linux skips
 need Windows PowerShell. The Python 3.12 module: 149 passed, 35 skipped on both.
 
+### Setup, names and first start round
+
+Related test files only, on Windows, compared by test name with `e6b4cee`; no full suite and no Linux run. After the
+last change no related test fails that passes on the base. Two tests of the toolbar helper in
+`test_dereverb_action_registration_p2.py` fail on Windows on the base as well (their stand-in calls `mkdir -p`); run
+from a copy with a Windows folder command, all 13 tests of that file pass.
+
 ## Limitations
 
 - Only the RX 9070 was tested as a discrete card. Other Radeon RX cards are allowed but untested.
@@ -379,6 +407,11 @@ need Windows PowerShell. The Python 3.12 module: 149 passed, 35 skipped on both.
 - The repaired graphics card check in a real run of the installer, and its page text, Cancel and time limit there. The
   installer's lines were run with stand-ins, and with the real runtime and models outside the installer.
 - The new attention interval on any card but the RX 9070, and the speed gains on another computer.
+
+- From the Setup, names and first start round: the Visual C++ installation and its UAC question; the disk space
+  question, the log and Cancel on the new page in a real installation; `Open REAPER` and `Get REAPER` from the real
+  installer; finding a REAPER installed elsewhere; the first start right after a fresh installation, with real mouse
+  clicks.
 
 ## Open before release
 
