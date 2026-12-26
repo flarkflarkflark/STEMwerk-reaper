@@ -89,10 +89,12 @@ required	common	scripts/reaper/_internal/STEMwerk_Helpers.lua
 required	common	scripts/reaper/_internal/STEMwerk_I18N.lua
 required	common	scripts/reaper/_internal/STEMwerk_Log.lua
 required	common	scripts/reaper/_internal/STEMwerk_Messages.lua
+required	common	scripts/reaper/_internal/STEMwerk_Notice.lua
 required	common	scripts/reaper/_internal/STEMwerk_Path_Helper.lua
 required	common	scripts/reaper/_internal/STEMwerk_Progress_Render.lua
 required	common	scripts/reaper/_internal/STEMwerk_Main_Context.lua
 required	common	scripts/reaper/_internal/STEMwerk_Project_Context.lua
+required	common	scripts/reaper/_internal/STEMwerk_Quick_Check.lua
 required	common	scripts/reaper/_internal/STEMwerk_Runtime_Setup.lua
 required	common	scripts/reaper/_internal/STEMwerk_Settings.lua
 required	common	scripts/reaper/_internal/STEMwerk_Source_State.lua
