@@ -545,6 +545,8 @@ def _validate_plus_preimport(workflow, root, stems, input_file, run_id, read_lim
 
 def _dereverb_preimport_cli(argv, *, workflow="dereverb"):
     import sys
+    # REAPER counts the answer's path lengths in UTF-8; a console-less Python on Windows writes in the ANSI code page.
+    sys.stdout.reconfigure(encoding="utf-8")
     if len(argv) != 6 and not (workflow in _PLUS_OUTPUTS and len(argv) == 7):
         print("ERROR:invalid_arguments")
         return 2

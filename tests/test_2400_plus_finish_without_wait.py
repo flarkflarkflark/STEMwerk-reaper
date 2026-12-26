@@ -144,6 +144,62 @@ def test_an_answer_for_a_queued_job_must_name_that_job(tmp_path):
     assert reaper_side(tmp_path, root, job="item_2")[0] == 0
 
 
+# --------------------------------------------------- REAPER's own check, when the worker left no answer
+
+# REAPER's own reader of that answer.
+ACCEPT = r'''
+package.path = ""
+local module = dofile(arg[1] .. "/STEMwerk_Dereverb_Import.lua")
+local approved, reason = module.pollPlusValidation(
+    { keys = { "vocals", "instrumental" }, receipt = arg[2], deadline = 2 }, 1)
+io.write(tostring(approved), " ", tostring(reason))
+'''
+
+
+def reaper_accepts(tmp_path, receipt):
+    lua = shutil.which("lua5.4") or shutil.which("lua")
+    if not lua:
+        pytest.skip("Lua interpreter unavailable")
+    script = tmp_path / "accept.lua"
+    script.write_text(ACCEPT, encoding="utf-8")
+    # Lua on Windows opens files through the code page: it gets the path relative to the run folder.
+    done = subprocess.run([lua, str(script), str(INTERNAL), receipt.name], cwd=receipt.parent,
+                          capture_output=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.decode()
+
+
+@pytest.mark.parametrize("folder", ["r\u00fan caf\u00e9", "\u0141\u00f3d\u017a \u97f3\u697d"], ids=["ansi", "not-ansi"])
+def test_the_fallback_check_accepts_good_stems_outside_ascii(tmp_path, monkeypatch, folder):
+    root = tmp_path / folder
+    _, stems, _ = prepare_run(root, "vocals_hq")
+    # A console-less Python on Windows writes in the ANSI code page; the lengths count UTF-8 bytes.
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    receipt = root / "plus_validation_0123ABCD.receipt"
+    subprocess.run([sys.executable, "-B", str(INTERNAL / "stemwerk_wav_validation.py"),
+                    "--plus-preimport-background", str(receipt), "vocals_hq", str(root), str(root / "stdout.txt"),
+                    str(root / "exit_code.txt"), str(root / "done.txt"), str(root / "input.wav"), "run-br1"],
+                   check=True, timeout=120)
+    answer = "OK:" + "".join(f"{len(str(p).encode('utf-8'))}:{p}" for p in stems.values())
+    assert receipt.read_bytes() == b"0\n" + answer.encode("utf-8")
+    assert reaper_accepts(tmp_path, receipt) == "true ok"
+
+
+@pytest.mark.parametrize("folder", ["r\u00fan caf\u00e9"])
+def test_the_direct_check_answers_in_utf8_too(tmp_path, monkeypatch, folder):
+    root = tmp_path / folder
+    _, stems, _ = prepare_run(root, "vocals_hq")
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    done = subprocess.run([sys.executable, "-B", str(INTERNAL / "stemwerk_wav_validation.py"), "--plus-preimport",
+                           "vocals_hq", str(root), str(root / "stdout.txt"), str(root / "exit_code.txt"),
+                           str(root / "done.txt"), str(root / "input.wav"), "run-br1"],
+                          capture_output=True, timeout=120)
+    answer = "OK:" + "".join(f"{len(str(p).encode('utf-8'))}:{p}" for p in stems.values())
+    assert (done.returncode, done.stdout) == (0, answer.encode("utf-8"))
+
+
 # ---------------------------------------------------------------------------- leaving Python
 
 LEAVE = r'''
