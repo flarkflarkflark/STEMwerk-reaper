@@ -373,6 +373,23 @@ last change no related test fails that passes on the base. Two tests of the tool
 `test_dereverb_action_registration_p2.py` fail on Windows on the base as well (their stand-in calls `mkdir -p`); run
 from a copy with a Windows folder command, all 13 tests of that file pass.
 
+### Review of that round
+
+Reviewed and tested on Linux, on top of `53274a0`:
+
+- Two renamed texts changed files whose exact content a DrumSep receipt depends on (`STEMwerk_Bootstrap_Linux.sh`,
+  `stemwerk_drumsep_process.py`), so Kit Split and Direct Kit were refused on Linux. Both files are again identical to
+  `e6b4cee`; `test_2400_pinned_sources.py` now fails on every platform when one of them changes.
+- Cancel did nothing after Microsoft's Visual C++ package had not helped. It now uses Setup's own cancel event.
+- The files Setup needs before the installation come first in the archive. With a bundled test build of the same size,
+  the wait before the graphics card check went from 7.8 to 0.1 s.
+- The first STEMwerk window in REAPER starts in the language of Setup, unless a language was chosen before.
+
+The installer was compiled with Inno Setup 6.7.3 and run in Wine with a stand-in for PowerShell: Cancel on every page,
+during and after the Visual C++ step, the failure page in three languages and `Try again`. Nothing was really installed
+that way, so the list under "Not yet proven" is unchanged. The full test suite on Linux has no new failures compared
+with `e6b4cee`.
+
 ## Limitations
 
 - Only the RX 9070 was tested as a discrete card. Other Radeon RX cards are allowed but untested.
