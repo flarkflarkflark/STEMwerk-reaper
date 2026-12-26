@@ -556,7 +556,7 @@ def test_rendered_main_matches_workflow_matrix(tmp_path, combo):
         simple, adv = labels(r["simple"]), labels(r["advanced"])
         assert r["simple"] == r["simple2"]
         for label, flag in (("Direct Kit", has["direct_kit"]), ("Kit Split", has["kit_split"]),
-                            ("Vocals HQ", has["vocals_hq"]), ("Vocal De-Reverb", has["vocal_dereverb"])):
+                            ("Vocals HQ", has["vocals_hq"]), ("Vocals De-Reverb", has["vocal_dereverb"])):
             assert any(label in s for s in r["simple"]) is flag, (wf, label)
             assert any(label in s for s in r["advanced"]) is flag, (wf, label)
         assert "Simple" in simple and "Advanced" in simple and "Change in Advanced" in simple

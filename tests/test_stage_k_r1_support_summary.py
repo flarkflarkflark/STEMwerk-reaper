@@ -60,10 +60,10 @@ reaper = {{
 
 def test_recorded_workflows(tmp_path):
     result = summary(tmp_path, json.loads(FIXTURE.read_text()))
-    for workflow in ("Fast", "Quality", "6-Stem", "Direct Kit", "Kit Split", "Vocals HQ", "Vocal De-Reverb"):
+    for workflow in ("Fast", "Quality", "6-Stem", "Direct Kit", "Kit Split", "Vocals HQ", "Vocals De-Reverb"):
         assert f"PASS | {workflow} |" in result
     latest = result.split("\nRun 1\n")[0]
-    assert "Workflow: Vocal De-Reverb" in latest
+    assert "Workflow: Vocals De-Reverb" in latest
     assert "ViperX" in latest and "Reverb_HQ_By_FoxJoy.onnx" in latest
     assert "Outputs: 3/3" in latest
     assert "Requested device: unknown" in latest

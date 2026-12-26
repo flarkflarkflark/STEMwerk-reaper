@@ -35,7 +35,7 @@ def test_policy_block_is_handled_and_cannot_reach_runtime_work():
 def test_safe_message_box_does_not_depend_on_setup_module_export():
     assert 'type(reaper.ShowMessageBox) == "function"' in MAIN
     assert "SW_SETUP.showMessageBox(title, body, 0)" not in MAIN
-    assert "Normal CPU stem separation, including the normal six-stem mode" in MAIN
+    assert "Stem Split on the CPU, including the six-stem model" in MAIN
 
 
 def test_support_parser_consumes_actual_output_json_evidence():

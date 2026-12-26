@@ -497,7 +497,7 @@ def test_runtime_policy_match_repair_short_circuits_without_mutation(tmp_path):
     assert "Removing incompatible virtual environment" not in log_text
     assert "Creating STEMwerk virtual environment" not in log_text
     assert "STEP 4/5: Checking FFmpeg" in log_text
-    assert "STEP 5/5: Preparing Drum Kit runtime" in log_text
+    assert "STEP 5/5: Preparing Kit Split runtime" in log_text
     assert not network_marker.exists()
 
 
