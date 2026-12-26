@@ -510,23 +510,24 @@ function Test-LibraryHeader([string]$Path) {
 # Loads the Visual C++ files themselves, the way PyTorch will. The registry has said "installed"
 # while all four files were filled with zeros; it is only extra information.
 function Test-VisualCppRuntime {
+    # Setup runs the installation in a 32-bit PowerShell. That one can read the 64-bit files,
+    # through this other name of System32, but not load them.
+    $other = [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess
     $directory = $env:STEMWERK_VCPP_DIR
     if (-not $directory) {
-        # A 32-bit process is shown the 32-bit folder in place of System32.
-        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
-            return @{ State = "unknown"; Version = ""; Files = "" }
-        }
-        $directory = Join-Path $env:windir "System32"
+        $directory = Join-Path $env:windir $(if ($other) { "Sysnative" } else { "System32" })
     }
     $loader = $null
-    try {
-        $loader = New-LibraryLoader
-        # No Windows error box for a damaged file.
-        [void]$loader::SetErrorMode(0x8001)
-    } catch {
-        # The start of each file still shows whether it is a library at all.
-        LogLine ("Visual C++ load test could not run: " + $_.Exception.Message)
-        $loader = $null
+    if (-not $other) {
+        try {
+            $loader = New-LibraryLoader
+            # No Windows error box for a damaged file.
+            [void]$loader::SetErrorMode(0x8001)
+        } catch {
+            # The start of each file still shows whether it is a library at all.
+            LogLine ("Visual C++ load test could not run: " + $_.Exception.Message)
+            $loader = $null
+        }
     }
     $missing = @()
     $damaged = @()
@@ -768,7 +769,6 @@ function LogVisualCppRuntimeStatus {
 function LogVisualCppFileStatus {
     $check = Test-VisualCppRuntime
     LogProgress ("VCPP_FILES=" + $check.State + " version=" + $check.Version + " files=" + $check.Files)
-    if ($check.State -eq "unknown") { return }
     $script:VcppRuntimeStatus = switch ($check.State) { "ok" { $null } "old" { "stale" } default { $check.State } }
 }
 

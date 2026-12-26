@@ -82,6 +82,8 @@ def test_the_check_does_not_need_a_compiler():
     text = BOOTSTRAP.read_text(encoding="utf-8-sig")
     check = text[text.index("function New-LibraryLoader"):text.index("function Get-VisualCppRegistryVersion")]
     assert "Add-Type -" not in check
+    # The installation step itself runs in a 32-bit PowerShell and must look at the 64-bit files.
+    assert '"Sysnative"' in check and '"unknown"' not in check
 
 
 def test_a_failed_setup_names_damaged_visual_cpp_files():
