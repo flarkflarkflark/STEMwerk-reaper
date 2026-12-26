@@ -743,6 +743,13 @@ end
 
 local function detectRuntimeBase()
     local override = trim(extStateValue("runtimeBase"))
+    if OS == "Windows" and override ~= "" then
+        -- Issue #128: the same choice as STEMwerk itself makes; the report says that it was made.
+        local python, installed = "\\.venv\\Scripts\\python.exe", (os.getenv("LOCALAPPDATA") or "") .. "\\STEMwerk"
+        if not pathExists(override .. python) and pathExists(installed .. python) then
+            return installed, "default_saved_is_stale"
+        end
+    end
     if override ~= "" and isAbsolutePath(override) then
         return override, "extstate"
     end

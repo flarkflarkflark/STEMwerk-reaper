@@ -126,11 +126,15 @@ function M.result(events)
 end
 
 local function basePath()
-    local saved = tostring(reaper.GetExtState("STEMwerk", "runtimeBase") or "")
-    if saved:match("^%a:[\\/]") or saved:match("^\\\\") then return (saved:gsub("[\\/]+$", "")) end
+    local saved = tostring(reaper.GetExtState("STEMwerk", "runtimeBase") or ""):gsub("[\\/]+$", "")
     local localAppData = os.getenv("LOCALAPPDATA") or ""
-    if localAppData == "" then return nil end
-    return localAppData .. "\\STEMwerk"
+    local default = localAppData ~= "" and (localAppData .. "\\STEMwerk") or nil
+    if saved:match("^%a:[\\/]") or saved:match("^\\\\") then
+        -- Issue #128: a saved location without a runtime does not hide the one Setup installed.
+        local python = "\\.venv\\Scripts\\python.exe"
+        if exists(saved .. python) or not (default and exists(default .. python)) then return saved end
+    end
+    return default
 end
 
 local function modelPath(base)

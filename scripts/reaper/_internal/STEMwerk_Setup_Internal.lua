@@ -618,6 +618,17 @@ function setupForeignRuntimeBaseOrigin(osName, path)
     return nil
 end
 
+-- Issue #128: Windows Setup always installs in %LOCALAPPDATA%\STEMwerk. A location saved by an
+-- older version can be out of date, or damaged where the user name has a letter such as "ñ".
+-- It then holds no runtime while the default one does, so the default one is used.
+-- The same rule lives in STEMwerk_Runtime_Setup.lua (M.staleWindowsRuntimeBase); keep them equal.
+function setupStaleWindowsRuntimeBase(osName, saved, exists)
+    local localAppData = os.getenv("LOCALAPPDATA") or ""
+    if osName ~= "Windows" or localAppData == "" or tostring(saved or "") == "" then return false end
+    local python = "\\.venv\\Scripts\\python.exe"
+    return not exists(tostring(saved):gsub("[/\\]+$", "") .. python) and exists(localAppData .. "\\STEMwerk" .. python)
+end
+
 -- Text of the consent dialog shown when the saved runtime location is refused.
 function setupRuntimeBaseRejectionPrompt(runtime)
     local rejection = runtime.rejectedOverride
@@ -634,6 +645,11 @@ end
 
 local function getRuntimeBase(readOnly)
     local override = reaper and reaper.GetExtState and reaper.GetExtState(EXT_SECTION, "runtimeBase") or ""
+    if setupStaleWindowsRuntimeBase(OS, override, function(path)
+        local file = io.open(path, "rb")
+        if file then file:close() end
+        return file ~= nil
+    end) then override = "" end
     local rejected = nil
     if override ~= "" then
         local origin = setupForeignRuntimeBaseOrigin(OS, override)

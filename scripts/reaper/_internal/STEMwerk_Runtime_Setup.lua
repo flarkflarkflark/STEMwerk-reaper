@@ -496,12 +496,27 @@ function M.runtimeBaseRejectedText(rejection)
         rejection)
 end
 
+-- Issue #128: Windows Setup always installs in %LOCALAPPDATA%\STEMwerk. A location saved by an
+-- older version can be out of date, or damaged where the user name has a letter such as "ñ".
+-- It then holds no runtime while the default one does, so the default one is used.
+-- The same rule lives in STEMwerk_Setup_Internal.lua (setupStaleWindowsRuntimeBase); keep them equal.
+function M.staleWindowsRuntimeBase(osName, saved, exists)
+    local localAppData = os.getenv("LOCALAPPDATA") or ""
+    if osName ~= "Windows" or localAppData == "" or tostring(saved or "") == "" then return false end
+    local python = "\\.venv\\Scripts\\python.exe"
+    return not exists(tostring(saved):gsub("[/\\]+$", "") .. python) and exists(localAppData .. "\\STEMwerk" .. python)
+end
+
 function M.getRuntimeBase(readOnly)
     local isAbsolutePath = C.isAbsolutePath
     local getExtStateValue = C.getExtStateValue
     local getHome = C.getHome
 
     local override = (type(getExtStateValue) == "function") and getExtStateValue("runtimeBase") or nil
+    if M.staleWindowsRuntimeBase(C.OS, override, fileExists) then
+        debugLog("saved runtimeBase holds no runtime, using the default location: " .. tostring(override))
+        override = nil
+    end
     local rejected = nil
     local origin = (override ~= nil and override ~= "") and M.foreignRuntimeBaseOrigin(C.OS, override) or nil
     if origin then
