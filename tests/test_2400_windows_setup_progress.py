@@ -214,3 +214,9 @@ def test_the_log_on_the_page_names_steps_and_components_like_the_bars():
                   "installing the software", "ready"):
         assert f'"{words}"' in installer and f"'): {words}'" in translate
     assert "VisibleText := LocalizedSetupLog(FilterVisibleLogText(Text));" in page
+
+
+def test_the_title_names_the_component_that_is_installed_after_the_audio_engine():
+    page = (Path(__file__).resolve().parents[1] / "installer/windows/STEMwerk_Setup_Page.iss").read_text(encoding="utf-8-sig")
+    step = page[page.index("else if Activity = 'runtime' then"):page.index("else if Activity = 'verify' then")]
+    assert step.index("SpPartState('engine') = 'installing'") < step.index("Installing the audio engine") < step.index("Installing %s")

@@ -429,10 +429,19 @@ begin
     end
     else if Activity = 'runtime' then
     begin
-      Title := LText('Installing the audio engine', 'De audio-engine installeren', 'Die Audio-Engine wird installiert');
-      Info := LText('This is the longest step and can take several minutes.',
-        'Dit duurt het langst, soms een paar minuten.',
-        'Das ist der längste Schritt und kann einige Minuten dauern.');
+      // Only Stem Split installs the audio engine; what the others install is their own.
+      if SpPartState('engine') = 'installing' then
+      begin
+        Title := LText('Installing the audio engine', 'De audio-engine installeren', 'Die Audio-Engine wird installiert');
+        Info := LText('This is the longest step and can take several minutes.',
+          'Dit duurt het langst, soms een paar minuten.',
+          'Das ist der längste Schritt und kann einige Minuten dauern.');
+      end
+      else
+      begin
+        Title := Format(LText('Installing %s', '%s installeren', '%s wird installiert'), [Name]);
+        Info := LText('This can take several minutes.', 'Dit kan een paar minuten duren.', 'Das kann einige Minuten dauern.');
+      end;
     end
     else if Activity = 'verify' then
     begin
