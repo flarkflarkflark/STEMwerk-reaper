@@ -628,6 +628,10 @@ begin
     ExpandConstant('{tmp}\STEMwerk_Detect_Gpu.ps1') + '" -OutFile "' + Output + '"';
   if Pos('"drum_runtime": "cuda"', ReadTextFile(GetRuntimeBasePath + '\state\components.json')) > 0 then
     Params := Params + ' -DrumCuda';
+#ifdef StemwerkPreview
+  if ExpandConstant('{param:PREVIEWGPU|}') <> '' then
+    Params := Params + ' -TestAdapters "' + ExpandConstant('{param:PREVIEWGPU|}') + '"';
+#endif
   if not Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'), Params, '',
     SW_HIDE, ewWaitUntilTerminated, Code) then
     Exit;

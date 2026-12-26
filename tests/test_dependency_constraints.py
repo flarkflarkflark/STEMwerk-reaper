@@ -8715,11 +8715,11 @@ def test_windows_ffmpeg_status_text_is_context_aware_for_existing_bundled_and_do
     assert 'LogProgress "Extracting FFmpeg archive (this can take a moment)"' in windows_bootstrap
     assert 'if ($script:FfmpegSource) { $lines += "FFMPEG_SOURCE=$script:FfmpegSource" }' in windows_bootstrap
 
-    assert "Detail = 'Installing bundled FFmpeg...'" in windows_iss
-    assert "Detail = 'Extracting bundled FFmpeg...'" in windows_iss
-    assert "Detail = 'Downloading FFmpeg...'" in windows_iss
-    assert "Detail = 'Extracting FFmpeg...'" in windows_iss
-    assert "Detail = 'FFmpeg already installed'" in windows_iss
+    # The page says what happens from the progress fields: fetching, unpacking or ready.
+    page = Path("installer/windows/STEMwerk_Setup_Page.iss").read_text(encoding="utf-8")
+    assert "LText('Downloading %s', '%s downloaden', '%s wird heruntergeladen')" in page
+    assert "LText('Unpacking FFmpeg', 'FFmpeg uitpakken', 'FFmpeg wird entpackt')" in page
+    assert "LText('Ready', 'Klaar', 'Bereit')" in page
     assert 'RestartIfNeededByRun=no' in windows_iss
     assert 'english.RunOpenGuide=Open Windows setup guide' in windows_iss
     assert 'english.RunOpenLog=Open setup log' in windows_iss
@@ -8755,7 +8755,10 @@ def test_windows_installer_keeps_finish_actions_without_forcing_restart_page():
 
     assert "RestartIfNeededByRun=no" in script
     assert "AlwaysRestart=yes" not in script
-    assert 'Description: "{cm:RunOpenGuide}"; Flags: postinstall shellexec skipifsilent' in script
+    # The guide no longer opens by itself; the last page links to it.
+    assert 'Description: "{cm:RunOpenGuide}"' not in script
+    result = Path("installer/windows/STEMwerk_Setup_Result.iss").read_text(encoding="utf-8")
+    assert "ShellExec('', GetLocalizedGuidePath(''), '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);" in result
     assert 'Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent unchecked' in script
 
 
@@ -8775,8 +8778,9 @@ def test_windows_installer_uses_four_step_progress_and_finish_copy():
     script = Path("installer/windows/STEMwerk.iss").read_text(encoding="utf-8")
 
     assert "StepLabelW" not in script and "StepTrackW" not in script
-    for step, color in ((1, "255, 100, 100"), (2, "100, 200, 255"), (3, "150, 100, 255"), (4, "100, 255, 150")):
-        assert f"Step = {step}, RGBColor({color}));" in script
+    page = Path("installer/windows/STEMwerk_Setup_Page.iss").read_text(encoding="utf-8")
+    for color in ("255, 100, 100", "100, 200, 255", "168, 132, 255", "100, 255, 150"):
+        assert f"Result := RGBColor({color});" in page
     assert "ProgressValue('STAGE')" in script
     assert "FindLastPos('[5/5]', Text)" not in script
     # P2.1 replaced the overflowing narrative with native structured rows.

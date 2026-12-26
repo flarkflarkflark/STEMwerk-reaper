@@ -168,33 +168,24 @@ def test_each_language_path_is_wired_in_both_finished_texts():
 
 
 def test_guide_action_is_gated_on_bootstrap_success():
-    text = _text()
-    guide_line = next(
-        line for line in text.splitlines()
+    # The guide is a link on the last page, not an action that runs by itself,
+    # and it is not offered as a normal next step after a failed installation.
+    assert not [
+        line for line in _text().splitlines()
         if "GetLocalizedGuidePath" in line and line.strip().startswith("Filename:")
-    )
-    # Inno's Check: parameter must name a function/procedure, not a plain
-    # variable -- IsBootstrapSucceeded wraps the BootstrapSucceeded global
-    # for exactly this reason (a bare `Check: BootstrapSucceeded` fails to
-    # compile: "Required function or procedure 'BootstrapSucceeded' not
-    # found", caught by actually compiling this file with ISCC).
-    assert "Check: IsBootstrapSucceeded" in guide_line, (
-        "the post-install guide [Run] entry must be gated on IsBootstrapSucceeded "
-        "so it is not offered as a normal next step after a failed install"
-    )
-    assert "function IsBootstrapSucceeded: Boolean;" in text
-    assert "Result := BootstrapSucceeded;" in text
+    ]
+    result = ISS.with_name("STEMwerk_Setup_Result.iss").read_text(encoding="utf-8")
+    assert "RsGuideLink.Visible := BootstrapSucceeded;" in result
 
 
 def test_setup_log_action_remains_unconditionally_available():
     text = _text()
-    succeeded, failed = [
+    (entry,) = [
         line for line in text.splitlines()
         if "bootstrap.log" in line and line.strip().startswith("Filename:")
     ]
-    # Offered after either outcome, and preselected only after a failure.
-    assert "Check: IsBootstrapSucceeded" in succeeded and "unchecked" in succeeded
-    assert "Check: IsBootstrapFailed" in failed and "unchecked" not in failed
+    # Offered after either outcome, and never opened without being asked for.
+    assert "Check:" not in entry and "unchecked" in entry
 
 
 def test_bootstrap_installer_run_entry_is_unmodified():

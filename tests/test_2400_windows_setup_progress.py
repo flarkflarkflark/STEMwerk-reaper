@@ -170,13 +170,14 @@ def test_a_stopped_setup_keeps_installed_components_out_of_the_failed_list(tmp_p
 
 def test_the_installer_page_has_four_translated_steps_and_no_drum_step():
     text = WIZARD.read_text(encoding="utf-8")
+    page = WIZARD.with_name("STEMwerk_Setup_Page.iss").read_text(encoding="utf-8")
     for label in ("LText('Preparing', 'Voorbereiden', 'Vorbereiten')",
                   "LText('Python and FFmpeg', 'Python en FFmpeg', 'Python und FFmpeg')",
                   "LText('Components', 'Onderdelen', 'Komponenten')",
-                  "LText('Final check', 'Eindcontrole', 'Abschlussprüfung')"):
-        assert label in text
-    assert "StepLabelW" not in text and "5. Drum Kit" not in text and "4. Core packages" not in text
-    assert "ComponentCopy(Id) + ' (' + ProgressValue('INDEX')" in text
+                  "LText('Finishing up', 'Afronden', 'Abschließen')"):
+        assert label in page
+    assert "StepLabelW" not in text and "5. Drum Kit" not in text + page and "4. Core packages" not in text + page
+    assert "Name := ComponentCopy(Id);" in page
     assert "WizardForm.CancelButton.OnClick := @InstallCancelClick;" in text
     assert "if FailureCode = 'cancelled' then" in text
 
@@ -205,7 +206,7 @@ def test_the_log_on_the_page_names_steps_and_components_like_the_bars():
     translate = page.split("function LocalizedSetupLog(", 1)[1].split("procedure UpdateLogMemo;", 1)[0]
     installer = INSTALLER.read_text(encoding="utf-8-sig")
     # Every phrase the page translates is one the script really writes.
-    for title in ("Preparing", "Python and FFmpeg", "Components", "Final check"):
+    for title in ("Preparing", "Python and FFmpeg", "Components", "Finishing up"):
         assert f'"{title}"' in installer and f"] {title}'" in translate
     for name in ("Stem Split", "Kit Split", "Vocals HQ", "Vocals De-Reverb"):
         assert f'"{name}"' in installer and f"'{name}'" in translate

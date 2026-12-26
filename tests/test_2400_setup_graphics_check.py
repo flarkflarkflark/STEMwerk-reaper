@@ -350,10 +350,10 @@ def test_the_installation_ends_with_the_check_on_directml_only():
 
 def test_the_installer_page_names_the_check_in_three_languages_and_lets_you_skip_it():
     text = WIZARD.read_text(encoding="utf-8")
-    for words in ("Checking the graphics card with the processor.",
-                  "De videokaart controleren met de processor.",
-                  "Die Grafikkarte wird mit dem Prozessor geprüft.",
-                  "Skip the graphics card check?", "De videokaartcontrole overslaan?",
+    page = WIZARD.with_name("STEMwerk_Setup_Page.iss").read_text(encoding="utf-8")
+    for words in ("Testing your graphics card", "Je videokaart testen", "Deine Grafikkarte wird getestet"):
+        assert words in page
+    for words in ("Skip the graphics card check?", "De videokaartcontrole overslaan?",
                   "Die Prüfung der Grafikkarte überspringen?"):
         assert words in text
     assert "(ProgressStage < 4) or (ProgressValue('ACTIVITY') = 'gpu_check')" in text

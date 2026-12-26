@@ -45,6 +45,8 @@ def _function_body(text: str, name: str) -> str:
     """Same begin/end-nesting extraction as test_windows_installer_truthful_result_2313.py,
     fixed to actually fall back to `procedure` (the original's `if start == -1`
     branch is unreachable since str.index() raises rather than returning -1)."""
+    # A preprocessor "#endif" is not the "end" of a Pascal block.
+    text = re.sub(r"(?m)^[ \t]*#\w+.*$", "", text)
     try:
         start = text.index(f"function {name}")
     except ValueError:
@@ -412,13 +414,14 @@ def test_size_scan_uses_existing_localized_status_detail_without_fake_progress()
     )
     assert "STEMWERK_STATUS progress=" not in measurement
 
-    localizer = _function_body(_text(), "LocalizeStatusDetail")
+    # The page names this stretch itself, in the last step.
+    page = ISS.with_name("STEMwerk_Setup_Page.iss").read_text(encoding="utf-8")
     for label in (
-        "Calculating installed size...",
-        "Installatiegrootte wordt berekend...",
-        "Installierte Größe wird berechnet...",
+        "Checking the installation.",
+        "De installatie controleren.",
+        "Die Installation wird geprüft.",
     ):
-        assert label in localizer
+        assert label in page
 
 
 @pytest.mark.parametrize(

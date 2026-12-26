@@ -307,14 +307,47 @@ function Get-ComponentLabel([string]$Id) {
 $progressFile = Join-NormalizedWindowsPath $logDir @("installer_progress.env")
 $script:progress = [ordered]@{ STAGE = 0; PERCENT = 0; STEP_PERCENT = 0; COMPONENT = ""; INDEX = 0; COUNT = 0
     ACTIVITY = ""; DONE_BYTES = [int64]0; TOTAL_BYTES = [int64]0; DETAIL = ""
-    CURRENT_FILE = ""; FILE_BYTES = [int64]0; FILE_TOTAL = [int64]0 }
+    CURRENT_FILE = ""; FILE_BYTES = [int64]0; FILE_TOTAL = [int64]0
+    PARTS = ""; PART_python = ""; PART_ffmpeg = ""; PART_engine = ""; PART_normal_stems = ""
+    PART_drum_separation = ""; PART_vocals_hq = ""; PART_vocal_dereverb = ""; PART_install = ""; PART_gpu = ""
+    PART_BYTES = [int64]0 }
 $script:fileBytes = @{}
+$script:componentBytes = @{}
 
 function Save-SetupProgress {
     $lines = @($script:progress.Keys | ForEach-Object { "$_=$($script:progress[$_])" })
     $temporary = $progressFile + ".tmp"
     [IO.File]::WriteAllText($temporary, (($lines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
     Move-Item -LiteralPath $temporary -Destination $progressFile -Force
+}
+
+function Get-PartLabel([string]$Id) {
+    switch ($Id) {
+        "python" { "Python" }
+        "ffmpeg" { "FFmpeg" }
+        "engine" { "Audio engine" }
+        "install" { "Installation" }
+        "gpu" { "Graphics card" }
+        default { Get-ComponentLabel $Id }
+    }
+}
+
+# A part is one line below a step on the install page. Every change also goes to the log.
+function Set-Part([string]$Id, [string]$State) {
+    $key = "PART_" + $Id
+    if ($script:progress[$key] -eq $State) { return }
+    $script:progress[$key] = $State
+    if ($State -notin "waiting", "none") {
+        LogLine ("[{0}/4] {1}: {2}" -f $script:progress.STAGE, (Get-PartLabel $Id), $State) $logFile
+    }
+    Save-SetupProgress
+}
+
+# Python and FFmpeg are "checking" until there is something to fetch or unpack.
+function Update-ToolPart([string]$Detail) {
+    if ([int]$script:progress.STAGE -ne 2) { return }
+    $id = if ($script:progress.PART_ffmpeg) { "ffmpeg" } else { "python" }
+    if ($Detail -match "^(Installing|Extracting|Downloading) ") { Set-Part $id "installing" }
 }
 
 function Enter-SetupStage([int]$Stage, [string]$Title, [int]$Percent) {
@@ -342,6 +375,15 @@ function Update-FromDownload {
     if ($values.FILE) {
         $script:downloadShown = $true
         Set-CurrentFile $values.FILE ([int64]$values.BYTES) ([Math]::Max([int64]0, [int64]$values.TOTAL))
+        if ([int]$script:progress.STAGE -eq 2) {
+            Update-ToolPart "Downloading "
+            # Python covers 3 to 9 percent of the installation, FFmpeg 9 to 15.
+            if ([int64]$values.TOTAL -gt 0) {
+                $from = if ($script:progress.PART_ffmpeg) { 9 } else { 3 }
+                $share = [Math]::Min(1.0, [double]$values.BYTES / [double]$values.TOTAL)
+                $script:progress.PERCENT = [Math]::Max([int]$script:progress.PERCENT, [int][Math]::Floor($from + 6 * $share))
+            }
+        }
         Save-SetupProgress
     } elseif ($script:downloadShown) {
         $script:downloadShown = $false
@@ -358,7 +400,30 @@ function Set-ComponentShare([double]$Share) {
     $script:progress.PERCENT = [Math]::Max([int]$script:progress.PERCENT, [int][Math]::Floor(15 + 77 * $done))
 }
 
+# The parts that follow from what the current component is doing.
+function Update-ComponentParts([string]$Activity) {
+    $id = [string]$script:progress.COMPONENT
+    if (-not $id) { return }
+    # The audio engine is the runtime that Stem Split installs; the others add their own.
+    if ($Activity -eq "runtime" -and $id -eq "normal_stems") {
+        Set-Part "engine" "installing"
+        Set-Part $id "waiting"
+        return
+    }
+    if ($script:progress.PART_engine -eq "installing") { Set-Part "engine" "ready" }
+    $state = switch ($Activity) {
+        "check" { "checking" }
+        "download" { "installing" }
+        "import" { "installing" }
+        "runtime" { "installing" }
+        "verify" { "testing" }
+        "ready" { "ready" }
+    }
+    if ($state) { Set-Part $id $state }
+}
+
 function Set-ComponentActivity([string]$Activity, [string]$Words, [double]$Share) {
+    Update-ComponentParts $Activity
     if ($script:progress.ACTIVITY -ne $Activity) {
         $script:progress.ACTIVITY = $Activity
         $script:progress.DETAIL = ""
@@ -378,6 +443,8 @@ function Write-ProgressEvent($Event) {
         $script:progress.INDEX = [int]$Event.index
         $script:progress.COUNT = [int]$Event.count
         $script:progress.ACTIVITY = ""
+        $script:componentBytes = @{}
+        $script:progress.PART_BYTES = [int64]0
         Set-ComponentActivity "check" "checking" 0
     } elseif ($Event.event -eq "stage") {
         switch ($Event.stage) {
@@ -386,7 +453,7 @@ function Write-ProgressEvent($Event) {
             "model_import" { Set-ComponentActivity "import" "copying model files from your folder" 0.3 }
             "runtime_install" { Set-ComponentActivity "runtime" "installing the software" 0.65 }
             "verify" { Set-ComponentActivity "verify" "verifying" 0.85 }
-            "finalize" { Enter-SetupStage 4 "Final check" 92 }
+            "finalize" { Enter-SetupStage 4 "Finishing up" 92 }
         }
     } elseif ($Event.event -eq "progress") {
         # A file that two components share is downloaded, and counted, once.
@@ -394,6 +461,10 @@ function Write-ProgressEvent($Event) {
         $sum = [int64]0
         foreach ($value in $script:fileBytes.Values) { $sum += $value }
         $script:progress.DONE_BYTES = $sum
+        $script:componentBytes[[string]$Event.file] = [int64]$Event.bytes
+        $own = [int64]0
+        foreach ($value in $script:componentBytes.Values) { $own += $value }
+        $script:progress.PART_BYTES = $own
         Set-CurrentFile ([string]$Event.file) ([int64]$Event.bytes) ([int64]$Event.total)
         $total = [int64]$script:progress.TOTAL_BYTES
         if ($total -gt 0) { Set-ComponentShare (0.1 + 0.5 * [Math]::Min(1.0, $sum / $total)) }
@@ -412,6 +483,7 @@ function Update-FromComponentLog {
         if ($line -like "STEMWERK_STATUS detail=*") {
             LogLine $line $logFile
             $script:progress.DETAIL = $line.Substring("STEMWERK_STATUS detail=".Length)
+            Update-ToolPart $script:progress.DETAIL
             $changed = $true
         }
     }
@@ -458,6 +530,7 @@ function Invoke-GraphicsCheck([string]$Worker, [string[]]$Workflows, [int]$Timeo
     $script:progress.ACTIVITY = "gpu_check"
     foreach ($key in "COMPONENT", "DETAIL") { $script:progress[$key] = "" }
     $script:progress.PERCENT = [Math]::Max([int]$script:progress.PERCENT, 94)
+    Set-Part "gpu" "testing"
     Save-SetupProgress
     LogLine "STEMWERK_STATUS detail=Checking the graphics card with the processor." $logFile
     $env:STEMWERK_RUNTIME_BASE = $RuntimeBase
@@ -658,9 +731,12 @@ if ((Test-Path -LiteralPath (Join-NormalizedWindowsPath $stateDir @("components.
 }
 $script:componentOffset = if (Test-Path -LiteralPath $componentLog) { (Get-Item -LiteralPath $componentLog).Length } else { 0 }
 
+$script:progress.PARTS = @("normal_stems", "drum_separation", "vocals_hq", "vocal_dereverb" |
+    Where-Object { $selection -contains $_ }) -join ","
 Enter-SetupStage 1 "Preparing" 1
 if (Test-CancelRequested) { Stop-Cancelled @() "" }
 Enter-SetupStage 2 "Python and FFmpeg" 3
+Set-Part "python" "checking"
 $pythonOutput = Join-NormalizedWindowsPath $logDir @("ensure_python.txt")
 $process = Start-QuotedProcess "powershell.exe" @(
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $bootstrap,
@@ -674,8 +750,11 @@ foreach ($line in Get-Content -LiteralPath $pythonOutput -Encoding UTF8 -ErrorAc
     if ($line -like "STEMWERK_VCPP=*") { $script:vcppStatus = $line.Substring("STEMWERK_VCPP=".Length) }
 }
 if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $python)) {
+    Set-Part "python" "failed"
     Stop-Installer "python_missing" "Python 3.11 or 3.12 could not be prepared."
 }
+Set-Part "python" "ready"
+Set-Part "ffmpeg" "checking"
 $process = Start-QuotedProcess "powershell.exe" @(
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $bootstrap,
     "-RuntimeBase", $RuntimeBase, "-StateFile", (Join-NormalizedWindowsPath $stateDir @("ffmpeg.env")),
@@ -683,6 +762,7 @@ $process = Start-QuotedProcess "powershell.exe" @(
 Wait-SetupProcess $process
 # Not fatal here: the component install prepares FFmpeg again and reports it.
 if ($process.ExitCode -ne 0) { LogLine "FFmpeg is not ready yet; the component install tries again." $logFile }
+else { Set-Part "ffmpeg" "ready" }
 if (Test-CancelRequested) { Stop-Cancelled @() "" }
 
 Enter-SetupStage 3 "Components" 15
@@ -703,6 +783,9 @@ foreach ($attempt in 1, 2) {
     }
     if ([string]$plan.plan_id -notmatch '^[0-9a-f]{64}$') { Stop-Installer "plan_failed" "The installation plan has no identity." }
     $effectiveBackend = [string]$plan.effective_backend
+    # The graphics card line is left out when there is nothing to test.
+    $script:progress.PART_gpu = if ($effectiveBackend -eq "directml" -and
+        @($selection | Where-Object { $_ -in "vocals_hq", "vocal_dereverb" }).Count -gt 0) { "waiting" } else { "none" }
     LogLine ("STEMWERK_STATUS detail=Selected processing backend: " + $effectiveBackend) $logFile
     if (Test-CancelRequested) { Stop-Cancelled @() $effectiveBackend }
     $script:fileBytes = @{}
@@ -740,18 +823,23 @@ $failed = @()
 if ($result.errors) {
     foreach ($entry in $result.errors.PSObject.Properties) { $failed += ($entry.Name + ":" + [string]$entry.Value) }
 }
-if ([int]$script:progress.STAGE -lt 4) { Enter-SetupStage 4 "Final check" 92 }
+if ([int]$script:progress.STAGE -lt 4) { Enter-SetupStage 4 "Finishing up" 92 }
+foreach ($entry in $failed) { Set-Part (($entry -split ":", 2)[0]) "failed" }
+if ($script:progress.PART_engine -eq "installing") { Set-Part "engine" "ready" }
+Set-Part "install" "checking"
 LogLine "STEMWERK_STATUS detail=Calculating installed size..." $logFile
 $process = Start-QuotedProcess "powershell.exe" @(
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $bootstrap,
     "-RuntimeBase", $RuntimeBase, "-StateFile", $stateFile,
     "-LogFile", $componentLog, "-Mode", "measure-footprint") (Join-NormalizedWindowsPath $logDir @("footprint.txt"))
 Wait-SetupProcess $process
+Set-Part "install" "ready"
 
 $plusChosen = @("vocals_hq", "vocal_dereverb" | Where-Object {
     $selection -contains $_ -and ($result.ok -or $ready -contains $_) })
 if ($effectiveBackend -eq "directml" -and $plusChosen.Count -gt 0 -and -not (Test-CancelRequested)) {
     Invoke-GraphicsCheck (Join-NormalizedWindowsPath $scriptRoot @("audio_separator_process.py")) $plusChosen 300
+    Set-Part "gpu" "ready"
 }
 Remove-Item -LiteralPath $cancelFile -Force -ErrorAction SilentlyContinue
 

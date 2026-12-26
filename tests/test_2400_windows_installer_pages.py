@@ -52,12 +52,9 @@ def test_the_failure_page_shows_the_cause_and_the_file_names():
     assert "Result := Result + FailedImportNames;" in routine(WIZARD, "FailureCauseText")
 
 
-def test_the_setup_log_is_preselected_only_after_a_failure():
-    entries = [line for line in ISS.splitlines() if 'Description: "{cm:RunOpenLog}"' in line]
-    assert len(entries) == 2
-    success, failure = entries
-    assert "unchecked" in success and "Check: IsBootstrapSucceeded" in success
-    assert "unchecked" not in failure and "Check: IsBootstrapFailed" in failure
+def test_the_setup_log_is_offered_but_never_opens_by_itself():
+    (entry,) = [line for line in ISS.splitlines() if 'Description: "{cm:RunOpenLog}"' in line]
+    assert "unchecked" in entry and "Check:" not in entry
 
 
 def test_component_sizes_do_not_count_the_shared_model_twice():
@@ -74,4 +71,4 @@ def test_a_failed_setup_shows_only_the_log_folder_and_setup_does_not_wait_for_no
     assert "Shown := BootstrapSucceeded or (i = 3);" in page
     for line in page.splitlines():
         if line.startswith('Filename: "{sys}\\notepad.exe"'):
-            assert " nowait;" in line, line
+            assert "nowait" in line.split("Flags:", 1)[1].split(";", 1)[0].split(), line

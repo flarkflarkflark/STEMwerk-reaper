@@ -21,6 +21,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 ISS = ROOT / "installer" / "windows" / "STEMwerk.iss"
+PAGE = ISS.with_name("STEMwerk_Setup_Page.iss")
+RESULT = ISS.with_name("STEMwerk_Setup_Result.iss")
 
 TAGLINE = "STEM separation for REAPER"
 
@@ -30,6 +32,14 @@ FINAL_WIDTH_PERCENT = 120
 
 def _text() -> str:
     return ISS.read_text(encoding="utf-8")
+
+
+def _page() -> str:
+    return PAGE.read_text(encoding="utf-8")
+
+
+def _result() -> str:
+    return RESULT.read_text(encoding="utf-8")
 
 
 def _setup_section(text: str) -> str:
@@ -69,6 +79,8 @@ def test_wizard_size_percent_is_set_within_inno_documented_range():
 
 def test_wizard_style_follows_the_windows_theme_natively():
     setup = _setup_section(_text())
+    # The preview build may force one appearance; a release never does.
+    setup = re.sub(r"(?ms)^#ifdef PreviewStyle$.*?^#else$", "", setup)
     lines = [ln for ln in setup.splitlines() if ln.startswith("WizardStyle=")]
     assert lines == ["WizardStyle=modern dynamic"], lines
     # Neither appearance may be forced: "light" or "dark" alone would ignore
@@ -191,20 +203,24 @@ def test_old_welcome_title_row_is_gone():
     assert "WelcomeTitleSuffixLabel" not in text
 
 
-def test_finished_heading_is_product_identity_not_a_success_claim():
+def test_finished_heading_says_success_only_after_a_success():
     body = _function_body(_text(), "InitializeWizard")
-    assert "CreateBrandWordmark(WizardForm.FinishedPage," in body
-    assert "CreateTaglineLabel(WizardForm.FinishedPage," in body
     assert "WizardForm.FinishedHeadingLabel.Visible := False;" in body
     for forbidden in ("Completing the ", "Afronden van ", "Abschluss des "):
         assert forbidden not in body
+    header = _function_body(_result(), "ShowResultPage")
+    success, rest = header.split("else if ResultCancelled then", 1)
+    assert "if BootstrapSucceeded then" in success
+    assert "LText('STEMwerk is ready', 'STEMwerk is klaar', 'STEMwerk ist bereit')" in success
+    assert "is ready" not in rest
+    assert "LText('Setup was canceled', 'Setup is geannuleerd', 'Setup wurde abgebrochen')" in rest
+    assert "LText('Something went wrong: ', 'Er ging iets mis: ', 'Etwas ist schiefgelaufen: ')" in rest
 
 
 def test_finished_content_top_never_starts_inside_the_heading():
-    body = _function_body(_text(), "InitializeWizard")
-    assert "FinishedContentTop := WizardForm.FinishedLabel.Top;" in body
-    assert "if Tagline.Top + Tagline.Height + ScaleY(12) > FinishedContentTop then" in body
-    assert "FinishedContentTop := Tagline.Top + Tagline.Height + ScaleY(12);" in body
+    header = _function_body(_result(), "ShowResultPage")
+    assert "Y := RsText.Top + RsText.Height + ScaleY(12);" in header
+    assert header.index("Y := RsText.Top") < header.index("FinishedContentTop := Y;")
 
 
 def test_finished_page_is_structured_and_runlist_stays_compact():
@@ -223,18 +239,17 @@ def test_finished_page_is_structured_and_runlist_stays_compact():
 
 
 def test_status_detail_uses_the_full_page_width():
-    body = _function_body(_text(), "InitializeWizard")
-    assert "StatusDetailLabel.Width := PageW - StatusDetailLabel.Left - ScaleX(8);" in body
-    assert "ScaleX(112)" not in body
+    body = _function_body(_page(), "CreateSetupPage")
+    # The line under the title stops only where the logo starts.
+    assert "SpInfo.Width := SpRightEdge - SpMargin - ScaleX(70);" in body
+    assert "SpInfo.WordWrap := True;" in body
 
 
 def test_installing_controls_still_derive_from_the_page_size():
-    body = _function_body(_text(), "InitializeWizard")
-    assert "PageW := WizardForm.InstallingPage.ClientWidth;" in body
-    assert "ColumnW := (PageW - (ColumnGap * 3)) div 4;" in body
-    assert "WizardForm.ProgressGauge.Width := PageW;" in body
-    assert "LogMemo.Width := WizardForm.InstallingPage.ClientWidth;" in body
-    assert "LogMemo.Height := WizardForm.InstallingPage.ClientHeight - LogMemo.Top;" in body
+    assert "Result := WizardForm.InnerPage.ClientWidth - SpMargin;" in _function_body(_page(), "SpRightEdge")
+    body = _page().split("procedure CreateSetupPage;", 1)[1].split("\nend;", 1)[0]
+    assert "BarTop := Page.ClientHeight - ScaleY(20);" in body
+    assert "LogMemo.SetBounds(SpMargin, SpRowsTop, SpRightEdge - SpMargin, BarTop - ScaleY(32) - SpRowsTop);" in body
 
 
 # --- Algebraic DPI geometry (not a visual PASS) ---------------------------------------
@@ -267,10 +282,6 @@ PLAIN_TEXT_LABELS = (
     "TasksWelcomeSubLabel",
     "TasksBrandLabel",
     "TasksInfoLabel",
-    "StatusPrefixLabel",
-    "StatusSuffixLabel",
-    "StatusDetailLabel",
-    "ProgressOverlayLabel",
 )
 
 
@@ -289,10 +300,14 @@ def test_tagline_uses_the_native_text_colour():
 @pytest.mark.parametrize("letter", ["S", "T", "E", "M"])
 def test_header_brand_letters_are_theme_aware(letter):
     text = _text()
-    for prefix in ("TasksWelcomeStem", "StatusStem"):
-        name = f"{prefix}{letter}"
-        assert f"{name}.Font.Color" not in text
-        assert f"ApplyBrandTextColor({name}, RGBColor(" in text
+    name = f"TasksWelcomeStem{letter}"
+    assert f"{name}.Font.Color" not in text
+    assert f"ApplyBrandTextColor({name}, RGBColor(" in text
+
+
+@pytest.mark.parametrize("label", ["SpTitle", "SpInfo", "RsTitle", "RsText", "RsSaved"])
+def test_page_texts_keep_the_native_theme_colour(label):
+    assert f"{label}.Font.Color" not in _page() + _result()
 
 
 def test_apply_brand_text_color_keeps_colour_under_dark_style_and_respects_high_contrast():
@@ -326,7 +341,7 @@ def test_brand_palette_is_readable_on_both_styles():
         r"DarkPaletteColor = RGBColor\((\d+), (\d+), (\d+)\) then Result := RGBColor\((\d+), (\d+), (\d+)\)",
         body,
     )
-    assert len(pairs) == 5, pairs
+    assert len(pairs) == 6, pairs
     for pair in pairs:
         dark = tuple(int(v) for v in pair[:3])
         light = tuple(int(v) for v in pair[3:])
@@ -335,22 +350,21 @@ def test_brand_palette_is_readable_on_both_styles():
 
 
 def test_step_bars_are_theme_aware_and_have_no_fixed_light_track_at_creation():
-    text = _text()
-    bar = _function_body(text, "SetStepBarState")
-    assert "if IsDarkInstallMode then" in bar
-    assert "TrackPanel.StyleElements := TrackPanel.StyleElements - [seClient];" in bar
-    assert "FillPanel.StyleElements := FillPanel.StyleElements - [seClient];" in bar
-    assert "FillPanel.Color := BrandTextColor(FillColor);" in bar
-    init_body = _function_body(text, "InitializeWizard")
-    assert "RGBColor(232, 232, 232)" not in init_body
+    page = _page()
+    assert "Result.StyleElements := Result.StyleElements - [seClient];" in _function_body(page, "SpCreatePanel")
+    assert "if IsDarkInstallMode then" in _function_body(page, "SpTrackColor")
+    render = page.split("procedure SpRender;", 1)[1].split("\nend;", 1)[0]
+    assert "SpSegmentTracks[i].Color := SpTrackColor;" in render
+    assert "SpSegmentFills[i].Color := BrandTextColor(SpStepColor(i));" in render
+    assert "RGBColor(232, 232, 232)" not in page
 
 
 def test_inactive_step_labels_use_a_theme_aware_dimmed_colour():
-    body = _function_body(_text(), "SetStepLabelState")
-    assert "ApplyBrandTextColor(L, BaseColor);" in body
-    assert "if IsDarkInstallMode then" in body
-    assert "RGBColor(150, 150, 150)" in body and "RGBColor(110, 110, 110)" in body
-    assert "if not HighContrastActive then" in body
+    gray = _function_body(_page(), "SpGrayColor")
+    assert "if IsDarkInstallMode then" in gray
+    assert "RGBColor(150, 150, 150)" in gray and "RGBColor(96, 96, 96)" in gray
+    assert _wcag_contrast((96, 96, 96), (255, 255, 255)) >= 4.5
+    assert "if HighContrastActive then" in _function_body(_page(), "SpSetGray")
 
 
 # --- Welcome keeps its bitmap, Finished reclaims its column --------------------------
@@ -366,8 +380,7 @@ def test_finished_bitmap_is_hidden_and_its_column_reclaimed():
     body = _function_body(_text(), "InitializeWizard")
     assert "WizardForm.WizardBitmapImage2.Visible := False;" in body
     assert "FinishedContentLeft := WizardForm.InnerNotebook.Left;" in body
-    assert "CreateBrandWordmark(WizardForm.FinishedPage,\n      FinishedContentLeft," in body.replace("\r\n", "\n")
-    assert "CreateTaglineLabel(WizardForm.FinishedPage,\n      FinishedContentLeft," in body.replace("\r\n", "\n")
+    assert "L := FinishedContentLeft;" in _function_body(_result(), "ShowResultPage")
 
 
 # --- Cleanup persistence (approved safety change) -------------------------------------
