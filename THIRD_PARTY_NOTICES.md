@@ -27,10 +27,10 @@ recorded by `tools/macos_ffmpeg.py`; see `tools/macos-ffmpeg/PROVENANCE.md`. The
 verified source is prepared as the accompanying release artifact `ffmpeg-8.0.3.tar.xz` with
 SHA-256 `6136812ea6d4e68bdba27e33c2a94382711cdf4f8602ffef056ff792bd6f9818`.
 
-## Vocals HQ and Vocal De-Reverb Models (Downloaded By Setup)
+## Vocals HQ and Vocals De-Reverb Models (Downloaded By Setup)
 
 STEMwerk does not include or redistribute these model files. When the user selects Vocals HQ or
-Vocal De-Reverb, Setup downloads them to the user's computer from the publisher's own location,
+Vocals De-Reverb, Setup downloads them to the user's computer from the publisher's own location,
 or copies them from a folder the user chooses.
 
 | File | Model by | Downloaded from |

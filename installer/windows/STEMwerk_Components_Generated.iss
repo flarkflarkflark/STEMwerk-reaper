@@ -4,14 +4,14 @@ begin
   Result := '';
   if Key = 'title' then Result := LText('Component setup', 'Componenten instellen', 'Komponenten einrichten');
   if Key = 'platform_note' then Result := LText('On Windows, add, repair or remove components with the STEMwerk installer; you can run it again at any time. REAPER shows the verified state.', 'Op Windows voeg je onderdelen toe, herstel of verwijder je ze met de STEMwerk-installer; die kun je altijd opnieuw uitvoeren. REAPER toont de geverifieerde status.', 'Unter Windows werden Komponenten mit dem STEMwerk-Installer hinzugefügt, repariert oder entfernt; er kann jederzeit erneut ausgeführt werden. REAPER zeigt den geprüften Stand.');
-  if Key = 'normal_stems' then Result := LText('Normal Stem Separation', 'Normale stemscheiding', 'Normale Stem-Trennung');
-  if Key = 'normal_stems_description' then Result := LText('Separates vocals and instruments into stems using the existing presets.', 'Scheidt zang en instrumenten in stems met de bestaande presets.', 'Trennt Gesang und Instrumente mit den vorhandenen Presets in Stems.');
-  if Key = 'drum_separation' then Result := LText('Drum Separation', 'Drumscheiding', 'Schlagzeugtrennung');
-  if Key = 'drum_separation_description' then Result := LText('Splits a drum kit into individual elements using Direct Kit or Kit Split.', 'Scheidt een drumkit in losse elementen via Direct Kit of Kit Split.', 'Trennt ein Schlagzeug mit Direct Kit oder Kit Split in einzelne Elemente.');
+  if Key = 'normal_stems' then Result := LText('Stem Split', 'Stem Split', 'Stem Split');
+  if Key = 'normal_stems_description' then Result := LText('Vocals, drums, bass and other from a mix. Always included.', 'Zang, drums, bas en de rest uit een mix. Zit er altijd bij.', 'Gesang, Drums, Bass und der Rest aus einem Mix. Immer enthalten.');
+  if Key = 'drum_separation' then Result := LText('Kit Split', 'Kit Split', 'Kit Split');
+  if Key = 'drum_separation_description' then Result := LText('Kick, snare, toms, hi-hat, ride and crash. Includes Direct Kit.', 'Kick, snare, toms, hi-hat, ride en crash. Inclusief Direct Kit.', 'Kick, Snare, Toms, Hi-Hat, Ride und Crash. Enthält Direct Kit.');
   if Key = 'vocals_hq' then Result := LText('Vocals HQ', 'Vocals HQ', 'Vocals HQ');
-  if Key = 'vocals_hq_description' then Result := LText('Separates vocals and instrumental audio with the pinned ViperX model.', 'Scheidt zang en instrumentale audio met het vastgelegde ViperX-model.', 'Trennt Gesang und Instrumental mit dem festgelegten ViperX-Modell.');
-  if Key = 'vocal_dereverb' then Result := LText('Vocal De-Reverb', 'Zanggalm verwijderen', 'Gesangsenthallung');
-  if Key = 'vocal_dereverb_description' then Result := LText('Separates vocals, then isolates their dry signal and reverb while retaining the instrumental.', 'Scheidt zang en splitst daarna het droge signaal en de galm, met behoud van het instrumentaal.', 'Trennt Gesang und isoliert anschließend Direktsignal und Hall bei Erhalt der Instrumentalspur.');
+  if Key = 'vocals_hq_description' then Result := LText('Vocals and instrumental in the best quality.', 'Zang en instrumentaal in de beste kwaliteit.', 'Gesang und Instrumental in bester Qualität.');
+  if Key = 'vocal_dereverb' then Result := LText('Vocals De-Reverb', 'Vocals De-Reverb', 'Vocals De-Reverb');
+  if Key = 'vocal_dereverb_description' then Result := LText('The dry vocal and its reverb, each on its own track.', 'De droge zang en de galm, elk op een eigen track.', 'Der trockene Gesang und sein Hall, jeweils auf einer eigenen Spur.');
 end;
 function ComponentDownloadBytes(const Key: string): Int64;
 begin

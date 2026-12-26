@@ -10,7 +10,7 @@ If setup completed without errors, the Windows installer:
 - prepared the STEMwerk runtime under `%LOCALAPPDATA%\STEMwerk`
 - created or updated the Python environment used by STEMwerk
 - checked FFmpeg and the core runtime packages
-- installed bundled Drum Kit runtime and offline model payloads when included in the installer
+- installed bundled Kit Split runtime and offline model payloads when included in the installer
 
 If you saw an error during setup, or the `STEMwerk: Setup` screen reports a problem, one or more of these steps may not have actually completed. Check `%LOCALAPPDATA%\STEMwerk\logs\bootstrap.log` before assuming any of the above finished successfully.
 
@@ -32,9 +32,9 @@ The large offline allmodels installers remain on the `2.3.0.0` release line and 
 
 If you downloaded an offline allmodels installer, the filename indicates the bundled backend:
 
-- `offline-bundled-cpu-allmodels`: CPU Drum Kit runtime and offline models
-- `offline-bundled-nvidia-gpu-allmodels`: NVIDIA/CUDA Drum Kit runtime and offline models
-- `offline-bundled-amd-gpu-allmodels`: DirectML Drum Kit runtime and offline models
+- `offline-bundled-cpu-allmodels`: CPU Kit Split runtime and offline models
+- `offline-bundled-nvidia-gpu-allmodels`: NVIDIA/CUDA Kit Split runtime and offline models
+- `offline-bundled-amd-gpu-allmodels`: DirectML Kit Split runtime and offline models
 
 These installers are intended to complete setup fully offline from bundled wheels and payloads for their target runtime.
 
@@ -55,20 +55,20 @@ The installer sets up the components you select. Run it again at any time to add
 
 | Component | What you get | Model files |
 | --- | --- | --- |
-| Normal Stem Separation | Fast, Quality and 6-Stem | downloaded by the installer |
-| Drum Separation | Direct Kit and Kit Split | downloaded by the installer |
+| Stem Split | Fast, Quality and 6-Stem | downloaded by the installer |
+| Kit Split | Direct Kit and Kit Split | downloaded by the installer |
 | Vocals HQ | vocals and instrumental, ViperX model | downloaded by the installer |
-| Vocal De-Reverb | dry vocal, vocal reverb and instrumental | downloaded by the installer |
+| Vocals De-Reverb | dry vocal, vocal reverb and instrumental | downloaded by the installer |
 
-The installer downloads the Vocals HQ and Vocal De-Reverb models only when you select those components, and shows the source and size before you confirm. They come from the Ultimate Vocal Remover project on GitHub (`TRvlvr/model_repo` and `TRvlvr/application_data`): about 0.6 GB for Vocals HQ and 0.7 GB for both, because they share the ViperX model. Every file is checked for size and SHA-256 before it is used. STEMwerk never downloads a model while processing. The models are by ViperX and FoxJoy; no licence is stated for the model files.
+The installer downloads the Vocals HQ and Vocals De-Reverb models only when you select those components, and shows the source and size before you confirm. They come from the Ultimate Vocal Remover project on GitHub (`TRvlvr/model_repo` and `TRvlvr/application_data`): about 0.6 GB for Vocals HQ and 0.7 GB for both, because they share the ViperX model. Every file is checked for size and SHA-256 before it is used. STEMwerk never downloads a model while processing. The models are by ViperX and FoxJoy; no licence is stated for the model files.
 
-If the source cannot be reached, or you prefer not to download, put the files in a folder and select it on the `Processing and model storage` page; they are copied from there. Use these exact names. Both components need the first two files, Vocal De-Reverb also needs the third:
+If the source cannot be reached, or you prefer not to download, put the files in a folder and select it on the `Processing and model storage` page; they are copied from there. Use these exact names. Both components need the first two files, Vocals De-Reverb also needs the third:
 
 - `model_bs_roformer_ep_317_sdr_12.9755.ckpt` (639,331,213 bytes)
 - `model_bs_roformer_ep_317_sdr_12.9755.yaml` (2,273 bytes)
 - `Reverb_HQ_By_FoxJoy.onnx` (66,780,123 bytes)
 
-### Graphics cards for Vocals HQ and Vocal De-Reverb
+### Graphics cards for Vocals HQ and Vocals De-Reverb
 
 - These two run on an AMD Radeon RX card or on the CPU. On other graphics cards, including NVIDIA and integrated Radeon graphics, they use the CPU, which is much slower.
 - On a Radeon 780M they are shown as not available, because DirectML crashes on these models. `Auto` uses the CPU. The other workflows can still use the 780M.

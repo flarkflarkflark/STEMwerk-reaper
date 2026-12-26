@@ -611,7 +611,7 @@ function SW_LOG.preserveDiagnosticsForRun(outputDir, opts)
         end
         failure = {
             error_class = tostring(opts.errorClass or dksReason),
-            error_hint = "One or more Drum Kit Split stage-2 jobs failed. Save this support bundle and retry with fewer parallel items.",
+            error_hint = "One or more Kit Split stage-2 jobs failed. Save this support bundle and retry with fewer parallel items.",
             model_cache_hint = "",
             reason = reason,
         }

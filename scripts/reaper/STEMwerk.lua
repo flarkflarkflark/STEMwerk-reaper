@@ -1722,7 +1722,7 @@ function dksSeparationFailureTitle(lowerLog, isDirectDksCmd)
     if text:find("workflow_source=dks_direct", 1, true) or isDirectDksCmd then
         return "Direct Kit separation failed."
     end
-    return "Drum Kit separation failed."
+    return "Kit Split separation failed."
 end
 
 local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine, logPath, debugLogPath, stdoutSnippet)
@@ -1737,7 +1737,7 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         local expected = tostring(logSnippet or ""):match("expected_stems=([^\r\n]+)") or "kick,snare,toms,hihat,ride,crash"
         local found = tostring(logSnippet or ""):match("found_stems=([^\r\n]+)") or "kick,snare"
         local modelId = tostring(logSnippet or ""):match("model_id=([^\r\n]+)") or DKS_WORKFLOW.DIRECT_DKS_MODEL
-        local title = trSafeValue("drumsep_backend_limited_title", "Drum Kit backend not yet supported.")
+        local title = trSafeValue("drumsep_backend_limited_title", "Kit Split backend not yet supported.")
         local body = trSafeValue("drumsep_backend_limited_body", "This DrumSep backend currently returned only Kick and Snare; 6 drum parts are required for Direct Kit / Kit Split.")
         local msg = title .. "\n"
             .. body
@@ -1763,13 +1763,13 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         local reason = tostring(logSnippet or ""):match("error_reason=([^\r\n]+)") or "drumsep_model_missing"
         local requested = tostring(logSnippet or ""):match("requested_model=([^\r\n]+)") or DKS_WORKFLOW.DIRECT_DKS_MODEL
         local resolved = tostring(logSnippet or ""):match("resolved_model=([^\r\n]+)") or ""
-        local guidance = "The current audio-separator model catalog/runtime cannot resolve this Drum Kit model.\n"
+        local guidance = "The current audio-separator model catalog/runtime cannot resolve this Kit Split model.\n"
             .. "Update/repair the STEMwerk runtime model catalog, then retry."
         if reason == "drumsep_model_integrity_failed" then
-            guidance = "A downloaded Drum Kit model file did not match its expected checksum and was discarded.\n"
+            guidance = "A downloaded Kit Split model file did not match its expected checksum and was discarded.\n"
                 .. "This is not a network/VPN/firewall problem by itself. Run Setup/Repair to download it again."
         end
-        local msg = "Direct Drum Kit Split preflight failed.\n"
+        local msg = "Direct Kit preflight failed.\n"
             .. "Reason: " .. tostring(reason) .. "\n"
             .. "Requested model: " .. tostring(requested)
             .. (resolved ~= "" and ("\nResolved model: " .. tostring(resolved)) or "")
@@ -1818,7 +1818,7 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
 
     if lowerLog:find("error_reason=drumsep_cuda_unavailable", 1, true) then
         local detail = tostring(logSnippet or ""):match("detail=([^\r\n]+)") or ""
-        return "The requested NVIDIA CUDA device is unavailable for DrumSep. Select Auto or CPU, or verify NVIDIA CUDA Drum Separation in Setup."
+        return "The requested NVIDIA CUDA device is unavailable for DrumSep. Select Auto or CPU, or verify NVIDIA CUDA Kit Split in Setup."
             .. (detail ~= "" and ("\n" .. detail) or "")
     end
 
@@ -1829,19 +1829,19 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         local reason = tostring(logSnippet or ""):match("error_reason=([^\r\n]+)") or "drumsep_runtime_missing"
         local detail = tostring(logSnippet or ""):match("detail=([^\r\n]+)") or ""
         local headline = reason == "drumsep_runtime_broken"
-            and "Drum Kit Split runtime is broken."
-            or "Drum Kit Split runtime is not installed."
-        local runtimeGuidance = "Run Setup/Repair Drum Kit Split runtime.\n"
+            and "Kit Split runtime is broken."
+            or "Kit Split runtime is not installed."
+        local runtimeGuidance = "Run Setup/Repair Kit Split runtime.\n"
         if OS == "macOS" then
-            runtimeGuidance = "Run Setup/Repair to install the Apple MPS Drum Kit Split runtime.\n"
+            runtimeGuidance = "Run Setup/Repair to install the Apple MPS Kit Split runtime.\n"
         elseif OS == "Linux" then
-            runtimeGuidance = runtimeGuidance .. "Optional GPU path: Setup/Repair Drum Kit Split ROCm runtime.\n"
+            runtimeGuidance = runtimeGuidance .. "Optional GPU path: Setup/Repair Kit Split ROCm runtime.\n"
         elseif OS == "Windows" then
-            runtimeGuidance = "Re-run the STEMwerk installer to repair the Drum Kit Split runtime.\n"
+            runtimeGuidance = "Re-run the STEMwerk installer to repair the Kit Split runtime.\n"
         end
         if reason == "drumsep_runtime_verify_timeout" then
             -- A slow cold start is not evidence of a broken runtime.
-            headline = "Drum Kit Split runtime check timed out."
+            headline = "Kit Split runtime check timed out."
             runtimeGuidance = "The runtime did not finish its start-up check in time (common on a slow or busy first start).\n"
                 .. "Run the job again. Use Setup/Repair only if this keeps happening.\n"
         end
@@ -1863,7 +1863,7 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
     end
 
     if lowerLog:find("error_reason=drumsep_python_optimized", 1, true) then
-        return trSafeValue("drumsep_python_optimized", "Drum Kit Split cannot start with Python optimization enabled. Run Setup/Repair and disable PYTHONOPTIMIZE or the -O option.")
+        return trSafeValue("drumsep_python_optimized", "Kit Split cannot start with Python optimization enabled. Run Setup/Repair and disable PYTHONOPTIMIZE or the -O option.")
             .. "\nerror_stage=stage2_runtime\nerror_reason=drumsep_python_optimized"
             .. "\n\nPython log (" .. tostring(logPath or "unknown") .. "):\n"
             .. tostring(logSnippet or "(no log output found)")
@@ -1881,7 +1881,7 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
             local expected = tostring(logSnippet or ""):match("expected_stems=([^\r\n]+)") or "kick,snare,toms,hihat,ride,crash"
             local found = tostring(logSnippet or ""):match("found_stems=([^\r\n]+)") or "kick,snare"
             local modelId = tostring(logSnippet or ""):match("model_id=([^\r\n]+)") or DKS_WORKFLOW.DIRECT_DKS_MODEL
-            local title = trSafeValue("drumsep_backend_limited_title", "Drum Kit backend not yet supported.")
+            local title = trSafeValue("drumsep_backend_limited_title", "Kit Split backend not yet supported.")
             local body = trSafeValue("drumsep_backend_limited_body", "This DrumSep backend currently returned only Kick and Snare; 6 drum parts are required for Direct Kit / Kit Split.")
             local msg = title .. "\n"
                 .. body
@@ -1919,13 +1919,13 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         and lowerLog:find("error_reason=drumsep_model_runtime_unsupported", 1, true) then
         local requested = tostring(logSnippet or ""):match("requested_model=([^\r\n]+)") or DKS_WORKFLOW.DIRECT_DKS_MODEL
         local resolved = tostring(logSnippet or ""):match("resolved_model=([^\r\n]+)") or ""
-        local msg = "Direct Drum Kit Split model load failed.\n"
+        local msg = "Direct Kit model load failed.\n"
             .. "Reason: drumsep_model_runtime_unsupported\n"
             .. "Requested model: " .. tostring(requested)
             .. (resolved ~= "" and ("\nResolved model: " .. tostring(resolved)) or "")
             .. "\nerror_stage=stage2_model_load\n"
             .. "error_reason=drumsep_model_runtime_unsupported"
-            .. "\n\nThis Drum Kit model is not compatible with the current audio-separator runtime.\n"
+            .. "\n\nThis Kit Split model is not compatible with the current audio-separator runtime.\n"
             .. "Use a runtime/model combination that supports this MDXC config."
             .. "\n\nExit code: " .. tostring(exitCode or "unknown")
             .. "\nCommand: " .. tostring(cmdLine or "unknown")
@@ -1942,12 +1942,12 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         local requested = tostring(logSnippet or ""):match("requested_model=([^\r\n]+)")
             or tostring(cmdLine or ""):match("%-%-requested%-stage2%-model%s+['\"]?([^%s'\"]+)")
             or DKS_WORKFLOW.DIRECT_DKS_MODEL
-        local msg = "Direct Drum Kit Split preflight failed.\n"
+        local msg = "Direct Kit preflight failed.\n"
             .. "Reason: drumsep_model_missing\n"
             .. "Requested model: " .. tostring(requested)
             .. "\nerror_stage=stage2_preflight\n"
             .. "error_reason=drumsep_model_missing"
-            .. "\n\nThe current audio-separator model catalog/runtime cannot resolve this Drum Kit model.\n"
+            .. "\n\nThe current audio-separator model catalog/runtime cannot resolve this Kit Split model.\n"
             .. "Update/repair the STEMwerk runtime model catalog, then retry."
             .. "\n\nExit code: " .. tostring(exitCode or "unknown")
             .. "\nCommand: " .. tostring(cmdLine or "unknown")
@@ -2191,10 +2191,10 @@ end
 
 function showIntelMacDksPolicyBlock(source)
     recordIntelMacDksPolicyBlock(source)
-    local title = trSafeValue("drumsep_intel_mac_unsupported_title", "Drum Kit Split unavailable on Intel Mac")
+    local title = trSafeValue("drumsep_intel_mac_unsupported_title", "Kit Split unavailable on Intel Mac")
     local body = trSafeValue(
         "drumsep_intel_mac_unsupported_body",
-        "Drum Kit Split is not available on Intel Mac in this release. Normal CPU stem separation, including the normal six-stem mode, remains available."
+        "Kit Split and Direct Kit are not available on Intel Mac in this release. Stem Split on the CPU, including the six-stem model, remains available."
     )
     if reaper and type(reaper.ShowMessageBox) == "function" then
         reaper.ShowMessageBox(tostring(body), tostring(title), 0)
@@ -5808,8 +5808,8 @@ local function drawUtilityNativeHelpWindow()
                     addLine(l, "  Expanded    " .. tr("help_native_mode_expanded_desc", "More detail where available"))
                     addLine(l, "")
                     addHead(l, tr("help_native_drum_routes", "Drum routes"))
-                    addLine(l, "  Direct Kit  " .. tr("help_native_direct_kit_desc", "Direct drum-kit split"))
                     addLine(l, "  Kit Split   " .. tr("help_native_kit_split_desc", "Two-step drum workflow"))
+                    addLine(l, "  Direct Kit  " .. tr("help_native_direct_kit_desc", "Direct drum-kit split"))
                     addLine(l, "")
                     addHead(l, tr("help_native_method", "Method"))
                     addLine(l, "  Auto        " .. tr("help_native_method_auto_desc", "Picks the best safe method"))
@@ -9410,10 +9410,10 @@ local function intelMacDrumsepUnsupported()
 end
 
 local function showIntelMacDrumsepUnsupportedMessage()
-    local title = trSafeValue("drumsep_intel_mac_unsupported_title", "Drum Kit Split unavailable on Intel Mac")
+    local title = trSafeValue("drumsep_intel_mac_unsupported_title", "Kit Split unavailable on Intel Mac")
     local body = trSafeValue(
         "drumsep_intel_mac_unsupported_body",
-        "Drum Kit Split is not enabled on Intel Mac in this release. Normal CPU stem separation is available. For Drum Kit Split, use Apple Silicon or a supported GPU/accelerated platform."
+        "Kit Split and Direct Kit are not enabled on Intel Mac in this release. Stem Split is available on the CPU. For Kit Split or Direct Kit, use Apple Silicon or a supported GPU/accelerated platform."
     )
     if reaper and type(reaper.ShowMessageBox) == "function" then
         reaper.ShowMessageBox(tostring(body), tostring(title), 0)
@@ -13417,7 +13417,7 @@ function renderOutputSummary(ctx, x, y, w, wfId)
         if text and text ~= "" then rows[#rows + 1] = { text = text, warn = warn, tip = tip } end
     end
     local plusTip = family == "plus" and mainTrSafe("main_plus_output_fixed",
-        "Vocals HQ and Vocal De-Reverb always create new tracks.") or nil
+        "Vocals HQ and Vocals De-Reverb always create new tracks.") or nil
     add(opts.createNewTracks and (T("new_tracks") or "New tracks") or (T("in_place") or "In-place"), false,
         plusTip or (opts.createNewTracks and T("tooltip_new_tracks") or T("tooltip_in_place")))
     local storage = opts.stemFileDestination
@@ -13581,27 +13581,29 @@ function renderMainColumns(ctx)
     setTooltip(col1X, contentTop, colW, S(16), trSafe("tooltip_section_workflow",
         "Choose what STEMwerk separates. Only installed and verified workflows are shown."))
     local wfRows = {
-        { label = trSafe("workflow_normal_short_label", "Mix Stems"), active = (wfFamily == "normal"),
-          tip = trSafe("workflow_normal_short_label", "Mix Stems") .. "\n" .. trSafe("components_normal_stems_description",
+        { label = trSafe("workflow_normal_short_label", "Stem Split"), active = (wfFamily == "normal"),
+          tip = trSafe("workflow_normal_short_label", "Stem Split") .. "\n" .. trSafe("components_normal_stems_description",
               "Separates vocals and instruments into stems using the existing presets."),
           select = function() clearDialogWorkflowSelection() end },
     }
     if isWorkflowComponentAvailable("drum_separation") then
-        wfRows[#wfRows + 1] = { label = trSafe("workflow_drumkit_short_label", "Direct Kit"), active = (wfId == "direct_kit"),
-            tip = trSafe("workflow_drumkit_label", "Direct Kit") .. "\n" .. trSafe("tooltip_preset_drumkit",
-                "For drum-only tracks or samples. Splits the drum signal directly into kit parts."),
-            key = "Z", color = {170, 150, 240}, select = selectDirectDrumKitWorkflow }
         wfRows[#wfRows + 1] = { label = trSafe("workflow_edks_short_label", "Kit Split"), active = (wfId == "kit_split"),
             tip = trSafe("workflow_edks_label", "Kit Split") .. "\n" .. trSafe("tooltip_preset_edks",
                 "Quality mode for full mixes. Separates drums first, then splits them into kit parts."),
             key = "X", color = {150, 132, 228}, select = selectExtractDrumKitWorkflow }
+        wfRows[#wfRows + 1] = { label = trSafe("workflow_drumkit_short_label", "Direct Kit"), active = (wfId == "direct_kit"),
+            tip = trSafe("workflow_drumkit_label", "Direct Kit") .. "\n" .. trSafe("tooltip_preset_drumkit",
+                "For drum-only tracks or samples. Splits the drum signal directly into kit parts."),
+            key = "Z", color = {170, 150, 240}, select = selectDirectDrumKitWorkflow }
     end
+    local plusGap = true -- the vocal workflows stand apart from the three above
     for _, mode in ipairs(DEREVERB_WORKFLOW.plusModes) do
         if isWorkflowComponentAvailable(mode) then
             local spec = DEREVERB_WORKFLOW.plusSpec(mode)
             wfRows[#wfRows + 1] = { label = T(spec.labelKey), active = (SETTINGS.workflowMode == mode),
-                tip = T(spec.labelKey) .. "\n" .. T(spec.helpKey),
+                tip = T(spec.labelKey) .. "\n" .. T(spec.helpKey), gap = plusGap,
                 select = function() DEREVERB_WORKFLOW.selectPlusWorkflow(mode) end }
+            plusGap = false
         end
     end
     local wfY = contentTop + S(20)
@@ -13609,6 +13611,7 @@ function renderMainColumns(ctx)
     for _, row in ipairs(wfRows) do wfLabels[#wfLabels + 1] = row.label end
     local wfFont = mainColumnFont(wfLabels, colW, _ubfs)
     for _, row in ipairs(wfRows) do
+        if row.gap then wfY = wfY + S(6) end
         if drawRadio(col1X, wfY, row.active, row.label, nil, colW, nil, nil, wfFont, true) and not row.active then
             row.select()
         end
@@ -13833,7 +13836,7 @@ function renderMainColumns(ctx)
     local outY = contentTop + S(20)
     if ctl.fixedOutput then
         local fixedTip = trSafe("main_plus_output_fixed",
-            "Vocals HQ and Vocal De-Reverb always create new tracks.")
+            "Vocals HQ and Vocals De-Reverb always create new tracks.")
         setTooltip(col5X, contentTop, outBoxW, S(16), fixedTip)
         gfx.setfont(1, "Arial", S(13))
         drawRadio(col5X, outY, true, newTracksLabel, nil, outBoxW, nil, nil, outputBtnFontSize, true)
@@ -14102,7 +14105,32 @@ function renderFooter(ctx)
     local statusLineH = gfx.texth
     gfx.setfont(1, "Arial", statusSubFontSize)
     local statusSubLineH = gfx.texth
-    local statusBlockH = statusLineH + statusSubLineH + statusBlockPadY * 2 + statusRowGap
+    -- One line that explains the chosen workflow, above the selection information.
+    local explainName, explainText
+    do
+        local info = ({
+            normal_fast = { "workflow_normal_short_label", "Stem Split", "workflow_explain_stem_split",
+                "Splits a mix into vocals, drums, bass and other." },
+            normal_quality = { "workflow_normal_short_label", "Stem Split", "workflow_explain_stem_split",
+                "Splits a mix into vocals, drums, bass and other." },
+            normal_6stem = { "workflow_normal_short_label", "Stem Split", "workflow_explain_stem_split_6",
+                "Splits a mix into vocals, drums, bass, guitar, piano and other." },
+            kit_split = { "workflow_edks_short_label", "Kit Split", "workflow_explain_kit_split",
+                "Takes the drums out of a mix and splits them into six parts." },
+            direct_kit = { "workflow_drumkit_short_label", "Direct Kit", "workflow_explain_direct_kit",
+                "Splits a drum track you already have into six parts." },
+            vocals_hq = { "workflow_vocals_hq_label", "Vocals HQ", "workflow_explain_vocals_hq",
+                "Vocals and instrumental in the best quality. Takes longer." },
+            vocal_dereverb = { "workflow_vocal_dereverb_label", "Vocals De-Reverb", "workflow_explain_vocal_dereverb",
+                "Separates the dry vocal from its reverb, and keeps the instrumental." },
+        })[tostring(ctx.workflowId or "")]
+        if info then
+            explainName = trSafeValue(info[1], info[2])
+            explainText = trSafeValue(info[3], info[4])
+        end
+    end
+    local explainH = explainText and (statusLineH + statusRowGap) or 0
+    local statusBlockH = explainH + statusLineH + statusSubLineH + statusBlockPadY * 2 + statusRowGap
     local statusBarH = statusBlockH
     local statusBarY = h - statusBarH
     local footerTooltipText = nil
@@ -14141,8 +14169,24 @@ function renderFooter(ctx)
     local splitGap = S(16)
     local leftW = math.max(S(180), math.floor((availableW - splitGap) * 0.48))
     local rightW = math.max(S(180), availableW - leftW - splitGap)
-    local row1Y = statusBarY + statusBlockPadY
+    local row1Y = statusBarY + statusBlockPadY + explainH
     local row2Y = row1Y + statusLineH + statusRowGap
+
+    if explainText then
+        local explainY = statusBarY + statusBlockPadY
+        gfx.setfont(1, "Arial", statusFontSize, string.byte('b'))
+        local nameW = gfx.measurestr(explainName)
+        gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
+        gfx.x = statusPadX
+        gfx.y = explainY
+        gfx.drawstr(explainName)
+        local restW = availableW - nameW - S(8)
+        local explainLabel = fitTextToBox(explainText, restW, statusFontSize, S(7))
+        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
+        gfx.x = statusPadX + nameW + S(8)
+        gfx.y = explainY
+        gfx.drawstr(explainLabel)
+    end
 
     gfx.setfont(1, "Arial", statusFontSize)
     local selLabel = fitTextToBox(selLine, leftW, statusFontSize, statusFontSize)
@@ -15029,7 +15073,7 @@ function B0_requiredNormalModelAssets(modelId)
             { name = "5c90dfd2-34c22ccb.th", minBytes = 1024 },
         }
     end
-    return "Normal Stems", {
+    return "Stem Split", {
         { name = "htdemucs.yaml", minBytes = 1 },
         { name = "955717e8-8726e21a.th", minBytes = 1024 },
     }
@@ -16598,7 +16642,7 @@ function activeProcessingRouteBadge()
     if isDrumKitWorkflowActive() then
         return trSafeValue("workflow_drumkit_short_label", "Direct Kit")
     end
-    return trSafeValue("route_badge_normal", "Normal STEMwerk")
+    return trSafeValue("route_badge_normal", "Stem Split")
 end
 
 function inferProgressStageIndex(stageText)
@@ -26511,7 +26555,7 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
         isProcessingActive = false
         local detail = T("components_workflow_unavailable")
         if compReadiness.reason == "drumsep_cuda_unavailable" then
-            detail = "The requested NVIDIA CUDA device is unavailable for DrumSep. Select Auto or CPU, or verify NVIDIA CUDA Drum Separation in Setup."
+            detail = "The requested NVIDIA CUDA device is unavailable for DrumSep. Select Auto or CPU, or verify NVIDIA CUDA Kit Split in Setup."
         elseif compReadiness.selected == true and compReadiness.reason and compReadiness.reason ~= "ready" then
             detail = detail .. "\n\n[" .. tostring(compReadiness.reason) .. "]\n" .. (T("components_recovery_hint") or "")
         end

@@ -143,7 +143,7 @@ STEMwerk supports CPU processing on the platforms listed below. GPU acceleration
 | Linux | NVIDIA CUDA | GeForce RTX 3060 Laptop GPU | Tested normal and drum workflows on NVIDIA Linux hardware |
 | Linux | AMD ROCm | Radeon RX 9070 | Tested ROCm processing; compatible ROCm/driver installation required |
 | macOS Apple Silicon | Apple MPS | Apple M1 (8 GB) | Tested GPU processing; memory-dependent concurrency limits apply |
-| macOS Intel | CPU | Intel Mac (CPU path) | Normal Stems supported; Direct Kit / Kit Split unsupported by design |
+| macOS Intel | CPU | Intel Mac (CPU path) | Stem Split supported; Direct Kit / Kit Split unsupported by design |
 
 **Additional compatibility case (not officially supported by AMD ROCm):** AMD Radeon RX 6700-series / Navi 22 (`gfx1031`) on Linux may use STEMwerk's narrowly scoped `HSA_OVERRIDE_GFX_VERSION=10.3.0` workaround. It has issue #123 validation evidence, but should **not** be described as officially ROCm-supported or guaranteed to work across drivers and models.
 
@@ -169,7 +169,7 @@ Other compatible hardware may work, but absence from this table means **not indi
 ### Apple Silicon and macOS
 - macOS Intel and Apple Silicon are supported through the setup flow.
 - Apple Silicon MPS (GPU-accelerated) is validated for this release; it remains hardware and runtime dependent.
-- macOS Intel: CPU Normal Stems are supported and validated; Direct Kit / Kit Split are unsupported by design on Intel Macs.
+- macOS Intel: CPU Stem Split are supported and validated; Direct Kit / Kit Split are unsupported by design on Intel Macs.
 - CPU remains a supported fallback path when GPU acceleration is unavailable.
 
 ## Downloads
@@ -224,7 +224,7 @@ Approximate model-cache downloads:
 - `Fast` (`htdemucs`): about 84 MB
 - `Quality` (`htdemucs_ft`): about 337 MB
 - `6-Stem` (`htdemucs_6s`): about 55 MB
-- Drum Kit / DrumSep models are handled by the separate DrumSep runtime and model setup and can require additional downloads.
+- Kit Split (DrumSep) models are handled by the separate DrumSep runtime and model setup and can require additional downloads.
 
 Bundled installers include Python + FFmpeg, but not necessarily every backend package and model cache. Large offline/allmodels installers are separate assets for users who need more complete offline model payloads.
 

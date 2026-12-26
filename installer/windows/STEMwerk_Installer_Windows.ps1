@@ -294,10 +294,10 @@ function Read-NewLines([string]$Path, [ref]$Offset) {
 
 function Get-ComponentLabel([string]$Id) {
     switch ($Id) {
-        "normal_stems" { "Normal Stem Separation" }
-        "drum_separation" { "Drum Separation" }
+        "normal_stems" { "Stem Split" }
+        "drum_separation" { "Kit Split" }
         "vocals_hq" { "Vocals HQ" }
-        "vocal_dereverb" { "Vocal De-Reverb" }
+        "vocal_dereverb" { "Vocals De-Reverb" }
         default { $Id }
     }
 }

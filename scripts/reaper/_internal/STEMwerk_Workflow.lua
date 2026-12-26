@@ -303,12 +303,12 @@ local function preflightNormalWorkflowDeviceRoute(runOptions)
     if normalizedRequest ~= "" and normalizedRequest ~= "cpu" and normalizedRequest ~= "auto" and not gpuAvailable then
         debugLog("normal_workflow_fallback_reason=live_runtime_cpu_only")
         local msg =
-            "Normal STEMwerk processing was stopped because the live normal runtime reports CPU-only devices.\n\n"
+            "Stem Split processing was stopped because the live Stem Split runtime reports CPU-only devices.\n\n"
             .. "Requested device: " .. tostring(requestedUiDevice) .. "\n"
             .. "Live runtime devices: " .. (liveIdsText ~= "" and liveIdsText or "auto,cpu") .. "\n\n"
             .. "This prevents a silent fallback to CPU.\n\n"
-            .. "Direct Drum Kit uses a separate Drum Kit runtime and can still show GPU devices independently.\n\n"
-            .. "If you want GPU processing for normal STEMwerk, run STEMwerk-SETUP and repair/rebuild the normal runtime."
+            .. "Direct Kit uses a separate Kit Split runtime and can still show GPU devices independently.\n\n"
+            .. "If you want GPU processing for Stem Split, run STEMwerk-SETUP and repair/rebuild the Stem Split runtime."
         C.showMessage("Runtime Device Unavailable", msg, "error", false)
         return false
     end

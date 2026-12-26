@@ -2274,7 +2274,7 @@ log "MACOS_FFMPEG_VALIDATED=${FFMPEG_VALIDATED}"
 log "MACOS_FFMPEG_VALIDATION_REASON=${FFMPEG_VALIDATION_REASON}"
 
 if [ "${MAC_ARCH}" != "x86_64" ]; then
-  set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"
+  set_progress "5" "${STEP_TOTAL}" "Preparing Kit Split runtime"
 fi
 
 if [ -n "${VENV_PY}" ] && [ -x "${VENV_PY}" ]; then

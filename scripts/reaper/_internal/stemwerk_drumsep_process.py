@@ -35,7 +35,7 @@ REAPER_FILENAMES = {
 }
 DIRECT_DEMIX_KEYS = ("Kick", "Snare", "Toms", "Hh", "Ride", "Crash")
 LOW_VRAM_THRESHOLD_BYTES = 6 * 1024 * 1024 * 1024
-CUDA_FAILURE_GUIDANCE = "CUDA Drum Kit Split failed on this GPU. Try CPU/low-VRAM mode or rebuild/repair runtime."
+CUDA_FAILURE_GUIDANCE = "CUDA Kit Split failed on this GPU. Try CPU/low-VRAM mode or rebuild/repair runtime."
 CUDA_ARCHITECTURE_UNSUPPORTED_GUIDANCE = (
     "This GPU's compute architecture is not supported by the installed CUDA runtime. "
     "Run STEMwerk Repair to install a matched runtime, or use CPU/DirectML mode."

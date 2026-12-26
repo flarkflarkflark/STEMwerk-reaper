@@ -112,7 +112,7 @@ DRUMSEP_RUNTIME_DIRNAME = ".venv-drumsep"
 DRUMSEP_RUNTIME_ROCM_DIRNAME = ".venv-drumsep-rocm"
 DRUMSEP_RUNTIME_CUDA_DIRNAME = ".venv-drumsep-cuda"
 DRUMSEP_RUNTIME_DIRECTML_DIRNAME = ".venv-drumsep-directml"
-DRUMSEP_RUNTIME_GUIDANCE = "Run Setup/Repair Drum Kit Split runtime."
+DRUMSEP_RUNTIME_GUIDANCE = "Run Setup/Repair Kit Split runtime."
 DRUMSEP_HELPER_RELATIVE = Path("_internal") / "stemwerk_drumsep_process.py"
 DRUMSEP_LAUNCHER_RELATIVE = Path("_internal") / "stemwerk_drumsep_launcher.py"
 DKS_EXTRACT_STAGE2_CONCURRENCY_CAP = 2  # ROCm/CUDA DrumSep stage 2: 4 concurrent jobs on one GPU stalls (see 2.3.1.3 Linux AMD release-gate finding); cap=2 is proven stable
@@ -124,7 +124,7 @@ BENCHMARK_DRUMSEP_HELPER_DEVICE_ENV = "STEMWERK_BENCH_DRUMSEP_HELPER_DEVICE"
 BENCHMARK_DRUMSEP_HELPER_DEVICES = {"cpu", "cuda", "rocm", "directml"}
 DIRECT_DKS_EXPECTED_STEMS = ("kick", "snare", "toms", "hihat", "ride", "crash")
 LOW_VRAM_THRESHOLD_BYTES = 6 * 1024 * 1024 * 1024
-CUDA_DKS_RUNTIME_GUIDANCE = "CUDA Drum Kit Split failed on this GPU. Try CPU/low-VRAM mode or rebuild/repair runtime."
+CUDA_DKS_RUNTIME_GUIDANCE = "CUDA Kit Split failed on this GPU. Try CPU/low-VRAM mode or rebuild/repair runtime."
 DRUMSEP_HELPER_POLL_INTERVAL_SECONDS = 2.0
 DRUMSEP_HELPER_NO_OUTPUT_STALL_SECONDS = 60 * 60
 # Bound for one cold-start import/device probe of a DrumSep runtime interpreter
@@ -1261,7 +1261,7 @@ def _emit_direct_dks_preflight_markers(reason: str, requested_model: str, resolv
     print(f"requested_model={requested_model}", file=sys.stderr)
     if resolved_model:
         print(f"resolved_model={resolved_model}", file=sys.stderr)
-    print(f"Direct Drum Kit Split preflight failed: {reason}", file=sys.stderr)
+    print(f"Direct Kit preflight failed: {reason}", file=sys.stderr)
     print(f"Requested model: {requested_model}", file=sys.stderr)
     if resolved_model:
         print(f"Resolved model: {resolved_model}", file=sys.stderr)
@@ -1303,11 +1303,11 @@ def _emit_direct_dks_backend_limited_markers(requested_model: str, resolved_mode
         if value == "" and key in {"found_files", "yaml_target_instrument"}:
             value = "none"
         print(f"{key}={value}", file=sys.stderr)
-    print("Direct Drum Kit Split preflight failed: drumsep_backend_runtime_limited", file=sys.stderr)
+    print("Direct Kit preflight failed: drumsep_backend_runtime_limited", file=sys.stderr)
     print("This DrumSep backend currently returned only Kick and Snare; 6 drum parts are required for Direct Kit / Kit Split.", file=sys.stderr)
     if detail:
         print(f"Detail: {detail}", file=sys.stderr)
-    print("guidance=Use normal stems for now; a 6-output DrumSep backend is still required for Direct Kit / Kit Split.", file=sys.stderr)
+    print("guidance=Use Stem Split for now; a 6-output DrumSep backend is still required for Direct Kit / Kit Split.", file=sys.stderr)
 
 
 def _emit_direct_dks_runtime_unsupported_markers(requested_model: str, resolved_model: str, detail: str) -> None:
@@ -1316,7 +1316,7 @@ def _emit_direct_dks_runtime_unsupported_markers(requested_model: str, resolved_
     print(f"requested_model={requested_model}", file=sys.stderr)
     if resolved_model:
         print(f"resolved_model={resolved_model}", file=sys.stderr)
-    print("Direct Drum Kit Split model load failed: drumsep_model_runtime_unsupported", file=sys.stderr)
+    print("Direct Kit model load failed: drumsep_model_runtime_unsupported", file=sys.stderr)
     print(f"Requested model: {requested_model}", file=sys.stderr)
     if resolved_model:
         print(f"Resolved model: {resolved_model}", file=sys.stderr)
@@ -1362,25 +1362,25 @@ def _emit_direct_dks_stage2_runtime_markers(reason: str, python_path: Path, deta
         print(f"detail={detail}", file=sys.stderr)
     guidance = DRUMSEP_RUNTIME_GUIDANCE
     if reason == "drumsep_cuda_unavailable":
-        guidance = "Select Auto or CPU, or verify NVIDIA CUDA Drum Separation in Setup."
+        guidance = "Select Auto or CPU, or verify NVIDIA CUDA Kit Split in Setup."
         print("The requested NVIDIA CUDA device is unavailable for DrumSep.", file=sys.stderr)
         print(f"guidance={guidance}", file=sys.stderr)
         return
     if reason in {"drumsep_cpu_runtime_missing", "drumsep_cpu_runtime_broken"}:
-        guidance = "CPU Drum Kit Split runtime is missing or broken. Run Setup/Repair Drum Kit Split runtime before using the CPU option."
+        guidance = "CPU Kit Split runtime is missing or broken. Run Setup/Repair Kit Split runtime before using the CPU option."
     elif reason == "drumsep_runtime_verify_timeout":
         guidance = (
-            f"The Drum Kit Split runtime check did not finish within {DRUMSEP_RUNTIME_VERIFY_TIMEOUT_SECONDS} seconds. "
+            f"The Kit Split runtime check did not finish within {DRUMSEP_RUNTIME_VERIFY_TIMEOUT_SECONDS} seconds. "
             "This does not show the runtime is broken; it can happen on a slow or busy first start. "
             "Run the job again; use Setup/Repair only if this keeps happening."
         )
     print(f"guidance={guidance}", file=sys.stderr)
     if reason in {"drumsep_runtime_missing", "drumsep_cpu_runtime_missing"}:
-        print("Direct Drum Kit Split runtime is not installed.", file=sys.stderr)
+        print("Direct Kit runtime is not installed.", file=sys.stderr)
     elif reason == "drumsep_runtime_verify_timeout":
-        print("Direct Drum Kit Split runtime check timed out.", file=sys.stderr)
+        print("Direct Kit runtime check timed out.", file=sys.stderr)
     else:
-        print("Direct Drum Kit Split runtime is broken.", file=sys.stderr)
+        print("Direct Kit runtime is broken.", file=sys.stderr)
     print(guidance, file=sys.stderr)
 
 
@@ -1392,7 +1392,7 @@ def _emit_direct_dks_helper_failure_markers(reason: str, stage: str, requested_m
         print(f"resolved_model={resolved_model}", file=sys.stderr)
     if detail:
         print(f"detail={detail}", file=sys.stderr)
-    print(f"Direct Drum Kit Split helper failed: {reason}", file=sys.stderr)
+    print(f"Direct Kit helper failed: {reason}", file=sys.stderr)
 
 
 def _repository_root() -> Path:
@@ -5328,7 +5328,7 @@ def _run_dereverb_route(args, model_cache_dir, device_preference, write_done, be
     if _is_unexpected_cpu_downgrade(device_preference, preview_device_id):
         print("normal_workflow_backend_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
         print(
-            "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live normal STEMwerk runtime.",
+            "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live Stem Split runtime.",
             file=sys.stderr,
         )
         return 2
@@ -7257,7 +7257,7 @@ def main():
     if _is_unexpected_cpu_downgrade(device_preference, preview_device_id):
         print("normal_workflow_backend_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
         print(
-            "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live normal STEMwerk runtime.",
+            "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live Stem Split runtime.",
             file=sys.stderr,
         )
         return 2

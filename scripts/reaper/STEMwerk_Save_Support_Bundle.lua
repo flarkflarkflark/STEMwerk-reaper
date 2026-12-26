@@ -1332,9 +1332,9 @@ local function workflowSummaryLabel(entry)
     local mode = trim((entry and entry.workflow_mode) or ""):lower()
     if source == "dks_direct" then return "Direct Kit" end
     if source == "dks_extract" then return "Kit Split" end
-    if mode == "drumkit" then return "Drum Kit" end
+    if mode == "drumkit" then return "Kit Split" end
     if mode == "vocals_hq" then return "Vocals HQ" end
-    if mode == "vocal_dereverb" then return "Vocal De-Reverb" end
+    if mode == "vocal_dereverb" then return "Vocals De-Reverb" end
     if mode == "dereverb" then return "De-Reverb" end
     if mode == "mixed" then return "Mixed workflows" end
     local model = tostring((entry and entry.model) or ""):lower():gsub("%.yaml$", "")
@@ -2679,10 +2679,10 @@ end
 
 local CURRENT_EVIDENCE_PHASES = {
     { id = "verify", label = "Verify / Check existing setup" },
-    { id = "online_normal", label = "Online Normal Stems" },
+    { id = "online_normal", label = "Online Stem Split" },
     { id = "online_drum", label = "Online Direct Kit or Kit Split" },
     { id = "bundled_recovery", label = "Bundled recovery or rebuild" },
-    { id = "post_bundled_normal", label = "Post-bundled Normal Stems" },
+    { id = "post_bundled_normal", label = "Post-bundled Stem Split" },
     { id = "post_bundled_drum", label = "Post-bundled Direct Kit or Kit Split" },
 }
 

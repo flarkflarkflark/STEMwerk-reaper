@@ -1032,7 +1032,7 @@ local function prettySetupReason(reason)
         elseif lower == "execution_policy_restricted" then
             part = "PowerShell execution policy is restrictive for script execution"
         elseif lower == "unsupported_mac_intel" then
-            part = "Drum Kit Split is not enabled on Intel Mac in this release. Normal CPU stem separation remains available."
+            part = "Kit Split and Direct Kit are not enabled on Intel Mac in this release. Stem Split on the CPU remains available."
         end
         local key = part:lower()
         if key ~= "" and not seen[key] then
@@ -2766,13 +2766,13 @@ local function windowsSetupTick()
         local isCuda = WINDOWS_SETUP.mode == "drumsep-cuda-runtime"
         local isRocm = WINDOWS_SETUP.mode == "drumsep-rocm-runtime"
         local isDirectml = WINDOWS_SETUP.mode == "drumsep-directml-runtime"
-        local runtimeLabel = "Drum Kit Split runtime"
+        local runtimeLabel = "Kit Split runtime"
         if isCuda then
-            runtimeLabel = "Drum Kit Split CUDA runtime"
+            runtimeLabel = "Kit Split CUDA runtime"
         elseif isRocm then
-            runtimeLabel = "Drum Kit Split ROCm runtime"
+            runtimeLabel = "Kit Split ROCm runtime"
         elseif isDirectml then
-            runtimeLabel = "Drum Kit Split DirectML runtime"
+            runtimeLabel = "Kit Split DirectML runtime"
         end
         local modelStatus = trim(localState.DRUMSEP_CUDA_MODEL_STATUS or localState.DRUMSEP_DIRECTML_MODEL_STATUS or localState.DRUMSEP_ROCM_MODEL_STATUS or localState.DRUMSEP_MODEL_STATUS or "")
         local runtimePython = trim(localState.DRUMSEP_CUDA_PYTHON or localState.DRUMSEP_DIRECTML_PYTHON or localState.DRUMSEP_ROCM_PYTHON or localState.DRUMSEP_PYTHON or localState.PYTHON_PATH or "")
@@ -3697,7 +3697,7 @@ local function performPostBootstrap(runtime, stateFile, logFile, bootstrapSucces
         if OS == "macOS" and MAC_ARCH == "x86_64" and profile == "mac-cpu" and backend == "cpu" then
             finalMessage[#finalMessage + 1] = "Setup completed using Intel macOS CPU fallback."
             finalMessage[#finalMessage + 1] = "MPS is unavailable on Intel Macs; CPU processing is expected."
-            finalMessage[#finalMessage + 1] = "Drum Kit Split is not enabled on Intel Macs in this release."
+            finalMessage[#finalMessage + 1] = "Kit Split and Direct Kit are not enabled on Intel Macs in this release."
         end
         finalMessage[#finalMessage + 1] = ""
         finalMessage[#finalMessage + 1] = "Python path: " .. tostring(verification.pythonPath)
@@ -5580,11 +5580,11 @@ function refreshSetupMenuChoiceLabels(menu)
         -- "unknown" (not yet probed) falls through to the same neutral
         -- generic label as macOS -- never claim a backend without evidence.
         if choice.id == "drumsep-runtime" and choice.linuxGpuCapability == "cpu" then
-            choice.label = setupText("setup_choice_drumsep_runtime_cpu_label", "Drum Kit Split CPU runtime")
-            choice.sub = setupText("setup_choice_drumsep_runtime_cpu_sub", "Install/repair optional Drum Kit runtime (CPU)")
+            choice.label = setupText("setup_choice_drumsep_runtime_cpu_label", "Kit Split CPU runtime")
+            choice.sub = setupText("setup_choice_drumsep_runtime_cpu_sub", "Install/repair optional Kit Split runtime (CPU)")
         elseif choice.id == "drumsep-runtime" and choice.linuxGpuCapability == "cuda" then
-            choice.label = setupText("setup_choice_drumsep_runtime_cuda_label", "Drum Kit Split CUDA GPU runtime")
-            choice.sub = setupText("setup_choice_drumsep_runtime_cuda_sub", "Install/repair optional Drum Kit runtime (NVIDIA CUDA GPU)")
+            choice.label = setupText("setup_choice_drumsep_runtime_cuda_label", "Kit Split CUDA GPU runtime")
+            choice.sub = setupText("setup_choice_drumsep_runtime_cuda_sub", "Install/repair optional Kit Split runtime (NVIDIA CUDA GPU)")
         else
             choice.label = setupChoiceLabel(choice.id)
             choice.sub = setupChoiceSubtitle(choice.id)
@@ -5605,7 +5605,7 @@ function linuxStepLegendModel(intelMacUnsupported)
         "2. Python + venv",
         "3. STEMwerk runtime",
         "4. FFmpeg",
-        "5. Drum Kit runtime",
+        "5. Kit Split runtime",
     }
     local colors = {
         { 255, 100, 100 },
@@ -8685,7 +8685,7 @@ function buildCheckOnlyFinalMessage(checks, allOk, verdict, backend, drumsepStat
     -- so a Check never reads as if it just re-verified DrumSep/models.
     finalMessage[#finalMessage + 1] = "DrumSep: " .. tostring(drumsepStatus) .. " (from cached readiness state, not re-verified by this Check)"
     finalMessage[#finalMessage + 1] = "DKS supported: " .. tostring(dksSupported)
-    finalMessage[#finalMessage + 1] = "Normal Stems supported: " .. tostring(normalStemsSupported)
+    finalMessage[#finalMessage + 1] = "Stem Split supported: " .. tostring(normalStemsSupported)
     if verdict.isCheckOnly and verdict.staleProvenance and #verdict.staleProvenance > 0 then
         finalMessage[#finalMessage + 1] = ""
         finalMessage[#finalMessage + 1] = "Historical/stale (not used for the result above):"
@@ -8848,10 +8848,10 @@ startLinuxSetup = function(runtime, separatorScript, mode)
         -- of a separate English-only message: setupText() resolves through
         -- the same STEMwerk_I18N.lua/languages.lua dictionary, so EN/NL/DE
         -- all come from the existing translations, not a new Setup-only copy.
-        local title = setupText("drumsep_intel_mac_unsupported_title", "Drum Kit Split unavailable on Intel Mac")
+        local title = setupText("drumsep_intel_mac_unsupported_title", "Kit Split unavailable on Intel Mac")
         local body = setupText(
             "drumsep_intel_mac_unsupported_body",
-            "Drum Kit Split is not available on Intel Mac in this release. Normal CPU stem separation, including the normal six-stem mode, remains available."
+            "Kit Split and Direct Kit are not available on Intel Mac in this release. Stem Split on the CPU, including the six-stem model, remains available."
         )
         msgBox(title, body, 0)
         return
@@ -8867,12 +8867,12 @@ startLinuxSetup = function(runtime, separatorScript, mode)
 
     clearTransientSetupState(runtime)
     if mode == "drumsep-runtime" then
-        appendSetupLog(runtime, "Drum Kit Split runtime setup started (" .. setupUiLabel() .. ")", true)
+        appendSetupLog(runtime, "Kit Split runtime setup started (" .. setupUiLabel() .. ")", true)
         appendSetupLog(runtime, "Mode: drumsep-runtime", false)
         appendSetupLog(runtime, "Target runtime: " .. tostring(runtime.base .. PATH_SEP .. ".venv-drumsep"), false)
         appendSetupLog(runtime, "Keeping main runtime unchanged: " .. tostring(runtime.venvDir), false)
     elseif mode == "drumsep-rocm-runtime" then
-        appendSetupLog(runtime, "Drum Kit Split ROCm runtime setup started (" .. setupUiLabel() .. ")", true)
+        appendSetupLog(runtime, "Kit Split ROCm runtime setup started (" .. setupUiLabel() .. ")", true)
         appendSetupLog(runtime, "Mode: drumsep-rocm-runtime", false)
         appendSetupLog(runtime, "Target runtime: " .. tostring(runtime.base .. PATH_SEP .. ".venv-drumsep-rocm"), false)
         appendSetupLog(runtime, "Keeping main runtime unchanged: " .. tostring(runtime.venvDir), false)
@@ -9660,18 +9660,18 @@ function existingRuntimeSetupMenuTick()
         if id == "open-logs" then return setupSummaryLabel(id, "Open logs") end
         if id == "open-runtime" then return setupSummaryLabel(id, "Open runtime") end
         if id == "drumsep-runtime" then
-            -- macOS (linuxGpuCapability nil): unchanged "DrumKit CPU".
+            -- macOS (linuxGpuCapability nil): unchanged "Kit Split CPU".
             -- Linux: reflect what capabilities.env actually evidences;
             -- "unknown" gets the neutral generic label, never a guess.
             local cap = choice and choice.linuxGpuCapability
-            if cap == "cuda" then return setupText("setup_summary_drumkit_cuda", "DrumKit CUDA") end
-            if cap == "cpu" then return setupText("setup_summary_drumkit_cpu", "DrumKit CPU") end
-            if cap == "unknown" then return setupText("setup_summary_drumkit_generic", "DrumKit") end
-            return setupSummaryLabel(id, "DrumKit CPU")
+            if cap == "cuda" then return setupText("setup_summary_drumkit_cuda", "Kit Split CUDA") end
+            if cap == "cpu" then return setupText("setup_summary_drumkit_cpu", "Kit Split CPU") end
+            if cap == "unknown" then return setupText("setup_summary_drumkit_generic", "Kit Split") end
+            return setupSummaryLabel(id, "Kit Split CPU")
         end
-        if id == "drumsep-rocm-runtime" then return setupSummaryLabel(id, "DrumKit ROCm") end
-        if id == "drumsep-cuda-runtime" then return setupSummaryLabel(id, "DrumKit CUDA") end
-        if id == "drumsep-directml-runtime" then return setupSummaryLabel(id, "DrumKit DML") end
+        if id == "drumsep-rocm-runtime" then return setupSummaryLabel(id, "Kit Split ROCm") end
+        if id == "drumsep-cuda-runtime" then return setupSummaryLabel(id, "Kit Split CUDA") end
+        if id == "drumsep-directml-runtime" then return setupSummaryLabel(id, "Kit Split DML") end
         if id == "optional-models" then return setupSummaryLabel(id, "Models") end
         if id == "delete-models" then return setupSummaryLabel(id, "Delete models") end
         if id == "delete-runtime" then return setupSummaryLabel(id, "Delete runtime") end

@@ -2990,7 +2990,7 @@ function EnsureDrumsepAssets([string]$ModelDir) {
     $script:DrumsepAssetFailureReason = ""
     if ([string]::IsNullOrWhiteSpace($ModelDir)) { return $false }
     if ($offlineBundledAllmodelsMode) {
-        LogProgress "Installing bundled Drum Kit model assets..."
+        LogProgress "Installing bundled Kit Split model assets..."
         return (CopyBundledDrumsepAssets $ModelDir)
     }
     try {
@@ -3365,8 +3365,8 @@ function InstallDrumsepRuntime([string]$BasePythonPath) {
     )
     $installOk = $false
     if ($offlineBundledAllmodelsMode) {
-        LogProgress "Installing bundled Drum Kit runtime..."
-        $installOk = InstallBundledDrumsepPackages $drumsepPython $drumsepCpuInstallArgs "Installing bundled Drum Kit runtime..."
+        LogProgress "Installing bundled Kit Split runtime..."
+        $installOk = InstallBundledDrumsepPackages $drumsepPython $drumsepCpuInstallArgs "Installing bundled Kit Split runtime..."
     } else {
         $installOk = InstallWithPipAllowOnlineFallback $drumsepPython $drumsepCpuInstallArgs "Install DrumSep packages"
     }
@@ -3383,7 +3383,7 @@ function InstallDrumsepRuntime([string]$BasePythonPath) {
 
     WriteDrumsepState "running" "ok" "verify_runtime"
     if ($offlineBundledAllmodelsMode) {
-        LogProgress "Verifying bundled Drum Kit runtime..."
+        LogProgress "Verifying bundled Kit Split runtime..."
     }
     $verifyResult = VerifyDrumsepRuntime $drumsepPython -AllowInstall
     if ($verifyResult -ne "ok") {
@@ -3399,7 +3399,7 @@ function InstallDrumsepRuntime([string]$BasePythonPath) {
 
     WriteDrumsepState "ok" "ok" "ok"
     if ($offlineBundledAllmodelsMode) {
-        LogProgress "Drum Kit Splitter ready."
+        LogProgress "Kit Split ready."
     }
     return $true
 }
@@ -3458,8 +3458,8 @@ function InstallDrumsepDirectmlRuntime([string]$BasePythonPath) {
     )
     $installOk = $false
     if ($offlineBundledAllmodelsMode) {
-        LogProgress "Installing bundled Drum Kit runtime..."
-        $installOk = InstallBundledDrumsepPackages $drumsepPython $drumsepDirectmlInstallArgs "Installing bundled Drum Kit runtime..."
+        LogProgress "Installing bundled Kit Split runtime..."
+        $installOk = InstallBundledDrumsepPackages $drumsepPython $drumsepDirectmlInstallArgs "Installing bundled Kit Split runtime..."
     } else {
         $installOk = InstallWithPipAllowOnlineFallback $drumsepPython $drumsepDirectmlInstallArgs "Install DrumSep DirectML packages"
     }
@@ -3476,7 +3476,7 @@ function InstallDrumsepDirectmlRuntime([string]$BasePythonPath) {
 
     WriteDrumsepDirectmlState "running" "ok" "verify_runtime"
     if ($offlineBundledAllmodelsMode) {
-        LogProgress "Verifying bundled Drum Kit runtime..."
+        LogProgress "Verifying bundled Kit Split runtime..."
     }
     $verifyResult = VerifyDrumsepDirectmlRuntime $drumsepPython -AllowInstall
     if ($verifyResult -ne "ok") {
@@ -3502,7 +3502,7 @@ function InstallDrumsepDirectmlRuntime([string]$BasePythonPath) {
 
     WriteDrumsepDirectmlState "ok" "ok" "ok"
     if ($offlineBundledAllmodelsMode) {
-        LogProgress "Drum Kit Splitter ready."
+        LogProgress "Kit Split ready."
     }
     return $true
 }
@@ -3561,8 +3561,8 @@ function InstallDrumsepCudaRuntime([string]$BasePythonPath) {
     )
     $installOk = $false
     if ($offlineBundledAllmodelsMode) {
-        LogProgress "Installing bundled Drum Kit runtime..."
-        $installOk = InstallBundledDrumsepPackages $drumsepPython $drumsepCudaInstallArgs "Installing bundled Drum Kit runtime..."
+        LogProgress "Installing bundled Kit Split runtime..."
+        $installOk = InstallBundledDrumsepPackages $drumsepPython $drumsepCudaInstallArgs "Installing bundled Kit Split runtime..."
     } else {
         $drumsepCudaInstallArgs = @(
             "--upgrade",
@@ -3590,7 +3590,7 @@ function InstallDrumsepCudaRuntime([string]$BasePythonPath) {
 
     WriteDrumsepCudaState "running" "ok" "verify_runtime"
     if ($offlineBundledAllmodelsMode) {
-        LogProgress "Verifying bundled Drum Kit runtime..."
+        LogProgress "Verifying bundled Kit Split runtime..."
     }
     $verifyResult = VerifyDrumsepCudaRuntime $drumsepPython -AllowInstall
     if ($verifyResult.Status -ne "ok") {
@@ -3600,7 +3600,7 @@ function InstallDrumsepCudaRuntime([string]$BasePythonPath) {
 
     WriteDrumsepCudaState "ok" "ok" "ok" $verifyResult.Probe $verifyResult.FfmpegPath
     if ($offlineBundledAllmodelsMode) {
-        LogProgress "Drum Kit Splitter ready."
+        LogProgress "Kit Split ready."
     }
     return $true
 }
@@ -3627,14 +3627,14 @@ $candidates += (Join-Path $programFilesX86 "Python310\\python.exe")
 if ($Mode -eq "drumsep-runtime" -or $Mode -eq "drumsep-cuda-runtime" -or $Mode -eq "drumsep-directml-runtime") {
     $isCudaDrumsepRuntime = ($Mode -eq "drumsep-cuda-runtime")
     $isDirectmlDrumsepRuntime = ($Mode -eq "drumsep-directml-runtime")
-    $runtimeLabel = "Drum Kit Split runtime"
+    $runtimeLabel = "Kit Split runtime"
     $bootstrapReason = "drumsep_runtime_bootstrap"
     if ($isCudaDrumsepRuntime) {
-        $runtimeLabel = "Drum Kit Split CUDA runtime"
+        $runtimeLabel = "Kit Split CUDA runtime"
         $bootstrapReason = "drumsep_cuda_runtime_bootstrap"
     }
     if ($isDirectmlDrumsepRuntime) {
-        $runtimeLabel = "Drum Kit Split DirectML runtime"
+        $runtimeLabel = "Kit Split DirectML runtime"
         $bootstrapReason = "drumsep_directml_runtime_bootstrap"
     }
     WriteBootstrapGuard "running" $bootstrapReason
@@ -4081,7 +4081,7 @@ if (Test-Path -LiteralPath $venvPy) {
     }
     if ($status -eq "ok" -and -not $componentMode) {
         Step "step_5_drumkit" "drum kit runtime and offline models"
-        LogStatusDetail "Preparing Drum Kit separation runtime and offline models. This can take several minutes..."
+        LogStatusDetail "Preparing Kit Split runtime and offline models. This can take several minutes..."
         $drumsepReadyOk = switch ($readyRuntime) {
             "cuda" { InstallDrumsepCudaRuntime $python }
             "directml" { InstallDrumsepDirectmlRuntime $python }

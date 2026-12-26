@@ -11,8 +11,16 @@
 var
   ReaperDirPage: TInputDirWizardPage;
   ComponentPage: TWizardPage;
-  ComponentList: TNewCheckListBox;
+  ComponentChecks: array[0..3] of TNewCheckBox;
+  ComponentSizes: array[0..3] of TNewStaticText;
+  ComponentTotal: TNewStaticText;
   ComponentInfo: TNewStaticText;
+  // What the graphics card page shows; an empty name means the processor.
+  DevicePage: TWizardPage;
+  DeviceIntro, DeviceHint: TNewStaticText;
+  DeviceNames, DeviceValues, DeviceNotes: array[0..3] of TNewStaticText;
+  GpuKnown: Boolean;
+  GpuStem, GpuKit, GpuVocals: string;
   OptionsPage: TWizardPage;
   BackendAutoRadio: TNewRadioButton;
   BackendCpuRadio: TNewRadioButton;
@@ -260,7 +268,7 @@ var
 begin
   Result := '';
   for i := 0 to 3 do
-    if ComponentList.Checked[i] then
+    if ComponentChecks[i].Checked then
     begin
       if Result <> '' then
         Result := Result + ',';
@@ -294,20 +302,20 @@ var
 begin
   Result := InstalledComponents = '';
   for i := 0 to 3 do
-    if ComponentList.Checked[i] <> (Pos(',' + ComponentId(i) + ',', InstalledComponents) > 0) then
+    if ComponentChecks[i].Checked <> (Pos(',' + ComponentId(i) + ',', InstalledComponents) > 0) then
       Result := True;
 end;
 
 // Extra room on the runtime drive for optional components that are not installed
-// yet, on top of MinimumFreeSpaceMB (which covers Normal Stem Separation). The
+// yet, on top of MinimumFreeSpaceMB (which covers Stem Split). The
 // figures are measured installed sizes: the DrumSep environment and model, and
-// the vocal models that Vocals HQ and Vocal De-Reverb share.
+// the vocal models that Vocals HQ and Vocals De-Reverb share.
 function AddedComponentsMB: Cardinal;
 begin
   Result := 0;
-  if ComponentList.Checked[1] and (Pos(',' + ComponentId(1) + ',', InstalledComponents) = 0) then
+  if ComponentChecks[1].Checked and (Pos(',' + ComponentId(1) + ',', InstalledComponents) = 0) then
     Result := Result + 2560;
-  if (ComponentList.Checked[2] or ComponentList.Checked[3]) and
+  if (ComponentChecks[2].Checked or ComponentChecks[3].Checked) and
      (Pos(',' + ComponentId(2) + ',', InstalledComponents) = 0) and
      (Pos(',' + ComponentId(3) + ',', InstalledComponents) = 0) then
     Result := Result + 768;
@@ -352,7 +360,7 @@ begin
   Sources := '';
   Listed := '|';
   for i := 0 to 3 do
-    if ComponentList.Checked[i] then
+    if ComponentChecks[i].Checked then
     begin
       Rest := ComponentFiles(ComponentId(i));
       while Rest <> '' do
@@ -384,50 +392,95 @@ begin
 end;
 
 // Vocals HQ and De-Reverb share the ViperX model; what is installed is on disk.
+// Model files that need no download: already in the model folder, carried by this
+// installer, or present in the user's own folder.
+function PresentBytes(const Id: string): Int64;
+var
+  Rest, Entry, Name: string;
+  Size: Int64;
+begin
+  Result := 0;
+  Rest := ComponentFiles(Id);
+  while Rest <> '' do
+  begin
+    Entry := NextEntry(Rest, '|');
+    Name := NextEntry(Entry, '/');
+    Size := StrToInt64Def(NextEntry(Entry, '/'), 0);
+    if FileIsBundled(Name) or FileHasSize(AddBackslash(ChosenModelDir) + Name, Size) or
+       ((ChosenImportDir <> '') and (Pos(Name + '|', ComponentImportFiles(Id)) > 0) and
+        FileExists(AddBackslash(ChosenImportDir) + Name)) then
+      Result := Result + Size;
+  end;
+end;
+
+// Vocals HQ and De-Reverb share the ViperX model: it counts once, on the Vocals HQ row.
 function RemainingDownloadBytes(const Id: string): Int64;
 begin
-  Result := ComponentDownloadBytes(Id);
-  if (Id = 'vocal_dereverb') and (Pos(',vocals_hq,', InstalledComponents) > 0) then
-    Result := Result - ComponentDownloadBytes('vocals_hq')
+  Result := ComponentDownloadBytes(Id) - PresentBytes(Id);
+  if (Id = 'vocal_dereverb') and
+     (ComponentChecks[2].Checked or (Pos(',vocals_hq,', InstalledComponents) > 0)) then
+    Result := Result - ComponentDownloadBytes('vocals_hq') + PresentBytes('vocals_hq')
   else if (Id = 'vocals_hq') and (Pos(',vocal_dereverb,', InstalledComponents) > 0) then
     Result := 0;
 end;
 
-function ComponentSizeText(const Id: string): string;
+function ModelMB(const Bytes: Int64): string;
 begin
-  Result := '';
-  if RemainingDownloadBytes(Id) > 0 then
-    Result := FormatApproxInstalledSize(RemainingDownloadBytes(Id)) + ' ' +
-      LText('download', 'download', 'Download');
-  if Pos(',' + Id + ',', InstalledComponents) > 0 then
-    Result := LText('installed', 'geïnstalleerd', 'installiert');
+  Result := IntToStr((Bytes + 524288) div 1048576) + ' MB';
 end;
 
-procedure ComponentListClick(Sender: TObject);
+function ComponentSizeText(const Id: string): string;
 var
-  Id: string;
+  i: Integer;
+  Checked: Boolean;
 begin
-  if ComponentList.ItemIndex < 0 then
-    Exit;
-  Id := ComponentId(ComponentList.ItemIndex);
-  ComponentInfo.Caption := ComponentCopy(Id + '_description');
-  if ComponentImportFiles(Id) <> '' then
+  Checked := False;
+  for i := 0 to 3 do
+    if ComponentId(i) = Id then
+      Checked := ComponentChecks[i].Checked;
+  if Pos(',' + Id + ',', InstalledComponents) = 0 then
+    Result := ModelMB(RemainingDownloadBytes(Id))
+  else if Checked then
+    Result := LText('installed', 'geïnstalleerd', 'installiert')
+  else
+    Result := LText('remove', 'verwijderen', 'entfernen');
+end;
+
+procedure UpdateComponentSizes;
+var
+  i: Integer;
+  Download, Imported: Int64;
+  Sources, Credit: string;
+begin
+  for i := 0 to 3 do
   begin
-    ComponentInfo.Caption := ComponentInfo.Caption + #13#10 + #13#10 +
+    ComponentSizes[i].Caption := ComponentSizeText(ComponentId(i));
+    ComponentSizes[i].Left := ComponentPage.SurfaceWidth - ComponentSizes[i].Width;
+  end;
+  PlannedModelTransfers(Download, Imported, Sources);
+  ComponentTotal.Caption := ModelMB(Download);
+  ComponentTotal.Left := ComponentPage.SurfaceWidth - ComponentTotal.Width;
+
+  Credit := '';
+  if ComponentChecks[3].Checked then
+    Credit := LText('Models by ViperX and FoxJoy (Ultimate Vocal Remover project); no licence stated. The ViperX model is shared with Vocals HQ.',
+      'Modellen van ViperX en FoxJoy (project Ultimate Vocal Remover); geen licentie opgegeven. Het ViperX-model wordt gedeeld met Vocals HQ.',
+      'Modelle von ViperX und FoxJoy (Projekt Ultimate Vocal Remover); keine Lizenz angegeben. Das ViperX-Modell wird mit Vocals HQ geteilt.')
+  else if ComponentChecks[2].Checked then
+    Credit := LText('Model by ViperX (Ultimate Vocal Remover project); no licence stated.',
+      'Model van ViperX (project Ultimate Vocal Remover); geen licentie opgegeven.',
+      'Modell von ViperX (Projekt Ultimate Vocal Remover); keine Lizenz angegeben.');
+  if Credit <> '' then
+    Credit := Credit + ' ' +
       LText('Model files are downloaded from github.com/TRvlvr, or copied from a folder you choose on the next page.',
         'Modelbestanden worden gedownload van github.com/TRvlvr, of gekopieerd uit een map die je op de volgende pagina kiest.',
-        'Modelldateien werden von github.com/TRvlvr geladen oder aus einem Ordner kopiert, den du auf der nächsten Seite wählst.') + #13#10;
-    if Id = 'vocals_hq' then
-      ComponentInfo.Caption := ComponentInfo.Caption +
-        LText('Model by ViperX (Ultimate Vocal Remover project); no licence stated.',
-          'Model van ViperX (project Ultimate Vocal Remover); geen licentie opgegeven.',
-          'Modell von ViperX (Projekt Ultimate Vocal Remover); keine Lizenz angegeben.')
-    else
-      ComponentInfo.Caption := ComponentInfo.Caption +
-        LText('Models by ViperX and FoxJoy (Ultimate Vocal Remover project); no licence stated. The ViperX model is shared with Vocals HQ.',
-          'Modellen van ViperX en FoxJoy (project Ultimate Vocal Remover); geen licentie opgegeven. Het ViperX-model wordt gedeeld met Vocals HQ.',
-          'Modelle von ViperX und FoxJoy (Projekt Ultimate Vocal Remover); keine Lizenz angegeben. Das ViperX-Modell wird mit Vocals HQ geteilt.');
-  end;
+        'Modelldateien werden von github.com/TRvlvr geladen oder aus einem Ordner kopiert, den du auf der nächsten Seite wählst.');
+  ComponentInfo.Caption := Credit;
+end;
+
+procedure ComponentCheckClick(Sender: TObject);
+begin
+  UpdateComponentSizes;
 end;
 
 procedure BrowseModelDirClick(Sender: TObject);
@@ -474,11 +527,240 @@ begin
   Result.Caption := LText('Browse...', 'Bladeren...', 'Durchsuchen...');
 end;
 
-procedure CreateComponentPages;
+procedure CreateLine(Page: TWizardPage; ATop: Integer);
+var
+  Line: TBevel;
+begin
+  Line := TBevel.Create(Page);
+  Line.Parent := Page.Surface;
+  Line.Shape := bsTopLine;
+  Line.SetBounds(0, ATop, Page.SurfaceWidth, ScaleY(2));
+end;
+
+procedure CreateComponentRows;
+var
+  i, RowTop: Integer;
+  Requested, Retry: string;
+  Checked: Boolean;
+  Explanation, TotalLabel: TNewStaticText;
+begin
+  // Preselect the installed components, plus any that failed on the last run.
+  Requested := Lowercase(ExpandConstant('{param:STEMCOMPONENTS|}'));
+  if Requested <> '' then
+    Requested := ',' + Requested + ',';
+  Retry := ReadInstallerResult('COMPONENTS_FAILED');
+  for i := 0 to 3 do
+  begin
+    if Requested <> '' then
+      Checked := Pos(',' + ComponentId(i) + ',', Requested) > 0
+    else
+      Checked := (Pos(',' + ComponentId(i) + ',', InstalledComponents) > 0) or
+        (Pos(ComponentId(i) + ':', Retry) > 0);
+    RowTop := ScaleY(44) * i;
+    CreateLine(ComponentPage, RowTop);
+    ComponentChecks[i] := TNewCheckBox.Create(ComponentPage);
+    ComponentChecks[i].Parent := ComponentPage.Surface;
+    ComponentChecks[i].SetBounds(0, RowTop + ScaleY(5), ComponentPage.SurfaceWidth - ScaleX(90), ScaleY(18));
+    ComponentChecks[i].Font.Style := [fsBold];
+    ComponentChecks[i].Caption := ComponentCopy(ComponentId(i));
+    ComponentChecks[i].Checked := Checked or (i = 0);
+    // Stem Split is the core component and is always included.
+    ComponentChecks[i].Enabled := i > 0;
+    ComponentSizes[i] := TNewStaticText.Create(ComponentPage);
+    ComponentSizes[i].Parent := ComponentPage.Surface;
+    ComponentSizes[i].Top := RowTop + ScaleY(7);
+    Explanation := CreatePageText(ComponentPage, ComponentCopy(ComponentId(i) + '_description'),
+      RowTop + ScaleY(24), ScaleY(17));
+    Explanation.Left := ScaleX(20);
+    Explanation.Width := ComponentPage.SurfaceWidth - ScaleX(20);
+  end;
+  CreateLine(ComponentPage, ScaleY(176));
+  TotalLabel := CreatePageText(ComponentPage,
+    LText('Models to download', 'Te downloaden modellen', 'Modelle zum Herunterladen'), ScaleY(182), ScaleY(17));
+  TotalLabel.Width := ComponentPage.SurfaceWidth - ScaleX(90);
+  ComponentTotal := TNewStaticText.Create(ComponentPage);
+  ComponentTotal.Parent := ComponentPage.Surface;
+  ComponentTotal.Top := ScaleY(182);
+  ComponentTotal.Font.Style := [fsBold];
+  ComponentInfo := CreatePageText(ComponentPage, '', ScaleY(204), ComponentPage.SurfaceHeight - ScaleY(204));
+  ComponentInfo.Font.Size := 7;
+  // Only now: a click handler during creation would see half a page.
+  for i := 0 to 3 do
+    ComponentChecks[i].OnClick := @ComponentCheckClick;
+end;
+
+procedure CreateDevicePage;
 var
   i: Integer;
-  Requested, Retry, Value: string;
-  Checked: Boolean;
+begin
+  DevicePage := CreateCustomPage(OptionsPage.ID,
+    LText('Processing device', 'Verwerkingsapparaat', 'Verarbeitungsgerät'), '');
+  DeviceIntro := CreatePageText(DevicePage, '', 0, ScaleY(34));
+  for i := 0 to 3 do
+  begin
+    DeviceNames[i] := CreatePageText(DevicePage, '', 0, ScaleY(17));
+    DeviceNames[i].Width := ScaleX(125);
+    DeviceValues[i] := CreatePageText(DevicePage, '', 0, ScaleY(32));
+    DeviceValues[i].Left := ScaleX(130);
+    DeviceNotes[i] := CreatePageText(DevicePage, '', 0, ScaleY(32));
+    DeviceNotes[i].Left := ScaleX(175);
+    DeviceNotes[i].Width := DevicePage.SurfaceWidth - ScaleX(175);
+  end;
+  DeviceHint := CreatePageText(DevicePage, '', 0, ScaleY(48));
+end;
+
+// The rules live in STEMwerk_Detect_Gpu.ps1. It runs as a 64-bit process: a
+// 32-bit one cannot read video memory sizes above 4 GB.
+procedure DetectGraphicsCard;
+var
+  Output, Params: string;
+  Lines: TStringList;
+  Code, i: Integer;
+begin
+  GpuKnown := False;
+  GpuStem := '';
+  GpuKit := '';
+  GpuVocals := '';
+  Output := ExpandConstant('{tmp}\gpu.txt');
+  DeleteFile(Output);
+  ExtractTemporaryFile('STEMwerk_Detect_Gpu.ps1');
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+    ExpandConstant('{tmp}\STEMwerk_Detect_Gpu.ps1') + '" -OutFile "' + Output + '"';
+  if Pos('"drum_runtime": "cuda"', ReadTextFile(GetRuntimeBasePath + '\state\components.json')) > 0 then
+    Params := Params + ' -DrumCuda';
+  if not Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'), Params, '',
+    SW_HIDE, ewWaitUntilTerminated, Code) then
+    Exit;
+  Lines := TStringList.Create;
+  try
+    Lines.Text := ReadTextFile(Output);
+    for i := 0 to Lines.Count - 1 do
+    begin
+      if Lines[i] = 'OK=1' then
+        GpuKnown := True
+      else if Pos('STEM=', Lines[i]) = 1 then
+        GpuStem := Copy(Lines[i], 6, MaxInt)
+      else if Pos('KIT=', Lines[i]) = 1 then
+        GpuKit := Copy(Lines[i], 5, MaxInt)
+      else if Pos('VOCALS=', Lines[i]) = 1 then
+        GpuVocals := Copy(Lines[i], 8, MaxInt);
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+procedure ShowDevicePage;
+var
+  i, RowTop, VocalCount: Integer;
+  CpuChosen, OnCpu, VocalsOnCpu: Boolean;
+  Card, Names: string;
+  Saved: Int64;
+begin
+  CpuChosen := ChosenBackend = 'cpu';
+  DevicePage.Caption := LText('Processing device', 'Verwerkingsapparaat', 'Verarbeitungsgerät');
+  DeviceIntro.Caption := '';
+  if not CpuChosen and not GpuKnown then
+    DeviceIntro.Caption := LText('Setup will find out during the installation.',
+      'Setup stelt dit vast tijdens de installatie.', 'Setup findet das während der Installation heraus.')
+  else if not CpuChosen and (GpuStem = '') then
+  begin
+    DevicePage.Caption := LText('No suitable graphics card found', 'Geen geschikte videokaart gevonden',
+      'Keine geeignete Grafikkarte gefunden');
+    DeviceIntro.Caption := LText('STEMwerk will use the processor (CPU). Everything works, but some parts are slow.',
+      'STEMwerk gebruikt de processor (CPU). Alles werkt, maar sommige onderdelen zijn traag.',
+      'STEMwerk nutzt den Prozessor (CPU). Alles funktioniert, aber einige Teile sind langsam.');
+  end;
+  WizardForm.PageNameLabel.Caption := DevicePage.Caption;
+
+  RowTop := 0;
+  if DeviceIntro.Caption <> '' then
+    RowTop := ScaleY(40);
+  VocalCount := 0;
+  VocalsOnCpu := False;
+  Saved := 0;
+  Names := '';
+  for i := 0 to 3 do
+  begin
+    DeviceNames[i].Visible := ComponentChecks[i].Checked and (CpuChosen or GpuKnown);
+    DeviceValues[i].Visible := DeviceNames[i].Visible;
+    DeviceNotes[i].Visible := False;
+    if not DeviceNames[i].Visible then
+      Continue;
+    if i = 0 then
+      Card := GpuStem
+    else if i = 1 then
+      Card := GpuKit
+    else
+      Card := GpuVocals;
+    OnCpu := CpuChosen or (Card = '');
+    DeviceNames[i].Caption := ComponentCopy(ComponentId(i));
+    DeviceNames[i].Top := RowTop;
+    DeviceValues[i].Top := RowTop;
+    DeviceNotes[i].Top := RowTop;
+    if OnCpu then
+    begin
+      DeviceValues[i].Width := ScaleX(40);
+      DeviceValues[i].Caption := 'CPU';
+      DeviceNotes[i].Visible := True;
+      if i >= 2 then
+      begin
+        DeviceNotes[i].Caption := LText('Very slow: up to an hour for 3 minutes',
+          'Erg traag: tot een uur voor 3 minuten', 'Sehr langsam: bis zu einer Stunde für 3 Minuten');
+        ApplyBrandTextColor(DeviceNotes[i], RGBColor($FF, $B0, $50));
+        VocalsOnCpu := True;
+        if Pos(',' + ComponentId(i) + ',', InstalledComponents) = 0 then
+        begin
+          VocalCount := VocalCount + 1;
+          Saved := Saved + RemainingDownloadBytes(ComponentId(i));
+          if Names <> '' then
+            Names := Names + LText(' and ', ' en ', ' und ');
+          Names := Names + ComponentCopy(ComponentId(i));
+        end;
+      end
+      else
+        DeviceNotes[i].Caption := LText('Slower than on a graphics card', 'Trager dan op een videokaart',
+          'Langsamer als auf einer Grafikkarte');
+    end
+    else
+    begin
+      DeviceValues[i].Width := DevicePage.SurfaceWidth - DeviceValues[i].Left;
+      DeviceValues[i].Caption := Card;
+    end;
+    RowTop := RowTop + ScaleY(34);
+  end;
+
+  DeviceHint.Caption := '';
+  if VocalsOnCpu and (Saved > 0) then
+  begin
+    if VocalCount > 1 then
+      DeviceHint.Caption := Format(LText('You can go back to leave out %s. That saves a download of %s, and you can add them later.',
+        'Je kunt teruggaan om %s weg te laten. Dat scheelt een download van %s, en je kunt ze later toevoegen.',
+        'Du kannst zurückgehen und %s weglassen. Das spart einen Download von %s, und du kannst sie später hinzufügen.'), [Names, ModelMB(Saved)])
+    else
+      DeviceHint.Caption := Format(LText('You can go back to leave out %s. That saves a download of %s, and you can add it later.',
+        'Je kunt teruggaan om %s weg te laten. Dat scheelt een download van %s, en je kunt het later toevoegen.',
+        'Du kannst zurückgehen und %s weglassen. Das spart einen Download von %s, und du kannst es später hinzufügen.'), [Names, ModelMB(Saved)]);
+  end;
+  DeviceHint.Top := RowTop + ScaleY(4);
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = DevicePage.ID) and (NothingToChange or WizardSilent);
+end;
+
+procedure ComponentPageShown(CurPageID: Integer);
+begin
+  if CurPageID = ComponentPage.ID then
+    UpdateComponentSizes
+  else if CurPageID = DevicePage.ID then
+    ShowDevicePage;
+end;
+
+procedure CreateComponentPages;
+var
+  Value: string;
 begin
   InstalledComponents := ReadInstalledComponents;
 
@@ -492,35 +774,12 @@ begin
   ReaperDirPage.Add('');
   ReaperDirPage.Values[0] := DefaultReaperDir;
 
-  ComponentPage := CreateCustomPage(wpSelectTasks, ComponentCopy('title'),
-    LText('Choose what to install. Run Setup again at any time to add or remove components.',
-      'Kies wat je wilt installeren. Voer Setup opnieuw uit om onderdelen toe te voegen of te verwijderen.',
-      'Wähle die Komponenten. Setup kann jederzeit erneut ausgeführt werden.'));
-  ComponentList := TNewCheckListBox.Create(ComponentPage);
-  ComponentList.Parent := ComponentPage.Surface;
-  ComponentList.SetBounds(0, 0, ComponentPage.SurfaceWidth, ScaleY(100));
-  ComponentList.MinItemHeight := ScaleY(22);
-
-  // Preselect the installed components, plus any that failed on the last run.
-  Requested := Lowercase(ExpandConstant('{param:STEMCOMPONENTS|}'));
-  if Requested <> '' then
-    Requested := ',' + Requested + ',';
-  Retry := ReadInstallerResult('COMPONENTS_FAILED');
-  for i := 0 to 3 do
-  begin
-    if Requested <> '' then
-      Checked := Pos(',' + ComponentId(i) + ',', Requested) > 0
-    else
-      Checked := (Pos(',' + ComponentId(i) + ',', InstalledComponents) > 0) or
-        (Pos(ComponentId(i) + ':', Retry) > 0);
-    ComponentList.AddCheckBox(ComponentCopy(ComponentId(i)), ComponentSizeText(ComponentId(i)), 0,
-      Checked or (i = 0), i > 0, False, False, nil);
-  end;
-
-  ComponentInfo := CreatePageText(ComponentPage, '', ScaleY(108), ComponentPage.SurfaceHeight - ScaleY(108));
-  ComponentList.OnClick := @ComponentListClick;
-  ComponentList.ItemIndex := 0;
-  ComponentListClick(ComponentList);
+  ComponentPage := CreateCustomPage(wpSelectTasks,
+    LText('What would you like to use?', 'Wat wil je gebruiken?', 'Was möchtest du nutzen?'),
+    LText('You can add or remove components later by running Setup again.',
+      'Je kunt later onderdelen toevoegen of verwijderen door Setup opnieuw te starten.',
+      'Du kannst später Komponenten hinzufügen oder entfernen, indem du Setup erneut startest.'));
+  CreateComponentRows;
 
   OptionsPage := CreateCustomPage(ComponentPage.ID,
     LText('Processing and model storage', 'Verwerking en modelopslag', 'Verarbeitung und Modellspeicher'), '');
@@ -554,8 +813,8 @@ begin
 
   CreatePageText(OptionsPage,
     LText('Optional: a folder with Vocals HQ or De-Reverb files you already downloaded. Leave empty to download them.',
-      'Optioneel: een map met bestanden voor Vocals HQ of Zanggalm verwijderen die je al hebt. Leeg laten om ze te downloaden.',
-      'Optional: Ordner mit bereits geladenen Dateien für Vocals HQ oder Gesangsenthallung. Leer lassen, um sie zu laden.'), ScaleY(120), ScaleY(32));
+      'Optioneel: een map met bestanden voor Vocals HQ of Vocals De-Reverb die je al hebt. Leeg laten om ze te downloaden.',
+      'Optional: Ordner mit bereits geladenen Dateien für Vocals HQ oder Vocals De-Reverb. Leer lassen, um sie zu laden.'), ScaleY(120), ScaleY(32));
   Value := ExpandConstant('{param:IMPORTDIR|}');
   if Value = '' then
     Value := GetPreviousData('StemImportDir', '');
@@ -577,6 +836,7 @@ begin
   CheckingPage := CreateOutputProgressPage(
     LText('Checking the installation', 'Installatie controleren', 'Installation wird geprüft'),
     LText('Nothing is changed by this check.', 'Deze controle wijzigt niets.', 'Diese Prüfung ändert nichts.'));
+  CreateDevicePage;
 end;
 
 // A trailing backslash would otherwise escape the closing quote.
@@ -679,6 +939,19 @@ begin
     NothingToChange := Result and ChoicesUnchanged;
     if NothingToChange then
       NothingToChange := InstalledPlanIsEmpty;
+    // Say which device will be used before anything is downloaded.
+    if Result and not NothingToChange and not WizardSilent and (ChosenBackend <> 'cpu') then
+    begin
+      CheckingPage.SetText(LText('Looking for your graphics card...', 'Je videokaart zoeken...',
+        'Deine Grafikkarte wird gesucht...'), '');
+      CheckingPage.SetProgress(0, 0);
+      CheckingPage.Show;
+      try
+        DetectGraphicsCard;
+      finally
+        CheckingPage.Hide;
+      end;
+    end;
   end
   else if (CurPageID = wpReady) and NothingToChange then
   begin
@@ -716,11 +989,11 @@ begin
   begin
     Installed := Pos(',' + ComponentId(i) + ',', InstalledComponents) > 0;
     Line := '';
-    if ComponentList.Checked[i] and Installed and NothingToChange then
+    if ComponentChecks[i].Checked and Installed and NothingToChange then
       Line := LText('installed', 'geïnstalleerd', 'installiert')
-    else if ComponentList.Checked[i] and Installed then
+    else if ComponentChecks[i].Checked and Installed then
       Line := LText('keep and verify', 'behouden en controleren', 'behalten und prüfen')
-    else if ComponentList.Checked[i] then
+    else if ComponentChecks[i].Checked then
       Line := LText('install', 'installeren', 'installieren')
     else if Installed then
       Line := LText('remove', 'verwijderen', 'entfernen');
@@ -750,7 +1023,7 @@ begin
         LText('Copied from your folder: ', 'Gekopieerd uit je map: ', 'Aus deinem Ordner kopiert: ') + FormatApproxInstalledSize(Imported);
     // Only worth saying while the shared model is part of this download.
     if (Download >= ComponentDownloadBytes('vocal_dereverb')) and
-       ComponentList.Checked[2] and ComponentList.Checked[3] and
+       ComponentChecks[2].Checked and ComponentChecks[3].Checked and
        (Pos(',vocals_hq,', InstalledComponents) = 0) and (Pos(',vocal_dereverb,', InstalledComponents) = 0) then
       Result := Result + NewLine +
         Format(LText('The ViperX model shared by %s and %s is counted once.',

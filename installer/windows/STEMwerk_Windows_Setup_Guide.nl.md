@@ -10,7 +10,7 @@ Als de setup zonder fouten is voltooid, heeft de Windows-installer:
 - de STEMwerk-runtime voorbereid onder `%LOCALAPPDATA%\STEMwerk`
 - de Python-omgeving van STEMwerk aangemaakt of bijgewerkt
 - FFmpeg en de kernpakketten van de runtime gecontroleerd
-- meegeleverde Drum Kit-runtime en offline modelpayloads geinstalleerd wanneer die in deze installer zitten
+- meegeleverde Kit Split-runtime en offline modelpayloads geinstalleerd wanneer die in deze installer zitten
 
 Als er tijdens de setup een fout is opgetreden, of als STEMwerk Setup in REAPER een probleem meldt, is het mogelijk dat niet elk van deze stappen daadwerkelijk is voltooid. Controleer `%LOCALAPPDATA%\STEMwerk\logs\bootstrap.log` voordat je ervan uitgaat dat het bovenstaande gelukt is.
 
@@ -28,9 +28,9 @@ Werk je een oudere installatie bij, voer dan de nieuwe installer er gewoon overh
 
 Als je een offline allmodels-installer hebt gedownload, geeft de bestandsnaam de meegeleverde backend aan:
 
-- `offline-bundled-cpu-allmodels`: CPU Drum Kit-runtime en offline modellen
-- `offline-bundled-nvidia-gpu-allmodels`: NVIDIA/CUDA Drum Kit-runtime en offline modellen
-- `offline-bundled-amd-gpu-allmodels`: DirectML Drum Kit-runtime en offline modellen
+- `offline-bundled-cpu-allmodels`: CPU Kit Split-runtime en offline modellen
+- `offline-bundled-nvidia-gpu-allmodels`: NVIDIA/CUDA Kit Split-runtime en offline modellen
+- `offline-bundled-amd-gpu-allmodels`: DirectML Kit Split-runtime en offline modellen
 
 Deze installers zijn bedoeld om volledig offline te kunnen afronden met alleen de meegeleverde wheels en payloads voor hun doel-runtime.
 
@@ -51,20 +51,20 @@ De installer richt de onderdelen in die je selecteert. Voer hem op elk moment op
 
 | Onderdeel | Wat je krijgt | Modelbestanden |
 | --- | --- | --- |
-| Normale stemscheiding | Fast, Quality en 6-Stem | de installer downloadt ze |
-| Drumscheiding | Direct Kit en Kit Split | de installer downloadt ze |
+| Stem Split | Fast, Quality en 6-Stem | de installer downloadt ze |
+| Kit Split | Direct Kit en Kit Split | de installer downloadt ze |
 | Vocals HQ | zang en instrumentaal, ViperX-model | de installer downloadt ze |
-| Vocal De-Reverb (in de installer: Zanggalm verwijderen) | droge zang, zanggalm en instrumentaal | de installer downloadt ze |
+| Vocals De-Reverb | droge zang, zanggalm en instrumentaal | de installer downloadt ze |
 
-De installer downloadt de modellen voor Vocals HQ en Vocal De-Reverb alleen als je die onderdelen kiest, en toont bron en grootte voordat je bevestigt. Ze komen van het project Ultimate Vocal Remover op GitHub (`TRvlvr/model_repo` en `TRvlvr/application_data`): ongeveer 0,6 GB voor Vocals HQ en 0,7 GB voor beide, omdat ze het ViperX-model delen. Elk bestand wordt op grootte en SHA-256 gecontroleerd voordat het wordt gebruikt. STEMwerk downloadt nooit een model tijdens het verwerken. De modellen zijn van ViperX en FoxJoy; voor de modelbestanden is geen licentie opgegeven.
+De installer downloadt de modellen voor Vocals HQ en Vocals De-Reverb alleen als je die onderdelen kiest, en toont bron en grootte voordat je bevestigt. Ze komen van het project Ultimate Vocal Remover op GitHub (`TRvlvr/model_repo` en `TRvlvr/application_data`): ongeveer 0,6 GB voor Vocals HQ en 0,7 GB voor beide, omdat ze het ViperX-model delen. Elk bestand wordt op grootte en SHA-256 gecontroleerd voordat het wordt gebruikt. STEMwerk downloadt nooit een model tijdens het verwerken. De modellen zijn van ViperX en FoxJoy; voor de modelbestanden is geen licentie opgegeven.
 
-Is de bron niet bereikbaar, of download je liever niet, zet de bestanden dan in een map en kies die op de pagina `Verwerking en modelopslag`; ze worden vanuit die map gekopieerd. Gebruik precies deze namen. Beide onderdelen hebben de eerste twee bestanden nodig, Vocal De-Reverb ook het derde:
+Is de bron niet bereikbaar, of download je liever niet, zet de bestanden dan in een map en kies die op de pagina `Verwerking en modelopslag`; ze worden vanuit die map gekopieerd. Gebruik precies deze namen. Beide onderdelen hebben de eerste twee bestanden nodig, Vocals De-Reverb ook het derde:
 
 - `model_bs_roformer_ep_317_sdr_12.9755.ckpt` (639.331.213 bytes)
 - `model_bs_roformer_ep_317_sdr_12.9755.yaml` (2.273 bytes)
 - `Reverb_HQ_By_FoxJoy.onnx` (66.780.123 bytes)
 
-### Grafische kaarten voor Vocals HQ en Vocal De-Reverb
+### Grafische kaarten voor Vocals HQ en Vocals De-Reverb
 
 - Deze twee draaien op een AMD Radeon RX-kaart of op de CPU. Op andere grafische kaarten, ook NVIDIA en geintegreerde Radeon-graphics, gebruiken ze de CPU; dat is veel trager.
 - Op een Radeon 780M staan ze als niet beschikbaar, omdat DirectML bij deze modellen crasht. `Auto` gebruikt dan de CPU. De andere workflows kunnen de 780M wel gebruiken.

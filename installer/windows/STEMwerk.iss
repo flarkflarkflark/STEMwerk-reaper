@@ -195,6 +195,9 @@ Source: "payload\{#ModelPayloadSubdir}\*"; DestDir: "{app}\_bundled\models"; Fla
 #endif
 #endif
 
+; Run by Setup before anything is installed; not part of the installation.
+Source: "STEMwerk_Detect_Gpu.ps1"; Flags: dontcopy
+
 ; Helpful docs
 Source: "STEMwerk_Windows_Setup_Guide.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "STEMwerk_Windows_Setup_Guide.nl.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -950,10 +953,10 @@ begin
       'FFmpeg already installed',
       'FFmpeg is al geinstalleerd',
       'FFmpeg ist bereits installiert')
-  else if Detail = 'Preparing Drum Kit separation runtime and offline models. This can take several minutes...' then
+  else if Detail = 'Preparing Kit Split runtime and offline models. This can take several minutes...' then
     Result := LText(
-      'Preparing Drum Kit separation runtime and offline models. This can take several minutes...',
-      'Drum Kit-separatieruntime en offline modellen worden voorbereid. Dit kan enkele minuten duren...',
+      'Preparing Kit Split runtime and offline models. This can take several minutes...',
+      'De Kit Split-runtime en offline modellen worden voorbereid. Dit kan enkele minuten duren...',
       'Drum-Kit-Separator-Runtime und Offline-Modelle werden vorbereitet. Das kann mehrere Minuten dauern...')
   else if Detail = 'Calculating installed size...' then
     Result := LText(
@@ -1374,10 +1377,10 @@ begin
   for I := 0 to 3 do
   begin
     case ComponentId(I) of
-      'normal_stems': Name := 'Normal Stem Separation';
-      'drum_separation': Name := 'Drum Separation';
+      'normal_stems': Name := 'Stem Split';
+      'drum_separation': Name := 'Kit Split';
       'vocals_hq': Name := 'Vocals HQ';
-      'vocal_dereverb': Name := 'Vocal De-Reverb';
+      'vocal_dereverb': Name := 'Vocals De-Reverb';
     else
       Continue;
     end;
@@ -2379,6 +2382,7 @@ begin
       KillTimer(0, LogTimerId);
       LogTimerId := 0;
     end;
+    ComponentPageShown(CurPageID);
     if CurPageID = wpFinished then
     begin
       if (WizardForm.FinishedLabel <> nil) and (FinishedOutcomeLabel <> nil) then
