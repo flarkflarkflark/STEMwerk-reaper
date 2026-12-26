@@ -89,7 +89,7 @@ def test_the_check_does_not_need_a_compiler():
 def test_a_failed_setup_names_damaged_visual_cpp_files():
     wizard = SETUP.with_name("STEMwerk_Wizard_Components.iss").read_text(encoding="utf-8-sig")
     code = wizard[wizard.index("function FailureCode: string;"):wizard.index("function FailureCauseText: string;")]
-    assert "= 'damaged'" in code and "= 'missing'" in code and "Result := 'vcpp_files'" in code
+    assert "ReadInstallerResult('VCPP_RUNTIME_STATUS') <> ''" in code and "Result := 'vcpp_files'" in code
     page = SETUP.with_name("STEMwerk_Setup_Result.iss").read_text(encoding="utf-8-sig")
     assert page.count("Code = 'vcpp_files'") == 2 and wizard.count("Code = 'vcpp_files'") == 1
     bootstrap = BOOTSTRAP.read_text(encoding="utf-8-sig")
@@ -105,46 +105,61 @@ def test_absent_files_are_missing(tmp_path):
     assert result["STATE"] == "missing" and len(result["FILES"].split(",")) == len(FILES)
 
 
-@windows
-def test_a_registered_version_with_bad_files_is_repaired_and_exit_codes_are_named(tmp_path):
-    script = tmp_path / "rules.ps1"
-    script.write_text(f"""
-$ast = [System.Management.Automation.Language.Parser]::ParseFile('{BOOTSTRAP}', [ref]$null, [ref]$null)
-foreach ($name in "Get-VisualCppAction", "Get-VisualCppOutcome") {{
-    $f = $ast.Find({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }}, $true)
-    Invoke-Expression $f.Extent.Text
+HARNESS = """
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{bootstrap}', [ref]$null, [ref]$null)
+$f = $ast.Find({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "Install-LocalVisualCpp" }}, $true)
+Invoke-Expression $f.Extent.Text
+$msvcRuntimeVersion = "1.2.3"
+function LogLine($m) {{ "LINE $m" }}
+function LogProgress($m) {{ "LINE $m" }}
+function Test-VisualCppRuntime {{ return @{{ State = "{state}" }} }}
+function InstallWithPipAllowOnlineFallback($python, $arguments, $what) {{
+    [IO.File]::WriteAllText("{root}/pip.txt", ($arguments -join " "))
+    if ({works}) {{ [IO.File]::WriteAllText("{root}/msvcp140.dll", "x") }}
+    return {works}
 }}
-Get-VisualCppAction ([version]"14.51.0.0") ([version]"14.51.0.0")
-Get-VisualCppAction ([version]"14.29.0.0") ([version]"14.51.0.0")
-Get-VisualCppAction $null ([version]"14.51.0.0")
-foreach ($code in 0, 3010, 1602, -2147023673, 5) {{ Get-VisualCppOutcome $code }}
-""", encoding="utf-8-sig")
-    out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-                         check=True, capture_output=True, text=True, timeout=120).stdout.split()
-    assert out == ["/repair", "/install", "/install", "installed", "restart", "refused", "refused", "failed"]
+Install-LocalVisualCpp "{root}/Scripts/python.exe" | Out-Host
+"""
 
 
-def test_setup_checks_before_it_installs_and_never_asks_when_silent():
-    text = SETUP.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
-    prepare = text[text.index("function PrepareToInstall("):text.index("procedure DeinitializeSetup;")]
-    assert "CheckVisualCppBeforeDownloads(NeedsRestart)" in prepare
-    body = text[text.index("function CheckVisualCppBeforeDownloads("):text.index("function PrepareToInstall(")]
-    assert body.index("if WizardSilent then") < body.index("MsgBox(Question")
-    assert "{sysnative}" in text and "vs/17" not in text
+@pytest.mark.skipif(shutil.which("pwsh") is None and os.name != "nt", reason="needs PowerShell")
+@pytest.mark.parametrize("state,works,fetched,used", [
+    ("ok", "$true", False, False),
+    ("damaged", "$true", True, True),
+    ("missing", "$true", True, True),
+    ("old", "$true", True, True),
+    ("damaged", "$false", True, False),
+])
+def test_stemwerk_gets_its_own_files_only_when_windows_has_none_that_work(tmp_path, state, works, fetched, used):
+    root = tmp_path / "venv"
+    site = root / "Lib" / "site-packages"
+    site.mkdir(parents=True)
+    script = tmp_path / "local.ps1"
+    script.write_text(HARNESS.format(bootstrap=BOOTSTRAP, root=root.as_posix(), state=state, works=works), encoding="utf-8-sig")
+    shell = "powershell" if os.name == "nt" else "pwsh"
+    subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                   check=True, capture_output=True, timeout=120)
+    assert (root / "pip.txt").is_file() == fetched
+    if fetched:
+        assert "msvc-runtime==1.2.3" in (root / "pip.txt").read_text()
+    line = site / "stemwerk_msvc.pth"
+    assert line.is_file() == used
+    if used:
+        # Python runs a line of such a file only when it starts with "import".
+        assert line.read_bytes() == b"import os, sys; os.add_dll_directory(sys.prefix)\r\n"
 
 
-def test_cancel_keeps_working_after_the_package_did_not_help():
-    """The page that says why Setup stopped has only Cancel to leave it."""
-    setup = SETUP.read_text(encoding="utf-8-sig")
-    install = setup[setup.index("procedure RunVcppInstall;"):setup.index("function VcppState: string;")]
-    # Seen in Setup itself: a button handler that was replaced here never worked again.
-    assert "OnClick" not in install
-    finish = install[install.index("  finally"):]
-    assert "VcppInstalling := True;" in install and "VcppInstalling := False;" in finish
-    wizard = SETUP.with_name("STEMwerk_Wizard_Components.iss").read_text(encoding="utf-8-sig")
-    cancel = wizard[wizard.index("procedure CancelButtonClick("):]
-    cancel = cancel[:cancel.index("\nend;")]
-    assert "if VcppInstalling then" in cancel and "Cancel := False;\n    StopVcppInstall;" in cancel.replace("\r", "")
+def test_every_runtime_gets_the_files_before_its_packages():
+    text = BOOTSTRAP.read_text(encoding="utf-8-sig")
+    assert text.count("    Install-LocalVisualCpp $drumsepPython\n    InstallWithPip $drumsepPython") == 3
+    assert text.count("        Install-LocalVisualCpp $python\n        $pipBootstrap =") == 1
+
+
+def test_setup_does_not_need_administrator_rights_for_visual_cpp():
+    for name in ("STEMwerk.iss", "STEMwerk_Wizard_Components.iss"):
+        text = SETUP.with_name(name).read_text(encoding="utf-8-sig")
+        assert "vcpp-install" not in text and "VcppInstalling" not in text
+    assert "vc_redist" not in BOOTSTRAP.read_text(encoding="utf-8-sig")
 
 
 def test_files_used_before_the_installation_come_first_in_the_archive():

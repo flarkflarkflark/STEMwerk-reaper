@@ -106,9 +106,9 @@ begin
       'Probeer het opnieuw en laat Setup open tot het klaar is.',
       'Versuche es erneut und lass Setup offen, bis es fertig ist.')
   else if Code = 'vcpp_files' then
-    Result := LText('Try again; Setup then offers to install the package from Microsoft.',
-      'Probeer het opnieuw; Setup biedt dan aan het pakket van Microsoft te installeren.',
-      'Versuche es erneut; Setup bietet dann an, das Paket von Microsoft zu installieren.')
+    Result := LText('Check your internet connection and try again. If that does not help, install https://aka.ms/vc14/vc_redist.x64.exe first.',
+      'Controleer je internetverbinding en probeer het opnieuw. Helpt dat niet, installeer dan eerst https://aka.ms/vc14/vc_redist.x64.exe.',
+      'Prüfe deine Internetverbindung und versuche es erneut. Hilft das nicht, installiere zuerst https://aka.ms/vc14/vc_redist.x64.exe.')
   else if Code = 'process_start_failed' then
     Result := LText('Restart the computer and try again.',
       'Start de computer opnieuw op en probeer het opnieuw.',

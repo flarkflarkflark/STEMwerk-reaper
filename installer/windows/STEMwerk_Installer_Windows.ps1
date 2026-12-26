@@ -202,7 +202,10 @@ function Write-InstallerResult([string]$Status, [string]$Reason, [string[]]$Read
         ("COMPONENTS_READY=" + (@($Ready) -join ",")),
         ("COMPONENTS_FAILED=" + (@($Failed) -join ","))
     )
-    if ($script:vcppStatus) { $lines += "VCPP_RUNTIME_STATUS=$script:vcppStatus" }
+    # With its own copy of these files STEMwerk does not depend on what Windows has.
+    if ($script:vcppStatus -and -not (Test-Path -LiteralPath "$RuntimeBase\.venv\msvcp140.dll")) {
+        $lines += "VCPP_RUNTIME_STATUS=$script:vcppStatus"
+    }
     [IO.File]::WriteAllText($resultFile, (($lines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 }
 

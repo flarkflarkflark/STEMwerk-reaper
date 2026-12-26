@@ -33,8 +33,6 @@ var
   // Set when a repeat run would not change anything; Ready then offers Close.
   NothingToChange: Boolean;
   CloseWithoutConfirm: Boolean;
-  // While Setup fetches and runs Microsoft's Visual C++ package.
-  VcppInstalling: Boolean;
   // Comma-delimited with leading and trailing commas; empty for a new installation.
   InstalledComponents: string;
 
@@ -145,7 +143,7 @@ begin
   // Nothing works without these files, so they are the cause and not the component.
   if (Pos('component_', Result) = 1) or (Pos('runtime_', Result) = 1) or (Result = 'verify_failed') then
   begin
-    if (ReadInstallerResult('VCPP_RUNTIME_STATUS') = 'damaged') or (ReadInstallerResult('VCPP_RUNTIME_STATUS') = 'missing') then
+    if ReadInstallerResult('VCPP_RUNTIME_STATUS') <> '' then
       Result := 'vcpp_files';
   end;
 end;
@@ -188,9 +186,9 @@ begin
       'Er draait nog een andere STEMwerk-setup.',
       'Eine andere STEMwerk-Einrichtung läuft noch.')
   else if Code = 'vcpp_files' then
-    Result := LText('Files of the Microsoft Visual C++ runtime are missing or damaged on this computer. STEMwerk cannot run without them.',
-      'Op deze computer ontbreken bestanden van de Microsoft Visual C++-runtime of zijn ze beschadigd. STEMwerk kan niet zonder.',
-      'Auf diesem Computer fehlen Dateien der Microsoft-Visual-C++-Laufzeit oder sie sind beschädigt. Ohne sie läuft STEMwerk nicht.')
+    Result := LText('Files of the Microsoft Visual C++ runtime are missing, damaged or too old on this computer, and STEMwerk could not get its own.',
+      'Op deze computer ontbreken bestanden van de Microsoft Visual C++-runtime, of ze zijn beschadigd of te oud, en STEMwerk kon geen eigen exemplaren ophalen.',
+      'Auf diesem Computer fehlen Dateien der Microsoft-Visual-C++-Laufzeit, oder sie sind beschädigt oder zu alt, und STEMwerk konnte keine eigenen laden.')
   else if Code = 'python_missing' then
     Result := LText('Python could not be found or installed.',
       'Python kon niet worden gevonden of geïnstalleerd.',
@@ -983,18 +981,11 @@ begin
 end;
 
 procedure InstallCancelClick(Sender: TObject); forward;
-procedure StopVcppInstall; forward;
 
 procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
 begin
   if CloseWithoutConfirm then
     Confirm := False;
-  if VcppInstalling then
-  begin
-    Cancel := False;
-    StopVcppInstall;
-    Exit;
-  end;
   // While the installation script runs, the title bar's X asks the same
   // question as Cancel. Setup's own "Exit Setup?" would stop halfway.
   if (CurPageID = wpInstalling) and CancelHooked then

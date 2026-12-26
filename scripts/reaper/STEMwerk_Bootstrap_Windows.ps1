@@ -99,6 +99,7 @@ New-Item -ItemType Directory -Force -Path (Join-NormalizedWindowsPath $RuntimeBa
 $status = "ok"
 $statusReason = ""
 $audioSeparatorVersion = "0.24.4"
+$msvcRuntimeVersion = "14.44.35112"
 $drumsepAudioSeparatorVersion = "0.34.1"
 $drumsepNumpyVersion = "2.4.6"
 $drumsepOnnxRuntimeVersion = "1.26.0"
@@ -574,68 +575,10 @@ function Get-VisualCppRegistryVersion {
     return $null
 }
 
-# Repair when this version, or a newer one, is already registered but its files do not load.
-function Get-VisualCppAction([version]$Registered, [version]$Package) {
-    if ($Registered -and $Package -and $Registered -ge $Package) { return "/repair" }
-    return "/install"
-}
-
-function Get-VisualCppOutcome([int]$ExitCode) {
-    if ($ExitCode -eq 0 -or $ExitCode -eq 1638) { return "installed" }
-    if ($ExitCode -eq 3010 -or $ExitCode -eq 1641) { return "restart" }
-    # The person said no to Windows, or closed Microsoft's window.
-    if (@(1602, 1223, -2147023294, -2147023673) -contains $ExitCode) { return "refused" }
-    return "failed"
-}
-
-# Downloads Microsoft's package, checks who signed it and runs it. Only a new load test decides
-# whether it helped.
-function Install-VisualCppRuntime([string]$Url = "https://aka.ms/vc14/vc_redist.x64.exe") {
-    $folder = Join-Path $RuntimeBase "bin"
-    $partial = Join-Path $folder "vc_redist.x64.exe.partial"
-    $package = Join-Path $folder "vc_redist.x64.exe"
-    try {
-        [void][IO.Directory]::CreateDirectory($folder)
-        Invoke-StemwerkDownload $Url $partial "vc_redist.x64.exe" | Out-Null
-        if (-not (Test-SignedBy $partial "Microsoft Corporation")) { return "bad_signature" }
-        Move-Item -LiteralPath $partial -Destination $package -Force -ErrorAction Stop
-    } catch {
-        if ($_.Exception -is [OperationCanceledException]) { return "cancelled" }
-        LogLine ("Visual C++ download failed: " + $_.Exception.Message)
-        return "download_failed"
-    } finally {
-        Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
-    }
-    $info = (Get-Item -LiteralPath $package).VersionInfo
-    $packageVersion = New-Object Version($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
-    $action = Get-VisualCppAction (Get-VisualCppRegistryVersion) $packageVersion
-    LogLine ("Visual C++ package " + $packageVersion + ": " + $action)
-    Write-DownloadStatus "vc_redist.x64.exe /run" 0 0
-    try {
-        $process = Start-Process -FilePath $package -ArgumentList $action, "/passive", "/norestart" -PassThru -Wait -ErrorAction Stop
-        LogLine ("Visual C++ package exit=" + $process.ExitCode)
-        return (Get-VisualCppOutcome $process.ExitCode)
-    } catch {
-        LogLine ("Visual C++ package did not start: " + $_.Exception.Message)
-        return "refused"
-    } finally {
-        Remove-Item -LiteralPath $package -Force -ErrorAction SilentlyContinue
-        if ($env:STEMWERK_DOWNLOAD_STATUS) {
-            Remove-Item -LiteralPath $env:STEMWERK_DOWNLOAD_STATUS -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
-# Setup asks these two before it downloads anything; the answer goes to -StateFile.
-if ($Mode -eq "vcpp-check" -or $Mode -eq "vcpp-install") {
+# For the Support Bundle of Setup; the answer goes to -StateFile.
+if ($Mode -eq "vcpp-check") {
     $lines = @()
-    # Setup waits for the answer file, so it is written whatever happens.
     try {
-        if ($Mode -eq "vcpp-install") {
-            $env:STEMWERK_CANCEL_FILE = Join-Path $RuntimeBase "state\installer_cancel.flag"
-            $env:STEMWERK_DOWNLOAD_STATUS = Join-Path $RuntimeBase "logs\download_status.env"
-            $lines += "INSTALL=" + (Install-VisualCppRuntime)
-        }
         $check = Test-VisualCppRuntime
         $lines += "STATE=" + $check.State
         $lines += "VERSION=" + $check.Version
@@ -765,7 +708,7 @@ function LogVisualCppRuntimeStatus {
 }
 
 # The files decide; the registry above is only what Windows believes. Like that check this one
-# only reports: Setup asks and repairs before it downloads anything.
+# only reports: Install-LocalVisualCpp solves it, per Python environment.
 function LogVisualCppFileStatus {
     $check = Test-VisualCppRuntime
     LogProgress ("VCPP_FILES=" + $check.State + " version=" + $check.Version + " files=" + $check.Files)
@@ -1581,6 +1524,28 @@ function InstallWithPip([string]$PythonPath, [string[]]$InstallArgs, [string]$De
     $args += GetPipOfflineArgs
     $args += $InstallArgs
     RunHidden $PythonPath $args $Description | Out-Null
+}
+
+# When Windows has no Visual C++ files that work, this Python environment gets its own from
+# Microsoft. No administrator rights are needed, and Windows itself stays as it is. A failure is
+# not fatal here: the import checks decide whether the runtime works.
+function Install-LocalVisualCpp([string]$PythonPath) {
+    $state = (Test-VisualCppRuntime).State
+    if ($state -eq "ok") { return }
+    $root = Split-Path -Parent (Split-Path -Parent $PythonPath)
+    if (-not (Test-Path -LiteralPath (Join-Path $root "msvcp140.dll") -PathType Leaf)) {
+        LogLine ("Visual C++ files of Windows: " + $state + "; STEMwerk gets its own")
+        $installed = InstallWithPipAllowOnlineFallback $PythonPath @("--no-deps", "--only-binary=:all:",
+            "msvc-runtime==$msvcRuntimeVersion") "Install Microsoft Visual C++ files"
+        if (-not $installed) {
+            LogLine "WARN: the Visual C++ files could not be installed"
+            return
+        }
+    }
+    # Python then looks in this folder before System32, for every package.
+    [IO.File]::WriteAllText((Join-Path $root "Lib/site-packages/stemwerk_msvc.pth"),
+        "import os, sys; os.add_dll_directory(sys.prefix)`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    LogProgress ("VCPP_LOCAL=ok folder=" + $root)
 }
 
 function InstallWithPipOfflineSources([string]$PythonPath, [string[]]$InstallArgs, [string]$Description, [string[]]$FindLinksDirs) {
@@ -3416,6 +3381,7 @@ function InstallDrumsepRuntime([string]$BasePythonPath) {
     }
 
     WriteDrumsepState "running" "missing" "pip_upgrade"
+    Install-LocalVisualCpp $drumsepPython
     InstallWithPip $drumsepPython @("--upgrade", "pip", "setuptools", "wheel") "Upgrade DrumSep pip"
     if ($LASTEXITCODE -ne 0) {
         WriteDrumsepState "install_failed" "missing" "pip_upgrade_failed"
@@ -3508,6 +3474,7 @@ function InstallDrumsepDirectmlRuntime([string]$BasePythonPath) {
     }
 
     WriteDrumsepDirectmlState "running" "missing" "pip_upgrade"
+    Install-LocalVisualCpp $drumsepPython
     InstallWithPip $drumsepPython @("--upgrade", "pip", "setuptools", "wheel") "Upgrade DrumSep DirectML pip"
     if ($LASTEXITCODE -ne 0) {
         WriteDrumsepDirectmlState "install_failed" "missing" "pip_upgrade_failed"
@@ -3616,6 +3583,7 @@ function InstallDrumsepCudaRuntime([string]$BasePythonPath) {
     }
 
     WriteDrumsepCudaState "running" "missing" "pip_upgrade"
+    Install-LocalVisualCpp $drumsepPython
     InstallWithPip $drumsepPython @("--upgrade", "pip", "setuptools", "wheel") "Upgrade DrumSep CUDA pip"
     if ($LASTEXITCODE -ne 0) {
         WriteDrumsepCudaState "error" "missing" "pip_upgrade_failed"
@@ -4011,6 +3979,7 @@ if (-not $python) {
     }
     if (Test-Path -LiteralPath $venvPy) {
         $python = $venvPy
+        Install-LocalVisualCpp $python
         $pipBootstrap = @("--upgrade", "pip", "setuptools", "wheel")
         InstallWithPip $python $pipBootstrap "Upgrade pip"
         if ($LASTEXITCODE -ne 0) {

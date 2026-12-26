@@ -390,6 +390,20 @@ during and after the Visual C++ step, the failure page in three languages and `T
 that way, so the list under "Not yet proven" is unchanged. The full test suite on Linux has no new failures compared
 with `e6b4cee`.
 
+## First use of the new Setup in the VM
+
+26 December 2026, online installer, a Windows whose four Visual C++ files are filled with zeros.
+
+- FFmpeg came from gyan.dev at 0.13 MB/s. Setup now takes the same pinned file as the bundled installer, from the
+  builder's GitHub release: 8 MB/s.
+- The test of the Visual C++ files needed `csc.exe`, which Setup could not start, so Setup went on and PyTorch failed at
+  the end. The test needs no compiler any more and also reads the files, also from the 32-bit PowerShell of Setup.
+- Microsoft's own package could not repair this Windows: it wanted the installation files of the old version. STEMwerk
+  therefore gets its own copy of these files (`msvc-runtime`, signed by Microsoft) in each Python environment, and only
+  when Windows has none that work. No question, no administrator rights, no change to Windows. PyTorch was loaded this
+  way by hand on that same Windows; a whole installation still has to prove it.
+- The Support Bundle of the failure page was saved and read: no user name or computer name in it.
+
 ## Limitations
 
 - Only the RX 9070 was tested as a discrete card. Other Radeon RX cards are allowed but untested.
@@ -425,7 +439,7 @@ with `e6b4cee`.
   installer's lines were run with stand-ins, and with the real runtime and models outside the installer.
 - The new attention interval on any card but the RX 9070, and the speed gains on another computer.
 
-- From the Setup, names and first start round: the Visual C++ installation and its UAC question; the disk space
+- From the Setup, names and first start round: STEMwerk's own Visual C++ files in a whole installation; the disk space
   question, the log and Cancel on the new page in a real installation; `Open REAPER` and `Get REAPER` from the real
   installer; finding a REAPER installed elsewhere; the first start right after a fresh installation, with real mouse
   clicks.

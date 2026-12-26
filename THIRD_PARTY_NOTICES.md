@@ -67,6 +67,8 @@ Examples of installed components include:
 - pydub
 - tqdm
 - samplerate
+- msvc-runtime, only when Windows has no working Visual C++ files: the runtime files of Microsoft Corporation, under
+  Microsoft's own terms
 
 Exact package set can differ by backend (CPU, CUDA, DirectML) and installer flavor.
 
