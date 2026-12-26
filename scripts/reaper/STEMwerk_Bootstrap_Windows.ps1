@@ -472,6 +472,41 @@ function Test-SignedBy([string]$Path, [string]$Publisher) {
     return ([string]$signature.Status -eq "Valid" -and $subject -cmatch $pattern)
 }
 
+# Windows' own library loader, made in memory. Add-Type needs csc.exe, and Setup could not start
+# that on a computer with damaged Visual C++ files; the test then said nothing at all.
+function New-LibraryLoader {
+    $name = New-Object Reflection.AssemblyName("StemwerkSetup")
+    $assembly = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($name, [Reflection.Emit.AssemblyBuilderAccess]::Run)
+    $type = $assembly.DefineDynamicModule("StemwerkSetup").DefineType("StemwerkSetup.Loader", "Public,Class")
+    $import = [Runtime.InteropServices.DllImportAttribute]
+    $fields = [Reflection.FieldInfo[]]@($import.GetField("SetLastError"), $import.GetField("PreserveSig"), $import.GetField("CharSet"))
+    $values = [object[]]@($true, $true, [Runtime.InteropServices.CharSet]::Unicode)
+    foreach ($call in @(
+        @("LoadLibraryExW", [IntPtr], [Type[]]@([string], [IntPtr], [uint32])),
+        @("FreeLibrary", [bool], [Type[]]@([IntPtr])),
+        @("SetErrorMode", [uint32], [Type[]]@([uint32]))
+    )) {
+        $method = $type.DefineMethod($call[0], "Public,Static", $call[1], $call[2])
+        $method.SetCustomAttribute((New-Object Reflection.Emit.CustomAttributeBuilder(
+            $import.GetConstructor([Type[]]@([string])), [object[]]@("kernel32.dll"), $fields, $values)))
+    }
+    return $type.CreateType()
+}
+
+# True for a file that at least starts as a Windows library; one full of zeros does not.
+function Test-LibraryHeader([string]$Path) {
+    try {
+        $bytes = [IO.File]::ReadAllBytes($Path)
+        if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { return $false }
+        $start = [BitConverter]::ToInt32($bytes, 60)
+        if ($start -lt 64 -or $start -gt $bytes.Length - 6) { return $false }
+        return ([BitConverter]::ToUInt32($bytes, $start) -eq 0x4550)
+    } catch {
+        LogLine ("Could not read " + $Path + ": " + $_.Exception.Message)
+        return $true
+    }
+}
+
 # Loads the Visual C++ files themselves, the way PyTorch will. The registry has said "installed"
 # while all four files were filled with zeros; it is only extra information.
 function Test-VisualCppRuntime {
@@ -483,33 +518,37 @@ function Test-VisualCppRuntime {
         }
         $directory = Join-Path $env:windir "System32"
     }
+    $loader = $null
     try {
-        Add-Type -Namespace StemwerkSetup -Name Loader -ErrorAction Stop -MemberDefinition @"
-[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-public static extern System.IntPtr LoadLibraryExW(string name, System.IntPtr reserved, uint flags);
-[DllImport("kernel32.dll")] public static extern bool FreeLibrary(System.IntPtr module);
-[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);
-"@
+        $loader = New-LibraryLoader
+        # No Windows error box for a damaged file.
+        [void]$loader::SetErrorMode(0x8001)
     } catch {
+        # The start of each file still shows whether it is a library at all.
         LogLine ("Visual C++ load test could not run: " + $_.Exception.Message)
-        return @{ State = "unknown"; Version = ""; Files = "" }
+        $loader = $null
     }
-    # No Windows error box for a damaged file.
-    [void][StemwerkSetup.Loader]::SetErrorMode(0x8001)
     $missing = @()
     $damaged = @()
     $version = [version]"0.0"
     foreach ($name in "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "vcomp140.dll") {
         $path = Join-Path $directory $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $missing += $name; continue }
-        $module = [StemwerkSetup.Loader]::LoadLibraryExW($path, [IntPtr]::Zero, 8)
-        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        if ($module -eq [IntPtr]::Zero) {
-            LogLine ("Visual C++ file does not load: " + $name + " error=" + $code)
+        if (-not (Test-LibraryHeader $path)) {
+            LogLine ("Visual C++ file is damaged: " + $name)
             $damaged += $name
             continue
         }
-        [void][StemwerkSetup.Loader]::FreeLibrary($module)
+        if ($loader) {
+            $module = $loader::LoadLibraryExW($path, [IntPtr]::Zero, 8)
+            $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            if ($module -eq [IntPtr]::Zero) {
+                LogLine ("Visual C++ file does not load: " + $name + " error=" + $code)
+                $damaged += $name
+                continue
+            }
+            [void]$loader::FreeLibrary($module)
+        }
         if ($name -eq "msvcp140.dll") {
             $info = (Get-Item -LiteralPath $path).VersionInfo
             $version = New-Object Version($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
@@ -722,6 +761,15 @@ function LogVisualCppRuntimeStatus {
     } catch {
         LogProgress ("VCPP_RUNTIME_STATUS=ok version=" + $versionString)
     }
+}
+
+# The files decide; the registry above is only what Windows believes. Like that check this one
+# only reports: Setup asks and repairs before it downloads anything.
+function LogVisualCppFileStatus {
+    $check = Test-VisualCppRuntime
+    LogProgress ("VCPP_FILES=" + $check.State + " version=" + $check.Version + " files=" + $check.Files)
+    if ($check.State -eq "unknown") { return }
+    $script:VcppRuntimeStatus = switch ($check.State) { "ok" { $null } "old" { "stale" } default { $check.State } }
 }
 
 function WriteCapabilities([string]$Path, [string]$ProfileValue, [string]$BackendValue, [string]$BackendReasonValue, [string]$PythonPathValue, [string]$FfmpegPathValue, [string]$FfprobePathValue, [string]$RuntimeBaseValue, [string]$BootstrapStatusValue, [string]$BootstrapReasonValue, [string]$VerificationValue, [string]$AudioSeparatorValue, [string]$StemwerkCoreValue, [string]$SamplerateValue, [string]$JuliusValue) {
@@ -3747,6 +3795,7 @@ if ($Mode -eq "ensure-python") {
         Where-Object { $_ -and -not $_.StartsWith((Join-Path $RuntimeBase ""), [StringComparison]::OrdinalIgnoreCase) })
     # This mode runs on every installer run, so the installer learns of a missing runtime here.
     LogVisualCppRuntimeStatus
+    LogVisualCppFileStatus
     if ($script:VcppRuntimeStatus) { Write-Host ("STEMWERK_VCPP=" + $script:VcppRuntimeStatus) }
     $found = ResolveSupportedWindowsPython $baseCandidates
     if (-not $found) { $found = InstallPythonDirect }
@@ -3868,6 +3917,7 @@ if (-not (TestRuntimeWritable (Join-Path $RuntimeBase "logs"))) {
 LogProgress ("Runtime write test passed: " + $RuntimeBase)
 LogExecutionPolicyStatus
 LogVisualCppRuntimeStatus
+LogVisualCppFileStatus
 
 Step "step_2_python" "python + venv"
 LogProgress "Looking for existing Python installations"

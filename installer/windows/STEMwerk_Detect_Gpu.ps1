@@ -84,6 +84,17 @@ public static class StemwerkDxgi
     return @([StemwerkDxgi]::Adapters())
 }
 
+# The same amount as the driver wrote it down, for when Add-Type cannot run: it needs csc.exe,
+# and Setup could not start that on a computer with damaged Visual C++ files.
+function Get-RegisteredMemory {
+    $class = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    foreach ($key in Get-ChildItem -Path $class -ErrorAction SilentlyContinue) {
+        $driver = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
+        $bytes = $driver."HardwareInformation.qwMemorySize"
+        if ($driver.DriverDesc -and $bytes -is [long]) { "{0}|{1}" -f $driver.DriverDesc, [uint64]$bytes }
+    }
+}
+
 function ConvertTo-Adapter {
     param([string[]]$Entries)
     foreach ($entry in $Entries) {
@@ -109,7 +120,9 @@ try {
     } else {
         $names = @(Get-CimInstance Win32_VideoController | ForEach-Object { ([string]$_.Name).Trim() } | Where-Object { $_ })
         $memory = @()
-        try { $memory = @(ConvertTo-Adapter (Get-DxgiMemory)) } catch {}
+        try { $memory = @(ConvertTo-Adapter (Get-DxgiMemory)) } catch {
+            $memory = @(ConvertTo-Adapter (Get-RegisteredMemory))
+        }
     }
 
     $nvidia = @($names | Where-Object { $_ -match "\bnvidia\b" })

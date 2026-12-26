@@ -142,6 +142,12 @@ begin
     Result := Copy(Result, P + 1, MaxInt)
   else
     Result := ReadInstallerResult('STATUS_REASON');
+  // Nothing works without these files, so they are the cause and not the component.
+  if (Pos('component_', Result) = 1) or (Pos('runtime_', Result) = 1) or (Result = 'verify_failed') then
+  begin
+    if (ReadInstallerResult('VCPP_RUNTIME_STATUS') = 'damaged') or (ReadInstallerResult('VCPP_RUNTIME_STATUS') = 'missing') then
+      Result := 'vcpp_files';
+  end;
 end;
 
 function FailureCauseText: string;
@@ -181,6 +187,10 @@ begin
     Result := LText('Another STEMwerk setup is still running.',
       'Er draait nog een andere STEMwerk-setup.',
       'Eine andere STEMwerk-Einrichtung läuft noch.')
+  else if Code = 'vcpp_files' then
+    Result := LText('Files of the Microsoft Visual C++ runtime are missing or damaged on this computer. STEMwerk cannot run without them.',
+      'Op deze computer ontbreken bestanden van de Microsoft Visual C++-runtime of zijn ze beschadigd. STEMwerk kan niet zonder.',
+      'Auf diesem Computer fehlen Dateien der Microsoft-Visual-C++-Laufzeit oder sie sind beschädigt. Ohne sie läuft STEMwerk nicht.')
   else if Code = 'python_missing' then
     Result := LText('Python could not be found or installed.',
       'Python kon niet worden gevonden of geïnstalleerd.',

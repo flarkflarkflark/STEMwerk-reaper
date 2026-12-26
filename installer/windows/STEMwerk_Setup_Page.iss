@@ -39,6 +39,13 @@ var
 function GetTickCount: LongWord;
   external 'GetTickCount@kernel32.dll stdcall';
 
+// The logo sits near the top right corner of every page, as far from the top as from the side.
+procedure PlaceLogo(PageWidth, Width, Height: Integer);
+begin
+  WizardForm.WizardSmallBitmapImage.Stretch := True;
+  WizardForm.WizardSmallBitmapImage.SetBounds(PageWidth - Width - ScaleX(8), ScaleY(8), Width, Height);
+end;
+
 function SpStepColor(Index: Integer): Integer;
 begin
   case Index of
@@ -809,8 +816,7 @@ begin
     SpLogoWidth := Logo.Width;
     SpLogoHeight := Logo.Height;
     Logo.Parent := WizardForm.InnerPage;
-    Logo.SetBounds(SpRightEdge - ScaleX(64), ScaleY(16), ScaleX(64), ScaleY(64));
-    Logo.Stretch := True;
+    PlaceLogo(WizardForm.InnerPage.ClientWidth, ScaleX(64), ScaleY(64));
     for i := 0 to 3 do
       SpNeeded[i] := RemainingDownloadBytes(ComponentId(i));
     // What an earlier run left behind would otherwise be shown as this one.

@@ -1227,6 +1227,7 @@ begin
   WelcomeTitleY := ScaleY(16);
   WizardForm.Caption := '{#MyAppName} Setup ' + VersionTag;
   ApplyUnifiedWizardBranding;
+  PlaceLogo(WizardForm.MainPanel.ClientWidth, ScaleX(48), ScaleY(48));
   CreateComponentPages;
   FixLicenseVersionDisplay;
 

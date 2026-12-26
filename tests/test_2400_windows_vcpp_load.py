@@ -52,6 +52,50 @@ def test_files_filled_with_zeros_are_damaged_whatever_the_registry_says(tmp_path
     assert sorted(result["FILES"].split(",")) == sorted(FILES)
 
 
+def _library(size: int = 4096) -> bytes:
+    data = bytearray(size)
+    data[0:2], data[60:64], data[128:132] = b"MZ", (128).to_bytes(4, "little"), b"PE\0\0"
+    return bytes(data)
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("pwsh") is None, reason="needs PowerShell without Windows' loader")
+@pytest.mark.parametrize("content,state", [(_library(), "old"), (bytes(4096), "damaged"), (b"", "damaged"), (None, "missing")])
+def test_files_are_still_judged_when_the_load_test_cannot_run(tmp_path, content, state):
+    """26 December 2026, in a VM: the load test could not start, and Setup went on with damaged files."""
+    folder = tmp_path / "files"
+    folder.mkdir()
+    for name in FILES if content is not None else ():
+        (folder / name).write_bytes(content)
+    subprocess.run(
+        ["pwsh", "-NoProfile", "-File", str(BOOTSTRAP), "-Mode", "vcpp-check", "-RuntimeBase", "runtime",
+         "-StateFile", "vcpp.env", "-LogFile", "log.txt"],
+        check=True, capture_output=True, timeout=120, cwd=tmp_path, env={**os.environ, "STEMWERK_VCPP_DIR": str(folder)},
+    )
+    result = dict(line.split("=", 1) for line in (tmp_path / "vcpp.env").read_text(encoding="utf-8").splitlines())
+    # These stand-ins carry no version, so a sound one counts as old.
+    assert result["STATE"] == state
+    assert len([name for name in result["FILES"].split(",") if name]) == (0 if state == "old" else len(FILES))
+    assert "load test could not run" in (tmp_path / "log.txt").read_text(encoding="utf-8")
+
+
+def test_the_check_does_not_need_a_compiler():
+    text = BOOTSTRAP.read_text(encoding="utf-8-sig")
+    check = text[text.index("function New-LibraryLoader"):text.index("function Get-VisualCppRegistryVersion")]
+    assert "Add-Type -" not in check
+
+
+def test_a_failed_setup_names_damaged_visual_cpp_files():
+    wizard = SETUP.with_name("STEMwerk_Wizard_Components.iss").read_text(encoding="utf-8-sig")
+    code = wizard[wizard.index("function FailureCode: string;"):wizard.index("function FailureCauseText: string;")]
+    assert "= 'damaged'" in code and "= 'missing'" in code and "Result := 'vcpp_files'" in code
+    page = SETUP.with_name("STEMwerk_Setup_Result.iss").read_text(encoding="utf-8-sig")
+    assert page.count("Code = 'vcpp_files'") == 2 and wizard.count("Code = 'vcpp_files'") == 1
+    bootstrap = BOOTSTRAP.read_text(encoding="utf-8-sig")
+    # Both places that ask the registry also ask the files, and the files have the last word.
+    assert bootstrap.count("LogVisualCppRuntimeStatus\n    LogVisualCppFileStatus") == 1
+    assert bootstrap.count("\nLogVisualCppRuntimeStatus\nLogVisualCppFileStatus") == 1
+
+
 @windows
 def test_absent_files_are_missing(tmp_path):
     (tmp_path / "empty").mkdir()

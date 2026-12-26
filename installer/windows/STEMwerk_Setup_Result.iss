@@ -47,6 +47,9 @@ begin
       'eine Datei konnte nicht geschrieben werden')
   else if Code = 'operation_in_progress' then
     Result := LText('another setup is still running', 'er draait nog een andere setup', 'eine andere Einrichtung läuft noch')
+  else if Code = 'vcpp_files' then
+    Result := LText('Microsoft Visual C++ does not work', 'Microsoft Visual C++ werkt niet',
+      'Microsoft Visual C++ funktioniert nicht')
   else if Code = 'python_missing' then
     Result := LText('Python is missing', 'Python ontbreekt', 'Python fehlt')
   else if Code = 'setup_interrupted' then
@@ -102,6 +105,10 @@ begin
     Result := LText('Try again and leave Setup open until it is done.',
       'Probeer het opnieuw en laat Setup open tot het klaar is.',
       'Versuche es erneut und lass Setup offen, bis es fertig ist.')
+  else if Code = 'vcpp_files' then
+    Result := LText('Try again; Setup then offers to install the package from Microsoft.',
+      'Probeer het opnieuw; Setup biedt dan aan het pakket van Microsoft te installeren.',
+      'Versuche es erneut; Setup bietet dann an, das Paket von Microsoft zu installieren.')
   else if Code = 'process_start_failed' then
     Result := LText('Restart the computer and try again.',
       'Start de computer opnieuw op en probeer het opnieuw.',
@@ -424,8 +431,7 @@ begin
 
   Logo := WizardForm.WizardSmallBitmapImage;
   Logo.Parent := WizardForm.FinishedPage;
-  Logo.Stretch := True;
-  Logo.SetBounds(WizardForm.FinishedPage.ClientWidth - L - ScaleX(56), ScaleY(14), ScaleX(56), ScaleY(56));
+  PlaceLogo(WizardForm.FinishedPage.ClientWidth, ScaleX(56), ScaleY(56));
 
   if BootstrapSucceeded then
   begin
@@ -494,6 +500,8 @@ begin
   RsDetailsLink.Font.Color := BrandTextColor(Color);
   RsGuideLink.StyleElements := RsGuideLink.StyleElements - [seFont];
   RsGuideLink.Font.Color := BrandTextColor(Color);
+  // This page has no Cancel button; without this its place stays empty.
+  WizardForm.NextButton.Left := WizardForm.CancelButton.Left + WizardForm.CancelButton.Width - WizardForm.NextButton.Width;
   if BootstrapSucceeded then
     ShowReaperButtons
   else
