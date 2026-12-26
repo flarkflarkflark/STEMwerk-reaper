@@ -5617,6 +5617,10 @@ def test_windows_fetch_runtime_assets_declares_pinned_checksums_and_immutable_ff
     assert shell_url.group(1) == powershell_url.group(1) == expected_url
     assert shell_sha256.group(1) == powershell_sha256.group(1) == expected_sha256
     assert shell_file.group(1) == powershell_file.group(1) == "ffmpeg-release-essentials.zip"
+    # The online installer downloads the very same file.
+    bootstrap = Path("scripts/reaper/STEMwerk_Bootstrap_Windows.ps1").read_text(encoding="utf-8-sig")
+    assert f'$ffmpegArchiveUrl = "{expected_url}"' in bootstrap
+    assert f'$ffmpegArchiveSha256 = "{expected_sha256}"' in bootstrap
     assert expected_url.endswith(f"/download/{expected_version}/{expected_archive}")
     assert stale_url not in script
     assert stale_url not in ps1

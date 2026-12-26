@@ -166,7 +166,12 @@ $bundledRuntimeDir = Join-NormalizedWindowsPath $scriptRoot @("_bundled")
 $pythonInstallerFileName = "python-3.11.8-amd64.exe"
 $pythonInstallerUrl = "https://www.python.org/ftp/python/3.11.8/$pythonInstallerFileName"
 $ffmpegArchiveFileName = "ffmpeg-release-essentials.zip"
-$ffmpegArchiveUrl = "https://www.gyan.dev/ffmpeg/builds/$ffmpegArchiveFileName"
+# The same fixed file as in the bundled installer (installer/windows/fetch_runtime_assets.ps1),
+# from the builder's own releases on GitHub. The builder's website can be a hundred times slower;
+# it is only used when GitHub does not work, and serves whatever is the latest release there.
+$ffmpegArchiveUrl = "https://github.com/GyanD/codexffmpeg/releases/download/9.0.1/ffmpeg-9.0.1-essentials_build.zip"
+$ffmpegArchiveSha256 = "fec81ae03971d9dd4be3ebe02e263bd2ec1d789483f931bdba5f5715e65da2e9"
+$ffmpegFallbackUrl = "https://www.gyan.dev/ffmpeg/builds/$ffmpegArchiveFileName"
 $bundledPythonInstaller = Join-NormalizedWindowsPath $bundledRuntimeDir @("python", $pythonInstallerFileName)
 $bundledFfmpegZip = Join-NormalizedWindowsPath $bundledRuntimeDir @("ffmpeg", $ffmpegArchiveFileName)
 $script:FfmpegSource = "missing"
@@ -1155,7 +1160,18 @@ function GetFfmpegDownloadFailure([System.Exception]$Exception) {
     return @{ Class = $failureClass; HttpStatus = $httpStatus; Retryable = $retryable; ErrorType = $Exception.GetType().FullName; HResult = $Exception.HResult }
 }
 
-function DownloadFfmpegArchive([string]$Url, [string]$TargetPath) {
+function Get-Sha256Hex([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
+function DownloadFfmpegArchive([string]$Url, [string]$TargetPath, [string]$Sha256 = "") {
     $maxAttempts = 3
     $partialPath = $TargetPath + ".partial"
     for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
@@ -1170,6 +1186,11 @@ function DownloadFfmpegArchive([string]$Url, [string]$TargetPath) {
                 return $false
             }
             LogProgress ("FFMPEG_DOWNLOAD_BYTES=" + (Get-Item -LiteralPath $partialPath).Length)
+            if ($Sha256 -and (Get-Sha256Hex $partialPath) -ne $Sha256) {
+                LogProgress "FFMPEG_DOWNLOAD_FAILURE_CLASS=checksum_mismatch"
+                Remove-Item -LiteralPath $partialPath -Force -ErrorAction SilentlyContinue
+                return $false
+            }
             if (-not (TestFfmpegArchive $partialPath)) {
                 LogProgress "FFMPEG_DOWNLOAD_FAILURE_CLASS=archive_invalid"
                 Remove-Item -LiteralPath $partialPath -Force -ErrorAction SilentlyContinue
@@ -1222,8 +1243,13 @@ function InstallFfmpegDirect {
         $script:FfmpegSource = "download"
         LogStatusDetail "Downloading FFmpeg..."
         LogProgress "FFMPEG_SOURCE=download"
-        LogProgress ("Downloading FFmpeg (gyan.dev release): " + $ffmpegArchiveUrl)
-        if (-not (DownloadFfmpegArchive $ffmpegArchiveUrl $zipPath)) {
+        LogProgress ("Downloading FFmpeg (gyan.dev build): " + $ffmpegArchiveUrl)
+        $downloaded = DownloadFfmpegArchive $ffmpegArchiveUrl $zipPath $ffmpegArchiveSha256
+        if (-not $downloaded -and -not (Test-SetupCancelRequested)) {
+            LogProgress ("Downloading FFmpeg from the second address: " + $ffmpegFallbackUrl)
+            $downloaded = DownloadFfmpegArchive $ffmpegFallbackUrl $zipPath
+        }
+        if (-not $downloaded) {
             LogLine "FFmpeg download failed"
             return $null
         }

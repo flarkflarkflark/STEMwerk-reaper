@@ -5,6 +5,7 @@ The functions are taken from the bootstrap and run in PowerShell.
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ HARNESS = r"""
 $ErrorActionPreference = "SilentlyContinue"
 $ast = [System.Management.Automation.Language.Parser]::ParseFile('{bootstrap}', [ref]$null, [ref]$null)
 foreach ($name in "Test-SetupCancelRequested", "Write-DownloadStatus", "Wait-DownloadTask", "Invoke-StemwerkDownload",
-        "GetFfmpegDownloadFailure", "DownloadFfmpegArchive") {{
+        "GetFfmpegDownloadFailure", "Get-Sha256Hex", "DownloadFfmpegArchive") {{
     $f = $ast.Find({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }}, $true)
     Invoke-Expression $f.Extent.Text
 }}
@@ -35,7 +36,7 @@ function TestFfmpegArchive([string]$path) {{ return $true }}
 $env:STEMWERK_CANCEL_FILE = '{cancel}'
 $env:STEMWERK_DOWNLOAD_STATUS = '{status}'
 $timer = [Diagnostics.Stopwatch]::StartNew()
-$output = @(DownloadFfmpegArchive '{url}' '{target}')
+$output = @(DownloadFfmpegArchive '{url}' '{target}' '{sha256}')
 $output
 "OK=" + $output[-1]
 "SECONDS=" + [int]$timer.Elapsed.TotalSeconds
@@ -76,13 +77,14 @@ class _Server:
         self.httpd.server_close()
 
 
-def _run(tmp_path: Path, server: _Server, during=None):
+def _run(tmp_path: Path, server: _Server, during=None, sha256=""):
     folder = tmp_path / "with [brackets] é"
     folder.mkdir()
     target, cancel, status = folder / "ffmpeg.zip", folder / "cancel.flag", folder / "status.env"
     harness = tmp_path / "harness.ps1"
     harness.write_text(
-        HARNESS.format(bootstrap=BOOTSTRAP, url=server.url, target=target, cancel=cancel, status=status),
+        HARNESS.format(bootstrap=BOOTSTRAP, url=server.url, target=target, cancel=cancel, status=status,
+                       sha256=sha256),
         encoding="utf-8-sig",
     )
     if during:
@@ -140,3 +142,47 @@ def test_a_short_download_is_retried_three_times_and_leaves_nothing(tmp_path):
     assert values["OK"] == "False"
     assert server.requests == 3
     assert list(folder.iterdir()) == []
+
+
+def test_only_the_pinned_file_is_accepted(tmp_path):
+    server = _Server("complete")
+    try:
+        folder, values, _ = _run(tmp_path, server, sha256=hashlib.sha256(BODY).hexdigest())
+        assert values["OK"] == "True" and (folder / "ffmpeg.zip").read_bytes() == BODY
+        other = tmp_path / "other"
+        other.mkdir()
+        folder, values, output = _run(other, server, sha256="0" * 64)
+    finally:
+        server.close()
+    assert values["OK"] == "False" and "FFMPEG_DOWNLOAD_FAILURE_CLASS=checksum_mismatch" in output
+    assert list(folder.iterdir()) == []
+
+
+FALLBACK = r"""
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{bootstrap}', [ref]$null, [ref]$null)
+$f = $ast.Find({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "InstallFfmpegDirect" }}, $true)
+Invoke-Expression $f.Extent.Text
+function LogLine {{ }}
+function LogProgress {{ }}
+function LogStatusDetail {{ }}
+function Join-NormalizedWindowsPath($a, $b) {{ '{missing}' }}
+function Test-SetupCancelRequested {{ return ${cancelled} }}
+function DownloadFfmpegArchive($Url, $Target, $Sha256) {{ [Console]::WriteLine("TRY " + $Url + " " + $Sha256); return $false }}
+$bundledRuntimeMode = $false
+$ffmpegArchiveUrl = "first"; $ffmpegArchiveSha256 = "pin"; $ffmpegFallbackUrl = "second"
+InstallFfmpegDirect
+"""
+
+
+@pytest.mark.parametrize("cancelled,tried", [
+    ("false", ["TRY first pin", "TRY second "]),
+    # Cancel must not start another download.
+    ("true", ["TRY first pin"]),
+])
+def test_the_second_address_is_tried_only_when_the_first_fails(tmp_path, cancelled, tried):
+    harness = tmp_path / "fallback.ps1"
+    harness.write_text(FALLBACK.format(bootstrap=BOOTSTRAP, missing=tmp_path / "none", cancelled=cancelled),
+                       encoding="utf-8-sig")
+    result = subprocess.run([SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                            check=True, capture_output=True, text=True, errors="replace", timeout=120)
+    assert [line for line in result.stdout.splitlines() if line.startswith("TRY")] == tried
