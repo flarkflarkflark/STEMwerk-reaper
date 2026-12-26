@@ -54,7 +54,7 @@ def test_bootstrap_declares_four_intel_steps_and_keeps_five_for_arm64() -> None:
         ("4", "Checking FFmpeg"),
     ):
         assert f'set_progress "{index}" "${{STEP_TOTAL}}" "{label}"' in text
-    assert 'if [ "${MAC_ARCH}" != "x86_64" ]; then\n  set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"\nfi' in text
+    assert 'if [ "${MAC_ARCH}" != "x86_64" ]; then\n  set_progress "5" "${STEP_TOTAL}" "Preparing Kit Split runtime"\nfi' in text
 
 
 @pytest.mark.parametrize(
@@ -179,7 +179,7 @@ esac
     assert state_fields["STEP_TOTAL"] == "4"
     assert "STEP 4/4: Checking FFmpeg" in log_text
     assert "STEP 5/" not in log_text
-    assert "Preparing Drum Kit runtime" not in log_text
+    assert "Preparing Kit Split runtime" not in log_text
     assert "ENSURE_DRUMSEP_ASSETS" not in call_text
     assert not (home / "Library/Application Support/STEMwerk/models/MUST_NOT_COPY").exists()
     for marker in (

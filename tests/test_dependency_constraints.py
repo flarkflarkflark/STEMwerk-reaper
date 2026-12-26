@@ -646,12 +646,12 @@ def test_linux_setup_reports_five_top_level_steps_when_ready_runtime_runs():
     assert 'set_progress "2" "${STEP_TOTAL}" "Installing Python runtime"' in bootstrap
     assert 'set_progress "3" "${STEP_TOTAL}" "Installing STEMwerk runtime"' in bootstrap
     assert 'set_progress "4" "${STEP_TOTAL}" "Checking FFmpeg"' in bootstrap
-    assert 'set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"' in bootstrap
+    assert 'set_progress "5" "${STEP_TOTAL}" "Preparing Kit Split runtime"' in bootstrap
     assert 'set_status "running" "launcher_started" "1" "5" "Launching bootstrap"' in launcher
     assert 'local segment = 100 / total' in setup_internal
     assert '"3. STEMwerk runtime"' in setup_internal
     assert '"4. FFmpeg"' in setup_internal
-    assert '"5. Drum Kit runtime"' in setup_internal
+    assert '"5. Kit Split runtime"' in setup_internal
 
 
 def test_macos_setup_reports_four_intel_steps_and_five_apple_silicon_steps():
@@ -662,8 +662,8 @@ def test_macos_setup_reports_four_intel_steps_and_five_apple_silicon_steps():
     assert 'set_progress "2" "${STEP_TOTAL}" "Installing Python runtime"' in bootstrap
     assert 'set_progress "3" "${STEP_TOTAL}" "Installing STEMwerk runtime"' in bootstrap
     assert 'set_progress "4" "${STEP_TOTAL}" "Checking FFmpeg"' in bootstrap
-    assert 'set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"' in bootstrap
-    assert 'if [ "${MAC_ARCH}" != "x86_64" ]; then\n  set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"\nfi' in bootstrap
+    assert 'set_progress "5" "${STEP_TOTAL}" "Preparing Kit Split runtime"' in bootstrap
+    assert 'if [ "${MAC_ARCH}" != "x86_64" ]; then\n  set_progress "5" "${STEP_TOTAL}" "Preparing Kit Split runtime"\nfi' in bootstrap
     assert 'set_progress "4" "${STEP_TOTAL}" "Finalizing setup"' not in bootstrap
 
 
@@ -1767,7 +1767,7 @@ def test_intel_mac_drumsep_policy_blocks_dks_before_runtime_setup():
 
     assert 'local function intelMacDrumsepUnsupported()' in main_script
     assert 'return OS == "macOS" and (ARCH == "x86_64" or ARCH == "amd64")' in main_script
-    assert 'trSafeValue("drumsep_intel_mac_unsupported_title", "Drum Kit Split unavailable on Intel Mac")' in main_script
+    assert 'trSafeValue("drumsep_intel_mac_unsupported_title", "Kit Split unavailable on Intel Mac")' in main_script
     assert '"drumsep_intel_mac_unsupported_body",' in main_script
     assert 'if isDrumKitWorkflow and intelMacDrumsepUnsupported() then' in main_script
     assert 'showIntelMacDrumsepUnsupportedMessage()' in main_script
@@ -2499,7 +2499,7 @@ def test_drumkit_direct_dks_mode_wires_stage2_preflight_markers():
     assert "workflow_source=" in script
     assert "DRUMSEP_RUNTIME_DIRNAME = \".venv-drumsep\"" in script
     assert "DRUMSEP_RUNTIME_ROCM_DIRNAME = \".venv-drumsep-rocm\"" in script
-    assert "DRUMSEP_RUNTIME_GUIDANCE = \"Run Setup/Repair Drum Kit Split runtime.\"" in script
+    assert "DRUMSEP_RUNTIME_GUIDANCE = \"Run Setup/Repair Kit Split runtime.\"" in script
     assert "def _drumsep_runtime_python_path(" in script
     assert "def _main_runtime_python_path(" in script
     assert "def _macos_ready_drumsep_main_runtime_candidates(" in script
@@ -3664,7 +3664,7 @@ def test_drumsep_runtime_missing_is_detected_before_stage2_model_load(tmp_path, 
     assert detail == "missing"
     assert "error_stage=stage2_runtime" in captured.err
     assert "error_reason=drumsep_runtime_missing" in captured.err
-    assert "guidance=Run Setup/Repair Drum Kit Split runtime." in captured.err
+    assert "guidance=Run Setup/Repair Kit Split runtime." in captured.err
     assert "stage2_model_load" not in captured.err
 
 
@@ -4438,10 +4438,10 @@ def test_drumkit_direct_dks_mode_wires_lua_launch_and_failure_mapping():
     assert "error_reason=drumsep_model_load_failed" in main_script
     assert "error_reason=drumsep_separate_failed" in main_script
     assert "error_reason=drumsep_output_count_mismatch" in main_script
-    assert 'trSafeValue("drumsep_backend_limited_title", "Drum Kit backend not yet supported.")' in main_script
+    assert 'trSafeValue("drumsep_backend_limited_title", "Kit Split backend not yet supported.")' in main_script
     assert 'file = "hi-hat.wav"' in main_script
     assert "activateWorkflowStemSet(isDirectDKS)" in main_script
-    assert "Run Setup/Repair Drum Kit Split runtime." in main_script
+    assert "Run Setup/Repair Kit Split runtime." in main_script
     assert "Run Setup/Repair to install the Apple MPS Drum Kit Split runtime." in main_script
     assert 'elseif OS == "Linux" then' in main_script
     assert "error_stage=stage2_model_load" in main_script
@@ -4891,7 +4891,7 @@ def test_direct_dks_cpu_runtime_missing_guidance_is_explicit(capsys):
     )
     stderr = capsys.readouterr().err
     assert "error_reason=drumsep_cpu_runtime_missing" in stderr
-    assert "CPU Drum Kit Split runtime is missing or broken." in stderr
+    assert "CPU Kit Split runtime is missing or broken." in stderr
 
 
 def test_source_contamination_diagnostics_flag_unc_and_pythonpath(monkeypatch, capsys):
@@ -5144,7 +5144,7 @@ def test_shipped_windows_docs_and_dialogs_do_not_advertise_stale_release_version
     fallback_start = main_script.index("function showIntelMacDksPolicyBlock(")
     fallback_end = main_script.index("\nlocal function clearDialogWorkflowSelection", fallback_start)
     fallback = main_script[fallback_start:fallback_end]
-    assert "Drum Kit Split is not available on Intel Mac in this release." in fallback
+    assert "Kit Split and Direct Kit are not available on Intel Mac in this release." in fallback
     assert re.search(r"\b2\.3\.\d+\.\d+\b", fallback) is None
 
     assert "bundled 2.3.0.6 dependency policy" not in macos_bootstrap
@@ -5394,7 +5394,7 @@ def _assert_readme_release_contract(readme, target_version):
     assert "large offline/full installers deliberately remain on the `2.3.0.0` line" in readme
     assert "## Historical: what was new in 2.3.0.6 / 2.3.0.7" in readme
     assert "Apple Silicon MPS (GPU-accelerated) is validated for this release" in readme
-    assert "CPU Normal Stems are supported and validated" in readme
+    assert "CPU Stem Split is supported and validated" in readme
     assert "Direct Kit / Kit Split are unsupported by design on Intel Macs" in readme
     assert "Processing never automatically downloads a required model or asset" in readme
     assert "fails closed before doing work and directs the user back to Setup/Repair" in readme
@@ -6226,18 +6226,18 @@ def test_windows_bootstrap_offline_drumsep_mode_uses_local_payload_only():
     assert 'function InstallWithPipOfflineSources' in script
     assert 'function InstallBundledDrumsepPackages' in script
     assert 'InstallWithPipOfflineSources $PythonPath $InstallArgs $Description @($bundledWheelsDir, $bundledDrumsepWheelsDir)' in script
-    assert 'LogProgress "Installing bundled Drum Kit runtime..."' in script
-    assert 'LogProgress "Installing bundled Drum Kit model assets..."' in script
-    assert 'LogProgress "Verifying bundled Drum Kit runtime..."' in script
+    assert 'LogProgress "Installing bundled Kit Split runtime..."' in script
+    assert 'LogProgress "Installing bundled Kit Split model assets..."' in script
+    assert 'LogProgress "Verifying bundled Kit Split runtime..."' in script
     assert 'Step "step_5_drumkit" "drum kit runtime and offline models"' in script
-    assert 'LogStatusDetail "Preparing Drum Kit separation runtime and offline models. This can take several minutes..."' in script
+    assert 'LogStatusDetail "Preparing Kit Split runtime and offline models. This can take several minutes..."' in script
     assert 'Offline installer is missing bundled DrumSep wheel payload.' in script
     assert 'Offline installer is missing bundled DrumSep model assets.' in script
     assert 'DRUMSEP_OFFLINE_PAYLOAD_STATUS=$script:DrumsepOfflinePayloadStatus' in script
     assert 'DRUMSEP_OFFLINE_PAYLOAD_SOURCE=$script:DrumsepOfflinePayloadSource' in script
     assert 'DRUMSEP_MODEL_SOURCE=$script:DrumsepModelSource' in script
     assert 'DRUMSEP_RUNTIME_WHEEL_SOURCE=$script:DrumsepRuntimeWheelSource' in script
-    assert 'LogProgress "Drum Kit Splitter ready."' in script
+    assert 'LogProgress "Kit Split ready."' in script
     assert '[switch]$OfflineBundledAllmodels' in installer
     assert '$env:STEMWERK_OFFLINE_BUNDLED_ALLMODELS = "1"' in installer
 
@@ -6623,16 +6623,16 @@ def test_drumkit_completion_copy_has_localized_title_and_source_item_words():
     assert 'drumkit_complete_title = "Direct Kit completed successfully!"' in langs
     assert 'drumkit_complete_title = "Direct Kit succesvol voltooid!"' in langs
     assert 'drumkit_complete_title = "Direct Kit erfolgreich abgeschlossen!"' in langs
-    assert 'drumsep_backend_limited_title = "Drum Kit backend not yet supported."' in langs
-    assert 'drumsep_backend_limited_title = "Drum Kit-backend wordt nog niet ondersteund."' in langs
-    assert 'drumsep_backend_limited_title = "Drum-Kit-Backend wird noch nicht unterstützt."' in langs
+    assert 'drumsep_backend_limited_title = "Kit Split backend not yet supported."' in langs
+    assert 'drumsep_backend_limited_title = "Kit Split-backend wordt nog niet ondersteund."' in langs
+    assert 'drumsep_backend_limited_title = "Kit-Split-Backend wird noch nicht unterstützt."' in langs
     assert 'drumsep_backend_limited_body = "This DrumSep backend currently returned only Kick and Snare; 6 drum parts are required for Direct Kit / Kit Split."' in langs
-    assert 'drumsep_intel_mac_unsupported_title = "Drum Kit Split unavailable on Intel Mac"' in langs
-    assert 'drumsep_intel_mac_unsupported_body = "Drum Kit Split is not enabled on Intel Mac in this release. Normal CPU stem separation is available. For Drum Kit Split, use Apple Silicon or a supported GPU/accelerated platform."' in langs
-    assert 'drumsep_intel_mac_unsupported_title = "Drum Kit Split niet beschikbaar op Intel Mac"' in langs
-    assert 'drumsep_intel_mac_unsupported_body = "Drum Kit Split is in deze release niet ingeschakeld op Intel Mac. Normale CPU-stems zijn beschikbaar. Gebruik voor Drum Kit Split Apple Silicon of een ondersteund GPU/versneld platform."' in langs
-    assert 'drumsep_intel_mac_unsupported_title = "Drum Kit Split auf Intel Mac nicht verfügbar"' in langs
-    assert 'drumsep_intel_mac_unsupported_body = "Drum Kit Split ist in dieser Version auf Intel Macs nicht aktiviert. Normale CPU-Stems sind verfügbar. Verwende für Drum Kit Split Apple Silicon oder eine unterstützte GPU-/beschleunigte Plattform."' in langs
+    assert 'drumsep_intel_mac_unsupported_title = "Kit Split unavailable on Intel Mac"' in langs
+    assert 'drumsep_intel_mac_unsupported_body = "Kit Split and Direct Kit are not enabled on Intel Mac in this release. Stem Split is available on the CPU. For Kit Split or Direct Kit, use Apple Silicon or a supported GPU/accelerated platform."' in langs
+    assert 'drumsep_intel_mac_unsupported_title = "Kit Split niet beschikbaar op Intel Mac"' in langs
+    assert 'drumsep_intel_mac_unsupported_body = "Kit Split en Direct Kit zijn in deze release niet ingeschakeld op Intel Mac. Stem Split werkt op de CPU. Gebruik voor Kit Split of Direct Kit Apple Silicon of een ondersteund GPU/versneld platform."' in langs
+    assert 'drumsep_intel_mac_unsupported_title = "Kit Split auf Intel Mac nicht verfügbar"' in langs
+    assert 'drumsep_intel_mac_unsupported_body = "Kit Split und Direct Kit sind in dieser Version auf Intel Macs nicht aktiviert. Stem Split läuft auf der CPU. Verwende für Kit Split oder Direct Kit Apple Silicon oder eine unterstützte GPU-/beschleunigte Plattform."' in langs
     assert 'drumkit_result_track_many = "drum tracks"' in langs
     assert 'drumkit_result_track_many = "drumtracks"' in langs
     assert 'drumkit_result_track_many = "Drum-Tracks"' in langs
@@ -6875,7 +6875,7 @@ def test_drumkit_ui_strings_use_safe_translation_resolution():
     assert 'return trSafeValue("workflow_drumkit_label", "Direct Kit")' in script
     assert 'return trSafeValue("workflow_edks_short_label", "Kit Split")' in script
     assert 'return trSafeValue("workflow_drumkit_short_label", "Direct Kit")' in script
-    assert 'return trSafeValue("route_badge_normal", "Normal STEMwerk")' in script
+    assert 'return trSafeValue("route_badge_normal", "Stem Split")' in script
     assert 'setTooltipWithShortcut(col2X, stemY, colW, btnH, trSafe(tooltipKey, displayName .. " [" .. stem.key .. "]"), stem.key, stem.color)' in script
     assert 'function activeDrumKitFolderSuffix()' in script
     assert 'function activeDrumKitCompleteTitle()' in script
@@ -6904,7 +6904,7 @@ def test_single_track_footer_hides_normal_route_badge_and_shows_method_line():
     assert 'singleTrackMethodLabel = "CPU"' in script
     assert 'singleTrackMethodLabel = "GPU"' in script
     assert 'leftParts[#leftParts + 1] = string.format(trSafeValue("result_method_line", "Method: %s"), singleTrackMethodLabel)' in script
-    assert 'return trSafeValue("route_badge_normal", "Normal STEMwerk")' in script
+    assert 'return trSafeValue("route_badge_normal", "Stem Split")' in script
 
 
 def test_single_track_footer_uses_shared_runtime_resolution_without_rocm_cuda_regression():
@@ -7446,7 +7446,7 @@ def test_backend_limited_drumsep_message_preempts_model_failure_and_generic_no_s
     assert 'lowerLog:find("error_reason=drumsep_backend_runtime_limited", 1, true)' in main_script
     assert 'lowerLog:find("output_validation_reason=audio_separator_mdxc_runtime_primary_secondary_only", 1, true)' in main_script
     assert 'trSafeValue("drumsep_backend_limited_body", "This DrumSep backend currently returned only Kick and Snare; 6 drum parts are required for Direct Kit / Kit Split.")' in main_script
-    assert main_script.index('trSafeValue("drumsep_backend_limited_title", "Drum Kit backend not yet supported.")') < main_script.index('or "Model download/load failed.\\n"')
+    assert main_script.index('trSafeValue("drumsep_backend_limited_title", "Kit Split backend not yet supported.")') < main_script.index('or "Model download/load failed.\\n"')
     assert 'SW_LOG.readFileSnippet(logPath, 12000)' in main_script
 
 
@@ -8045,16 +8045,16 @@ def test_i18n_device_copy_matches_normal_auto_mps_behavior_without_experimental_
     devices = Path("scripts/reaper/_internal/STEMwerk_Devices.lua").read_text(encoding="utf-8")
     main = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
-    assert 'device_auto_desc = "Automatically chooses the best available processing. On Apple Silicon, Auto uses Apple MPS for normal stems."' in languages
-    assert 'device_auto_desc = "Kiest automatisch de beste beschikbare verwerking. Op Apple Silicon gebruikt Auto Apple MPS voor normale stems."' in languages
-    assert 'device_auto_desc = "Wählt automatisch die beste verfügbare Verarbeitung. Auf Apple Silicon verwendet Auto Apple MPS für normale Stems."' in languages
+    assert 'device_auto_desc = "Automatically chooses the best available processing. On Apple Silicon, Auto uses Apple MPS for Stem Split."' in languages
+    assert 'device_auto_desc = "Kiest automatisch de beste beschikbare verwerking. Op Apple Silicon gebruikt Auto Apple MPS voor Stem Split."' in languages
+    assert 'device_auto_desc = "Wählt automatisch die beste verfügbare Verarbeitung. Auf Apple Silicon verwendet Auto Apple MPS für Stem Split."' in languages
     assert 'device_auto_dks_desc = "Automatically chooses the best available Drum Kit processing.' in languages
     assert 'device_auto_dks_desc = "Kiest automatisch de beste beschikbare Drum Kit-verwerking.' in languages
     assert 'device_auto_dks_desc = "Wählt automatisch die beste verfügbare Drum-Kit-Verarbeitung.' in languages
     assert 'device_mps_label = "Apple MPS"' in languages
-    assert 'device_mps_desc = "Use Apple MPS on Apple Silicon. Recommended for normal stems."' in languages
-    assert 'device_mps_desc = "Gebruik Apple MPS op Apple Silicon. Aanbevolen voor normale stems."' in languages
-    assert 'device_mps_desc = "Apple MPS auf Apple Silicon verwenden. Empfohlen für normale Stems."' in languages
+    assert 'device_mps_desc = "Use Apple MPS on Apple Silicon. Recommended for Stem Split."' in languages
+    assert 'device_mps_desc = "Gebruik Apple MPS op Apple Silicon. Aanbevolen voor Stem Split."' in languages
+    assert 'device_mps_desc = "Apple MPS auf Apple Silicon verwenden. Empfohlen für Stem Split."' in languages
     assert "Apple MPS (Experimental)" not in languages
     assert "Apple MPS (Experimenteel)" not in languages
     assert "Apple MPS (Experimentell)" not in languages
@@ -8090,9 +8090,9 @@ def test_cached_capability_devices_ignore_stale_raw_gpu_blocks_when_runtime_is_c
 def test_normal_runtime_cpu_only_message_distinguishes_direct_drumkit_runtime():
     workflow = Path("scripts/reaper/_internal/STEMwerk_Workflow.lua").read_text(encoding="utf-8")
 
-    assert "live normal runtime reports CPU-only devices" in workflow
-    assert "Direct Drum Kit uses a separate Drum Kit runtime" in workflow
-    assert "repair/rebuild the normal runtime" in workflow
+    assert "live Stem Split runtime reports CPU-only devices" in workflow
+    assert "Direct Kit uses a separate Kit Split runtime" in workflow
+    assert "repair/rebuild the Stem Split runtime" in workflow
 
 
 def test_result_window_sanitizes_legacy_backend_lines_and_raw_scheduler_tokens():
@@ -8196,7 +8196,7 @@ def test_linux_setup_existing_runtime_view_uses_compact_top_right_mode_summary()
     assert 'local function compactModeSummaryLabel(choice)' in setup_script
     assert 'if id == "support-bundle" then return setupSummaryLabel(id, "Save bundle") end' in setup_script
     assert 'if id == "open-logs" then return setupSummaryLabel(id, "Open logs") end' in setup_script
-    assert 'if id == "drumsep-rocm-runtime" then return setupSummaryLabel(id, "DrumKit ROCm") end' in setup_script
+    assert 'if id == "drumsep-rocm-runtime" then return setupSummaryLabel(id, "Kit Split ROCm") end' in setup_script
     assert 'UI_CONTROLS = dofile(RAW_SCRIPT_DIR .. "STEMwerk_UI_Controls.lua")' in setup_script
     assert 'UI_CONTROLS.drawUtilityControls({' in setup_script
     assert 'setLanguageFn = setLanguage,' in setup_script
@@ -8218,7 +8218,7 @@ def test_linux_setup_existing_runtime_view_uses_compact_top_right_mode_summary()
     assert 'local shown = math.min(#summaryRows, maxRowsThatFit)' not in setup_script
     assert 'local headerBottom = math.max(y, midPanelY + midPanelH)' in setup_script
     assert 'layout.btnY = math.max(layout.btnY, headerBottom + headerGap)' in setup_script
-    assert 'setup_summary_drumkit_rocm = "DrumKit ROCm"' in langs
+    assert 'setup_summary_drumkit_rocm = "Kit Split ROCm"' in langs
     assert 'setup_modes_title = "Modes"' in langs
     assert 'setup_modes_title = "Modi"' in langs
     assert 'setup_modes_title = "Modes"' in root_langs

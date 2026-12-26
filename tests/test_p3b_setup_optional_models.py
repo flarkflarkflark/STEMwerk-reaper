@@ -426,7 +426,7 @@ NEW_KEYS = [
     "optmodel_consent_reinstall_body", "optmodel_none_body", "optmodel_unavailable_body", "optmodel_busy_body",
     "optmodel_progress_title", "optmodel_progress_line", "optmodel_progress_wait", "optmodel_progress_hint",
     "optmodel_result_installed", "optmodel_result_already_installed", "optmodel_result_declined", "optmodel_result_blocked",
-    "optmodel_result_network", "optmodel_result_integrity", "optmodel_result_quarantined", "optmodel_result_space",
+    "optmodel_result_network", "optmodel_result_certificate", "optmodel_result_integrity", "optmodel_result_quarantined", "optmodel_result_space",
     "optmodel_result_io", "optmodel_result_cancelled", "optmodel_result_error", "optmodel_result_vanished", "optmodel_result_footer",
     "optmodel_repair_damaged_title", "optmodel_repair_damaged_body",
 ]
@@ -478,10 +478,10 @@ def test_existing_setup_labels_are_not_reworded():
     text = LANG_FILES[0].read_text(encoding="utf-8")
     en = _language_block(text, "en")
     for key, value in {
-        "setup_choice_drumsep_runtime_label": "Drum Kit Split runtime",
+        "setup_choice_drumsep_runtime_label": "Kit Split runtime",
         "setup_choice_delete_models_label": "Delete models...",
         "setup_choice_repair_label": "Repair",
-        "setup_summary_drumkit_cpu": "DrumKit CPU",
+        "setup_summary_drumkit_cpu": "Kit Split CPU",
     }.items():
         assert _value(en, key) == value
 

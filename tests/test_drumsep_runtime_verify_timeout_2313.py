@@ -278,9 +278,9 @@ def test_timeout_markers_name_a_timeout_and_do_not_ask_for_repair(tmp_path, caps
 
     assert "error_stage=stage2_runtime" in err
     assert "error_reason=drumsep_runtime_verify_timeout" in err
-    assert "Direct Drum Kit Split runtime check timed out." in err
-    assert "Direct Drum Kit Split runtime is broken." not in err
-    assert "Run Setup/Repair Drum Kit Split runtime before" not in err
+    assert "Direct Kit runtime check timed out." in err
+    assert "Direct Kit runtime is broken." not in err
+    assert "Run Setup/Repair Kit Split runtime before" not in err
     assert "Run the job again" in err
 
 
@@ -290,7 +290,7 @@ def test_broken_markers_are_unchanged(tmp_path, capsys):
     err = capsys.readouterr().err
 
     assert "error_reason=drumsep_runtime_broken" in err
-    assert "Direct Drum Kit Split runtime is broken." in err
+    assert "Direct Kit runtime is broken." in err
     assert f"guidance={module.DRUMSEP_RUNTIME_GUIDANCE}" in err
 
 
@@ -437,7 +437,7 @@ def test_ui_reports_a_timeout_without_calling_the_runtime_broken(tmp_path, os_na
         os_name,
     )
 
-    assert message.startswith("Drum Kit Split runtime check timed out.")
+    assert message.startswith("Kit Split runtime check timed out.")
     assert "is broken" not in message
     assert "Re-run the STEMwerk installer" not in message
     assert "Run the job again" in message
@@ -451,5 +451,5 @@ def test_ui_broken_runtime_message_is_unchanged(tmp_path):
         "Windows",
     )
 
-    assert message.startswith("Drum Kit Split runtime is broken.")
-    assert "Re-run the STEMwerk installer to repair the Drum Kit Split runtime." in message
+    assert message.startswith("Kit Split runtime is broken.")
+    assert "Re-run the STEMwerk installer to repair the Kit Split runtime." in message

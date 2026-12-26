@@ -338,7 +338,7 @@ local function testLinuxRocmMachineShowsCpuPlusRocm()
     assertf(hasDrumsep, "expected drumsep-runtime choice to be present")
     assertf(hasRocm, "expected drumsep-rocm-runtime choice to be present on ROCm-capable hardware")
     assertf(not hasCudaId, "Windows-only drumsep-cuda-runtime id must never appear on Linux")
-    assertf(drumsepChoice.label == "Drum Kit Split CPU runtime",
+    assertf(drumsepChoice.label == "Kit Split CPU runtime",
         "on ROCm hardware, drumsep-runtime must be labeled CPU (ROCm gets its own separate choice), got: " .. tostring(drumsepChoice.label))
     print("PASS linux-rocm-machine-shows-cpu-plus-rocm")
 end
@@ -360,7 +360,7 @@ local function testLinuxCudaMachineShowsCudaOnlyNoRocm()
     local hasRocm = containsId(choices, "drumsep-rocm-runtime")
     assertf(hasDrumsep, "expected drumsep-runtime choice to be present")
     assertf(not hasRocm, "NVIDIA/CUDA machine must not show the ROCm choice")
-    assertf(drumsepChoice.label == "Drum Kit Split CUDA GPU runtime",
+    assertf(drumsepChoice.label == "Kit Split CUDA GPU runtime",
         "on CUDA hardware, drumsep-runtime must be labeled CUDA GPU, got: " .. tostring(drumsepChoice.label))
     print("PASS linux-cuda-machine-shows-cuda-only-no-rocm")
 end
@@ -377,7 +377,7 @@ local function testLinuxCpuOnlyMachineShowsCpuOnly()
     local hasRocm = containsId(choices, "drumsep-rocm-runtime")
     assertf(hasDrumsep, "expected drumsep-runtime choice to be present")
     assertf(not hasRocm, "CPU-only machine must not show the ROCm choice")
-    assertf(drumsepChoice.label == "Drum Kit Split CPU runtime",
+    assertf(drumsepChoice.label == "Kit Split CPU runtime",
         "on CPU-only hardware, drumsep-runtime must be labeled CPU, got: " .. tostring(drumsepChoice.label))
     print("PASS linux-cpu-only-machine-shows-cpu-only")
 end
@@ -464,7 +464,7 @@ local function testLinuxCurrentProbeConsistentWithPersistedStateDispatchesCorrec
     assertf(cap == "cuda", "a current probe consistent with persisted state must still dispatch correctly, got " .. tostring(cap))
     local choices = buildMenuChoices(dir, state)
     local hasDrumsep, drumsepChoice = containsId(choices, "drumsep-runtime")
-    assertf(hasDrumsep and drumsepChoice.label == "Drum Kit Split CUDA GPU runtime",
+    assertf(hasDrumsep and drumsepChoice.label == "Kit Split CUDA GPU runtime",
         "expected the CUDA label to be dispatched, got: " .. tostring(drumsepChoice and drumsepChoice.label))
     print("PASS linux-current-probe-consistent-with-persisted-state-dispatches-correctly")
 end
@@ -599,7 +599,7 @@ local function testMacosAppleSiliconChoicesAndLabelsAreUnchanged()
     assertf(hasDrumsep, "Apple Silicon macOS must still offer drumsep-runtime")
     assertf(not hasRocm, "macOS must never offer the Linux-only ROCm choice")
     assertf(hasRepair and hasRebuildVenv, "macOS Repair/Rebuild venv must remain unaffected by the Windows policy change")
-    assertf(drumsepChoice.label == "Drum Kit Split runtime",
+    assertf(drumsepChoice.label == "Kit Split runtime",
         "macOS drumsep-runtime label must stay the original generic text, got: " .. tostring(drumsepChoice.label))
     assertf(drumsepChoice.linuxGpuCapability == nil,
         "macOS choices must never be tagged with a Linux GPU capability")

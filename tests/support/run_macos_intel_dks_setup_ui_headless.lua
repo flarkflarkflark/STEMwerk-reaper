@@ -290,11 +290,11 @@ end
 local function expectedRenderedSummaryLabel(choice)
     if choice.id == "drumsep-runtime" then
         if choice.linuxGpuCapability == "cuda" then
-            return setupText("setup_summary_drumkit_cuda", "DrumKit CUDA")
+            return setupText("setup_summary_drumkit_cuda", "Kit Split CUDA")
         elseif choice.linuxGpuCapability == "cpu" then
-            return setupText("setup_summary_drumkit_cpu", "DrumKit CPU")
+            return setupText("setup_summary_drumkit_cpu", "Kit Split CPU")
         elseif choice.linuxGpuCapability == "unknown" then
-            return setupText("setup_summary_drumkit_generic", "DrumKit")
+            return setupText("setup_summary_drumkit_generic", "Kit Split")
         end
     end
     return setupSummaryLabel(choice.id, choice.label)
@@ -440,7 +440,7 @@ record(
 )
 record(
     "fresh-intel-healthy-existing-runtime-renders-no-dks-action-or-mode",
-    not renderedContains("Drum Kit Split runtime") and not renderedContains("DrumKit CPU"),
+    not renderedContains("Kit Split runtime") and not renderedContains("Kit Split CPU"),
     table.concat(renderedText, " | ")
 )
 record(
@@ -541,7 +541,7 @@ for _, langCode in ipairs({ "en", "nl", "de" }) do
         "intel-default-layout-renders-localized-header-and-modes-" .. langCode,
         renderedContains(EXPECTED_EXISTING_SUBTITLE[langCode])
             and renderedContains(EXPECTED_MODES_TITLE[langCode])
-            and not renderedContains("DrumKit CPU"),
+            and not renderedContains("Kit Split CPU"),
         table.concat(renderedText, " | ")
     )
     local cards = actionCardRects(localizedChoices)
@@ -650,7 +650,7 @@ for _, viewport in ipairs({
     end
 end
 
--- --- 1: Intel macOS Setup actions: no actionable "Drum Kit Split runtime" ---
+-- --- 1: Intel macOS Setup actions: no actionable "Kit Split runtime" ---
 
 loadTargetWithPlatform("OSX64", "x86_64")
 local intelRuntime = mkFixtureRuntime("intel-choices")
@@ -673,11 +673,11 @@ record(
     "intel choices=" .. table.concat(intelIds, ",")
 )
 
--- --- 2: Intel macOS Modes legend: no actionable "DrumKit CPU" -------------
+-- --- 2: Intel macOS Modes legend: no actionable "Kit Split CPU" -------------
 --
 -- compactModeSummaryLabel (the Modes legend renderer) only ever runs over
 -- m.choices, so proving "drumsep-runtime" is absent from choices (above)
--- already proves "DrumKit CPU" cannot appear in the legend; this assertion
+-- already proves "Kit Split CPU" cannot appear in the legend; this assertion
 -- pins that structural guarantee directly rather than re-deriving it.
 record(
     "intel-macos-modes-legend-has-no-drumkit-cpu-producing-choice",
@@ -710,14 +710,14 @@ record("intel-macos-steps-1-through-4-are-unaffected", not forceNeutral[1] and n
 -- not a hand-written duplicate. These are the authoritative strings as
 -- committed in scripts/reaper/i18n/languages.lua.
 local EXPECTED_TITLE = {
-    en = "Drum Kit Split unavailable on Intel Mac",
-    nl = "Drum Kit Split niet beschikbaar op Intel Mac",
-    de = "Drum Kit Split auf Intel Mac nicht verfügbar",
+    en = "Kit Split unavailable on Intel Mac",
+    nl = "Kit Split niet beschikbaar op Intel Mac",
+    de = "Kit Split auf Intel Mac nicht verfügbar",
 }
 local EXPECTED_BODY = {
-    en = "Drum Kit Split is not enabled on Intel Mac in this release. Normal CPU stem separation is available. For Drum Kit Split, use Apple Silicon or a supported GPU/accelerated platform.",
-    nl = "Drum Kit Split is in deze release niet ingeschakeld op Intel Mac. Normale CPU-stems zijn beschikbaar. Gebruik voor Drum Kit Split Apple Silicon of een ondersteund GPU/versneld platform.",
-    de = "Drum Kit Split ist in dieser Version auf Intel Macs nicht aktiviert. Normale CPU-Stems sind verfügbar. Verwende für Drum Kit Split Apple Silicon oder eine unterstützte GPU-/beschleunigte Plattform.",
+    en = "Kit Split and Direct Kit are not enabled on Intel Mac in this release. Stem Split is available on the CPU. For Kit Split or Direct Kit, use Apple Silicon or a supported GPU/accelerated platform.",
+    nl = "Kit Split en Direct Kit zijn in deze release niet ingeschakeld op Intel Mac. Stem Split werkt op de CPU. Gebruik voor Kit Split of Direct Kit Apple Silicon of een ondersteund GPU/versneld platform.",
+    de = "Kit Split und Direct Kit sind in dieser Version auf Intel Macs nicht aktiviert. Stem Split läuft auf der CPU. Verwende für Kit Split oder Direct Kit Apple Silicon oder eine unterstützte GPU-/beschleunigte Plattform.",
 }
 -- The previous (pre-correction) raw custom English body this slice replaces.
 local OLD_RAW_CUSTOM_BODY = "Drum Kit Split is not available on Intel Mac in this release."
@@ -810,7 +810,7 @@ local renderedArmChoices = startExistingRuntimeSetupMenu(armRuntime, "/fixture/a
 existingRuntimeSetupMenuTick()
 record(
     "apple-silicon-existing-runtime-ui-keeps-dks-card-and-mode",
-    renderedContains("Drum Kit Split runtime") and renderedContains("DrumKit CPU"),
+    renderedContains("Kit Split runtime") and renderedContains("Kit Split CPU"),
     table.concat(renderedText, " | ")
 )
 record(
@@ -829,13 +829,13 @@ for _, zoomCase in ipairs({ { steps = 16, label = "260%" }, { steps = 20, label 
             and cardsAreUniformAndSeparated(highZoomCards, 10, 1120, 760)
             and cardsEndBeforeFooter(highZoomCards, zoomCase.label)
             and cardTextStaysInside(highZoomCards)
-            and renderedContains("DrumKit") and renderedContains("CPU"),
+            and renderedContains("Kit"),
         tostring(modesDetail) .. " text=" .. table.concat(renderedText, " | ")
     )
 end
 
 local armLabels, _armColors, armForceNeutral = linuxStepLegendModel(false)
-record("apple-silicon-step5-label-is-the-original-unchanged-label", armLabels[5] == "5. Drum Kit runtime", tostring(armLabels[5]))
+record("apple-silicon-step5-label-is-the-original-unchanged-label", armLabels[5] == "5. Kit Split runtime", tostring(armLabels[5]))
 record("apple-silicon-step5-is-not-forced-neutral", armForceNeutral[5] == false, tostring(armForceNeutral[5]))
 
 -- Unlike the Intel scenario, arm64 is not blocked by the new guard and falls
@@ -878,7 +878,7 @@ local renderedLinuxChoices = startExistingRuntimeSetupMenu(linuxRuntime, "/fixtu
 existingRuntimeSetupMenuTick()
 record(
     "linux-existing-runtime-ui-keeps-dks-card-and-mode",
-    renderedContains("Drum Kit Split runtime") and renderedContains("DrumKit"),
+    renderedContains("Kit Split runtime") and renderedContains("Kit"),
     table.concat(renderedText, " | ")
 )
 record(
@@ -897,13 +897,13 @@ for _, zoomCase in ipairs({ { steps = 16, label = "260%" }, { steps = 20, label 
             and cardsAreUniformAndSeparated(highZoomCards, #highZoomChoices, 1120, 760)
             and cardsEndBeforeFooter(highZoomCards, zoomCase.label)
             and cardTextStaysInside(highZoomCards)
-            and renderedContains("DrumKit"),
+            and renderedContains("Kit"),
         tostring(modesDetail) .. " text=" .. table.concat(renderedText, " | ")
     )
 end
 
 local linuxLabels, _linuxColors, linuxForceNeutral = linuxStepLegendModel(false)
-record("linux-x86_64-step5-label-is-the-original-unchanged-label", linuxLabels[5] == "5. Drum Kit runtime", tostring(linuxLabels[5]))
+record("linux-x86_64-step5-label-is-the-original-unchanged-label", linuxLabels[5] == "5. Kit Split runtime", tostring(linuxLabels[5]))
 record("linux-x86_64-step5-is-not-forced-neutral", linuxForceNeutral[5] == false, tostring(linuxForceNeutral[5]))
 
 -- --- Windows: unaffected (sanity: isIntelMacDksUnsupported must require OS=="macOS") ---

@@ -171,7 +171,7 @@ def test_direct_dispatch_guard_reuses_the_existing_localized_keys() -> None:
     text = SETUP_INTERNAL.read_text(encoding="utf-8")
     guard = text[text.index('mode == "drumsep-runtime" or mode == "drumsep-rocm-runtime") and isIntelMacDksUnsupported()') :]
     guard = guard[: guard.index("local isDrumsepRuntime")]
-    assert 'setupText("drumsep_intel_mac_unsupported_title", "Drum Kit Split unavailable on Intel Mac")' in guard
+    assert 'setupText("drumsep_intel_mac_unsupported_title", "Kit Split unavailable on Intel Mac")' in guard
     assert 'setupText(' in guard and "drumsep_intel_mac_unsupported_body" in guard
     assert "msgBox(title, body, 0)" in guard
     assert '"STEMwerk Setup"' not in guard, (

@@ -169,7 +169,7 @@ Other compatible hardware may work, but absence from this table means **not indi
 ### Apple Silicon and macOS
 - macOS Intel and Apple Silicon are supported through the setup flow.
 - Apple Silicon MPS (GPU-accelerated) is validated for this release; it remains hardware and runtime dependent.
-- macOS Intel: CPU Stem Split are supported and validated; Direct Kit / Kit Split are unsupported by design on Intel Macs.
+- macOS Intel: CPU Stem Split is supported and validated; Direct Kit / Kit Split are unsupported by design on Intel Macs.
 - CPU remains a supported fallback path when GPU acceleration is unavailable.
 
 ## Downloads

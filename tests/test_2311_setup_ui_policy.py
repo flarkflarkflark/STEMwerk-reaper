@@ -499,10 +499,10 @@ def test_stemwerk_lua_windows_product_copy_points_to_the_installer_not_reaper_ac
     text = _read(STEMWERK_LUA)
 
     # 1) Drum Kit Split runtime-missing/broken guidance.
-    idx = text.index('local runtimeGuidance = "Run Setup/Repair Drum Kit Split runtime.\\n"')
+    idx = text.index('local runtimeGuidance = "Run Setup/Repair Kit Split runtime.\\n"')
     section = text[idx:idx + 500]
     assert 'elseif OS == "Windows" then' in section
-    assert 'runtimeGuidance = "Re-run the STEMwerk installer to repair the Drum Kit Split runtime.\\n"' in section
+    assert 'runtimeGuidance = "Re-run the STEMwerk installer to repair the Kit Split runtime.\\n"' in section
 
     # 2) Required-model-missing block message.
     idx = text.index("B0_MODEL_BLOCK_MESSAGE")

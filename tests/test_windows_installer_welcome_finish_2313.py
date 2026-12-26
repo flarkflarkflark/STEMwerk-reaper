@@ -556,7 +556,7 @@ def test_get_runtime_disk_space_status_is_the_single_source_of_required_value():
     text = _text()
     body = _function_body(text, "GetRuntimeDiskSpaceStatus")
     assert "RequiredMB := {#MinimumFreeSpaceMB};" in body
-    assert "GetSpaceOnDisk(GetRuntimeBasePath, True, FreeMB, TotalMB)" in body
+    assert "GetSpaceOnDisk(NearestExistingFolder(GetRuntimeBasePath), True, FreeMB, TotalMB)" in body
     # PrepareToInstall (the actual gate) must call the SAME shared function
     # rather than recomputing RequiredMB/FreeMB itself, so the Ready-page
     # display and the real gate can never disagree.

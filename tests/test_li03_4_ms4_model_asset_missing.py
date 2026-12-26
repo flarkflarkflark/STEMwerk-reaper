@@ -384,7 +384,7 @@ def test_the_reason_reports_the_registry_model_that_owns_each_missing_asset(tmp_
 
     result = _run_preflight(tmp_path, EXTRACT_OPTIONS)
     assert not result["ready"]
-    assert _entry("Normal Stems", result["models"] / FAST_WEIGHT, fast_identity, FAST_WEIGHT) in result["detail"]
+    assert _entry("Stem Split", result["models"] / FAST_WEIGHT, fast_identity, FAST_WEIGHT) in result["detail"]
     assert _entry("Kit Split", result["models"] / DIRECT_CKPT, drumsep_identity, DIRECT_CKPT) in result["detail"]
 
     result = _run_preflight(tmp_path, DEREVERB_OPTIONS)

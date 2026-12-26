@@ -282,7 +282,7 @@ def test_a_runtime_without_its_python_is_logged_and_setup_carries_on(tmp_path):
 @windows_only
 @pytest.mark.parametrize("outcomes,code,words", [
     ({}, 0, "no result reported"),
-    ({"vocals_hq": "checked"}, 0, "Vocal De-Reverb: no result reported"),
+    ({"vocals_hq": "checked"}, 0, "Vocals De-Reverb: no result reported"),
     ({"vocals_hq": "no_card", "vocal_dereverb": "no_card"}, 0, "no suitable graphics card"),
     ({"vocals_hq": "checked", "vocal_dereverb": "not_remembered"}, 0, "could not be remembered"),
     ({"vocals_hq": "checked", "vocal_dereverb": "checked"}, 1, "did not pass"),
@@ -297,7 +297,7 @@ def test_only_a_check_of_every_component_is_logged_as_passed(tmp_path, runtime, 
 def test_the_log_says_how_each_component_came_out(tmp_path, runtime):
     outcomes = {"vocals_hq": "still_valid", "vocal_dereverb": "checked"}
     log, _progress, _seconds = _installer(tmp_path, runtime, _reporting(outcomes), CALL_SITE)
-    assert "Vocals HQ: still valid from earlier" in log and "Vocal De-Reverb: checked now" in log
+    assert "Vocals HQ: still valid from earlier" in log and "Vocals De-Reverb: checked now" in log
     assert "Graphics card check passed" in log
 
 

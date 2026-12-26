@@ -146,7 +146,7 @@ def test_download_progress_counts_a_shared_file_once_and_never_goes_back(tmp_pat
     assert int(progress["PERCENT"]) >= int(out.split("first=")[1].split()[0])
     log = (tmp_path / "bootstrap.log").read_text(encoding="ascii")
     assert "[3/4] Components" in log
-    assert "Vocal De-Reverb (2 of 2): downloading model files" in log
+    assert "Vocals De-Reverb (2 of 2): downloading model files" in log
     assert "Drum" not in log
 
 
@@ -207,7 +207,7 @@ def test_the_log_on_the_page_names_steps_and_components_like_the_bars():
     # Every phrase the page translates is one the script really writes.
     for title in ("Preparing", "Python and FFmpeg", "Components", "Final check"):
         assert f'"{title}"' in installer and f"] {title}'" in translate
-    for name in ("Normal Stem Separation", "Drum Separation", "Vocals HQ", "Vocal De-Reverb"):
+    for name in ("Stem Split", "Kit Split", "Vocals HQ", "Vocals De-Reverb"):
         assert f'"{name}"' in installer and f"'{name}'" in translate
     for words in ("checking", "verifying", "downloading model files", "copying model files from your folder",
                   "installing the software", "ready"):
