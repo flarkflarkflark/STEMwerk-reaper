@@ -337,8 +337,11 @@ function Set-ComponentActivity([string]$Activity, [string]$Words, [double]$Share
     if ($script:progress.ACTIVITY -ne $Activity) {
         $script:progress.ACTIVITY = $Activity
         $script:progress.DETAIL = ""
-        LogLine ("  {0} ({1} of {2}): {3}" -f (Get-ComponentLabel $script:progress.COMPONENT),
-            $script:progress.INDEX, $script:progress.COUNT, $Words) $logFile
+        # A step can be reported before any component has started: there is no name to log it under.
+        if ($script:progress.COMPONENT) {
+            LogLine ("  {0} ({1} of {2}): {3}" -f (Get-ComponentLabel $script:progress.COMPONENT),
+                $script:progress.INDEX, $script:progress.COUNT, $Words) $logFile
+        }
     }
     Set-ComponentShare $Share
     Save-SetupProgress
@@ -414,7 +417,14 @@ function Stop-Cancelled([string[]]$Ready, [string]$EffectiveBackend) {
 # The first processing on a graphics card compares one block with the processor, which takes a while.
 # Doing that here means it need not. Never a reason to fail the installation: whatever does not finish
 # is simply done by the first processing.
-function Invoke-GraphicsCheck([string]$Python, [string]$Worker, [string[]]$Workflows, [int]$TimeoutSeconds) {
+function Invoke-GraphicsCheck([string]$Worker, [string[]]$Workflows, [int]$TimeoutSeconds) {
+    # The runtime's own Python: it has the packages processing uses. The base interpreter that runs
+    # Component Setup does not, and would find no card to check.
+    $python = Join-NormalizedWindowsPath $RuntimeBase @(".venv", "Scripts", "python.exe")
+    if (-not (Test-Path -LiteralPath $python)) {
+        LogLine ("Graphics card check could not run: " + $python + " is missing; the first processing in REAPER does it.") $logFile
+        return
+    }
     $script:progress.ACTIVITY = "gpu_check"
     foreach ($key in "COMPONENT", "DETAIL") { $script:progress[$key] = "" }
     $script:progress.PERCENT = [Math]::Max([int]$script:progress.PERCENT, 94)
@@ -424,8 +434,9 @@ function Invoke-GraphicsCheck([string]$Python, [string]$Worker, [string[]]$Workf
     $env:AUDIO_SEPARATOR_MODEL_DIR = $ModelDir
     $events = Join-Path $logDir "graphics_check.jsonl"
     $outcome = "did not pass"
+    $results = @{}
     try {
-        $process = Start-QuotedProcess $Python @("-I", "-B", $Worker, "--directml-selfcheck", ($Workflows -join ",")) $events -Optional
+        $process = Start-QuotedProcess $python @("-I", "-B", $Worker, "--directml-selfcheck", ($Workflows -join ",")) $events -Optional
         if ($process) {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             $offset = 0
@@ -439,9 +450,12 @@ function Invoke-GraphicsCheck([string]$Python, [string]$Worker, [string[]]$Workf
                         break
                     }
                 }
+                # The results are the last lines: wait for them to reach the file.
+                if ($finished) { Wait-QuotedProcess $process }
                 foreach ($line in (Read-NewLines $events ([ref]$offset))) {
                     if ($line -notlike '{*') { continue }
                     try { $parsed = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+                    if ($parsed.event -eq "graphics_check_result") { $results[[string]$parsed.component] = [string]$parsed.outcome }
                     if ($parsed.event -ne "graphics_check") { continue }
                     $script:progress.COMPONENT = [string]$parsed.component
                     $script:progress.INDEX = [int]$parsed.index
@@ -452,16 +466,33 @@ function Invoke-GraphicsCheck([string]$Python, [string]$Worker, [string[]]$Workf
                 Start-Sleep -Milliseconds 500
             }
             Wait-QuotedProcess $process
-            if ($outcome -eq "did not pass" -and $process.ExitCode -eq 0) { $outcome = "passed" }
+            if ($outcome -eq "did not pass" -and $process.ExitCode -eq 0) { $outcome = "finished" }
         }
     } catch {
         LogLine ("Graphics card check: " + $_.Exception.Message) $logFile
     }
     Remove-Item Env:STEMWERK_RUNTIME_BASE, Env:AUDIO_SEPARATOR_MODEL_DIR -ErrorAction SilentlyContinue
-    if ($outcome -eq "passed") {
+    if ($outcome -ne "finished") {
+        LogLine ("Graphics card check " + $outcome + "; the first processing in REAPER does it.") $logFile
+        return
+    }
+    # Exit code 0 only says that nothing failed; the worker says what it did for each component.
+    $passed = $true
+    foreach ($id in $Workflows) {
+        $words = switch ([string]$results[$id]) {
+            "checked" { "checked now" }
+            "still_valid" { "still valid from earlier" }
+            "no_card" { "no suitable graphics card" }
+            "not_remembered" { "could not be remembered" }
+            default { "no result reported" }
+        }
+        if (@("checked", "still_valid") -notcontains $results[$id]) { $passed = $false }
+        LogLine ("Graphics card check, {0}: {1}." -f (Get-ComponentLabel $id), $words) $logFile
+    }
+    if ($passed) {
         LogLine "Graphics card check passed." $logFile
     } else {
-        LogLine ("Graphics card check " + $outcome + "; the first processing in REAPER does it.") $logFile
+        LogLine "Graphics card check not confirmed; a card that still needs it is checked by the first processing in REAPER." $logFile
     }
 }
 
@@ -686,7 +717,7 @@ Wait-SetupProcess $process
 $plusChosen = @("vocals_hq", "vocal_dereverb" | Where-Object {
     $selection -contains $_ -and ($result.ok -or $ready -contains $_) })
 if ($effectiveBackend -eq "directml" -and $plusChosen.Count -gt 0 -and -not (Test-CancelRequested)) {
-    Invoke-GraphicsCheck $python (Join-NormalizedWindowsPath $scriptRoot @("audio_separator_process.py")) $plusChosen 300
+    Invoke-GraphicsCheck (Join-NormalizedWindowsPath $scriptRoot @("audio_separator_process.py")) $plusChosen 300
 }
 Remove-Item -LiteralPath $cancelFile -Force -ErrorAction SilentlyContinue
 

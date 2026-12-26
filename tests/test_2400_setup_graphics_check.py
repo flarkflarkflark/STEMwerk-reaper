@@ -69,6 +69,7 @@ def card(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "_verify_vocal_dereverb_foxjoy",
                         lambda cache: {"primary": "Reverb_HQ_By_FoxJoy.onnx", "spec": spec})
     monkeypatch.setattr(worker, "_run_vocal_dereverb_foxjoy", foxjoy)
+    monkeypatch.setattr(worker, "_plus_directml_qualified", lambda: True)
     monkeypatch.setattr(separator, "load_local_roformer", load_local_roformer)
     monkeypatch.setattr("stemwerk_core.devices.directml_adapters", lambda: list(state.adapters))
     monkeypatch.setattr(separator, "_windows_driver_version", lambda adapter: "32.0.1")
@@ -119,6 +120,44 @@ def test_a_card_stemwerk_does_not_offer_is_not_checked(card):
     assert card.run() == 0 and card.loaded == [] and not card.file.exists()
 
 
+def _outcomes(capsys):
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    return {e["component"]: e["outcome"] for e in events if e["event"] == "graphics_check_result"}
+
+
+def test_the_worker_says_what_happened_to_each_component(card, capsys):
+    assert card.run("vocals_hq") == 0
+    assert _outcomes(capsys) == {"vocals_hq": "checked"}
+    assert card.run() == 0
+    assert _outcomes(capsys) == {"vocals_hq": "still_valid", "vocal_dereverb": "checked"}
+    assert card.run() == 0
+    assert _outcomes(capsys) == {"vocals_hq": "still_valid", "vocal_dereverb": "still_valid"}
+
+
+def test_no_offered_card_is_said_so(card, capsys):
+    card.adapters = []
+    assert card.run() == 0
+    assert _outcomes(capsys) == {"vocals_hq": "no_card", "vocal_dereverb": "no_card"}
+
+
+@pytest.mark.parametrize("fault", ["driver unreadable", "file unwritable"])
+def test_a_check_that_cannot_be_remembered_is_said_so(card, capsys, monkeypatch, fault):
+    from stemwerk_core import separator
+
+    if fault == "file unwritable":
+        card.file.mkdir(parents=True)  # a folder where the file belongs
+    else:
+        monkeypatch.setattr(separator, "_windows_driver_version", lambda adapter: "")
+    assert card.run() == 0
+    assert _outcomes(capsys) == {"vocals_hq": "not_remembered", "vocal_dereverb": "not_remembered"}
+
+
+def test_a_python_that_cannot_check_is_not_taken_for_a_pc_without_a_card(card, monkeypatch):
+    card.adapters = []
+    monkeypatch.setattr(card.worker, "_plus_directml_qualified", lambda: False)
+    assert card.run() != 0
+
+
 def test_the_test_signal_is_fixed_and_loud_enough_to_be_compared():
     import audio_separator_process as worker
     np = pytest.importorskip("numpy")
@@ -136,9 +175,17 @@ def test_setup_and_processing_name_a_check_in_one_place():
 
 # --- the installer ---------------------------------------------------------------------------------
 
-def _installer(tmp_path, worker_body, body):
+@pytest.fixture(scope="module")
+def runtime(tmp_path_factory):
+    """A runtime folder with its own .venv, as Component Setup leaves it."""
+    base = tmp_path_factory.mktemp("runtime")
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(base / ".venv")], check=True, timeout=120)
+    return base
+
+
+def _installer(tmp_path, runtime, worker_body, body):
     """Run the installer's check function with a stand-in worker."""
-    worker = tmp_path / "stand_in_worker.py"
+    worker = tmp_path / "audio_separator_process.py"
     worker.write_text(worker_body, encoding="utf-8")
     script = tmp_path / "case.ps1"
     script.write_text(
@@ -149,7 +196,7 @@ def _installer(tmp_path, worker_body, body):
         "$logDir = $env:STEMWERK_TEST_DIR\n"
         '$logFile = Join-Path $logDir "bootstrap.log"\n'
         "$cancelFile = Join-Path $logDir 'installer_cancel.flag'\n"
-        "$RuntimeBase = $logDir; $ModelDir = Join-Path $logDir 'models'\n"
+        "$RuntimeBase = $env:STEMWERK_TEST_RUNTIME; $ModelDir = Join-Path $logDir 'models'\n"
         "$source = Get-Content -LiteralPath $env:STEMWERK_TEST_SCRIPT -Raw -Encoding UTF8\n"
         "$start = $source.IndexOf('$progressFile = ')\n"
         "$end = $source.IndexOf('function Save-SetupProgress')\n"
@@ -158,7 +205,8 @@ def _installer(tmp_path, worker_body, body):
     result = subprocess.run(
         [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
         env={**os.environ, "STEMWERK_TEST_SCRIPT": str(INSTALLER), "STEMWERK_TEST_DIR": str(tmp_path),
-             "STEMWERK_TEST_PYTHON": sys.executable, "STEMWERK_TEST_WORKER": str(worker)},
+             "STEMWERK_TEST_PYTHON": sys.executable, "STEMWERK_TEST_WORKER": str(worker),
+             "STEMWERK_TEST_RUNTIME": str(runtime)},
         capture_output=True, text=True, errors="replace", timeout=120, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     log = (tmp_path / "bootstrap.log").read_text(encoding="utf-8", errors="replace")
@@ -169,23 +217,45 @@ def _installer(tmp_path, worker_body, body):
 
 def _call(seconds=60):
     return ('Enter-SetupStage 4 "Final check" 92\n'
-            "Invoke-GraphicsCheck $env:STEMWERK_TEST_PYTHON $env:STEMWERK_TEST_WORKER "
+            "Invoke-GraphicsCheck $env:STEMWERK_TEST_WORKER "
             f"@('vocals_hq','vocal_dereverb') {seconds}\n"
             "'still here'\n")
 
 
+# The installer's own lines at the end of a run, with $python as "ensure-python" leaves it: a base interpreter.
+CALL_SITE = (
+    'Enter-SetupStage 4 "Final check" 92\n'
+    "$python = $env:STEMWERK_TEST_PYTHON; $scriptRoot = $logDir; $effectiveBackend = 'directml'\n"
+    "$selection = @('normal_stems','vocals_hq','vocal_dereverb'); $ready = @(); $result = @{ ok = $true }\n"
+    "$start = $source.IndexOf('$plusChosen = @(')\n"
+    "$end = $source.IndexOf('Remove-Item -LiteralPath $cancelFile', $start)\n"
+    ". ([scriptblock]::Create($source.Substring($start, $end - $start)))\n"
+    "'still here'\n")
+
+
+def _reporting(outcomes, code=0, before=""):
+    """A stand-in worker that reports these outcomes and leaves with this exit code."""
+    lines = ["import json, sys", before]
+    for component, outcome in outcomes.items():
+        event = {"event": "graphics_check_result", "component": component, "outcome": outcome}
+        lines.append(f"print(json.dumps({event!r}), flush=True)")
+    return "\n".join(lines + [f"sys.exit({code})"]) + "\n"
+
+
 PASSING = (
     "import json, os, sys, time\n"
-    "open(os.path.join(os.environ['STEMWERK_RUNTIME_BASE'], 'called.txt'), 'w', encoding='utf-8').write(\n"
-    "    json.dumps([sys.argv[1:], os.environ['AUDIO_SEPARATOR_MODEL_DIR']]))\n"
+    "open(os.path.join(os.path.dirname(__file__), 'called.txt'), 'w', encoding='utf-8').write(\n"
+    "    json.dumps([sys.argv[1:], os.environ['AUDIO_SEPARATOR_MODEL_DIR'], sys.prefix]))\n"
     "print(json.dumps({'event': 'graphics_check', 'component': 'vocal_dereverb', 'index': 2, 'count': 2}), flush=True)\n"
-    "time.sleep(1.5)\n")
+    "time.sleep(1.5)\n"
+    "for component, outcome in (('vocals_hq', 'still_valid'), ('vocal_dereverb', 'checked')):\n"
+    "    print(json.dumps({'event': 'graphics_check_result', 'component': component, 'outcome': outcome}))\n")
 
 
 @windows_only
-def test_setup_runs_the_check_and_shows_which_one(tmp_path):
-    log, progress, _seconds = _installer(tmp_path, PASSING, _call())
-    arguments, models = json.loads((tmp_path / "called.txt").read_text(encoding="utf-8"))
+def test_setup_runs_the_check_and_shows_which_one(tmp_path, runtime):
+    log, progress, _seconds = _installer(tmp_path, runtime, PASSING, _call())
+    arguments, models, _prefix = json.loads((tmp_path / "called.txt").read_text(encoding="utf-8"))
     assert arguments == ["--directml-selfcheck", "vocals_hq,vocal_dereverb"] and models.endswith("models")
     assert (progress["ACTIVITY"], progress["COMPONENT"], progress["INDEX"], progress["COUNT"]) == (
         "gpu_check", "vocal_dereverb", "2", "2")
@@ -193,13 +263,76 @@ def test_setup_runs_the_check_and_shows_which_one(tmp_path):
 
 
 @windows_only
+def test_setup_checks_with_the_runtimes_python_not_the_base_one(tmp_path, runtime):
+    log, _progress, _seconds = _installer(tmp_path, runtime, PASSING, CALL_SITE)
+    _arguments, _models, prefix = json.loads((tmp_path / "called.txt").read_text(encoding="utf-8"))
+    assert Path(prefix).resolve() == (runtime / ".venv").resolve()
+    assert "Graphics card check passed" in log
+
+
+@windows_only
+def test_a_runtime_without_its_python_is_logged_and_setup_carries_on(tmp_path):
+    empty = tmp_path / "no-venv"
+    empty.mkdir()
+    log, _progress, _seconds = _installer(tmp_path, empty, PASSING, CALL_SITE)
+    assert not (tmp_path / "called.txt").exists()
+    assert "Graphics card check could not run" in log and "Graphics card check passed" not in log
+
+
+@windows_only
+@pytest.mark.parametrize("outcomes,code,words", [
+    ({}, 0, "no result reported"),
+    ({"vocals_hq": "checked"}, 0, "Vocal De-Reverb: no result reported"),
+    ({"vocals_hq": "no_card", "vocal_dereverb": "no_card"}, 0, "no suitable graphics card"),
+    ({"vocals_hq": "checked", "vocal_dereverb": "not_remembered"}, 0, "could not be remembered"),
+    ({"vocals_hq": "checked", "vocal_dereverb": "checked"}, 1, "did not pass"),
+], ids=["nothing", "one-missing", "no-card", "not-remembered", "exit-code"])
+def test_only_a_check_of_every_component_is_logged_as_passed(tmp_path, runtime, outcomes, code, words):
+    log, _progress, _seconds = _installer(tmp_path, runtime, _reporting(outcomes, code), CALL_SITE)
+    assert "Graphics card check passed" not in log
+    assert words in log
+
+
+@windows_only
+def test_the_log_says_how_each_component_came_out(tmp_path, runtime):
+    outcomes = {"vocals_hq": "still_valid", "vocal_dereverb": "checked"}
+    log, _progress, _seconds = _installer(tmp_path, runtime, _reporting(outcomes), CALL_SITE)
+    assert "Vocals HQ: still valid from earlier" in log and "Vocal De-Reverb: checked now" in log
+    assert "Graphics card check passed" in log
+
+
+@windows_only
+def test_a_step_without_a_component_is_not_logged_as_one(tmp_path, runtime):
+    body = ('Enter-SetupStage 3 "Components" 15\n'
+            "Write-ProgressEvent ([pscustomobject]@{ event = 'stage'; stage = 'verify' })\n"
+            "Write-ProgressEvent ([pscustomobject]@{ event = 'component_start'; component = 'vocals_hq'; index = 1; count = 1 })\n")
+    log, _progress, _seconds = _installer(tmp_path, runtime, PASSING, body)
+    assert "(0 of 0)" not in log and "Vocals HQ (1 of 1): checking" in log
+
+
+def _running(pid):
+    listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, check=True)
+    return str(pid) in listed.stdout.split()
+
+
+@windows_only
 @pytest.mark.parametrize("case", ["timeout", "cancel", "failure"])
-def test_a_check_that_does_not_finish_never_fails_the_installation(tmp_path, case):
-    body = "import sys, time\ntime.sleep(90)\n" if case != "failure" else "import sys\nsys.exit(1)\n"
+def test_a_check_that_does_not_finish_never_fails_the_installation(tmp_path, runtime, case):
+    # The runtime's python.exe starts a second process: stopping the check must stop that one too.
+    body = ("import os, sys, time\n"
+            "here = os.path.dirname(__file__)\n"
+            "open(os.path.join(here, 'pid.txt'), 'w').write(str(os.getpid()))\n")
     if case == "cancel":
-        (tmp_path / "installer_cancel.flag").write_text("cancel", encoding="utf-8")
-    log, _progress, seconds = _installer(tmp_path, body, _call(3 if case == "timeout" else 60))
+        body += "open(os.path.join(here, 'installer_cancel.flag'), 'w').write('cancel')\n"
+    body += "time.sleep(90)\n" if case != "failure" else "sys.exit(1)\n"
+    log, _progress, seconds = _installer(tmp_path, runtime, body, _call(5 if case == "timeout" else 60))
     assert seconds < 45
+    pid = int((tmp_path / "pid.txt").read_text())
+    for _ in range(50):
+        if not _running(pid):
+            break
+        time.sleep(0.1)
+    assert not _running(pid), "the worker is still running"
     assert "Graphics card check passed" not in log
     assert "the first processing in REAPER does it" in log
     assert not (tmp_path / "installer_result.env").exists(), "the check reports no installation result"

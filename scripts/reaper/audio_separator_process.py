@@ -6545,10 +6545,21 @@ def _run_directml_selfcheck(workflows):
 
     Each model is loaded as processing loads it, so a passed check lands in the same remembered file.
     As after processing, it is written only when everything here succeeded.
+
+    Exit code 0 only says that nothing failed. Setup reads what happened to each component from the
+    graphics_check_result lines: checked, still_valid, no_card or not_remembered.
     """
     wanted = [name for name in _split_list(workflows) if name in _PLUS_MODEL_IDS]
     devices = sorted({device for workflow, device, *_rest in _plus_directml_device_records() if workflow in wanted})
+
+    def report(component, outcome):
+        print(json.dumps({"event": "graphics_check_result", "component": component, "outcome": outcome}), flush=True)
+
     if not devices:  # no adapter that is offered, so nothing that processing would check
+        if not _plus_directml_qualified():
+            raise RuntimeError("this Python cannot check the card: audio-separator or torch-directml does not fit")
+        for component in wanted:
+            report(component, "no_card")
         return 0
     os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = "no"
     cache_dir = _default_model_cache_dir().resolve()
@@ -6579,18 +6590,27 @@ def _run_directml_selfcheck(workflows):
 
     # ViperX serves both workflows and is checked once.
     assets = _load_plus_model_catalog().get_model(VOCALS_HQ_WORKFLOW_MODE)["assets"]
-    checks = [("vocals_hq", viperx, device) for device in devices
-              if separator.directml_selfcheck_remembered(
-                  separator.local_roformer_selfcheck_key(assets), device) is False]
+    models = [("vocals_hq", viperx, separator.local_roformer_selfcheck_key(assets))]
     if "vocal_dereverb" in wanted:
         model = _verify_vocal_dereverb_foxjoy(cache_dir)
-        key = separator.local_mdx_selfcheck_key(model["primary"], model["spec"])
-        checks += [("vocal_dereverb", foxjoy, device) for device in devices
-                   if separator.directml_selfcheck_remembered(key, device) is False]
-    for index, (component, check, device) in enumerate(checks, start=1):
+        models.append(("vocal_dereverb", foxjoy, separator.local_mdx_selfcheck_key(model["primary"], model["spec"])))
+    # False: to be checked. None: it could not be remembered, so checking it now would be wasted.
+    checks = [(component, check, key, device) for component, check, key in models for device in devices
+              if separator.directml_selfcheck_remembered(key, device) is False]
+    for index, (component, check, _key, device) in enumerate(checks, start=1):
         print(json.dumps({"event": "graphics_check", "component": component, "device": device,
                           "index": index, "count": len(checks)}), flush=True)
         check(device)
+    separator.commit_directml_selfchecks()  # only reached when every check passed
+    checked_now = {(key, device) for _component, _check, key, device in checks}
+    for component in wanted:
+        # Vocals HQ is ViperX; De-Reverb is ViperX and then FoxJoy.
+        needs = [(key, device) for name, _check, key in models if name in {"vocals_hq", component}
+                 for device in devices]
+        if not all(separator.directml_selfcheck_remembered(*need) is True for need in needs):
+            report(component, "not_remembered")
+        else:
+            report(component, "checked" if checked_now.intersection(needs) else "still_valid")
     return 0
 
 
