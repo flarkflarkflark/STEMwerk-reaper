@@ -3,6 +3,7 @@
 The real modules run in a plain Lua interpreter against a stand-in for gfx and reaper.
 """
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -82,11 +83,13 @@ local function say(name) print(name .. "=" .. table.concat(chosen, ",") .. " ope
 """
 
 
-def run(tmp_path, body):
+def run(tmp_path, body, local_app_data=""):
     script = tmp_path / "harness.lua"
     internal = json.dumps(str(INTERNAL).replace("\\", "/") + "/")
     script.write_text(PRELUDE.replace("@INTERNAL@", internal) + body, encoding="utf-8")
-    result = subprocess.run([LUA, str(script)], capture_output=True, text=True, encoding="utf-8")
+    # The computer that runs the tests may have a real STEMwerk installation.
+    result = subprocess.run([LUA, str(script)], capture_output=True, text=True, encoding="utf-8",
+                            env={**os.environ, "LOCALAPPDATA": str(local_app_data)})
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout.splitlines()
 
@@ -134,6 +137,34 @@ click("NL")
 print(stored.language, drawn["Hinzufügen"] ~= nil)
 """)
     assert lines == ["nl\ttrue\ttrue", "de\ttrue"]
+
+
+@pytest.mark.parametrize("saved,by_setup,expected", [
+    ("", "nl", "nl\tToevoegen"),
+    ("", "de\r\n", "de\tHinzufügen"),
+    ("", "en", "en\tAdd toolbar"),
+    # The choice made in STEMwerk wins from Setup.
+    ("de", "nl", "de\tHinzufügen"),
+    # Nothing usable: English, and nothing is stored in the user's name.
+    ("", None, "\tAdd toolbar"),
+    ("", "../x", "\tAdd toolbar"),
+])
+def test_the_first_window_speaks_the_language_of_setup(tmp_path, saved, by_setup, expected):
+    if by_setup is not None:
+        path = Path(str(tmp_path) + r"\STEMwerk\state\setup_language.txt")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(by_setup.encode())
+    lines = run(tmp_path, f"""
+stored.language = {json.dumps(saved)}
+local tr = notice.load(INTERNAL)
+print(stored.language, tr("notice_toolbar_add"))
+""", tmp_path)
+    assert lines == [expected]
+
+
+def test_setup_writes_the_language_the_window_reads():
+    body = setup_block("STEMwerk.iss", "if CurStep = ssPostInstall then", "function IsBootstrapSucceeded")
+    assert "'\\state\\setup_language.txt', LText('en', 'nl', 'de'), False)" in body
 
 
 def test_without_a_window_the_plain_box_answers(tmp_path):

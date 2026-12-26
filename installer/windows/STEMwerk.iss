@@ -194,6 +194,14 @@ Type: files; Name: "{app}\BUILD_INFO"; Check: IsOwnedAppDir
 #endif
 
 [Files]
+; Keep these first: with solid compression Setup unpacks everything in front of a file
+; before it can use that file.
+; Run by Setup before anything is installed; not part of the installation.
+Source: "STEMwerk_Detect_Gpu.ps1"; Flags: dontcopy
+Source: "STEMwerk_Setup_Support.ps1"; Flags: dontcopy
+; Also unpacked before the installation, for the Visual C++ check.
+Source: "..\..\scripts\reaper\STEMwerk_Bootstrap_Windows.ps1"; Flags: dontcopy
+
 #ifndef StemwerkPreview
 ; Platform-aware allowlist for the normal Windows payload.
 #include "STEMwerk_Windows_Payload.iss"
@@ -234,11 +242,6 @@ Source: "preview\STEMwerk_Preview_Player.ps1"; Flags: dontcopy
 Source: "preview\installer_progress_sequence.txt"; Flags: dontcopy
 #endif
 
-; Run by Setup before anything is installed; not part of the installation.
-Source: "STEMwerk_Detect_Gpu.ps1"; Flags: dontcopy
-Source: "STEMwerk_Setup_Support.ps1"; Flags: dontcopy
-; Also unpacked before the installation, for the Visual C++ check.
-Source: "..\..\scripts\reaper\STEMwerk_Bootstrap_Windows.ps1"; Flags: dontcopy
 #ifndef StemwerkPreview
 
 ; Helpful docs
@@ -1536,6 +1539,8 @@ begin
   if CurStep = ssPostInstall then
   begin
     KeepInstallerCopy;
+    // The first STEMwerk window in REAPER starts in this language (STEMwerk_Notice.lua).
+    SaveStringToFile(GetRuntimeBasePath + '\state\setup_language.txt', LText('en', 'nl', 'de'), False);
     BootstrapSucceeded := ResolveBootstrapSucceeded;
     if not BootstrapSucceeded then
       ReportVisualCppRuntime;
@@ -1917,7 +1922,9 @@ begin
     '" -LogFile "' + GetRuntimeBasePath + '\logs\vcpp.log"';
 end;
 
-procedure VcppCancelClick(Sender: TObject);
+// Cancel, or the title bar's X, while the package is fetched (called from CancelButtonClick).
+// The button keeps its own click handler: Setup cannot get that back once it is replaced.
+procedure StopVcppInstall;
 begin
   VcppCancelRequested := True;
   SaveStringToFile(GetRuntimeBasePath + '\state\installer_cancel.flag', 'cancel', False);
@@ -1944,7 +1951,7 @@ begin
   try
     WizardForm.CancelButton.Visible := True;
     WizardForm.CancelButton.Enabled := True;
-    WizardForm.CancelButton.OnClick := @VcppCancelClick;
+    VcppInstalling := True;
     if not Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'),
          VcppStepParameters('vcpp-install'), '', SW_HIDE, ewNoWait, Code) then
       Exit;
@@ -1980,6 +1987,7 @@ begin
       Waited := Waited + 200;
     end;
   finally
+    VcppInstalling := False;
     WizardForm.CancelButton.Enabled := False;
     Page.Hide;
   end;

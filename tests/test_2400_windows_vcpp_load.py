@@ -85,3 +85,27 @@ def test_setup_checks_before_it_installs_and_never_asks_when_silent():
     body = text[text.index("function CheckVisualCppBeforeDownloads("):text.index("function PrepareToInstall(")]
     assert body.index("if WizardSilent then") < body.index("MsgBox(Question")
     assert "{sysnative}" in text and "vs/17" not in text
+
+
+def test_cancel_keeps_working_after_the_package_did_not_help():
+    """The page that says why Setup stopped has only Cancel to leave it."""
+    setup = SETUP.read_text(encoding="utf-8-sig")
+    install = setup[setup.index("procedure RunVcppInstall;"):setup.index("function VcppState: string;")]
+    # Seen in Setup itself: a button handler that was replaced here never worked again.
+    assert "OnClick" not in install
+    finish = install[install.index("  finally"):]
+    assert "VcppInstalling := True;" in install and "VcppInstalling := False;" in finish
+    wizard = SETUP.with_name("STEMwerk_Wizard_Components.iss").read_text(encoding="utf-8-sig")
+    cancel = wizard[wizard.index("procedure CancelButtonClick("):]
+    cancel = cancel[:cancel.index("\nend;")]
+    assert "if VcppInstalling then" in cancel and "Cancel := False;\n    StopVcppInstall;" in cancel.replace("\r", "")
+
+
+def test_files_used_before_the_installation_come_first_in_the_archive():
+    """With solid compression Setup unpacks everything in front of a file to reach it."""
+    setup = SETUP.read_text(encoding="utf-8-sig")
+    files = setup[setup.index("\n[Files]"):setup.index("\n[UninstallDelete]")]
+    first_payload = files.index("STEMwerk_Windows_Payload.iss")
+    for name in ("STEMwerk_Detect_Gpu.ps1", "STEMwerk_Setup_Support.ps1", "STEMwerk_Bootstrap_Windows.ps1"):
+        assert files.count(f'{name}"; Flags: dontcopy') == 1
+        assert files.index(f'{name}"; Flags: dontcopy') < first_payload

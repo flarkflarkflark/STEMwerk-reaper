@@ -33,6 +33,8 @@ var
   // Set when a repeat run would not change anything; Ready then offers Close.
   NothingToChange: Boolean;
   CloseWithoutConfirm: Boolean;
+  // While Setup fetches and runs Microsoft's Visual C++ package.
+  VcppInstalling: Boolean;
   // Comma-delimited with leading and trailing commas; empty for a new installation.
   InstalledComponents: string;
 
@@ -971,11 +973,18 @@ begin
 end;
 
 procedure InstallCancelClick(Sender: TObject); forward;
+procedure StopVcppInstall; forward;
 
 procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
 begin
   if CloseWithoutConfirm then
     Confirm := False;
+  if VcppInstalling then
+  begin
+    Cancel := False;
+    StopVcppInstall;
+    Exit;
+  end;
   // While the installation script runs, the title bar's X asks the same
   // question as Cancel. Setup's own "Exit Setup?" would stop halfway.
   if (CurPageID = wpInstalling) and CancelHooked then

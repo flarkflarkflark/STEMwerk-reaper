@@ -34,6 +34,16 @@ local function save()
     reaper.SetExtState(EXT, "tooltips", SETTINGS.tooltips and "1" or "0", true)
 end
 
+-- The language chosen in Windows Setup; nil when there is none.
+local function setupLanguage()
+    local folder = os.getenv("LOCALAPPDATA") or ""
+    local file = folder ~= "" and io.open(folder .. "\\STEMwerk\\state\\setup_language.txt", "rb")
+    if not file then return nil end
+    local code = (file:read("*a") or ""):lower():match("^%s*(%a%a)%s*$")
+    file:close()
+    if code == "nl" or code == "de" or code == "en" then return code end
+end
+
 -- Loads the shared language and theme modules with the stored settings.
 function M.load(internalDir)
     SETTINGS = SETTINGS or { darkMode = true, themePreset = "reaper_native", language = "en",
@@ -43,6 +53,11 @@ function M.load(internalDir)
         if value ~= "" then SETTINGS[key] = value == "1" end
     end
     local language = stored("language"):lower()
+    if language == "" then
+        language = setupLanguage() or ""
+        -- Stored, so that STEMwerk itself opens in the same language.
+        if language ~= "" and reaper.SetExtState then reaper.SetExtState(EXT, "language", language, true) end
+    end
     if language == "nl" or language == "de" or language == "en" then SETTINGS.language = language end
     if stored("themePreset") ~= "" then SETTINGS.themePreset = stored("themePreset") end
 
