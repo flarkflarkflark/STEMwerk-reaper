@@ -202,7 +202,7 @@ From `ef62e1b`, on the test machine with the RX 9070. "Song" is a 2:50 track at 
 | Separation by the model (same song) | 216 s | 153 s |
 | Reading the song out of REAPER (2:50 / 5:33) | 6.1 s / 9.6 s | 1.4 s / 1.7 s |
 | Wait after the worker is done (Vocals HQ) | 5.4 s | 0.6 s |
-| Graphics card check in the first Vocals HQ and De-Reverb run | 24 to 27 s each | none, done by Setup |
+| Graphics card check in the first Vocals HQ and De-Reverb run | 24 to 27 s each | none, done by Setup (not in `d662ea6`, see below) |
 
 **Check in Setup.** At the end of the installation the worker loads each chosen Plus model as processing does and
 compares one block with the processor, on a signal it makes itself (a sung-like tone with vibrato and reverb; plain
@@ -210,8 +210,23 @@ tones or noise made the vocal model answer with near-silence, which a card retur
 is checked once for both workflows, adapters that are not offered are not checked, and a result that still counts is
 skipped. It took 44 s on this machine and 5 s when there was nothing to do. It stops after 300 s, Cancel skips it,
 and whatever does not finish leaves the installation successful and the first processing checks as before. Run with
-the real models through the worker (133.6 and 119.5 dB) and in tests with stand-ins; **not yet seen inside the real
-installer**. A ReaPack-only update does not run Setup.
+the real models through the worker (133.6 and 119.5 dB) and in tests with stand-ins. A ReaPack-only update does not run
+Setup.
+
+**In `d662ea6` this check did nothing in the real installer.** Seen on the test machine with the online installer:
+`bootstrap.log` said "Graphics card check passed", `graphics_check.jsonl` was empty, nothing was remembered, and the
+first Vocals HQ in REAPER did the check after all (60 s, then 32 s). Setup started the worker with the base Python that
+runs Component Setup instead of the runtime's. That Python has no STEMwerk packages of its own (here: another version of
+`audio-separator`), so the worker offered no card, checked nothing and ended with exit code 0, which Setup read as
+passed. The tests passed the interpreter in by hand and did not see it.
+
+**Repaired.** The check starts `.venv\Scripts\python.exe` of the runtime; without it Setup logs that the check could not
+run. The worker reports each chosen component as checked now, still valid, no suitable card or not remembered, and Setup
+logs "passed" only when all are checked or still valid. A Python that cannot check is an error, not a PC without a card.
+Run with the installer's own lines, the installed runtime and models (read only) and an empty state folder: 36.8 s, both
+checked (133.6 and 119.5 dB), then a 20 s Vocals HQ and De-Reverb run both reported `skipped_verified_earlier`. The
+second check took 3.8 s and checked nothing. No installed file changed. The log line "(0 of 0): verifying" at the start
+of the component step is gone.
 
 **Remembered check.** The Windows build is now used without the monthly patch number.
 
@@ -235,9 +250,9 @@ Against a processor run of the whole song: 115.2 dB (vocals) and 124.9 dB (instr
 
 Whether 2x sounds the same is for a listening test; the numbers say the difference on the song is not small.
 
-**Found, not fixed.** The fallback output check writes paths in the Windows code page but counts UTF-8 bytes, so a
-path with a letter such as "é" makes REAPER refuse Vocals HQ and De-Reverb stems. The new route writes UTF-8 and is
-not affected; the fallback still is.
+**Fallback output check.** It wrote paths in the Windows code page but counted UTF-8 bytes, so a path with a letter
+such as "é" made REAPER refuse good Vocals HQ and De-Reverb stems, and a letter outside the code page made the check
+fail. Reproduced, and it writes UTF-8 now. The worker's own answer was already UTF-8.
 
 ## Automated tests
 
@@ -315,6 +330,21 @@ Linux (Ubuntu 24.04, WSL2) full suite at `77de7fa` against `ef62e1b`: 5110 passe
 5074, 427 and 239. No new failure and no other failure message; the four extra skips are the new installer tests,
 which need Windows PowerShell.
 
+### Setup check repair
+
+The test files that name the installer, the worker or the output validator (81 files), compared by test id and failure
+message with `d662ea6`. No WSL distribution was installed during the Windows runs.
+
+| | `d662ea6` | Repair |
+|---|---|---|
+| Windows: passed / failed / skipped | 1920 / 416 / 113 | 1938 / 415 / 113 |
+| Linux: passed / failed / skipped | 2402 / 141 / 150 | 2410 / 141 / 159 |
+
+No new failure and no other failure message on either system. The Windows run broke off inside pytest on both commits
+(a Python 3.11 traceback formatting error); the remaining 22 files were run again with `--tb=native`. The one Windows
+test that passes now and failed before is a scheduler test that this repair does not touch. The nine extra Linux skips
+need Windows PowerShell. The Python 3.12 module: 149 passed, 35 skipped on both.
+
 ## Limitations
 
 - Only the RX 9070 was tested as a discrete card. Other Radeon RX cards are allowed but untested.
@@ -346,8 +376,8 @@ which need Windows PowerShell.
 - Linux and macOS in use. Shared code changed, including the model download. The automated tests ran on Linux, but
   nothing was processed there with real models, and nothing ran on macOS.
 - The installers are unsigned.
-- The graphics card check inside the real installer (page text, Cancel, time limit). Its code was run with stand-ins
-  and the worker with the real models.
+- The repaired graphics card check in a real run of the installer, and its page text, Cancel and time limit there. The
+  installer's lines were run with stand-ins, and with the real runtime and models outside the installer.
 - The new attention interval on any card but the RX 9070, and the speed gains on another computer.
 
 ## Open before release
