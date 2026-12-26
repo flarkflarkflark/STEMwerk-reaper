@@ -36,14 +36,14 @@ Diese Installer sollen die Einrichtung fuer ihre Ziel-Runtime vollstaendig offli
 
 ## Naechste Schritte
 
-1. Starte REAPER.
+1. Waehle auf der letzten Seite von Setup `REAPER öffnen`. STEMwerk fuegt seine Aktionen hinzu, fragt einmal nach einer Werkzeugleiste und prueft die Installation. Ist REAPER noch nicht installiert, heisst die Schaltflaeche `REAPER herunterladen`.
 2. Wenn die `STEMwerk`-Aktionen bereits sichtbar sind, fuehre `STEMwerk: Setup` aus, wenn du die Runtime pruefen willst.
 3. Der Komponentenbildschirm prueft die Installation beim Oeffnen; mit `Aktualisieren` pruefst du erneut.
 4. Starte `Stemwerk: Main` aus dem Actions-Menue fuer die normale Nutzung.
 5. Wenn `STEMwerk`-Aktionen fehlen, oeffne `Actions -> Show action list -> ReaScript: Add...`.
 6. Bevorzugter Helfer fuer die einmalige Registrierung:
    `C:\Users\<Username>\AppData\Roaming\REAPER\Scripts\STEMwerk-reaper\STEMwerk_Setup_Toolbar.lua`
-7. Dieser Helfer registriert die normalen STEMwerk-Aktionen in REAPER. Wenn du nur die Aktionen brauchst, kannst du den spaeteren Toolbar-Dialog abbrechen.
+7. Dieser Helfer registriert die normalen STEMwerk-Aktionen in REAPER. Wenn du nur die Aktionen brauchst, waehle bei der Frage zur Werkzeugleiste `Nicht jetzt`.
 
 ## Komponenten
 

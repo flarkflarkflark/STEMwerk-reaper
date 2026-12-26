@@ -8,6 +8,7 @@
 //   /PREVIEWOUTCOME=ok|failed|cancelled
 //   /PREVIEWDETAILS=1             opens "Show details"
 //   /PREVIEWGPU=name|bytes;...    graphics cards to report instead of the real ones
+//   /PREVIEWREAPER=missing|old    the last page as without (a new enough) REAPER
 
 var
   PreviewPageId, PreviewTimerId: Integer;

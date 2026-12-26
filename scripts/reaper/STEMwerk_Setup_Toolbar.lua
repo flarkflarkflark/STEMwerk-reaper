@@ -2,7 +2,8 @@
 -- @author flarkAUDIO <flarkaudio@pm.me>
 -- @version 2.3.1.3
 -- @changelog
---   Adds/refreshes STEMwerk scripts in the Action List and guides toolbar setup.
+--   Adds/refreshes STEMwerk scripts in the Action List and offers the STEMwerk toolbar.
+--   One question in a STEMwerk window, then a component check in the background.
 --   Registers the dedicated "Stemwerk: Explode Takes (In Place)" quick action.
 --   Also registers "Stemwerk: Drum Kit Split" without adding it to the default toolbar.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
@@ -21,30 +22,6 @@ end
 local function debugConsole(text)
     if not (isDebugEnabled() and reaper and reaper.ShowConsoleMsg) then return end
     reaper.ShowConsoleMsg("[STEMwerk Toolbar Setup] " .. tostring(text or "") .. "\n")
-end
-
-local function hr()
-    return "------------------------------------------------------------"
-end
-
-local function section(title, body)
-    return "[" .. tostring(title or "") .. "]\n" .. tostring(body or "")
-end
-
-local function joinBlocks(...)
-    local blocks = {...}
-    local out = {}
-    for i = 1, #blocks do
-        local block = tostring(blocks[i] or "")
-        if block ~= "" then
-            out[#out + 1] = block
-        end
-    end
-    return table.concat(out, "\n\n")
-end
-
-local function toolbarDialogTitle(suffix)
-    return "STEMwerk Toolbar Setup" .. (suffix and (": " .. tostring(suffix)) or "")
 end
 
 local function getScriptDir()
@@ -229,19 +206,6 @@ local toolbarIcons = {
     },
 }
 
-local recommendedToolbarOrder = {
-    "1. Setup -> STEMwerk-SETUP.lua -> stemwerk_setup.png",
-    "2. STEMwerk -> STEMwerk.lua -> stemwerk_main.png",
-    "3. separator",
-    "4. All Stems -> STEMwerk_All_Stems.lua -> stemwerk_all_stems.png",
-    "5. Vocals Only -> STEMwerk_Vocals_Only.lua -> stemwerk_vocals_only.png",
-    "6. Drums Only -> STEMwerk_Drums_Only.lua -> stemwerk_drums_only.png",
-    "7. Bass Only -> STEMwerk_Bass_Only.lua -> stemwerk_bass_only.png",
-    "8. Karaoke -> STEMwerk_Karaoke.lua -> stemwerk_karaoke.png",
-    "9. separator",
-    "10. Explode Takes -> STEMwerk_Explode_Takes.lua -> stemwerk_explode_takes.png",
-}
-
 local toolbarEntries = {
     {script = "STEMwerk-SETUP.lua", label = "Setup", icon = "stemwerk_setup.png"},
     {script = "STEMwerk.lua", label = "STEMwerk", icon = "stemwerk_main.png"},
@@ -373,20 +337,6 @@ local function backupMenuFile(menuPath)
     return true, backupPath
 end
 
-local function replaceSection(lines, targetSection, replacementLines)
-    local out = {}
-    for i = 1, targetSection.first - 1 do
-        out[#out + 1] = lines[i]
-    end
-    for _, line in ipairs(replacementLines) do
-        out[#out + 1] = line
-    end
-    for i = targetSection.last + 1, #lines do
-        out[#out + 1] = lines[i]
-    end
-    return out
-end
-
 local function appendSection(lines, replacementLines)
     local out = {}
     for i = 1, #lines do
@@ -440,59 +390,26 @@ local function buildToolbarWritePlan(actionMap)
     }
 end
 
-local function writeStemwerkToolbar(actionMap)
-    local planOk, plan = buildToolbarWritePlan(actionMap)
-    if not planOk then return false, plan end
-
-    local confirmText = joinBlocks(
-        "STEMwerk Toolbar Setup\n" .. hr(),
-        section("Ready to update toolbar", "A dedicated STEMwerk toolbar section will be created or updated in REAPER."),
-        section("Details", "Toolbar slot: Floating toolbar " .. tostring(plan.slot) .. "\nTarget file: reaper-menu.ini"),
-        section("Choose action", "Yes = create/update dedicated STEMwerk toolbar\nNo = close without changes\nCancel = close without changes")
-    )
-    local confirm = msgBox(toolbarDialogTitle("Create Toolbar"), confirmText, 3)
-    if confirm ~= 6 then
-        return false, "Toolbar creation skipped by user."
-    end
-
-    if plan.existing then
-        local replace = msgBox(
-            toolbarDialogTitle("Existing Toolbar"),
-            "A dedicated STEMwerk toolbar already exists in slot " .. tostring(plan.slot) ..
-            ".\n\nReplace only that STEMwerk toolbar section?\n\nYes = replace\nNo = leave unchanged",
-            4
-        )
-        if replace ~= 6 then
-            return false, "Existing STEMwerk toolbar left unchanged."
-        end
-    end
-
-    debugConsole("Toolbar write plan: slot=" .. tostring(plan.slot) .. " existing=" .. tostring(plan.existing) .. " menuPath=" .. tostring(plan.menuPath))
+-- Adds the toolbar in a free slot; an existing STEMwerk toolbar is never changed.
+local function writeStemwerkToolbar(plan)
+    if plan.existing then return false, "a STEMwerk toolbar already exists" end
 
     local backupOk, backupInfo = backupMenuFile(plan.menuPath)
     if not backupOk then
         return false, backupInfo
     end
 
-    local outputLines
-    if plan.existing then
-        outputLines = replaceSection(plan.lines, plan.existing, plan.sectionLines)
-    else
-        outputLines = appendSection(plan.lines, plan.sectionLines)
+    if not writeFile(plan.menuPath, joinLines(appendSection(plan.lines, plan.sectionLines))) then
+        return false, "failed to write " .. tostring(plan.menuPath)
     end
 
-    if not writeFile(plan.menuPath, joinLines(outputLines)) then
-        return false, "Failed to write toolbar section to:\n" .. tostring(plan.menuPath)
-    end
+    return true, backupInfo and ("backup: " .. backupInfo) or "no reaper-menu.ini existed yet"
+end
 
-    local backupLine = backupInfo and ("Backup created:\n" .. backupInfo)
-        or "No reaper-menu.ini existed yet; nothing to back up."
-    local result =
-        backupLine ..
-        "\n\nToolbar slot:\nFloating toolbar " .. tostring(plan.slot) ..
-        "\n\nOpen in REAPER via:\nView -> Floating toolbar " .. tostring(plan.slot) ..
-        "\n\nIf it does not appear immediately, restart REAPER."
-    return true, result, plan.existing
+-- REAPER's "Toolbar: Open/close toolbar N" actions for the floating toolbars.
+local function toolbarCommand(slot)
+    if slot <= 8 then return 41678 + slot end
+    return 41927 + slot
 end
 
 local function installToolbarIcons()
@@ -535,110 +452,151 @@ local function installToolbarIcons()
     return true, toolbarRoot, installed
 end
 
+-- The actions are always registered first.
 local scriptsOk, scriptsErr, actionMap = registerScripts()
 if not scriptsOk then
     msgBox(
-        toolbarDialogTitle(),
-        joinBlocks(
-            "STEMwerk Toolbar Setup\n" .. hr(),
-            section("Setup failed", tostring(scriptsErr)),
-            section("What you can do", "Open Actions -> ReaScript and reload the STEMwerk scripts, then run this setup again.")
-        ),
+        "STEMwerk Toolbar Setup",
+        "Setup failed: " .. tostring(scriptsErr) ..
+        "\n\nOpen Actions -> ReaScript and reload the STEMwerk scripts, then run this setup again.",
         0
     )
     return
 end
 
-local installOk, installInfo = installToolbarIcons()
-local installSummary
-if installOk then
-    installSummary =
-        "Toolbar icon strips installed to:\n" .. installInfo ..
-        "\n- 1x: stemwerk_*.png in toolbar_icons" ..
-        "\n- 200%: matching names in 200/ (180x60 strips)" ..
-        "\n- compatibility alias: toolbar_6stem.png"
-else
-    installSummary =
-        "Toolbar icon install skipped:\n" .. tostring(installInfo) ..
-        "\n\nYou can still use the shipped strip files manually from:\n" ..
-        toolbarAssetDir .. pathSep .. "strips_90x30\n" ..
-        toolbarAssetDir .. pathSep .. "strips_180x60\n\n" ..
-        "Optional individual icons are also available under:\n" ..
-        toolbarAssetDir .. pathSep .. "single"
-end
-
-local toolbarOrderSummary =
-    "Recommended dedicated STEMwerk toolbar order:\n" ..
-    table.concat(recommendedToolbarOrder, "\n") ..
-    "\n\nManual add steps:\n" ..
-    "1) Open Actions -> Show action list\n" ..
-    "2) Filter for 'STEMwerk:'\n" ..
-    "3) Add actions to a toolbar in the order above\n" ..
-    "4) Assign the installed icon filenames in Customize Toolbar"
-
-if not installOk then
-    debugConsole("Icon install details: " .. tostring(installInfo))
-    msgBox(
-        toolbarDialogTitle(),
-        joinBlocks(
-            "STEMwerk Toolbar Setup\n" .. hr(),
-            section("Status", installSummary),
-            section("Result", "Dedicated toolbar creation was skipped because required icon strips were not installed.\nNo toolbar config was written."),
-            section("Manual setup", toolbarOrderSummary)
-        ),
-        0
-    )
-    return
-end
-
-local flowText =
-    joinBlocks(
-        "STEMwerk Toolbar Setup\n" .. hr(),
-        section("Status", "Scripts are registered and toolbar icon strips are ready.\n\n" .. installSummary),
-        section("Choose setup mode", "Yes = create/update dedicated STEMwerk toolbar\nNo = show manual toolbar instructions\nCancel = close (icons are already installed; toolbar unchanged)")
-    )
-
-local flowChoice = msgBox(toolbarDialogTitle(), flowText, 3)
-
-if flowChoice == 6 then
-    local toolbarOk, toolbarInfo, updatedExisting = writeStemwerkToolbar(actionMap)
-    if toolbarOk then
-        local existingUpdateLine = updatedExisting and "\n\nExisting STEMwerk toolbar was updated." or ""
-        msgBox(
-            toolbarDialogTitle("Toolbar Created"),
-            joinBlocks(
-                "STEMwerk Toolbar Setup\n" .. hr(),
-                section("Result", "Toolbar setup completed successfully.\n\nYour toolbar actions and icon-strip assignments are now ready."),
-                section("Toolbar location", "Open in REAPER: View -> Floating toolbar"),
-                section("Backup", "If reaper-menu.ini already existed, a backup of it was created before writing."),
-                section("Recommended order", table.concat(recommendedToolbarOrder, "\n"))
-            ) .. existingUpdateLine .. (isDebugEnabled() and "\n\nTechnical details were written to the REAPER console." or ""),
-            0
-        )
-        debugConsole(toolbarInfo)
+local plan
+local iconsOk, iconsInfo = installToolbarIcons()
+if iconsOk then
+    debugConsole("toolbar icons installed to " .. tostring(iconsInfo))
+    local planOk, planInfo = buildToolbarWritePlan(actionMap)
+    if planOk then
+        plan = planInfo
+        debugConsole("toolbar slot " .. tostring(plan.slot) .. " in " .. plan.menuPath ..
+            (plan.existing and " (already there)" or ""))
     else
-        debugConsole("Toolbar write failed/skipped: " .. tostring(toolbarInfo))
-        msgBox(
-            toolbarDialogTitle("Toolbar Not Written"),
-            joinBlocks(
-                "STEMwerk Toolbar Setup\n" .. hr(),
-                section("Result", tostring(toolbarInfo)),
-                section("Safety", "No random toolbar sections were modified."),
-                section("Manual setup", toolbarOrderSummary),
-                section("What you can do", "Retry this setup, or configure toolbar actions manually from the Action List.")
-            ),
-            0
-        )
+        debugConsole("no toolbar: " .. tostring(planInfo))
     end
-elseif flowChoice == 7 then
-    msgBox(
-        toolbarDialogTitle("Manual Toolbar Setup"),
-        joinBlocks(
-            "STEMwerk Toolbar Setup\n" .. hr(),
-            section("Manual setup", "1) Open Action List\n2) Search for STEMwerk\n3) Add the actions to your toolbar\n4) Assign icons from REAPER Data/toolbar_icons (use 200/ for hiDPI/retina; single/ icons are optional for custom/manual use)."),
-            section("Recommended order", table.concat(recommendedToolbarOrder, "\n")),
-            section("Tip", "Run 'STEMwerk: Setup' if separation fails or components are missing.")
-        ),
-        0
-    )
+else
+    debugConsole("toolbar icons not installed: " .. tostring(iconsInfo))
+end
+
+local internalDir = scriptDir .. "_internal" .. pathSep
+local notice = dofile(internalDir .. "STEMwerk_Notice.lua")
+local tr = notice.load(internalDir)
+local quickCheck = dofile(internalDir .. "STEMwerk_Quick_Check.lua")
+
+local hasToolbar = plan ~= nil and plan.existing ~= nil
+local state = (plan and not plan.existing) and "question" or "checking"
+local restartNeeded, addFailed, job = false, false, nil
+
+local function addToolbar()
+    local ok, info = writeStemwerkToolbar(plan)
+    debugConsole("toolbar: " .. tostring(info))
+    if not ok then
+        addFailed = true
+        return
+    end
+    hasToolbar = true
+    -- REAPER reads a toolbar it has not shown yet when it opens it. A slot that is
+    -- already open keeps what it had until REAPER starts again.
+    local command = toolbarCommand(plan.slot)
+    if reaper.GetToggleCommandState and reaper.Main_OnCommand and reaper.GetToggleCommandState(command) ~= 1 then
+        reaper.Main_OnCommand(command, 0)
+    else
+        restartNeeded = true
+    end
+end
+
+local function actionName()
+    local command = actionMap["STEMwerk.lua"].commandId
+    local name = reaper.kbd_getTextFromCmd and reaper.SectionFromUniqueID
+        and reaper.kbd_getTextFromCmd(command, reaper.SectionFromUniqueID(0))
+    return (name and name ~= "") and name or "Script: STEMwerk.lua"
+end
+
+local function hintLines()
+    local lines = {}
+    if addFailed then lines[#lines + 1] = tr("notice_toolbar_failed") end
+    if restartNeeded then lines[#lines + 1] = tr("notice_toolbar_restart") end
+    lines[#lines + 1] = hasToolbar and tr("notice_ready_icon")
+        or string.format(tr("notice_ready_action"), actionName())
+    return lines
+end
+
+local function openComponents()
+    if reaper.Main_OnCommand then reaper.Main_OnCommand(actionMap["STEMwerk-SETUP.lua"].commandId, 0) end
+end
+
+local function content()
+    if state == "question" then
+        return { title = tr("notice_toolbar_question"), lines = {}, buttons = {
+            { id = "add", label = tr("notice_toolbar_add"), primary = true },
+            { id = "later", label = tr("notice_not_now") } } }
+    end
+    if state == "checking" then
+        -- The window already carries the name; no second headline here.
+        return { title = "", lines = { tr("notice_checking") }, buttons = {}, busy = true }
+    end
+    -- "unchecked": no background check on this system, so nothing is claimed about it.
+    return { title = state == "ready" and tr("notice_ready_title") or "", lines = hintLines(), buttons = {
+        { id = "close", label = tr("notice_close"), primary = true },
+        { id = "components", label = tr("notice_show_components") } } }
+end
+
+local function startCheck(window)
+    state = "checking"
+    if not tostring(reaper.GetOS and reaper.GetOS() or ""):match("^Win") then
+        state = "unchecked"
+        return
+    end
+    job = quickCheck.start(internalDir)
+    if not job then
+        debugConsole("component check: nothing installed to check")
+        window.close()
+        openComponents()
+    end
+end
+
+local started = false
+local function tick(window)
+    if state ~= "checking" then return end
+    if not started then
+        started = true
+        startCheck(window)
+        return
+    end
+    if not job then return end
+    local result = quickCheck.poll(job)
+    if not result then return end
+    job = nil
+    if quickCheck.allReady(result, dofile(internalDir .. "STEMwerk_Setup_Model.lua")) then
+        state = "ready"
+    else
+        debugConsole("component check: " .. tostring(result.reason or "a component is not ready"))
+        window.close()
+        openComponents()
+    end
+end
+
+local function choose(id, window)
+    if state == "question" then
+        if id == nil then return end
+        if id == "add" then addToolbar() end
+        state = "checking"
+        return
+    end
+    if job then
+        quickCheck.stop(job)
+        job = nil
+    end
+    window.close()
+    if id == "components" then openComponents() end
+end
+
+if not notice.open({ content = content, choose = choose, tick = tick }) then
+    -- No window can be drawn: the question and the result as plain REAPER boxes.
+    if state == "question" and notice.plain(content()) == "add" then addToolbar() end
+    if hasToolbar or addFailed then
+        notice.plain({ title = "", lines = hintLines(), buttons = { { id = "close" } } })
+    end
 end

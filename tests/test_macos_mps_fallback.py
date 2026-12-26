@@ -284,13 +284,13 @@ def test_lua_and_i18n_expose_user_facing_apple_mps_labels_without_experimental_c
     assert "Apple MPS (Experimental)" not in languages
     assert "Apple MPS (Experimenteel)" not in languages
     assert "Apple MPS (Experimentell)" not in languages
-    assert "On Apple Silicon, Auto uses Apple MPS for normal stems." in languages
-    assert "Op Apple Silicon gebruikt Auto Apple MPS voor normale stems." in languages
-    assert "Auf Apple Silicon verwendet Auto Apple MPS für normale Stems." in languages
-    assert "Use Apple MPS on Apple Silicon. Recommended for normal stems." in languages
-    assert "Gebruik Apple MPS op Apple Silicon. Aanbevolen voor normale stems." in languages
-    assert "Apple MPS auf Apple Silicon verwenden. Empfohlen fuer normale Stems." not in languages
-    assert "Apple MPS auf Apple Silicon verwenden. Empfohlen für normale Stems." in languages
+    assert "On Apple Silicon, Auto uses Apple MPS for Stem Split." in languages
+    assert "Op Apple Silicon gebruikt Auto Apple MPS voor Stem Split." in languages
+    assert "Auf Apple Silicon verwendet Auto Apple MPS für Stem Split." in languages
+    assert "Use Apple MPS on Apple Silicon. Recommended for Stem Split." in languages
+    assert "Gebruik Apple MPS op Apple Silicon. Aanbevolen voor Stem Split." in languages
+    assert "Apple MPS auf Apple Silicon verwenden. Empfohlen fuer Stem Split." not in languages
+    assert "Apple MPS auf Apple Silicon verwenden. Empfohlen für Stem Split." in languages
     assert "MPS/CPU" not in "\n".join(
         line for line in languages.splitlines() if "device_auto_desc" in line
     )

@@ -40,14 +40,14 @@ These installers are intended to complete setup fully offline from bundled wheel
 
 ## What to do next
 
-1. Start REAPER.
+1. Choose `Open REAPER` on the last page of Setup. STEMwerk adds its actions, asks once whether to add a toolbar, and checks the installation. If REAPER is not installed yet, the button reads `Get REAPER`.
 2. If `STEMwerk` actions are already visible, run `STEMwerk: Setup` if you want to check the runtime.
 3. The component screen checks the installation when it opens; use `Refresh` to check again.
 4. Run `Stemwerk: Main` from the Actions menu for normal use.
 5. If `STEMwerk` actions are missing, open `Actions -> Show action list -> ReaScript: Add...`.
 6. Preferred one-time registration helper:
    `C:\Users\<Username>\AppData\Roaming\REAPER\Scripts\STEMwerk-reaper\STEMwerk_Setup_Toolbar.lua`
-7. That helper registers the normal STEMwerk actions inside REAPER. If you only need the actions, you can cancel the later toolbar prompt.
+7. That helper registers the normal STEMwerk actions inside REAPER. If you only need the actions, choose `Not now` when it asks about the toolbar.
 
 ## Components
 

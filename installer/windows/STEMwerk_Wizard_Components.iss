@@ -913,6 +913,8 @@ begin
   end;
 end;
 
+procedure FinishedNextClick; forward;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   Dir: string;
@@ -957,6 +959,8 @@ begin
       end;
     end;
   end
+  else if CurPageID = wpFinished then
+    FinishedNextClick
   else if (CurPageID = wpReady) and NothingToChange then
   begin
     // Leave without running the installation: nothing on this computer changes.

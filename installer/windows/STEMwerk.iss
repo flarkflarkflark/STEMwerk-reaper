@@ -1648,8 +1648,8 @@ begin
   begin
     ComponentW := (CW * 55) div 100;
     SystemW := CW - ComponentW;
-    NameW := (ComponentW * 39) div 100;
-    StatusW := (ComponentW * 26) div 100;
+    NameW := (ComponentW * 38) div 100;
+    StatusW := (ComponentW * 30) div 100;
     SystemNameW := (SystemW * 44) div 100;
     FinishedComponentsHeading.Left := L;
     FinishedComponentsHeading.Top := y;

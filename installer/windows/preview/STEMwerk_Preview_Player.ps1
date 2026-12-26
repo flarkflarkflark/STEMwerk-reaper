@@ -30,6 +30,13 @@ function Write-Atomic([string]$Path, [string]$Text) {
     }
 }
 
+function Add-LogLine([string]$Text) {
+    # The page reads the log while it is written; try again when it is in use.
+    for ($i = 0; $i -lt 20; $i++) {
+        try { [IO.File]::AppendAllText($logFile, $Text + "`r`n", $utf8); return } catch { Start-Sleep -Milliseconds 25 }
+    }
+}
+
 $progress = [ordered]@{}
 $name = ""
 $lines = New-Object System.Collections.Generic.List[string]
@@ -49,7 +56,7 @@ foreach ($block in $blocks) {
     if (Test-Path -LiteralPath (Join-Path $state "installer_cancel.flag")) { $Outcome = "cancelled"; break }
     foreach ($line in $block[1]) {
         if ($line.StartsWith("log: ")) {
-            [IO.File]::AppendAllText($logFile, $line.Substring(5) + "`r`n", $utf8)
+            Add-LogLine $line.Substring(5)
         } else {
             $key, $value = $line -split "=", 2
             $progress[$key] = $value

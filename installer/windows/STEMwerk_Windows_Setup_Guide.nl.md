@@ -36,14 +36,14 @@ Deze installers zijn bedoeld om volledig offline te kunnen afronden met alleen d
 
 ## Wat je nu doet
 
-1. Start REAPER.
+1. Kies `Open REAPER` op de laatste pagina van Setup. STEMwerk voegt zijn acties toe, vraagt één keer of je een werkbalk wilt en controleert de installatie. Staat REAPER er nog niet, dan heet de knop `REAPER downloaden`.
 2. Als de `STEMwerk`-acties al zichtbaar zijn, voer dan `STEMwerk: Setup` uit als je de runtime wilt controleren.
 3. Het onderdelenscherm controleert de installatie bij het openen; met `Vernieuwen` controleer je opnieuw.
 4. Start `Stemwerk: Main` vanuit het Actions-menu voor normaal gebruik.
 5. Als `STEMwerk`-acties ontbreken, open dan `Actions -> Show action list -> ReaScript: Add...`.
 6. Voorkeurshelper voor eenmalige registratie:
    `C:\Users\<Username>\AppData\Roaming\REAPER\Scripts\STEMwerk-reaper\STEMwerk_Setup_Toolbar.lua`
-7. Die helper registreert de normale STEMwerk-acties in REAPER. Als je alleen de acties nodig hebt, kun je de latere toolbar-prompt annuleren.
+7. Die helper registreert de normale STEMwerk-acties in REAPER. Als je alleen de acties nodig hebt, kies dan `Nu niet` bij de vraag over de werkbalk.
 
 ## Onderdelen
 

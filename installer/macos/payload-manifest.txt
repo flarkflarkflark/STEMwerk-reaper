@@ -154,6 +154,8 @@ scripts/reaper/vendor/wheels/darwin-x86_64-cp312/samplerate-0.1.0-py3-none-macos
 scripts/reaper/vendor/wheels/darwin-x86_64-cp312/stemwerk_core-0.1.1-py3-none-any.whl	vendor/wheels/darwin-x86_64-cp312/stemwerk_core-0.1.1-py3-none-any.whl
 scripts/reaper/_internal/STEMwerk_Setup_Components.lua	_internal/STEMwerk_Setup_Components.lua
 scripts/reaper/_internal/STEMwerk_Setup_Model.lua	_internal/STEMwerk_Setup_Model.lua
+scripts/reaper/_internal/STEMwerk_Notice.lua	_internal/STEMwerk_Notice.lua
+scripts/reaper/_internal/STEMwerk_Quick_Check.lua	_internal/STEMwerk_Quick_Check.lua
 scripts/reaper/_internal/stemwerk_components.json	_internal/stemwerk_components.json
 scripts/reaper/_internal/stemwerk_component_setup.py	_internal/stemwerk_component_setup.py
 scripts/reaper/_internal/stemwerk_core_models.json	_internal/stemwerk_core_models.json

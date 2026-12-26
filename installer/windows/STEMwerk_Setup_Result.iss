@@ -1,10 +1,17 @@
 // The last page: what happened in plain words. The technical summary of the
 // Finished page (FillFinishedPage, LayoutFinishedPage) is behind "Show details".
 
+const
+  ReaperFound = 0;
+  ReaperMissing = 1;
+  ReaperOld = 2;
+
 var
   RsTitle, RsText, RsSaved, RsDetailsLink, RsGuideLink: TNewStaticText;
-  RsRetryButton, RsSupportButton: TNewButton;
-  RsDetailsOpen: Boolean;
+  RsRetryButton, RsSupportButton, RsCloseButton: TNewButton;
+  RsDetailsOpen, RsJustClose: Boolean;
+  RsReaperExe: string;
+  RsReaperState: Integer;
 
 function ResultCancelled: Boolean;
 begin
@@ -291,6 +298,119 @@ begin
   RsGuideLink.OnClick := @ResultGuideClick;
 end;
 
+function ReaperExeIn(const Folder: string): string;
+begin
+  Result := '';
+  if (Folder <> '') and FileExists(AddBackslash(Folder) + 'reaper.exe') then
+    Result := AddBackslash(Folder) + 'reaper.exe';
+end;
+
+// REAPER records its own folder, also when it is not under Program Files.
+function RegisteredReaper(const RootKey: Integer): string;
+var
+  Folder: string;
+begin
+  Result := '';
+  if RegQueryStringValue(RootKey, 'SOFTWARE\REAPER', '', Folder) then
+    Result := ReaperExeIn(Folder);
+  if (Result = '') and RegQueryStringValue(RootKey,
+     'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\REAPER', 'InstallLocation', Folder) then
+    Result := ReaperExeIn(Folder);
+end;
+
+// A portable REAPER chosen on the folder page wins.
+function FindReaperExe: string;
+begin
+  Result := ReaperExeIn(ReaperDirPage.Values[0]);
+  if Result = '' then
+    Result := RegisteredReaper(HKCU);
+  if (Result = '') and IsWin64 then
+    Result := RegisteredReaper(HKLM64);
+  if Result = '' then
+    Result := RegisteredReaper(HKLM32);
+  if (Result = '') and IsWin64 then
+    Result := ReaperExeIn(ExpandConstant('{commonpf64}\REAPER (x64)'));
+  if (Result = '') and IsWin64 then
+    Result := ReaperExeIn(ExpandConstant('{commonpf64}\REAPER'));
+  if Result = '' then
+    Result := ReaperExeIn(ExpandConstant('{commonpf32}\REAPER'));
+end;
+
+function ReaperTooOld(const Exe: string): Boolean;
+var
+  VersionMS, VersionLS: Cardinal;
+begin
+  Result := GetVersionNumbers(Exe, VersionMS, VersionLS) and ((VersionMS shr 16) < 7);
+end;
+
+procedure FindReaper;
+begin
+  RsReaperExe := FindReaperExe;
+  if RsReaperExe = '' then
+    RsReaperState := ReaperMissing
+  else if ReaperTooOld(RsReaperExe) then
+    RsReaperState := ReaperOld
+  else
+    RsReaperState := ReaperFound;
+#ifdef StemwerkPreview
+  if ExpandConstant('{param:PREVIEWREAPER|}') = 'missing' then
+    RsReaperState := ReaperMissing
+  else if ExpandConstant('{param:PREVIEWREAPER|}') = 'old' then
+    RsReaperState := ReaperOld;
+#endif
+end;
+
+// The main button of a successful installation (called from NextButtonClick).
+procedure FinishedNextClick;
+var
+  ErrorCode: Integer;
+  Script: string;
+begin
+  if not BootstrapSucceeded or RsJustClose or WizardSilent then
+    Exit;
+#ifndef StemwerkPreview
+  if RsReaperState <> ReaperFound then
+    ShellExecAsOriginalUser('open', 'https://www.reaper.fm/download.php', '', '',
+      SW_SHOWNORMAL, ewNoWait, ErrorCode)
+  else
+  begin
+    Script := ExpandConstant('{app}\STEMwerk_Setup_Toolbar.lua');
+    // -nonewinst: an open REAPER runs the script itself. No second copy is
+    // started and the open project stays as it is.
+    if not ExecAsOriginalUser(RsReaperExe, '-nonewinst "' + Script + '"', ExtractFileDir(RsReaperExe),
+       SW_SHOWNORMAL, ewNoWait, ErrorCode) then
+      SuppressibleMsgBox(SysErrorMessage(ErrorCode), mbError, MB_OK, IDOK);
+  end;
+#endif
+end;
+
+// Leaves Setup without starting anything.
+procedure CloseWithoutReaperClick(Sender: TObject);
+begin
+  RsJustClose := True;
+  WizardForm.NextButton.OnClick(WizardForm.NextButton);
+end;
+
+procedure ShowReaperButtons;
+begin
+  if RsReaperState = ReaperFound then
+    WizardForm.NextButton.Caption := LText('Open REAPER', 'Open REAPER', 'REAPER öffnen')
+  else
+    WizardForm.NextButton.Caption := LText('Get REAPER', 'REAPER downloaden', 'REAPER herunterladen');
+  // These captions are longer than the standard button holds.
+  WizardForm.NextButton.SetBounds(WizardForm.NextButton.Left + WizardForm.NextButton.Width - ScaleX(150),
+    WizardForm.NextButton.Top, ScaleX(150), WizardForm.NextButton.Height);
+  if RsCloseButton = nil then
+  begin
+    RsCloseButton := TNewButton.Create(WizardForm);
+    RsCloseButton.Parent := WizardForm;
+    RsCloseButton.Caption := LText('Close', 'Sluiten', 'Schließen');
+    RsCloseButton.OnClick := @CloseWithoutReaperClick;
+  end;
+  RsCloseButton.SetBounds(WizardForm.NextButton.Left - ScaleX(108), WizardForm.NextButton.Top,
+    ScaleX(100), WizardForm.NextButton.Height);
+end;
+
 // The header above the summary. It also says where the summary may start.
 procedure ShowResultPage;
 var
@@ -310,7 +430,15 @@ begin
   if BootstrapSucceeded then
   begin
     RsTitle.Caption := LText('STEMwerk is ready', 'STEMwerk is klaar', 'STEMwerk ist bereit');
-    RsText.Caption := LText('Open REAPER to get started.', 'Open REAPER om te beginnen.', 'Öffne REAPER, um loszulegen.');
+    FindReaper;
+    if RsReaperState = ReaperFound then
+      RsText.Caption := LText('Open REAPER to get started.', 'Open REAPER om te beginnen.', 'Öffne REAPER, um loszulegen.')
+    else if RsReaperState = ReaperOld then
+      RsText.Caption := LText('STEMwerk needs REAPER 7.0 or newer.', 'STEMwerk heeft REAPER 7.0 of nieuwer nodig.',
+        'STEMwerk benötigt REAPER 7.0 oder neuer.')
+    else
+      RsText.Caption := LText('STEMwerk is installed and waits for REAPER.',
+        'STEMwerk is geïnstalleerd en wacht op REAPER.', 'STEMwerk ist installiert und wartet auf REAPER.');
     Color := RGBColor(100, 255, 150);
   end
   else if ResultCancelled then
@@ -350,14 +478,24 @@ begin
     // Room for this text is only taken once there is something to say.
     RsSaved.SetBounds(L, Y, W, ScaleY(30));
   end;
+  // The link to the setup guide sits in the page: the button row has no room
+  // for it next to the two buttons of a successful installation.
+  RsGuideLink.Visible := BootstrapSucceeded;
+  if BootstrapSucceeded then
+  begin
+    RsGuideLink.Parent := WizardForm.FinishedPage;
+    RsGuideLink.Left := L;
+    RsGuideLink.Top := Y;
+    Y := Y + RsGuideLink.Height + ScaleY(12);
+  end;
   FinishedContentTop := Y;
 
-  RsGuideLink.Visible := BootstrapSucceeded;
   RsDetailsLink.StyleElements := RsDetailsLink.StyleElements - [seFont];
   RsDetailsLink.Font.Color := BrandTextColor(Color);
   RsGuideLink.StyleElements := RsGuideLink.StyleElements - [seFont];
   RsGuideLink.Font.Color := BrandTextColor(Color);
-  RsGuideLink.Left := RsDetailsLink.Left + ScaleX(120);
-  if not BootstrapSucceeded then
+  if BootstrapSucceeded then
+    ShowReaperButtons
+  else
     WizardForm.NextButton.Caption := LText('Close', 'Sluiten', 'Schließen');
 end;
