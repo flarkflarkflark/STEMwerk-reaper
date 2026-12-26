@@ -572,6 +572,24 @@ end
 -- What the user has to know about where the stems of this run ended up.
 local storageNotes = {}
 local noticeLines = {}
+local noteSources = {}
+
+-- A line for the result window that can follow a change of language there.
+function HELPERS.noteLine(key, detail)
+    local line = (T(key) or key) .. (detail and (" " .. detail) or "")
+    noteSources[line] = { key = key, detail = detail }
+    return line
+end
+
+function HELPERS.translateNoteLines(lines)
+    for i, line in ipairs(lines or {}) do
+        local source = noteSources[line]
+        if source then
+            lines[i] = HELPERS.noteLine(source.key, source.detail)
+            noticeLines[lines[i]] = noticeLines[line]
+        end
+    end
+end
 
 -- So the result window can set these lines apart from its statistics.
 function HELPERS.isStorageNotice(line)
@@ -586,9 +604,9 @@ function HELPERS.takeStorageNoteLines()
     local notes = storageNotes
     storageNotes = {}
     local lines = {}
-    if notes.unsaved then lines[#lines + 1] = T("stem_storage_unsaved_note") end
+    if notes.unsaved then lines[#lines + 1] = HELPERS.noteLine("stem_storage_unsaved_note") end
     if notes.failed then
-        lines[#lines + 1] = T("stem_storage_move_failed_note") .. " " .. table.concat(notes.failed, ", ")
+        lines[#lines + 1] = HELPERS.noteLine("stem_storage_move_failed_note", table.concat(notes.failed, ", "))
     end
     for _, line in ipairs(lines) do noticeLines[line] = true end
     return lines

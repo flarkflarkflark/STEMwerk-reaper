@@ -75,7 +75,8 @@ def _result_window_preamble(main_src: str) -> str:
             "function getRuntimeModeLabel() return 'Fast', '', '' end",
             "SW_LOG = { logExecResult = function() end }",
             "SOURCE_FIDELITY_NOTES = nil",
-            "HELPERS = { takeStorageNoteLines = function() return {} end, isStorageNotice = function() return false end }",
+            "HELPERS = { takeStorageNoteLines = function() return {} end, isStorageNotice = function() return false end,"
+            " noteLine = function(key) return T(key) end, translateNoteLines = function() end }",
             f"DEVICE_RUNTIME = dofile({str(DEVICES_LUA)!r})",
             f"UI_DRAW = dofile({str(UI_DRAW_LUA)!r})",
             "function _wrapTextToWidth(text, maxWidth, breakLongWords) return UI_DRAW._wrapTextToWidth(text, maxWidth, breakLongWords) end",

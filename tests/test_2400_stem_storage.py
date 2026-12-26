@@ -145,6 +145,31 @@ assert(#HELPERS.takeStorageNoteLines() == 0, "note repeated")
 """)
 
 
+def test_the_notes_follow_a_change_of_language_in_the_result_window(tmp_path):
+    """26 December 2026: the window switched to Dutch and German, the red warning stayed English."""
+    _run(tmp_path, _helpers_prelude(tmp_path, project_file="") + """
+local language = "en"
+function T(key) return language .. ":" .. key end
+local out = HELPERS.finalizeStemFiles(stems(), "Lead", "Verse", STEMS)
+local lines = HELPERS.takeStorageNoteLines()
+lines[2] = HELPERS.noteLine("fidelity_track_fx")
+lines[3] = HELPERS.noteLine("stem_storage_move_failed_note", "a.wav")
+lines[4] = "something else"
+for _, next_language in ipairs({"nl", "de", "en"}) do
+    language = next_language
+    HELPERS.translateNoteLines(lines)
+    assert(lines[1] == language .. ":stem_storage_unsaved_note", lines[1])
+    assert(HELPERS.isStorageNotice(lines[1]) and not HELPERS.isStorageNotice(lines[2]))
+    assert(lines[2] == language .. ":fidelity_track_fx", lines[2])
+    assert(lines[3] == language .. ":stem_storage_move_failed_note a.wav", lines[3])
+    assert(lines[4] == "something else")
+end
+""")
+    main = (ROOT / "scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
+    build = main[main.index("function buildResultMessageLines()"):]
+    assert build.index("HELPERS.translateNoteLines(data.fidelityNotes)") < build.index("ipairs(data.fidelityNotes")
+
+
 def test_custom_folder_works_without_a_saved_project(tmp_path):
     _run(tmp_path, _helpers_prelude(tmp_path, project_file="") + """
 SETTINGS.stemFileDestination, SETTINGS.customStemDir = "custom", CUSTOM

@@ -10041,6 +10041,7 @@ function buildResultMessageLines()
     data = attachResultRuntimeMetadata(data)
 
     -- Dynamic (retranslatable) message
+    if data.fidelityNotes then HELPERS.translateNoteLines(data.fidelityNotes) end
     local lines = {}
     local lineTips = {}
     local timeStr = string.format("%d:%02d", math.floor((data.totalTimeSec or 0) / 60), (data.totalTimeSec or 0) % 60)
@@ -18889,7 +18890,7 @@ function sourceFidelityNoteLines()
         local key = keys[code] or "fidelity_generic"
         if not seen[key] then
             seen[key] = true
-            lines[#lines + 1] = T(key)
+            lines[#lines + 1] = HELPERS.noteLine(key)
         end
         SW_LOG.logExecResult("source_fidelity_note=" .. tostring(code), nil, "")
     end
@@ -19990,7 +19991,7 @@ function processStemsResult(stems)
         end
         local plusNotes = sourceFidelityNoteLines()
         if queue and queue.contract and #queue.contract.suppressed > 0 then
-            plusNotes[#plusNotes + 1] = T("plus_destructive_options_skipped")
+            plusNotes[#plusNotes + 1] = HELPERS.noteLine("plus_destructive_options_skipped")
         end
         local elapsed = math.max(0, os.time() - ((queue and queue.startedAt) or progressState.startTime or os.time()))
         local audioDuration = queue and queue.successfulAudioDuration or (tonumber(run.itemLen) or 0)
