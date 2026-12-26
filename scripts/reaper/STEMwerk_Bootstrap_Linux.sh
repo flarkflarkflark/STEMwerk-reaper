@@ -4050,7 +4050,7 @@ if [ -z "${FFMPEG}" ] || ! "${FFMPEG}" -version >/dev/null 2>&1; then
   FINAL_OK=0
 fi
 
-set_progress "5" "${STEP_TOTAL}" "Preparing Kit Split runtime"
+set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"
 RUNTIME_STRICT_OK=1
 
 if [ -n "${PYTHON}" ] && [ -n "${VENV_PY}" ]; then

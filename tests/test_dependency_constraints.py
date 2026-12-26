@@ -646,7 +646,7 @@ def test_linux_setup_reports_five_top_level_steps_when_ready_runtime_runs():
     assert 'set_progress "2" "${STEP_TOTAL}" "Installing Python runtime"' in bootstrap
     assert 'set_progress "3" "${STEP_TOTAL}" "Installing STEMwerk runtime"' in bootstrap
     assert 'set_progress "4" "${STEP_TOTAL}" "Checking FFmpeg"' in bootstrap
-    assert 'set_progress "5" "${STEP_TOTAL}" "Preparing Kit Split runtime"' in bootstrap
+    assert 'set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"' in bootstrap
     assert 'set_status "running" "launcher_started" "1" "5" "Launching bootstrap"' in launcher
     assert 'local segment = 100 / total' in setup_internal
     assert '"3. STEMwerk runtime"' in setup_internal
