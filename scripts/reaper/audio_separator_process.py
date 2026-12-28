@@ -2489,7 +2489,7 @@ def _drumsep_check_identity(python_path: Path, needs: Dict[str, bool]) -> Option
                      packages / "onnxruntime" / "__init__.py", packages / "audio_separator" / "__init__.py"):
             stat = path.stat()
             stamps[str(path)] = [stat.st_mtime_ns, 0 if path.is_dir() else stat.st_size]
-        name = "|".join([str(python_path).lower(), *sorted(key for key, needed in needs.items() if needed)])
+        name = "|".join([str(python_path), *sorted(key for key, needed in needs.items() if needed)])
         return name, {
             "check": _DRUMSEP_CHECK_VERSION,
             "stemwerk": separator._stemwerk_version(),

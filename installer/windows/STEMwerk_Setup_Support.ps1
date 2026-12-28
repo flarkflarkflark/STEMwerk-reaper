@@ -39,7 +39,17 @@ foreach ($pair in @(@($env:USERNAME, "[USER]"), @($env:COMPUTERNAME, "[HOST_NAME
     }
 }
 
+# JSON writes a letter outside ASCII as \u00f6, and the name in a path is not recognized that way.
+$jsonLetter = [Text.RegularExpressions.MatchEvaluator]{
+    param($found)
+    $code = [Convert]::ToInt32($found.Groups[2].Value, 16)
+    if ($code -lt 128) { return $found.Value }
+    $slashes = $found.Groups[1].Value
+    return $slashes.Substring($(if ($slashes.Length % 2) { 1 } else { 2 })) + [string][char]$code
+}
+
 function Protect-Text([string]$Text) {
+    $Text = [regex]::Replace($Text, '(\\+)u([0-9a-fA-F]{4})', $jsonLetter)
     foreach ($entry in $replacements) {
         $Text = [regex]::Replace($Text, $entry[0], $entry[1], [Text.RegularExpressions.RegexOptions]::IgnoreCase)
     }

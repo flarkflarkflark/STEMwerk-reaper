@@ -464,10 +464,28 @@ end
 -- counts in the middle of a token, as in PATH lists, file:// URLs and C:\\ escapes.
 local function redactIdentity(text)
     local result = tostring(text or "")
+    -- JSON writes "ö" as \u00f6. Read those letters first: the name in a path is not recognized otherwise.
+    if result:find("\\u%x%x%x%x") then
+        local high
+        result = result:gsub("(\\+)u(%x%x%x%x)()", function(slashes, hex, last)
+            local code = tonumber(hex, 16)
+            if code < 0x80 then return nil end
+            local kept = slashes:sub(#slashes % 2 == 0 and 3 or 2) -- two backslashes: JSON inside JSON
+            if code >= 0xD800 and code < 0xDC00 and result:find("^\\+u[Dd][C-Fc-f]%x%x", last) then
+                high = code
+                return kept
+            elseif code >= 0xDC00 and code < 0xE000 and high then
+                code, high = 0x10000 + (high - 0xD800) * 0x400 + (code - 0xDC00), nil
+            elseif code >= 0xD800 and code < 0xE000 then
+                return nil
+            end
+            return kept .. utf8.char(code)
+        end)
+    end
     local function replaceHome(pattern)
         result = result:gsub("()(" .. pattern .. ")()", function(first, found, last)
             local before, after = result:sub(first - 1, first - 1), result:sub(last, last)
-            if (first > 1 and before:match("[%w._%-]")) or after:match("[%w_%-]")
+            if (first > 1 and before:match("[%w._%-]")) or after:match("[%w_%-\128-\255]")
                 or (after == "." and result:sub(last + 1, last + 1):match("[%w_%-]")) then
                 return nil
             end
@@ -481,13 +499,30 @@ local function redactIdentity(text)
         local home = trim(name):gsub("[/\\]+$", "")
         if #home > 1 and home ~= "/tmp" and not home:match("^%a:$") then
             -- One leading separator only, so file:///home keeps its own two.
-            replaceHome((home:gsub("[^%w/\\]", "%%%0"):gsub("([^/\\])[/\\]+", "%1[/\\]+")))
+            -- Some programs write a path in lower case, so upper and lower case are the same here.
+            local pattern, at = home:match("^[/\\]") or "", home:match("^[/\\]") and 2 or 1
+            while at <= #home do
+                local part = home:match("^[/\\]+", at)
+                if part then
+                    pattern = pattern .. "[/\\]+"
+                else
+                    part = home:match("^[\128-\255]+", at)
+                    if part then
+                        pattern = pattern .. "[\128-\255]+"
+                    else
+                        part = home:sub(at, at)
+                        pattern = pattern .. (part:match("%a") and "[" .. part:lower() .. part:upper() .. "]" or part:gsub("%W", "%%%0"))
+                    end
+                end
+                at = at + #part
+            end
+            replaceHome(pattern)
         end
     end
     replaceHome("/var/home/[^/\\%s\"'<>:;,]+")
     replaceHome("/home/[^/\\%s\"'<>:;,]+")
     replaceHome("/Users/[^/\\%s\"'<>:;,]+")
-    replaceHome("%a:[/\\]+[Uu]sers[/\\]+[^/\\%s\"'<>:;,]+")
+    replaceHome("%a:[/\\]+[Uu][Ss][Ee][Rr][Ss][/\\]+[^/\\%s\"'<>:;,]+")
     -- The computer name as printed by `uname -a` and by audio-separator's platform line.
     result = result:gsub("(System: %S+ Node: )%S+( Release: )", "%1[HOST_NAME]%2")
     result = result:gsub("(Linux )%S+( %d+%.%d+%S* #)", "%1[HOST_NAME]%2")
