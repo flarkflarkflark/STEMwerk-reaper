@@ -21,6 +21,17 @@
   #error STEMWERK_VERSION is not set and VERSION could not be read.
 #endif
 
+; Test versions for others carry a visible label, for example /DReleaseLabel=RC1.
+; The numeric version stays the same, so the final release installs over them.
+#ifndef ReleaseLabel
+  #define ReleaseLabel GetEnv('STEMWERK_RELEASE_LABEL')
+#endif
+#if ReleaseLabel == ""
+  #define MyDisplayVersion MyAppVersion
+#else
+  #define MyDisplayVersion MyAppVersion + " " + ReleaseLabel
+#endif
+
 ; The installer build timestamp is authoritative when no release date is supplied.
 #define MyBuildDate GetEnv('STEMWERK_BUILD_DATE')
 #if MyBuildDate == ""
@@ -71,7 +82,7 @@ AppId={{9A6BDA0D-6A2A-4B36-9C3B-1D4C77E5D0A3}
 #endif
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-AppVerName={#MyAppName} v{#MyAppVersion}
+AppVerName={#MyAppName} v{#MyDisplayVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
@@ -642,7 +653,7 @@ end;
 
 function VersionTag: string;
 begin
-  Result := 'v{#MyAppVersion}';
+  Result := 'v{#MyDisplayVersion}';
 end;
 
 #include "STEMwerk_Components_Generated.iss"
@@ -711,7 +722,7 @@ begin
   begin
     if Copy(WizardForm.LicenseMemo.Lines[i], 1, Length(Prefix)) = Prefix then
     begin
-      WizardForm.LicenseMemo.Lines[i] := Prefix + '{#MyAppVersion}';
+      WizardForm.LicenseMemo.Lines[i] := Prefix + '{#MyDisplayVersion}';
       Break;
     end;
   end;

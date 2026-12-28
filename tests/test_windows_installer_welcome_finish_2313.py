@@ -638,7 +638,7 @@ def test_license_version_display_is_fixed_from_the_wizard_not_the_static_file():
     assert "procedure FixLicenseVersionDisplay;" in text
     body = _function_body(text, "FixLicenseVersionDisplay")
     assert "WizardForm.LicenseMemo" in body
-    assert "'{#MyAppVersion}'" in body, (
+    assert "'{#MyDisplayVersion}'" in body, (
         "must derive the displayed version from the same AppVersion source as "
         "everywhere else in the wizard, not another hardcoded literal"
     )
@@ -692,3 +692,11 @@ def test_installer_compiles_with_the_real_iscc():
     finally:
         if dist_dir.exists() and not existed_before:
             shutil.rmtree(dist_dir, ignore_errors=True)
+
+
+def test_a_test_version_shows_its_label_but_keeps_the_numeric_version():
+    """RC1 is visible for the user; AppVersion stays numeric, so the final release installs over it."""
+    text = (ROOT / "installer" / "windows" / "STEMwerk.iss").read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert '#if ReleaseLabel == ""\n  #define MyDisplayVersion MyAppVersion\n' in text
+    assert '#define MyDisplayVersion MyAppVersion + " " + ReleaseLabel' in text
+    assert "\nAppVersion={#MyAppVersion}\n" in text
