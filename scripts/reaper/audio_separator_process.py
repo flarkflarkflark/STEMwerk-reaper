@@ -6279,7 +6279,7 @@ def _run_vocals_hq_route(args):
         engine, chunk_frames = load_local_roformer(cache_dir, model["assets"], device=device, **gpu_options)
         print("vocals_hq_model_loading=local_only_pinned", file=sys.stderr)
         if device != "cpu":
-            print(f"vocals_hq_sdpa_backend={'directml' if backend == 'directml' else 'math'}", file=sys.stderr)
+            print(f"vocals_hq_sdpa_backend={'directml' if backend == 'directml' else getattr(engine, 'attention', 'math')}", file=sys.stderr)
         emit_phase("model_setup_end")
 
         stage = "vocals_hq_separation_failed"
@@ -6564,7 +6564,7 @@ def _run_vocal_dereverb_route(args):
         print("vocals_hq_model_loading=local_only_pinned", file=sys.stderr)
         print("dereverb_model_loading=local_only_pinned", file=sys.stderr)
         if device != "cpu":
-            print(f"vocals_hq_sdpa_backend={'directml' if backend == 'directml' else 'math'}", file=sys.stderr)
+            print(f"vocals_hq_sdpa_backend={'directml' if backend == 'directml' else getattr(engine, 'attention', 'math')}", file=sys.stderr)
         emit_phase("vocal_dereverb_preflight_end")
 
         stage, fallback_error = "stage1", "vocals_hq_separation_failed"
