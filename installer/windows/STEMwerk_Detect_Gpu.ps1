@@ -1,13 +1,12 @@
 # Tells Setup which device each component will use, before anything is downloaded
 # and without Python. The rules are those of Component Setup
 # (stemwerk_component_setup.py and stemwerk_core/devices.py):
-#   NVIDIA card: Stem Split on it; Kit Split on it only with the CUDA DrumSep runtime.
+#   NVIDIA card: Stem Split and Kit Split on it; Vocals HQ and Vocals De-Reverb with 6 GB or more.
 #   AMD or Intel adapter: Stem Split and Kit Split on it through DirectML.
-#   Vocals HQ and Vocals De-Reverb: only a discrete Radeon RX with 12 GB or more.
+#   Vocals HQ and Vocals De-Reverb without NVIDIA: only a discrete Radeon RX with 12 GB or more.
 # An empty value means the processor. OK=0 means Windows gave no reliable answer.
 param(
     [Parameter(Mandatory = $true)][string]$OutFile,
-    [switch]$DrumCuda,
     # Test input "name|bytes;name|bytes", used instead of asking Windows.
     [AllowEmptyString()][string]$TestAdapters
 )
@@ -15,6 +14,7 @@ param(
 $ErrorActionPreference = "Stop"
 # A card reports a little less than it is sold with, so the limit sits between 10 and 12 GB.
 $plusMinimumBytes = 11GB
+$plusNvidiaMinimumBytes = 5.5GB
 
 function Get-DxgiMemory {
     # DXGI reports SIZE_T values: a 32-bit process would wrap them.
@@ -133,7 +133,9 @@ try {
     $stem = ""; $kit = ""; $vocals = ""
     if ($nvidia.Count -gt 0) {
         $stem = $nvidia[0]
-        if ($DrumCuda) { $kit = $nvidia[0] }
+        $kit = $stem
+        $roomy = @($nvidia | Where-Object { (Get-AdapterMemory $_ $memory) -ge $plusNvidiaMinimumBytes })
+        if ($roomy.Count -gt 0) { $vocals = $roomy[0] }
     } elseif ($directml.Count -gt 0) {
         # Name the card DirectML will most likely be given: a discrete Radeon first, Intel last.
         $preferred = @($plus) + @($directml | Where-Object { $_ -match "\bradeon\s+rx\b" }) +

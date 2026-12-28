@@ -33,8 +33,9 @@ def test_profile_matches_unchanged_qualified_adapter_and_torch_guard():
     node = next(n for n in tree.body if isinstance(n, ast.Assign)
                 and any(isinstance(t, ast.Name) and t.id == "_PLUS_RTX_3060_LAPTOP" for t in n.targets))
     assert setup.CUDA_PROFILE["qualified_adapters"] == [list(ast.literal_eval(node.value))]
+    from stemwerk_core.devices import PLUS_CUDA_RUNTIMES
+    assert PLUS_CUDA_RUNTIMES["linux"] == (setup.CUDA_PROFILE["torch"], setup.CUDA_PROFILE["audio-separator"])
     devices = (ROOT / "scripts/reaper/vendor/stemwerk-core/src/stemwerk_core/devices.py").read_text()
-    assert f'torch.__version__ != "{setup.CUDA_PROFILE["torch"]}"' in devices
     assert f'torch.version.cuda != "{setup.CUDA_PROFILE["cuda"]}"' in devices
 
 

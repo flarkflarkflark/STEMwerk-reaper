@@ -2002,8 +2002,9 @@ function M.open(ctx)
 
         drawHwChip("CPU", false, tr("components_hardware_cpu"))
         for _, dev in ipairs(view and view.hardware or {}) do
+            -- Windows names the backend per card, and only one of them is used.
             local isQual = (dev.rocm_qualified == true and not dev.gfx_override) or dev.cuda_qualified == true
-                or dev.backend == "directml"
+                or ((dev.backend == "directml" or dev.backend == "cuda") and dev.backend == view.recommended_backend)
             drawHwChip(deviceDisplayName(dev), isQual, deviceTooltip(dev, tr))
         end
 

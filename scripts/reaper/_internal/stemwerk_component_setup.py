@@ -466,7 +466,9 @@ def windows_adapter_record(name):
     name = str(name).split("\x00")[0].strip()
     record = {"name": name, "marketing_name": name, "label": name}
     if re.search(r"\bnvidia\b", name, re.IGNORECASE):
-        return {**record, "vendor": "nvidia", "backend": "cuda"}
+        policy = device_policy()
+        return {**record, "vendor": "nvidia", "backend": "cuda",
+                "plus_qualified": policy.cuda_plus_memory_ok(policy.dedicated_video_memory(name))}
     match = re.search(r"\b(amd|radeon|intel)\b", name, re.IGNORECASE)
     if not match:
         return None
@@ -1160,14 +1162,17 @@ def resolve_backend(requested, system, hardware, environ=None, machine=None):
 DRUM_RUNTIME_REQUESTS = ("saved", "cpu", "cuda")
 
 
-def drum_runtime_preference(state, requested="saved"):
+def drum_runtime_preference(state, requested="saved", system="Linux"):
     """The DrumSep runtime the user chose for an NVIDIA CUDA main runtime.
 
     CUDA DrumSep is an optional heavy runtime. Only an explicit request, or the
     choice recorded by an earlier successful Apply of such a request, selects it.
+    On Windows Setup always gives Kit Split the card.
     """
     if requested in ("cpu", "cuda"):
         return requested
+    if is_windows(system):
+        return "cuda"
     return "cuda" if state.get("drum_runtime") == "cuda" else "cpu"
 
 
@@ -1378,11 +1383,12 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
     windows_probe = probes.get("platform") == "windows"
     backends = (("cpu", "mps") if apple_mps_probe
                 else ("cpu", "directml", "cuda", "rocm") if windows_probe else ("cpu", "rocm", "cuda"))
-    directml_hw = plus_directml_hw = False
+    directml_hw = plus_directml_hw = plus_cuda_hw = False
     if windows_probe:
         cuda_hw = any(row.get("backend") == "cuda" for row in (hardware or []))
         directml_hw = any(row.get("backend") == "directml" for row in (hardware or []))
-        plus_directml_hw = any(row.get("plus_qualified") for row in (hardware or []))
+        plus = {row.get("backend") for row in (hardware or []) if row.get("plus_qualified")}
+        plus_directml_hw, plus_cuda_hw = "directml" in plus, "cuda" in plus
     result = {}
     for cid in plan["components"]:
         owned_assets = [asset for asset in plan["assets"].values() if cid in asset["owners"]]
@@ -1413,7 +1419,7 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
             # No GPU on this PC can run the Plus models: set them up and verify them on the CPU.
             if directml_hw and not plus_directml_hw:
                 row["backend_map"]["directml"] = "cpu"
-            if cuda_hw:
+            if cuda_hw and not plus_cuda_hw:
                 row["backend_map"]["cuda"] = "cpu"
         for backend in backends:
             if backend == "rocm" and windows_probe:
@@ -1428,7 +1434,7 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
             if windows_probe and (
                 (backend == "directml" and (not directml_hw
                  or (cid in DIRECTML_PLUS_COMPONENTS and not plus_directml_hw)))
-                or (backend == "cuda" and cid in DIRECTML_PLUS_COMPONENTS)
+                or (backend == "cuda" and cid in DIRECTML_PLUS_COMPONENTS and not plus_cuda_hw)
             ):
                 row[backend] = "unsupported"
                 continue
@@ -1777,17 +1783,25 @@ if cpu and names:
     except Exception:
         directml = False
 plus_directml = directml and any(devices.directml_capability_error(n) is None for n in names)
+plus_cuda, plus_cuda_error = False, ""
+if cuda:
+    try:
+        plus_cuda = any(devices.cuda_plus_memory_ok(row["vram_bytes"]) for row in devices.discover_cuda_devices())
+        plus_cuda_error = "" if plus_cuda else "no_card_with_enough_memory"
+    except Exception as exc:
+        plus_cuda_error = str(exc)
 viperx, foxjoy = groups["roformer"]["ok"], groups["foxjoy"]["ok"]
 print(json.dumps({
     "python_abi": f"cp{sys.version_info.major}{sys.version_info.minor}",
     "torch_stack": {"cpu": cpu_stack, "cuda": cuda_build},
     "device_qualified": {"cuda": cuda, "directml": directml},
+    "plus_cuda_error": plus_cuda_error,
     "directml_adapters": names,
     "dependency_consistency": {"ok": deps["ok"], "errors": deps["errors"]},
     "component_dependency_consistency": groups,
     "main": {"cpu": cpu, "directml": directml, "cuda": cuda},
-    "viperx": {"cpu": cpu and viperx, "directml": plus_directml and viperx, "cuda": False},
-    "foxjoy": {"cpu": cpu and foxjoy, "directml": plus_directml and foxjoy, "cuda": False},
+    "viperx": {"cpu": cpu and viperx, "directml": plus_directml and viperx, "cuda": plus_cuda and viperx},
+    "foxjoy": {"cpu": cpu and foxjoy, "directml": plus_directml and foxjoy, "cuda": plus_cuda and foxjoy},
 }))
 """
 WINDOWS_DRUM_PROBE = """
@@ -2483,6 +2497,8 @@ def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False)
 def log_failed_check(base, component, backend, verdict, probes):
     """Write down why the final check refuses a component; the installation itself logged no error."""
     consistency = probes.get("dependency_consistency") or {}
+    if component in DIRECTML_PLUS_COMPONENTS and probes.get("plus_cuda_error"):
+        consistency = {"errors": [*consistency.get("errors", ()), "plus_cuda:" + probes["plus_cuda_error"]]}
     lines = [f"COMPONENT_CHECK={component} backend={backend} state={verdict.get(backend)}"
              f" detail={verdict.get('runtime_details', {}).get(backend, '')}"]
     lines += [f"COMPONENT_CHECK_ERROR={_sanitize_failure_detail(error)}" for error in consistency.get("errors", ())]
@@ -2988,7 +3004,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
             raise ValueError("backend_unverified")
         check_drum_runtime_request(drum_runtime, effective_backend)
         state = load_state(base, cache, system, machine)
-        drum_preference = drum_runtime_preference(state, drum_runtime)
+        drum_preference = drum_runtime_preference(state, drum_runtime, system)
         drum_backend = effective_backend if apple_silicon else drum_target(effective_backend, drum_preference)
         emit({"event": "stage", "stage": "resolve"})
         before = make_plan(state["selected"], cache, system, machine)
@@ -3485,7 +3501,7 @@ def main(argv=None):
         effective_backend = resolve_backend(requested_mode, system, hardware, machine=machine)
         drum_request = args.drum_runtime if args.action == "plan" else "saved"
         check_drum_runtime_request(drum_request, effective_backend)
-        drum_preference = drum_runtime_preference(state, drum_request)
+        drum_preference = drum_runtime_preference(state, drum_request, system)
         before_plan = make_plan(state["selected"], args.models, system, machine, status_cache=asset_cache)
         retired = removable(before_plan, plan, set(state.get("owned", [])))
         readiness_map = readiness(inventory, probes, args.base, hardware, cache=args.models, state=state,

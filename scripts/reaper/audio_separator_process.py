@@ -5601,12 +5601,25 @@ def _plus_adapter_identity(props):
 # (adapter name, compute capability) on the pinned CUDA runtime. B-P1b Linux
 # qualified the RTX 3060 Laptop GPU (6 GiB) on native Linux: SHORT and full-track
 # runs of both workflows on PyTorch 2.10.0+cu128 with audio-separator 0.23.0.
-# Windows has no CUDA acceptance yet.
+# Windows has no list: any NVIDIA card with enough memory runs them, see _plus_cuda_accepts.
 _PLUS_RTX_3060_LAPTOP = ("NVIDIA GeForce RTX 3060 Laptop GPU", "8.6")
 _PLUS_CUDA_QUALIFIED = {
     "linux": {"vocals_hq": {_PLUS_RTX_3060_LAPTOP}, "vocal_dereverb": {_PLUS_RTX_3060_LAPTOP}},
-    "win32": {},
 }
+
+
+def _plus_cuda_accepts(workflow, adapter):
+    if _plus_cuda_platform() == "win32":
+        return core_devices.cuda_plus_memory_ok(adapter["vram_bytes"])
+    qualified = _PLUS_CUDA_QUALIFIED.get(_plus_cuda_platform(), {})
+    return (adapter["name"], adapter["compute_capability"]) in qualified.get(workflow, ())
+
+
+def _require_plus_cuda_package():
+    _require_core()
+    required = core_devices.plus_cuda_runtime()[1]
+    if _plus_package_version("audio-separator") != required:
+        raise ValueError(f"the Plus CUDA route requires audio-separator {required}")
 
 
 def _plus_cuda_platform():
@@ -5617,15 +5630,12 @@ def _plus_cuda_platform():
 
 
 def _plus_cuda_candidates():
-    if _plus_package_version("audio-separator") != "0.23.0":
-        raise ValueError("the Plus CUDA route requires audio-separator 0.23.0")
-    _require_core()
+    _require_plus_cuda_package()
     return core_devices.discover_cuda_devices()
 
 
 def _plus_cuda_device_records():
-    qualified = _PLUS_CUDA_QUALIFIED.get(_plus_cuda_platform())
-    if not qualified:
+    if _plus_cuda_platform() not in {"linux", "win32"}:
         return
     try:
         adapters = _plus_cuda_candidates()
@@ -5633,8 +5643,7 @@ def _plus_cuda_device_records():
         return
     for workflow in _PLUS_MODEL_IDS:
         for adapter in adapters:
-            capability = (adapter["name"], adapter["compute_capability"])
-            if capability in qualified.get(workflow, ()):
+            if _plus_cuda_accepts(workflow, adapter):
                 yield workflow, adapter["device"], adapter["name"], "cuda", adapter["identity"]
 
 
@@ -5826,8 +5835,7 @@ def _resolve_plus_device(device, skip_devices, workflow, expected_adapter="", *,
 
     if sys.platform == "win32" or is_nvidia_cuda_build():
         try:
-            if _plus_package_version("audio-separator") != "0.23.0":
-                raise ValueError("the Plus CUDA route requires audio-separator 0.23.0")
+            _require_plus_cuda_package()
             if not _default_model_cache_dir().is_absolute():
                 raise ValueError("AUDIO_SEPARATOR_MODEL_DIR must be absolute for the Plus CUDA route")
             bound, adapter = bind_cuda_device(selected, expected_adapter)
@@ -5954,6 +5962,21 @@ def _foxjoy_cuda_fp32_convolutions(backend):
         yield
         return
     import torch
+
+    if getattr(torch, "__version__", "") == core_devices.PLUS_CUDA_RUNTIMES["win32"][0]:
+        # This older PyTorch has one switch for all cuDNN operators.
+        cudnn = torch.backends.cudnn
+        previous = cudnn.allow_tf32
+        try:
+            cudnn.allow_tf32 = False
+            if cudnn.allow_tf32:
+                raise RuntimeError("vocal_dereverb_cuda_precision_not_applied")
+            print("foxjoy_cudnn_precision=ieee backend=cuda cudnn_allow_tf32=false", file=sys.stderr)
+            yield
+        finally:
+            cudnn.allow_tf32 = previous
+            print(f"foxjoy_cudnn_precision_restored cudnn_allow_tf32={str(previous).lower()}", file=sys.stderr)
+        return
 
     try:
         cudnn = torch.backends.cudnn

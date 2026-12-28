@@ -25,6 +25,7 @@ def cuda(hip, monkeypatch):
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 def test_discovery_preserves_runtime_ordinals_and_physical_identity(cuda, monkeypatch, platform):
     monkeypatch.setattr(devices, "sys", SimpleNamespace(platform=platform))
+    cuda.torch.__version__ = devices.PLUS_CUDA_RUNTIMES[platform][0]
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-22222222")
     monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     visible = cuda.adapters.pop(1)
@@ -121,11 +122,9 @@ def test_cuda_qualification_is_scoped_to_platform_workflow_and_gpu(worker, cuda,
     monkeypatch.setattr(module, "_plus_package_version", lambda _: "0.23.0")
     a, b = devices.discover_cuda_devices()
     profile = (b["name"], b["compute_capability"])
-    monkeypatch.setitem(module._PLUS_CUDA_QUALIFIED, "linux", {"vocals_hq": {profile}})
-    monkeypatch.setitem(module._PLUS_CUDA_QUALIFIED, "win32", {"vocal_dereverb": {profile}})
-
-    for platform, mode in zip(("linux", "win32"), MODES, strict=True):
-        monkeypatch.setattr(module, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"))
+    for mode in MODES:
+        monkeypatch.setitem(module._PLUS_CUDA_QUALIFIED, "linux", {mode: {profile}})
         assert [row for row in module._plus_device_records() if row[3] == "cuda"] == [
             (mode, b["device"], b["name"], "cuda", b["identity"]),
         ]
@@ -180,8 +179,52 @@ def test_linux_release_gate_qualifies_exactly_the_accepted_profile(worker):
     profile = ("NVIDIA GeForce RTX 3060 Laptop GPU", "8.6")
     assert worker.module._PLUS_CUDA_QUALIFIED == {
         "linux": {"vocals_hq": {profile}, "vocal_dereverb": {profile}},
-        "win32": {},
     }
+
+
+def use_windows(module, cuda, monkeypatch, release="10"):
+    module._require_core()
+    windows = SimpleNamespace(platform="win32", stderr=sys.stderr, modules=sys.modules, path=sys.path)
+    monkeypatch.setattr(module, "sys", windows)
+    monkeypatch.setattr(devices, "sys", windows)
+    cuda.torch.__version__ = "2.7.1+cu128"
+    monkeypatch.setattr(module, "_plus_package_version", lambda name: "0.24.4" if name == "audio-separator" else "")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_windows_offers_every_nvidia_card_with_enough_memory(worker, cuda, monkeypatch, mode):
+    module = worker.module
+    use_windows(module, cuda, monkeypatch)
+    laptop = use_rtx_3060_laptop(cuda, 0)
+    laptop.total_memory = 6143 << 20  # what a 6 GB card really reports
+    cuda.adapters[1].total_memory = 4 << 30
+    card = devices.discover_cuda_devices()[0]
+    assert cuda_rows(module) == [(row, "cuda:0", laptop.name, "cuda", card["identity"]) for row in MODES]
+    assert module._select_plus_auto_record(mode)[:2] == ("cuda:0", "cuda")
+    monkeypatch.delenv("AUDIO_SEPARATOR_MODEL_DIR", raising=False)
+    assert module._resolve_plus_device("cuda:0", "", mode, card["identity"], report=False) == ("cuda:0", "cuda")
+
+
+@pytest.mark.parametrize("torch,package", [("2.10.0+cu128", "0.24.4"), ("2.7.1+cu128", "0.23.0")])
+def test_windows_refuses_another_nvidia_runtime(worker, cuda, monkeypatch, torch, package):
+    module = worker.module
+    use_windows(module, cuda, monkeypatch)
+    use_rtx_3060_laptop(cuda, 0)
+    cuda.torch.__version__ = torch
+    monkeypatch.setattr(module, "_plus_package_version", lambda _: package)
+    assert cuda_rows(module) == []
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_the_older_pytorch_on_windows_still_runs_foxjoy_in_full_precision(worker, cuda, monkeypatch, allowed):
+    module = worker.module
+    use_windows(module, cuda, monkeypatch)
+    cuda.torch.backends.cudnn = SimpleNamespace(allow_tf32=allowed)  # 2.7.1 has no switch per operator
+    with pytest.raises(KeyError):
+        with module._foxjoy_cuda_fp32_convolutions("cuda"):
+            assert cuda.torch.backends.cudnn.allow_tf32 is False
+            raise KeyError
+    assert cuda.torch.backends.cudnn.allow_tf32 is allowed
 
 
 @pytest.mark.parametrize("problem", [

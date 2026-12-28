@@ -46,7 +46,39 @@ def test_adapter_records_follow_the_bootstrap_classification():
     records = hardware(IGPU + "\x00", RX, "Microsoft Basic Display Adapter", "NVIDIA GeForce RTX 3060 Laptop GPU")
     assert [(r["name"], r["backend"]) for r in records] == [
         (IGPU, "directml"), (RX, "directml"), ("NVIDIA GeForce RTX 3060 Laptop GPU", "cuda")]
-    assert [r.get("plus_qualified") for r in records] == [False, True, None]
+    assert [r.get("plus_qualified") for r in records] == [False, True, False]  # the card's memory is not known here
+
+
+NVIDIA = "NVIDIA GeForce RTX 3060 Laptop GPU"
+
+
+@pytest.mark.parametrize("memory,fits", [(6143 << 20, True), (12 << 30, True), (4 << 30, False), (None, False)])
+def test_an_nvidia_card_with_enough_memory_runs_every_component(tmp_path, monkeypatch, memory, fits):
+    monkeypatch.setattr(setup.device_policy(), "dedicated_video_memory", lambda _name: memory)
+    ready = {"cpu": True, "directml": False, "cuda": True}
+    plus = {**ready, "cuda": fits}
+    probes = {"platform": "windows", "main": ready, "viperx": plus, "foxjoy": plus}
+    plan = ready_plan(["normal_stems", "vocals_hq", "vocal_dereverb"])
+    # The AMD chip in the same laptop must not change the answer.
+    rows = setup.readiness(plan, probes, tmp_path, hardware(NVIDIA, IGPU))
+    for cid in setup.DIRECTML_PLUS_COMPONENTS:
+        assert setup.component_backend(rows, cid, "cuda") == ("cuda" if fits else "cpu")
+        assert rows[cid]["cuda"] == ("ready" if fits else "unsupported")
+        assert rows[cid]["directml"] == "unsupported"
+
+
+def test_setup_gives_kit_split_the_nvidia_card_on_windows():
+    assert setup.drum_target("cuda", setup.drum_runtime_preference({}, system="Windows")) == "cuda"
+    assert setup.drum_target("cpu", setup.drum_runtime_preference({}, system="Windows")) == "cpu"
+    assert setup.drum_target("directml", setup.drum_runtime_preference({}, system="Windows")) == "directml"
+    # On Linux it stays the user's choice.
+    assert setup.drum_runtime_preference({}, system="Linux") == "cpu"
+
+
+def test_the_nvidia_memory_limit_is_the_same_in_setup_and_processing():
+    text = (ROOT.parents[1] / "installer/windows/STEMwerk_Detect_Gpu.ps1").read_text(encoding="utf-8-sig")
+    limit = re.search(r"\$plusNvidiaMinimumBytes = ([0-9.]+)GB", text)[1]
+    assert float(limit) * 1024 ** 3 == setup.device_policy().PLUS_CUDA_MIN_DEDICATED_BYTES
 
 
 @pytest.mark.parametrize("names,expected", [

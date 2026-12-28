@@ -553,21 +553,39 @@ def is_nvidia_cuda_build():
     return bool(getattr(version, "cuda", None)) and not getattr(version, "hip", None)
 
 
+# PyTorch and audio-separator of the NVIDIA runtime that STEMwerk installs on each platform.
+PLUS_CUDA_RUNTIMES = {"linux": ("2.10.0+cu128", "0.23.0"), "win32": ("2.7.1+cu128", "0.24.4")}
+# On Windows a 6 GB NVIDIA card is enough; it reports a little less than it is sold with.
+PLUS_CUDA_MIN_DEDICATED_BYTES = 11 * 1024 ** 3 // 2
+
+
+def plus_cuda_runtime():
+    """(PyTorch, audio-separator) that the Plus CUDA route requires on this platform."""
+    try:
+        return PLUS_CUDA_RUNTIMES[sys.platform]
+    except KeyError:
+        raise ValueError("the Plus CUDA route requires Linux or Windows") from None
+
+
+def cuda_plus_memory_ok(memory):
+    """Whether a card on Windows has the memory for the Plus models; an unknown size counts as too little."""
+    return memory is not None and memory >= PLUS_CUDA_MIN_DEDICATED_BYTES
+
+
 def discover_cuda_devices():
     """Return compatible adapters in PyTorch's process-visible CUDA namespace."""
     import hashlib
     from collections import Counter
     from uuid import UUID
 
-    if sys.platform not in {"linux", "win32"}:
-        raise ValueError("the Plus CUDA route requires Linux or Windows")
+    required_torch, _audio_separator = plus_cuda_runtime()
     if not is_nvidia_cuda_build():
         raise ValueError("the Plus CUDA route requires NVIDIA CUDA-enabled PyTorch")
 
     import torch
 
-    if torch.__version__ != "2.10.0+cu128" or torch.version.cuda != "12.8":
-        raise ValueError("the Plus CUDA route requires PyTorch 2.10.0+cu128 and CUDA 12.8")
+    if torch.__version__ != required_torch or torch.version.cuda != "12.8":
+        raise ValueError(f"the Plus CUDA route requires PyTorch {required_torch} and CUDA 12.8")
     try:
         if not torch.cuda.is_available():
             return []

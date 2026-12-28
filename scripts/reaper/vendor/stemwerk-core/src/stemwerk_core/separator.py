@@ -23,7 +23,7 @@ import yaml
 
 from .devices import (
     CudaDeviceUnavailable, DirectmlDeviceUnavailable, RocmDeviceUnavailable, bind_cuda_device,
-    bind_directml_plus_device, bind_rocm_device, runtime_kind_for_device, select_device,
+    bind_directml_plus_device, bind_rocm_device, plus_cuda_runtime, runtime_kind_for_device, select_device,
 )
 from .models import resolve_audio_separator_model_id, resolve_model_name
 from .progress import ProgressCallback
@@ -961,8 +961,8 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
     if gpu_device is None:
         supported = _LOCAL_ROFORMER_AUDIO_SEPARATOR_VERSIONS
     else:
-        # The Windows DirectML runtime ships 0.24.4; the other accelerators 0.23.0.
-        supported = {"0.24.4"} if directml else {"0.23.0"}
+        # The Windows runtimes ship 0.24.4; the other accelerators 0.23.0.
+        supported = {"0.24.4"} if directml else {plus_cuda_runtime()[1]} if cuda_adapter else {"0.23.0"}
     if version not in supported:
         raise RuntimeError(f"local_roformer_unsupported_audio_separator_version:{version or 'unknown'}")
     if os.environ.get("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "").strip().lower() in {"1", "y", "yes", "true"}:
@@ -1635,7 +1635,7 @@ class StemSeparator:
             except ValueError as exc:
                 raise ValueError(f"local_mdx_device_unsupported:{exc}") from exc
             directml = str(self.device).lower().startswith("directml")
-            required = "0.24.4" if directml else "0.23.0"
+            required = "0.24.4" if directml else plus_cuda_runtime()[1] if self.cuda_adapter else "0.23.0"
             if _pkg_version("audio-separator") != required:
                 backend = "DirectML" if directml else (
                     "MPS" if str(gpu_device) == "mps" else ("CUDA" if self.cuda_adapter else "ROCm"))
