@@ -121,6 +121,7 @@ STEMwerk 2.3.0.6 - Narrow corrective runtime hotfix
         <source file="../_internal/STEMwerk_UI_Window.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_UI_Window.lua</source>
         <source file="../_internal/STEMwerk_Window.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_Window.lua</source>
         <source file="../_internal/STEMwerk_Workflow.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/_internal/STEMwerk_Workflow.lua</source>
+        <source file="../_internal/STEMwerk_Windows_Names.lua" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/a5fd111ed694c24ad30904a7613a115534fb0427/scripts/reaper/_internal/STEMwerk_Windows_Names.lua</source>
 
         <source file="../constraints/base.txt" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/constraints/base.txt</source>
         <source file="../constraints/cuda.txt" type="file">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/v2.3.1.3/scripts/reaper/constraints/cuda.txt</source>
