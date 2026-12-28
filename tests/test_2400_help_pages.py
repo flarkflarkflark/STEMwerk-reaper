@@ -102,9 +102,9 @@ for y = 0, 500, 3 do
     local url = HELP.draw(place).url
     if url then found[url] = true end
 end
-print(found[HELP.ISSUES_URL], found[HELP.FORUM_URL])
+print(found[HELP.ISSUES_URL], found[HELP.FORUM_URL], found["https://ko-fi.com/flarkaudio"])
 """)
-    assert out.split() == ["nil", "true", "true"]
+    assert out.split() == ["nil", "true", "true", "true"]
 
 
 @pytest.mark.parametrize("system,expected", [

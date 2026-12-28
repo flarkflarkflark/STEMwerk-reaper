@@ -12,6 +12,7 @@ local M = {}
 
 M.ISSUES_URL = "https://github.com/flarkflarkflark/STEMwerk-reaper/issues"
 M.FORUM_URL = "https://forum.cockos.com/showthread.php?t=308112"
+M.DONATE_URL = "https://ko-fi.com/flarkaudio"
 
 local RED, BLUE, PURPLE, GREEN, ORANGE = { 255, 100, 100 }, { 100, 200, 255 }, { 150, 100, 255 }, { 100, 255, 150 }, { 255, 178, 77 }
 local KIT = {
@@ -136,6 +137,8 @@ PAGES[6] = function(T, info)
         { type = "head", text = T("guide_contact_title") }, { type = "text", text = T("guide_contact_text") },
         { type = "link", text = T("guide_link_issues"), url = M.ISSUES_URL },
         { type = "link", text = T("guide_link_forum"), url = M.FORUM_URL },
+        { type = "head", text = T("guide_donate_title") }, { type = "text", text = T("guide_donate_text") },
+        { type = "link", text = T("guide_link_donate"), url = M.DONATE_URL },
     } } }
 end
 
