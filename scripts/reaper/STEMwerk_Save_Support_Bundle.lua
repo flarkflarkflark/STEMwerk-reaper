@@ -2804,10 +2804,52 @@ function PROVISIONING.validId(id)
     return type(id) == "string" and #id == 32 and not id:find("[^0-9a-f]")
 end
 
+PROVISIONING.sourceFiles = {
+    SOURCE_SHA256 = OS == "Windows" and "STEMwerk_Bootstrap_Windows.ps1" or "STEMwerk_Bootstrap_Linux.sh",
+    SETUP_SOURCE_SHA256 = "_internal/stemwerk_component_setup.py",
+    POLICY_SOURCE_SHA256 = "_internal/stemwerk_components.json",
+    WHEEL_CACHE_SOURCE_SHA256 = "_internal/stemwerk_wheel_cache.py",
+    DEVICES_SOURCE_SHA256 = "vendor/stemwerk-core/src/stemwerk_core/devices.py",
+}
+
+-- Starting PowerShell takes up to a second, and the receipts below need dozens of answers. On Windows
+-- one start answers them all; anything it did not answer is still asked one by one.
+function PROVISIONING.readAhead()
+    PROVISIONING.known = false
+    if OS ~= "Windows" or trim(runtimeBase or "") == "" then return end
+    local function literal(path) return "'" .. path:gsub("'", "''") .. "'" end
+    local script = { "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $ErrorActionPreference = 'SilentlyContinue'; $t = [string][char]9;" }
+    for _, folder in ipairs({ { "provisioning_*.env", "state" }, { "bootstrap.env", "state" },
+        { "*.env", "state", "provisioning_attempts" }, { "components.log", "logs" } }) do
+        script[#script + 1] = "Get-ChildItem -LiteralPath " .. literal(joinPath(runtimeBase, table.unpack(folder, 2)))
+            .. " -Filter " .. literal(folder[1]) .. " | Where-Object { -not $_.PSIsContainer } | Select-Object -First 1000 | ForEach-Object { "
+            .. "if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { 'LINK' + $t + $_.FullName } else { 'FILE' + $t + $_.FullName } };"
+    end
+    for key, name in pairs(PROVISIONING.sourceFiles) do
+        script[#script + 1] = "$h = (Get-FileHash -Algorithm SHA256 -LiteralPath "
+            .. literal(joinPath(INSTALL.scriptsDir or SCRIPT_DIR, name)) .. ").Hash; if ($h) { 'HASH' + $t + '" .. key .. "' + $t + $h };"
+    end
+    script[#script + 1] = "'END'"
+    local rc, out = execPowerShell(table.concat(script, " "), 20000)
+    if rc ~= 0 or not ("\n" .. tostring(out)):match("\nEND%s*$") then return end
+    local known = { files = {}, hashes = {} }
+    for line in tostring(out):gmatch("[^\r\n]+") do
+        local kind, first, second = line:match("^(%u+)\t([^\t]+)\t?(%x*)$")
+        if kind == "FILE" or kind == "LINK" then known.files[normalizePath(first)] = kind == "FILE"
+        elseif kind == "HASH" then known.hashes[first] = second:lower() end
+    end
+    PROVISIONING.known = known
+end
+
 function PROVISIONING.safeFile(path)
     -- Compare the fully resolved path with the expected absolute path. Symlinked
     -- state directories, receipts and logs are never followed into the bundle.
     if OS == "Windows" then
+        if PROVISIONING.known == nil then PROVISIONING.readAhead() end
+        local answers = PROVISIONING.known and PROVISIONING.known.files or {}
+        local known = answers[normalizePath(path)]
+        if known ~= nil then return known end
+        if not fileExists(path) then return false end
         local literal = path:gsub("'", "''")
         -- UTF-8 out: a hidden console would otherwise return a name like Jörg in the OEM code page.
         local rc, out = execPowerShell("[Console]::OutputEncoding = [Text.Encoding]::UTF8; " ..
@@ -2836,20 +2878,17 @@ function PROVISIONING.read(path, context)
 end
 
 function PROVISIONING.context(runtimeBase)
+    if OS == "Windows" and PROVISIONING.known == nil then PROVISIONING.readAhead() end
     local context = { sources = {}, safeFile = PROVISIONING.safeFile,
         now = os.date("!%Y-%m-%dT%H:%M:%SZ"), runtimeBase = runtimeBase }
     local root = INSTALL.scriptsDir or SCRIPT_DIR
-    local paths = {
-        SOURCE_SHA256 = OS == "Windows" and "STEMwerk_Bootstrap_Windows.ps1" or "STEMwerk_Bootstrap_Linux.sh",
-        SETUP_SOURCE_SHA256 = "_internal/stemwerk_component_setup.py",
-        POLICY_SOURCE_SHA256 = "_internal/stemwerk_components.json",
-        WHEEL_CACHE_SOURCE_SHA256 = "_internal/stemwerk_wheel_cache.py",
-        DEVICES_SOURCE_SHA256 = "vendor/stemwerk-core/src/stemwerk_core/devices.py",
-    }
-    for key, name in pairs(paths) do
+    for key, name in pairs(PROVISIONING.sourceFiles) do
         local path = joinPath(root, name)
         local rc, out
-        if OS == "Windows" then
+        local known = PROVISIONING.known and PROVISIONING.known.hashes[key]
+        if known then
+            rc, out = 0, known
+        elseif OS == "Windows" then
             rc, out = execPowerShell("(Get-FileHash -Algorithm SHA256 -LiteralPath '" .. path:gsub("'", "''") .. "').Hash", 5000)
         elseif OS == "macOS" then
             rc, out = execCommand("shasum", {"-a", "256", path}, 5000)
@@ -6988,6 +7027,8 @@ local function performBundleCollection()
     end
 
     local function phaseStart(name)
+        -- The caller draws its window and lets REAPER breathe between two steps.
+        if coroutine.isyieldable() then coroutine.yield(name) end
         timingEvent(
             name,
             "start",
@@ -7516,11 +7557,24 @@ local function runWithBusyWindow(embedded)
         end
     end
 
+    local task
     local function runTask()
-        local completed, resultOk, resultValue = pcall(performBundleCollection)
+        task = task or coroutine.create(performBundleCollection)
+        local completed, resultOk, resultValue = coroutine.resume(task)
+        if completed and coroutine.status(task) ~= "dead" then
+            if embedded then
+                showCollectingStatus()
+            elseif busyOpen then
+                drawBusyWindow()
+            end
+            if reaper and reaper.defer then return reaper.defer(runTask) end
+            return runTask()
+        end
+        STEMWERK_SUPPORT_BUNDLE_RUNNING = nil
         if not completed then
             resultOk, resultValue = false, resultOk
         end
+        if embedded and reaper and reaper.TrackCtl_SetToolTip then reaper.TrackCtl_SetToolTip("", 0, 0, true) end
         closeBusyWindow()
         if reaper and reaper.defer then
             reaper.defer(function() showResult(resultOk, resultValue) end)
@@ -7530,7 +7584,10 @@ local function runWithBusyWindow(embedded)
     end
 
     if embedded and reaper and reaper.defer then
-        -- Setup owns this ReaScript's gfx window.
+        -- Setup owns this ReaScript's gfx window and stays usable meanwhile, so a second click is ignored.
+        if STEMWERK_SUPPORT_BUNDLE_RUNNING then return end
+        STEMWERK_SUPPORT_BUNDLE_RUNNING = true
+        showCollectingStatus()
         reaper.defer(runTask)
     elseif gfx and gfx.init and reaper and reaper.defer then
         gfx.init(busyTitle, 700, 140, 0)
