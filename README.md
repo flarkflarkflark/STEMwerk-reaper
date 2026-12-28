@@ -9,10 +9,11 @@ Split vocals, drums, bass, and more directly in your DAW for practical productio
 STEMwerk-reaper is a REAPER script package that runs high-quality stem separation on selected items or time selections and brings the results back into your project as new tracks or in-place takes. It uses a Python backend and keeps processing on your machine.
 
 ## Release status
-This README describes STEMwerk `2.4.0.0`.
+This README describes STEMwerk `2.4.0.0`, the current release.
 
-- Downloads: <https://github.com/flarkflarkflark/STEMwerk-reaper/releases>. Windows has a standard installer and a bundled one that includes Python and FFmpeg; macOS has a package for every Mac and a bundled one for Apple Silicon; Linux has an AppImage.
+- Downloads: <https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.4.0.0>. Windows has a standard installer and a bundled one that includes Python and FFmpeg; macOS has a package for every Mac and a bundled one for Apple Silicon; Linux has an AppImage.
 - Models are not part of the installers. Setup downloads the ones you choose from their original source.
+- `2.3.0.0` is the original historical 2.3 full-release baseline.
 - Notes for this version: [docs/RELEASE_2.4.0.0.md](docs/RELEASE_2.4.0.0.md)
 - ReaPack index: <https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/main/index.xml>
 
