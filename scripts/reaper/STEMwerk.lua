@@ -18660,13 +18660,13 @@ explodeTakesFromItem = function(item, mode, skipUndo, nameBase)
 
     local function extractStemNameFromTakeLabel(takeName)
         if not takeName or takeName == "" then return nil end
-        local stem = takeName:match("^Take%s+%d+/%d+:%s+.+%s%-%s+(.+)$")
+        local stem = takeName:match("^Take%s+%d+/%d+:%s+(.-)%s%-%s+.+$")
         return stem or takeName
     end
 
     local function extractBaseNameFromTakeLabel(takeName)
         if not takeName or takeName == "" then return nil end
-        return takeName:match("^Take%s+%d+/%d+:%s+(.+)%s%-%s+.+$")
+        return takeName:match("^Take%s+%d+/%d+:%s+.-%s%-%s+(.+)$")
     end
 
     local baseName = nameBase
@@ -19651,7 +19651,7 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
                     end
                     UI_Window.ensureTrackHeight(newTrack)
                     if not (isValidTrack(plannedStemTrack) and shouldKeepPlannedStemTrackNames(plannedTargets)) then
-                        local newTrackName = selectedCount == 1 and (stem.name .. " - " .. sourceTrackName) or (sourceTrackName .. " - " .. stem.name)
+                        local newTrackName = stem.name .. " - " .. sourceTrackName
                         reaper.GetSetMediaTrackInfo_String(newTrack, "P_NAME", newTrackName, true)
                     end
                     local color = rgbToReaperColor(stem.color[1], stem.color[2], stem.color[3])
@@ -19662,7 +19662,7 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
                         and applySourceTrackStateToStemTrack(refTrack, newTrack) == false then
                         return rollback()
                     end
-                    local newItem = addImportedStemItem(newTrack, stemPath, selPos, selLen, sourceItemName .. " - " .. stem.name)
+                    local newItem = addImportedStemItem(newTrack, stemPath, selPos, selLen, stem.name .. " - " .. sourceItemName)
                     if not newItem then return rollback() end
                     HELPERS.applyItemColorIfEnabled(newItem, color)
                     importedItems[#importedItems + 1] = newItem
@@ -25579,7 +25579,8 @@ _sep.processAllStemsResult = function()
                 insertedTrackCount = insertedTrackCount + 1
                 local stemTrack = reaper.GetTrack(0, trackIdx + childCount)
                 targets.stemTracks[stem.name:lower()] = stemTrack
-                local stemTrackName = SETTINGS.createFolder and stem.name or (sourceTrackName .. " - " .. stem.name)
+                local stemTrackName = SETTINGS.createFolder and stem.name
+                    or HELPERS.buildStemOutputNames(sourceTrackName, sourceTrackName, stem.name).trackName
                 reaper.GetSetMediaTrackInfo_String(stemTrack, "P_NAME", stemTrackName, true)
                 local color = rgbToReaperColor(stem.color[1], stem.color[2], stem.color[3])
                 HELPERS.applyTrackColorIfEnabled(stemTrack, color)

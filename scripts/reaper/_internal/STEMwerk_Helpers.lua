@@ -43,26 +43,33 @@ function HELPERS.stripAudioExtension(name)
     return name
 end
 
+-- The stem comes first on tracks and items: REAPER's track panel cuts off the end of a name.
+-- File names keep the source first, so that the stems of one song stay together in a folder.
 function HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, stemName)
     local trackBase = tostring(sourceTrackName or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local itemBase = tostring(sourceItemName or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local stemBase = tostring(stemName or ""):gsub("^%s+", ""):gsub("%s+$", "")
 
+    trackBase = HELPERS.stripAudioExtension(trackBase)  -- REAPER names a new track after the file
     if trackBase == "" then trackBase = "Track" end
     itemBase = HELPERS.stripAudioExtension(itemBase)
     if itemBase == "" then itemBase = trackBase end
     if stemBase == "" then stemBase = "Stem" end
 
-    local takeName = itemBase .. " - " .. stemBase
+    -- A stem that is processed again: "Vocals - mix" on track "Vocals - Track 1 - mix" adds nothing new.
+    local earlierStem, earlierSource = itemBase:match("^(.-) %- (.+)$")
+    local repeated = earlierStem and trackBase:sub(1, #earlierStem + 3) == earlierStem .. " - "
+        and trackBase:sub(-#earlierSource) == earlierSource
     local folderBase = trackBase
-    if itemBase ~= "" and itemBase ~= trackBase then
+    if itemBase ~= trackBase and not repeated then
         folderBase = trackBase .. " - " .. itemBase
     end
 
     return {
         folderBase = folderBase,
-        trackName = folderBase .. " - " .. stemBase,
-        takeName = takeName,
+        trackName = stemBase .. " - " .. folderBase,
+        takeName = stemBase .. " - " .. itemBase,
+        fileName = itemBase .. " - " .. stemBase,
     }
 end
 
@@ -628,7 +635,7 @@ function HELPERS.relocateStems(stems, entries, sourceTrackName, sourceItemName)
         local src = stems[entry.key]
         if src then
             local names = HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, entry.name)
-            local dst = HELPERS.makeUniqueFilePath(finalDir, names.takeName, ".wav")
+            local dst = HELPERS.makeUniqueFilePath(finalDir, names.fileName, ".wav")
             if HELPERS.moveFile(src, dst) then
                 relocated[entry.key] = dst
                 moved[#moved + 1] = dst

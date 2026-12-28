@@ -538,14 +538,40 @@ def test_only_a_button_click_answers_the_storage_question(tmp_path, action):
 def test_only_audio_extensions_are_removed_from_names(tmp_path, source, base):
     _run(tmp_path, _helpers_prelude(tmp_path) + f"""
 local names = HELPERS.buildStemOutputNames("Lead", "{source}", "Kick")
-assert(names.takeName == "{base} - Kick", names.takeName)
+assert(names.takeName == "Kick - {base}" and names.fileName == "{base} - Kick", names.takeName)
 reaper.GetMediaItem_Track = function() return "track" end
 reaper.GetSetMediaTrackInfo_String = function() return true, "Lead" end
 reaper.GetActiveTake = function() return "take" end
 reaper.GetSetMediaItemTakeInfo_String = function() return true, "{source}" end
 local _, sourceName = HELPERS.stemSourceNames("item")
-assert(HELPERS.buildStemOutputNames("Lead", sourceName, "Kick").takeName == "{base} - Kick", sourceName)
+assert(HELPERS.buildStemOutputNames("Lead", sourceName, "Kick").takeName == "Kick - {base}", sourceName)
 """)
+
+
+@pytest.mark.parametrize("track,item,expected", [
+    ("Track 2", "Media 2b", "Droge zang - Track 2 - Media 2b"),
+    ("mix", "mix", "Droge zang - mix"),
+    ("mix.wav", "mix.wav", "Droge zang - mix"),  # REAPER names a new track after the file
+    ("Vocals - Track 1 - mix", "Vocals - mix", "Droge zang - Vocals - Track 1 - mix"),  # processed again
+    ("Vocals - Track 1 - mix", "Vocals - other", "Droge zang - Vocals - Track 1 - mix - Vocals - other"),
+])
+def test_the_stem_comes_first_in_track_names(tmp_path, track, item, expected):
+    _run(tmp_path, _helpers_prelude(tmp_path) + f"""
+local names = HELPERS.buildStemOutputNames("{track}", "{item}", "Droge zang")
+assert(names.trackName == "{expected}", names.trackName)
+""")
+
+
+def test_take_labels_are_written_and_read_in_the_same_order():
+    main = MAIN.read_text(encoding="utf-8")
+    label = "Take 2/4: Drums - Track - 01"
+    patterns = re.findall(r'takeName:match\("(\^Take[^"]+)"\)', main)
+    assert len(patterns) == 2
+    script = "".join(f'print(("{label}"):match("{pattern}"))\n' for pattern in patterns)
+    out = subprocess.run([LUA, "-"], input=script, capture_output=True, text=True, check=True).stdout
+    assert out.splitlines() == ["Drums", "Track - 01"]
+    workflow = (MAIN.parent / "_internal/STEMwerk_Workflow.lua").read_text(encoding="utf-8")
+    assert '"Take %d/%d: %s - %s", i, #entries, entry.stem.name, baseName' in workflow
 
 
 def test_stem_files_are_named_like_the_items_and_never_overwrite(tmp_path):

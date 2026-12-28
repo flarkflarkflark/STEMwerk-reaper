@@ -1672,7 +1672,7 @@ local function replaceWithStemTakes(item, stemPaths, start, length, nameBase, sp
             local take = assert(reaper.AddTakeToMediaItem(imported), "add stem take failed")
             local source = assert(reaper.PCM_Source_CreateFromFile(entry.path), "open stem source failed")
             reaper.SetMediaItemTake_Source(take, source)
-            local label = string.format("Take %d/%d: %s - %s", i, #entries, baseName, entry.stem.name)
+            local label = string.format("Take %d/%d: %s - %s", i, #entries, entry.stem.name, baseName)
             reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", label, true)
             local rgb = entry.stem.color
             local color = C.rgbToReaperColor(rgb[1], rgb[2], rgb[3])
