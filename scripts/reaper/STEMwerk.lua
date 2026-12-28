@@ -7770,6 +7770,7 @@ end
 local function showArtGallery()
     loadSettings()
     updateTheme()
+    UI_HELP.forgetImages()
 
     artGalleryState.currentArt = 1
     artGalleryState.wasMouseDown = false

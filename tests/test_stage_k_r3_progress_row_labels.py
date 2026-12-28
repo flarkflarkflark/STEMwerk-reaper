@@ -343,9 +343,9 @@ def test_row_label_geometry_stage_and_percent_columns_are_unchanged():
 
 def test_no_new_top_level_locals_in_the_main_chunk():
     count = sum(1 for line in _read_utf8(MAIN).splitlines() if line.startswith("local "))
-    assert count == 199, (
+    assert count == 197, (
         f"STEMwerk.lua has {count} top-level local declarations; the pinned "
-        "main-chunk budget (199 lines / 207 locals) must not change"
+        "main-chunk budget (197 lines / 205 locals) must not change"
     )
     if LUAC is None:
         pytest.skip("luac not available")
@@ -358,4 +358,4 @@ def test_no_new_top_level_locals_in_the_main_chunk():
     assert proc.returncode == 0, proc.stderr
     block = proc.stdout
     main_slots = int(re.search(r"(\d+) slots", block).group(1))
-    assert main_slots == 205, f"main chunk slots changed: {main_slots}"
+    assert main_slots == 203, f"main chunk slots changed: {main_slots}"

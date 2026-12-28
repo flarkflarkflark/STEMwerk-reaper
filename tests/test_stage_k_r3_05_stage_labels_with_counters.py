@@ -344,7 +344,7 @@ def test_render_sites_apply_the_label_only_when_a_counter_is_present():
     assert _multitrack_source().count("composeStageLabel") == 1  # row; footer delegates to composeMultiTrackQueueSummary
     assert "UI_PROGRESS.composeStageLabel" in _read_utf8(MAIN)
     # No new top-level Lua local may enter the main chunk.
-    assert [line for line in _read_utf8(MAIN).splitlines() if line.startswith("local ")].__len__() == 199
+    assert [line for line in _read_utf8(MAIN).splitlines() if line.startswith("local ")].__len__() == 197
     if LUAC:
         proc = subprocess.run([LUAC, "-p", str(MAIN)], capture_output=True, text=True, timeout=60)
         assert proc.returncode == 0 and "too many local variables" not in (proc.stderr or proc.stdout), proc.stderr

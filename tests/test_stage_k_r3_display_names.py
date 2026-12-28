@@ -387,5 +387,5 @@ def test_touched_modules_compile_and_main_chunk_local_ceiling_is_unchanged():
 
     listing = subprocess.run([luac, "-p", "-l", "-l", str(MAIN)], capture_output=True, text=True, check=True).stdout
     main_locals = re.search(r"^locals \((\d+)\)", listing, re.M)
-    assert main_locals and int(main_locals.group(1)) == 207
+    assert main_locals and int(main_locals.group(1)) == 205
     assert not re.search(r"^local hardwareDisplayLabel", MAIN.read_text(encoding="utf-8"), re.M)

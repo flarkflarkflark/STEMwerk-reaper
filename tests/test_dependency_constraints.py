@@ -7372,12 +7372,13 @@ def test_sync_to_reaper_does_not_overwrite_script_local_i18n_with_repo_root_i18n
 
 
 def test_german_visual_and_help_copy_uses_umlauts_for_direct_dks_paths():
-    langs = Path("scripts/reaper/i18n/languages.lua").read_text()
+    langs = Path("scripts/reaper/i18n/languages.lua").read_text(encoding="utf-8")
     assert "Audio in REAPER auswählen" in langs
     assert "Tracks, Medien-Items oder Zeitauswahl wählen" in langs
     assert "Ausgewählte Multi-Take Items" in langs
-    assert "Mehrere Modi (Fast, Quality, Expanded)" in langs
-    assert "Was jeder Stem enthält" in langs
+    # Help, rewritten on 28 December 2026.
+    assert "Wähle ein oder mehrere Items oder Spuren in REAPER aus" in langs
+    assert "Problem auf GitHub melden" in langs
 
 
 def test_selected_items_take_precedence_over_unrelated_time_selection_for_no_audio_and_dispatch():

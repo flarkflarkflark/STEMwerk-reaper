@@ -461,7 +461,7 @@ class TestLocalVariableCeiling:
     def test_top_level_local_count_unchanged_by_this_commit(self):
         text = _read(STEMWERK_LUA)
         count = sum(1 for line in text.splitlines() if line.startswith("local "))
-        assert count == 199, (
+        assert count == 197, (
             f"STEMwerk.lua has {count} top-level local declarations; this "
             f"commit must add none (new state belongs on existing tables "
             f"or as global function/table-field definitions, exactly like "

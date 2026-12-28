@@ -207,7 +207,7 @@ def test_no_hardcoded_job_count_special_case_and_budgets_are_unchanged():
     # the label is never suppressed by queue size: no pitch-based hide in the row loop
     assert "hideLabel = (trackSpacing" not in _row_loop()
     count = sum(1 for line in _read_utf8(MAIN).splitlines() if line.startswith("local "))
-    assert count == 199, f"top-level local declarations changed: {count}"
+    assert count == 197, f"top-level local declarations changed: {count}"
     proc = subprocess.run([LUAC, "-l", str(MAIN)], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     assert int(re.search(r"(\d+) slots", proc.stdout).group(1)) <= 205

@@ -676,7 +676,7 @@ def test_syntax_and_main_chunk_local_budget():
     # main-chunk locals: the declared count stays at the 27-patch value (207).
     listing = subprocess.run([luac, "-p", "-l", "-l", str(MAIN)], capture_output=True, text=True, check=True).stdout
     main_locals = re.search(r"^locals \((\d+)\)", listing, re.M)
-    assert main_locals and int(main_locals.group(1)) == 207
+    assert main_locals and int(main_locals.group(1)) == 205
     src = MAIN.read_text(encoding="utf-8")
     for name in ("renderUiModeToggle", "renderOutputSummary", "mainTrSafe"):
         assert f"\nfunction {name}(" in src
