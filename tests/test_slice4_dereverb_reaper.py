@@ -50,8 +50,8 @@ def _lua_interpreter():
 def test_action_script_exists_and_sets_dereverb_preset():
     assert ACTION_LUA.exists(), "STEMwerk_De-Reverb.lua missing"
     src = _read(ACTION_LUA)
-    assert '"quick_preset", "dereverb"' in src
-    assert '"active_workflow_mode", "dereverb"' in src
+    assert '"quick_preset", "vocal_dereverb"' in src
+    assert '"active_workflow_mode", "vocal_dereverb"' in src
     assert '"active_workflow_source", "normal"' in src
 
 

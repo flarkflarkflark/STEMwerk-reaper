@@ -1,15 +1,15 @@
--- @description Stemwerk: De-Reverb (Dry + Reverb)
+-- @description Stemwerk: Vocals De-Reverb
 -- @author flarkAUDIO <flarkaudio@pm.me>
 -- @version 2.3.2
 -- @changelog
---   Quick preset: single-stage De-Reverb into Dry + Reverb (Reverb HQ engine).
+--   Runs the Vocals De-Reverb workflow: dry vocal, its reverb and the instrumental.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
 
 local EXT_SECTION = "STEMwerk"
 
 reaper.SetExtState(EXT_SECTION, "quick_run", "1", false)
-reaper.SetExtState(EXT_SECTION, "quick_preset", "dereverb", false)
-reaper.SetExtState(EXT_SECTION, "active_workflow_mode", "dereverb", false)
+reaper.SetExtState(EXT_SECTION, "quick_preset", "vocal_dereverb", false)
+reaper.SetExtState(EXT_SECTION, "active_workflow_mode", "vocal_dereverb", false)
 reaper.SetExtState(EXT_SECTION, "active_workflow_source", "normal", false)
 
 local info = debug.getinfo(1, "S")

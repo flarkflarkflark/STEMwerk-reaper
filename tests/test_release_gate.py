@@ -649,7 +649,7 @@ def test_contract_windows_drive_path_does_not_silently_become_valid(tmp_path: Pa
 def test_real_production_payload_contract_still_parses() -> None:
     contract = release_gate.parse_production_payload_contract(release_gate.PRODUCTION_PAYLOAD_CONTRACT)
     required = release_gate.required_files_for_platform(contract, "reapack")
-    assert len(required) == 99
+    assert len(required) == 121
     assert {
         "scripts/reaper/_internal/STEMwerk_Notice.lua",
         "scripts/reaper/_internal/STEMwerk_Quick_Check.lua",

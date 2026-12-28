@@ -113,21 +113,4 @@ TOKENS.welcome = {
     },
 }
 
-TOKENS.helpLayout = {
-    contentTop = 0,
-    contentBottomReserve = 60,
-    contentMaxWidth = 860,
-    sidePadding = 36,
-    titleFont = 27,
-    subtitleFont = 13,
-    titleTop = 12,
-    subtitleGap = 32,
-    bodyTopGap = 70,
-    sectionGap = 14,
-    bodyWrapWidth = 720,
-    reaperBodyWrapWidth = 680,
-    stemsBodyWrapWidth = 760,
-    panelInnerPadding = 18,
-}
-
 return TOKENS

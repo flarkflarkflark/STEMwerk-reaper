@@ -92,7 +92,7 @@ Die Deinstallation entfernt STEMwerk-Runtime-Daten und installierte STEMwerk-REA
 4. Bevorzugter Helfer fuer die einmalige Registrierung:
    `STEMwerk_Setup_Toolbar.lua`
 5. Wenn du den Helfer nicht verwenden willst, lade nur:
-   `STEMwerk-SETUP.lua`, `STEMwerk.lua`, `STEMwerk_Drum_Kit_Split.lua`, `STEMwerk_De-Reverb.lua`, `STEMwerk_Explode_Takes.lua`
+   `STEMwerk-SETUP.lua`, `STEMwerk.lua`, `STEMwerk_Drum_Kit_Split.lua`, `STEMwerk_Direct_Kit.lua`, `STEMwerk_Vocals_HQ.lua`, `STEMwerk_De-Reverb.lua`, `STEMwerk_Explode_Takes.lua`
 6. Lade nicht einfach jede `.lua`-Datei in diesem Ordner.
 7. Lade keine Dateien unter `_internal\`.
 8. `STEMwerk_AI_Separate.lua` ist nur ein Kompatibilitaets-Wrapper fuer aeltere Installationen und wird bei einer frischen Installation nicht benoetigt.
@@ -153,8 +153,10 @@ Normale Nutzung:
 - `Stemwerk: Drums Only`
 - `Stemwerk: Bass Only`
 - `Stemwerk: All Stems`
-- `Stemwerk: Drum Kit Split`
-- `Stemwerk: De-Reverb (Dry + Reverb)`
+- `Stemwerk: Kit Split`
+- `Stemwerk: Direct Kit`
+- `Stemwerk: Vocals HQ`
+- `Stemwerk: Vocals De-Reverb`
 - `Stemwerk: Explode Takes (In Place)` fuer ausgewaehlte Multi-Take-Items
 
 Support und Reparatur:

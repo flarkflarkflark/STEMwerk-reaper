@@ -1572,7 +1572,7 @@ local UI_Window = dofile(script_path .. "_internal/STEMwerk_UI_Window.lua")
 local UI_TOKENS = dofile(script_path .. "_internal/STEMwerk_UI_Tokens.lua")
 local UI_CONTROLS = dofile(script_path .. "_internal/STEMwerk_UI_Controls.lua")
 local UI_BACKGROUNDS = dofile(script_path .. "_internal/STEMwerk_UI_Backgrounds.lua")
-local UI_HELP_LAYOUT    = dofile(script_path .. "_internal/STEMwerk_UI_HelpLayout.lua")
+local UI_HELP           = dofile(script_path .. "_internal/STEMwerk_UI_Help.lua")
 local UI_PROGRESS       = dofile(script_path .. "_internal/STEMwerk_Progress_Render.lua")
 local UI_PATH_INPUT     = dofile(script_path .. "_internal/STEMwerk_UI_PathInput.lua")
 
@@ -2554,8 +2554,6 @@ messageWindowState = MESSAGES.messageWindowState
 -- Forward declarations (functions defined later in file)
 local main
 local showMessage
-local drawHelpQuickStartHeader
-local drawHelpReaperHeader
 local getRuntimeModeLabel
 local buildFooterLines
 
@@ -5730,207 +5728,9 @@ local function drawUtilityNativeHelpWindow()
         return fallback or key
     end
 
-    local function addLine(lines, textLine)
-        if textLine and textLine ~= "" then lines[#lines + 1] = tostring(textLine) end
-    end
-
-    local function addPair(lines, title, body)
-        if title and title ~= "" then addLine(lines, tostring(title)) end
-        if body and body ~= "" then addLine(lines, "  " .. tostring(body)) end
-    end
-
-    local HEADING_MARKER = "\x01"
-    local function addHead(lines, s)
-        lines[#lines + 1] = HEADING_MARKER .. tostring(s)
-    end
-
     local tabs = {
-        { tr("help_welcome", "Welcome"), function()
-            local lines = {}
-            addHead(lines, tr("help_welcome_title", "Welcome to STEMwerk"))
-            addLine(lines, "  " .. tr("help_native_welcome_sub", "Stem separation workflow utility for REAPER"))
-            addLine(lines, "")
-            addHead(lines, tr("help_native_common_uses", "Common uses"))
-            addPair(lines, tr("help_native_vocals", "Vocals"), tr("help_native_vocals_desc", "Extract for karaoke, remix, or vocal isolation"))
-            addPair(lines, tr("help_native_drums", "Drums"), tr("help_native_drums_desc", "Isolate for sampling, practice, or groove analysis"))
-            addPair(lines, tr("help_native_bass", "Bass"), tr("help_native_bass_desc", "Separate for transcription or low-end mixing"))
-            addPair(lines, tr("help_native_other", "Other"), tr("help_native_other_desc", "Get guitars, keys, synths, and strings cleanly"))
-            return lines
-        end },
-        { tr("help_quickstart", "Quick Start"), function()
-            return { __columns = true,
-                left = function()
-                    local l = {}
-                    addHead(l, tr("help_native_steps", "Steps"))
-                    addLine(l, "  1. " .. tr("help_native_step_select_audio", "Select audio"))
-                    addLine(l, "     " .. tr("help_native_step_select_audio_desc", "Tracks, items, or time selection"))
-                    addLine(l, "  2. " .. tr("help_native_step_choose_model", "Choose Mode and stems"))
-                    addLine(l, "     " .. tr("help_native_step_choose_model_desc", "Fast / Quality / Expanded"))
-                    addLine(l, "  3. " .. tr("help_native_step_set_output", "Set output"))
-                    addLine(l, "     " .. tr("help_native_step_set_output_desc", "New tracks or in-place takes"))
-                    addLine(l, "  4. " .. tr("help_native_step_click_run", "Click Run"))
-                    return l
-                end,
-                right = function()
-                    local l = {}
-                    addHead(l, tr("help_native_keyboard", "Keyboard"))
-                    addLine(l, "  F1      " .. tr("open_help", "Open Help"))
-                    addLine(l, "  Enter   " .. tr("help_native_key_run", "Run"))
-                    addLine(l, "  ESC     " .. tr("close_cancel", "Close / Cancel"))
-                    addLine(l, "  <- ->   " .. tr("help_native_key_help_tabs", "Help tabs"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_presets", "Presets"))
-                    addLine(l, "  K / I   Karaoke / Instrumental")
-                    addLine(l, "  V D B   Vocals / Drums / Bass")
-                    addLine(l, "  F Q S   Fast / Quality / 6-Stem")
-                    addLine(l, "  1-4     " .. tr("help_native_key_toggle_stems", "Toggle stems (1-6 in 6-stem)"))
-                    return l
-                end
-            }
-        end },
-        { tr("help_stems", "Stems"), function()
-            return { __columns = true,
-                left = function()
-                    local l = {}
-                    addHead(l, tr("help_native_4stem", "4-Stem"))
-                    addLine(l, "  " .. tr("help_native_vocals", "Vocals") .. "    " .. tr("help_native_4stem_vocals_desc", "Lead vocals, speech"))
-                    addLine(l, "  " .. tr("help_native_drums", "Drums") .. "     " .. tr("help_native_4stem_drums_desc", "Drums, percussion"))
-                    addLine(l, "  " .. tr("help_native_bass", "Bass") .. "      " .. tr("help_native_4stem_bass_desc", "Low end"))
-                    addLine(l, "  " .. tr("help_native_other", "Other") .. "     " .. tr("help_native_4stem_other_desc", "Instruments, effects"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_6stem", "6-Stem  (htdemucs_6s)"))
-                    addLine(l, "  " .. tr("help_native_6stem_guitar", "Guitar") .. "    " .. tr("help_native_6stem_guitar_desc", "Isolated guitar"))
-                    addLine(l, "  " .. tr("help_native_6stem_piano", "Piano") .. "     " .. tr("help_native_6stem_piano_desc", "Isolated piano"))
-                    addLine(l, "  " .. tr("help_native_6stem_adds", "Adds to the 4-stem set."))
-                    return l
-                end,
-                right = function()
-                    local l = {}
-                    addHead(l, tr("help_native_models", "Mode"))
-                    addLine(l, "  Fast        " .. tr("help_native_mode_fast_desc", "Quicker pass for fast turnaround"))
-                    addLine(l, "  Quality     " .. tr("help_native_mode_quality_desc", "Balanced detail for most work"))
-                    addLine(l, "  Expanded    " .. tr("help_native_mode_expanded_desc", "More detail where available"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_drum_routes", "Drum routes"))
-                    addLine(l, "  Kit Split   " .. tr("help_native_kit_split_desc", "Two-step drum workflow"))
-                    addLine(l, "  Direct Kit  " .. tr("help_native_direct_kit_desc", "Direct drum-kit split"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_method", "Method"))
-                    addLine(l, "  Auto        " .. tr("help_native_method_auto_desc", "Picks the best safe method"))
-                    addLine(l, "  CPU         " .. tr("help_native_method_cpu_desc", "Broadly compatible"))
-                    addLine(l, "  GPU         " .. tr("help_native_method_gpu_desc", "Can be faster when supported"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_output", "Output"))
-                    addLine(l, "  " .. tr("new_tracks", "New tracks"))
-                    addLine(l, "  " .. tr("help_native_in_place_takes", "In-place as takes"))
-                    addLine(l, "")
-                    addHead(l, tr("grouping_label", "Grouping:"))
-                    addLine(l, "  " .. tr("help_native_grouping_note", "Grouping controls whether selected items get their own output groups or share one group per source track."))
-                    return l
-                end
-            }
-        end },
-        { tr("help_reaper", "Reaper"), function()
-            return { __columns = true,
-                left = function()
-                    local l = {}
-                    addHead(l, tr("help_native_selection", "Selection"))
-                    addLine(l, "  " .. tr("help_native_selection_priority", "Items/tracks take priority."))
-                    addLine(l, "  " .. tr("help_native_selection_fallback", "Time selection is fallback."))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_temp_folder", "Temp folder"))
-                    addLine(l, "  " .. tr("help_native_temp_per_run", "STEMwerk_* created per run."))
-                    addLine(l, "  " .. tr("help_native_temp_io", "Input WAV and output stems."))
-                    return l
-                end,
-                right = function()
-                    local l = {}
-                    addHead(l, tr("help_native_cleanup_logs", "Cleanup and logs"))
-                    addLine(l, "  " .. tr("help_native_logs_preserved", "Logs always preserved."))
-                    addLine(l, "  " .. tr("help_native_keep_temp_controls", "Keep temp files controls"))
-                    addLine(l, "  " .. tr("help_native_cleanup_scope", "audio/work cleanup only."))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_support_bundle", "Support bundle"))
-                    addLine(l, "  STEMwerk_Save_Support_Bundle")
-                    addLine(l, "  " .. tr("help_native_support_bundle_where", "from REAPER Action List."))
-                    addLine(l, "  " .. tr("help_native_support_bundle_scope", "Text logs only, no audio."))
-                    return l
-                end
-            }
-        end },
-        { tr("help_ui_modes", "UI Modes"), function()
-            return { __columns = true,
-                left = function()
-                    local l = {}
-                    addHead(l, tr("help_native_ui_mode", "UI mode"))
-                    addLine(l, "  " .. tr("help_native_ui_mode_native", "Native") .. "   " .. tr("help_native_ui_mode_native_desc", "Default utility interface"))
-                    addLine(l, "  " .. tr("help_native_ui_mode_visual", "Visual") .. "   " .. tr("help_native_ui_mode_visual_desc", "flarkAUDIO animated UI"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_switching", "Switching"))
-                    addLine(l, "  [UI]           " .. tr("help_native_switch_ui", "Native -> Visual"))
-                    addLine(l, "  FX right-click  " .. tr("help_native_switch_fx", "Visual -> Native"))
-                    addLine(l, "")
-                    addLine(l, "  " .. tr("help_native_choice_saved", "Choice is saved."))
-                    return l
-                end,
-                right = function()
-                    local l = {}
-                    addHead(l, tr("help_native_visual_only", "Visual mode only"))
-                    addLine(l, "  " .. tr("help_native_visual_cycle_1", "Day/night right-click"))
-                    addLine(l, "  " .. tr("help_native_visual_cycle_2", "cycles colour presets."))
-                    addLine(l, "  " .. tr("help_native_visual_cycle_3", "Native is not in that cycle."))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_dark_light", "Dark / Light"))
-                    addLine(l, "  " .. tr("help_native_dark_light_1", "[D]/[L] changes brightness."))
-                    addLine(l, "  " .. tr("help_native_dark_light_2", "Works in both modes."))
-                    return l
-                end
-            }
-        end },
-        { tr("help_about", "About"), function()
-            return { __columns = true,
-                left = function()
-                    local l = {}
-                    addHead(l, "STEMwerk")
-                    addLine(l, "  " .. tr("help_native_welcome_sub", "Stem separation workflow utility for REAPER"))
-                    addLine(l, "  " .. tr("about_version","Version") .. ": " .. tostring(APP_VERSION or ""))
-                    do
-                        local bi = PATH_STATE.helper.readBuildInfo and PATH_STATE.helper.readBuildInfo(script_path) or {}
-                        if bi.channel == "development" then
-                            addLine(l, "  " .. tr("about_build", "Build") .. ": " .. tr("about_build_development", "Development build (not a public release)"))
-                            if bi.source_revision then
-                                addLine(l, "  " .. tr("about_revision", "Revision") .. ": " .. bi.source_revision:sub(1, 12))
-                            end
-                        end
-                    end
-                    addLine(l, "")
-                    addHead(l, tr("help_native_separation", "Separation"))
-                    addLine(l, "  " .. tr("help_native_about_4stem", "4-stem: Vocals, Drums, Bass, Other"))
-                    addLine(l, "  " .. tr("help_native_about_6stem", "6-stem: adds Guitar, Piano"))
-                    addLine(l, "  " .. tr("help_native_about_models", "Fast / Quality / Expanded modes"))
-                    addLine(l, "  " .. tr("help_native_about_output", "New tracks or in-place output"))
-                    addLine(l, "  " .. tr("help_native_about_parallel", "Parallel runs multiple tasks where safe"))
-                    addLine(l, "  " .. tr("help_native_about_limits", "CPU and GPU are limited conservatively"))
-                    return l
-                end,
-                right = function()
-                    local l = {}
-                    addHead(l, tr("help_native_engine", "Engine"))
-                    addLine(l, "  " .. tr("help_native_about_engine", "Demucs / audio-separator"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_ui", "UI"))
-                    addLine(l, "  " .. tr("help_native_about_ui_default", "REAPER Native by default"))
-                    addLine(l, "  " .. tr("help_native_about_ui_visual", "flarkAUDIO Visual via [UI]"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_support", "Support"))
-                    addLine(l, "  " .. tr("help_native_support_intro", "If setup or processing fails:"))
-                    addLine(l, "  - " .. tr("help_native_support_use_bundle", "Use Save Support Bundle."))
-                    addLine(l, "  - " .. tr("help_native_support_no_payloads", "Do not send audio, project, or model files unless asked."))
-                    addLine(l, "  - " .. tr("help_native_support_context", "Include your OS, REAPER version, selected model/device, and what you tried."))
-                    return l
-                end
-            }
-        end },
+        tr("help_welcome", "Welcome"), tr("help_quickstart", "Quick Start"), tr("help_stems", "Stems"),
+        tr("help_reaper", "Files"), tr("help_ui_modes", "UI Modes"), tr("help_about", "About"),
     }
     if helpState.currentTab < 1 or helpState.currentTab > #tabs then helpState.currentTab = 1 end
     helpState.nativeScrollDrag = helpState.nativeScrollDrag or { dragging = false, dragOffset = 0 }
@@ -5995,16 +5795,16 @@ local function drawUtilityNativeHelpWindow()
     local clickedTab = nil
     for i, tab in ipairs(tabs) do
         gfx.setfont(1, "Arial", HS(13))
-        local tabW = math.max(HS(86), gfx.measurestr(tab[1]) + HS(24))
+        local tabW = math.max(HS(86), gfx.measurestr(tab) + HS(24))
         local hover = mx >= tabX and mx <= tabX + tabW and my >= tabY and my <= tabY + tabH
         col((helpState.currentTab == i) and activeBg or (hover and panel or bg), 1)
         gfx.rect(tabX, tabY, tabW, tabH, 1)
         col(border, (helpState.currentTab == i or hover) and 1 or 0.4)
         gfx.rect(tabX, tabY, tabW, tabH, 0)
         col((helpState.currentTab == i and not dark) and {0.02, 0.02, 0.02} or text, 1)
-        local tw = gfx.measurestr(tab[1])
+        local tw = gfx.measurestr(tab)
         gfx.x, gfx.y = tabX + (tabW - tw) / 2, tabY + (tabH - gfx.texth) / 2
-        gfx.drawstr(tab[1])
+        gfx.drawstr(tab)
         if hover and mouseDown and not helpState.wasMouseDown then clickedTab = i end
         tabX = tabX + tabW + 6
     end
@@ -6020,95 +5820,42 @@ local function drawUtilityNativeHelpWindow()
     col(text, 0.55)
     local kbHint = tr("help_native_tabs_hint", "<-/-> tabs  |  ESC back")
     local kbHintW = gfx.measurestr(kbHint)
-    gfx.x = w - pad - kbHintW
-    gfx.y = tabY + math.floor((tabH - gfx.texth) / 2)
-    gfx.drawstr(kbHint)
+    if w - pad - kbHintW > tabX + 8 then
+        gfx.x = w - pad - kbHintW
+        gfx.y = tabY + math.floor((tabH - gfx.texth) / 2)
+        gfx.drawstr(kbHint)
+    end
 
     local contentX = pad
     local contentY = tabY + tabH + pad
     local contentW = w - pad * 2
-    local contentH = h - contentY - 44
+    local btnW, btnH = HS(108), HS(34)
+    local btnX, btnY = math.floor((w - btnW) / 2), h - btnH - HS(12)
+    local contentH = btnY - contentY - HS(10)
     -- Content area: no separate fill — blends into canvas bg. Subtle top border only.
     col(border, 0.3)
     gfx.line(contentX, contentY, contentX + contentW, contentY)
 
-    local tab = tabs[helpState.currentTab]
     local lineH = HS(21)
-    local maxW = contentW - 42
-
-    -- Single-column renderer (used when tab returns a plain line array; dryRun=true measures total height)
-    local function drawSingleCol(lines, startY, dryRun)
-        local y = startY
-        gfx.setfont(1, "Arial", HS(15))
-        for _, rawLine in ipairs(lines) do
-            if rawLine == "" then
-                y = y + math.floor(lineH * 0.7)
-            else
-                local isHead = rawLine:sub(1, 1) == HEADING_MARKER
-                local dLine = isHead and rawLine:sub(2) or rawLine
-                local isInd = (not isHead) and dLine:match("^%s") ~= nil
-                local drawX = contentX + (isInd and 38 or 22)
-                local wrapW = maxW - (isInd and 16 or 0)
-                local wrapped = _wrapTextToWidth(tostring(dLine):gsub("^%s+", ""), wrapW)
-                for _, ln in ipairs(wrapped) do
-                    if (not dryRun) and y >= contentY and (y + lineH) <= (contentY + contentH - 4) then
-                        col(isHead and activeBg or (isInd and muted or text), 1)
-                        gfx.x, gfx.y = drawX, y
-                        gfx.drawstr(ln)
-                    end
-                    y = y + lineH
-                end
-                y = y + 2
-            end
-        end
-        return y - startY
+    local buildInfo = PATH_STATE.helper.readBuildInfo and PATH_STATE.helper.readBuildInfo(script_path) or {}
+    local buildLine
+    if buildInfo.channel == "development" then
+        buildLine = tr("about_build_development", "Development build (not a public release)")
+            .. (buildInfo.source_revision and (" · " .. buildInfo.source_revision:sub(1, 12)) or "")
     end
-
-    -- Two-column renderer (used when tab returns {__columns=true, left=fn, right=fn}; dryRun=true measures height)
-    local function drawOneCol(lines, startX, colW, startY, dryRun)
-        local y = startY
-        gfx.setfont(1, "Arial", HS(15))
-        for _, rawLine in ipairs(lines) do
-            if rawLine == "" then
-                y = y + math.floor(lineH * 0.5)
-            else
-                local isHead = rawLine:sub(1, 1) == HEADING_MARKER
-                local dLine = isHead and rawLine:sub(2) or rawLine
-                local isInd = (not isHead) and dLine:match("^%s") ~= nil
-                local dx = startX + (isInd and 14 or 4)
-                local ww = colW - (isInd and 18 or 8)
-                local wrapped = _wrapTextToWidth(tostring(dLine):gsub("^%s+", ""), ww)
-                for _, ln in ipairs(wrapped) do
-                    if (not dryRun) and y >= contentY and (y + lineH) <= (contentY + contentH - 4) then
-                        col(isHead and activeBg or (isInd and muted or text), 1)
-                        gfx.x, gfx.y = dx, y
-                        gfx.drawstr(ln)
-                    end
-                    y = y + lineH
-                end
-                y = y + 1
-            end
-        end
-        return y - startY
-    end
-
-    local tabContent = tab[2]()
-    local isCols = (type(tabContent) == "table" and tabContent.__columns)
-    local colW = isCols and math.floor((contentW - pad) / 2) or 0
-    local topOff = isCols and HS(12) or HS(14)
-    local totalContentH = 0
-    local leftLines = isCols and (tabContent.left and tabContent.left() or {}) or nil
-    local rightLines = isCols and (tabContent.right and tabContent.right() or {}) or nil
-    if isCols then
-        totalContentH = math.max(
-            drawOneCol(leftLines, contentX + HS(6), colW - HS(10), 0, true),
-            drawOneCol(rightLines, contentX + colW + math.floor(pad * 0.5) + HS(6), colW - HS(10), 0, true)
-        )
-    else
-        totalContentH = drawSingleCol(type(tabContent) == "table" and tabContent or {}, 0, true)
-    end
-    local visibleContentH = math.max(lineH, contentH - topOff - 4)
-    local maxNativeScroll = math.max(0, totalContentH - visibleContentH)
+    local helpPage = UI_HELP.draw({
+        page = UI_HELP.page(helpState.currentTab, tr, { version = APP_VERSION, build = buildLine }),
+        x = contentX + HS(6), y = contentY + HS(14), w = contentW - HS(26), h = contentH - HS(14),
+        scale = helpScale, scroll = helpState.nativeScroll or 0, clip = true, mx = mx, my = my,
+        iconDir = script_path .. "assets/toolbar_icons/strips_180x60/",
+        style = { text = text, dim = muted, border = border, dark = dark, plain = true,
+            accent = dark and _tc(T_.accentText, { 0.55, 0.80, 0.60 }) or { 0.16, 0.40, 0.22 },
+            link = dark and { 0.45, 0.72, 1.0 } or { 0.05, 0.32, 0.65 } },
+    })
+    if helpPage.url and mouseDown and not helpState.wasMouseDown then UI_HELP.openUrl(helpPage.url) end
+    local visibleContentH = math.max(lineH, contentH - HS(14))
+    local totalContentH = helpPage.height
+    local maxNativeScroll = helpPage.maxScroll
     local curWheel = gfx.mouse_wheel or 0
     local wheelDiff = curWheel - (helpState.nativeLastWheel or curWheel)
     helpState.nativeLastWheel = curWheel
@@ -6130,23 +5877,10 @@ local function drawUtilityNativeHelpWindow()
         mouseDown = mouseDown,
         wasMouseDown = helpState.wasMouseDown,
     })
-
-    if isCols then
-        local divX = contentX + colW + math.floor(pad * 0.5)
-        col(border, 0.35)
-        gfx.line(divX, contentY + HS(8), divX, contentY + contentH - HS(8))
-        local startY = contentY + topOff - (helpState.nativeScroll or 0)
-        drawOneCol(leftLines, contentX + HS(6), colW - HS(10), startY, false)
-        drawOneCol(rightLines, divX + HS(6), colW - HS(10), startY, false)
-    else
-        drawSingleCol(type(tabContent) == "table" and tabContent or {}, contentY + topOff - (helpState.nativeScroll or 0), false)
-    end
     if nativeGeom then
         UI_DRAW.drawVerticalScrollbar(nativeGeom, border, activeBg, 0.35, 0.90)
     end
 
-    local btnW, btnH = HS(108), HS(34)
-    local btnX, btnY = (w - btnW) / 2, h - HS(54)
     local backHover = mx >= btnX and mx <= btnX + btnW and my >= btnY and my <= btnY + btnH
     local backFill = backHover
         and _tc(T_.buttonPrimaryHover, dark and {0.36,0.54,0.38} or {0.62,0.74,0.64})
@@ -6370,15 +6104,7 @@ local function drawArtGallery()
     helpState.textPanY = helpState.textPanY + (helpState.targetTextPanY - helpState.textPanY) * smoothing
 
     local function resetTextView()
-        local defaultZoom = 1.0
-        if helpState.currentTab == 1 then
-            defaultZoom = 0.92
-        elseif helpState.currentTab == 2 then
-            defaultZoom = 0.90
-        elseif helpState.currentTab == 3 then
-            defaultZoom = 0.85
-        end
-        helpState.targetTextZoom = defaultZoom
+        helpState.targetTextZoom = 1.0
         helpState.targetTextPanX = 0
         helpState.targetTextPanY = 0
     end
@@ -6589,6 +6315,32 @@ local function drawArtGallery()
         textOffsetY = helpState.textPanY
         -- Apply Y offset directly to content area for text tabs
         contentY = contentY + textOffsetY
+    end
+
+    -- The pages of Help on top of the art. The whole background is dimmed evenly, without a panel.
+    local helpLinkHover
+    local function drawHelpPage(top)
+        local bottom = h - UI(40)
+        local shade = SETTINGS.darkMode and 0 or 1
+        gfx.set(shade, shade, shade, 0.36)
+        gfx.rect(0, UI(40), w, h - UI(80), 1)
+        -- About keeps its "?" beside the page, above the credits.
+        local width = math.min(w - UI(helpState.currentTab == 6 and 84 or 36), UI(700))
+        local result = UI_HELP.draw({
+            page = UI_HELP.page(helpState.currentTab, T, { visual = true }),
+            x = math.floor((w - width) / 2), y = top, w = width, h = bottom - top,
+            offsetX = textOffsetX, offsetY = textOffsetY, centered = true,
+            scale = baseScale * 0.80 * helpState.textZoom, smallest = 0.6, mx = mx, my = my,
+            iconDir = script_path .. "assets/toolbar_icons/strips_180x60/",
+            style = { text = THEME.text, border = THEME.border, shadow = 0.55, dark = SETTINGS.darkMode,
+                dim = SETTINGS.darkMode and { 0.84, 0.84, 0.88 } or { 0.22, 0.22, 0.26 },
+                accent = SETTINGS.darkMode and { 0.45, 1.0, 0.68 } or { 0.05, 0.45, 0.22 },
+                link = SETTINGS.darkMode and { 0.50, 0.80, 1.0 } or { 0.05, 0.32, 0.70 } },
+        })
+        helpLinkHover = result.url
+        if result.url and not mouseDown and helpState.wasMouseDown and not helpState.wasDrag then
+            UI_HELP.openUrl(result.url)
+        end
     end
 
     -- === TAB CONTENT ===
@@ -7565,18 +7317,20 @@ local function drawArtGallery()
 
         -- === TEXT CONTENT (drawn AFTER background) ===
 
+        drawHelpPage(contentY - textOffsetY + UI(58))
+
         -- Large animated STEMwerk title (replaces old "STEMperator" typography)
         do
-            local fontSize = PS(welcomeFonts.title or 44)
+            local fontSize = UI(welcomeFonts.title or 44)
             local titleW = measureStemwerkLogo(fontSize, "Arial", true)
             local titleX = (w - titleW) / 2 + textOffsetX
-            local titleY = contentY + PS(welcomeSpacing.titleTop or 12)
+            local titleY = contentY + UI(welcomeSpacing.titleTop or 2)
             drawWavingStemwerkLogo({
                 x = titleX,
                 y = titleY,
                 fontSize = fontSize,
                 time = os.clock(),
-                amp = PS(2),
+                amp = UI(2),
                 speed = 3,
                 phase = 0.2,
                 alphaStem = 1.0,
@@ -7586,70 +7340,9 @@ local function drawArtGallery()
             })
         end
 
-        -- Subtitle
-        gfx.setfont(1, "Arial", PS(welcomeFonts.subtitle or 16))
-        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-        local welcomeSub = T("help_welcome_sub")
-        local wsW = gfx.measurestr(welcomeSub)
-        gfx.x = (w - wsW) / 2 + textOffsetX
-        gfx.y = contentY + PS(welcomeSpacing.subtitleTop or 60)
-        gfx.drawstr(welcomeSub)
-
-        -- Divider line
-        gfx.set(0.4, 0.4, 0.5, 0.5)
-        gfx.line(
-            w * (welcomeSpacing.dividerXStartFactor or 0.2) + textOffsetX,
-            contentY + PS(welcomeSpacing.dividerTop or 85),
-            w * (welcomeSpacing.dividerXEndFactor or 0.8) + textOffsetX,
-            contentY + PS(welcomeSpacing.dividerTop or 85)
-        )
-
-        -- Features list - LARGER and more descriptive
-        local features = {
-            {icon = "♪", color = stemColors[1], title = T("help_feature_vocals"), desc = T("help_feature_vocals_desc")},
-            {icon = "●", color = stemColors[2], title = T("help_feature_drums"), desc = T("help_feature_drums_desc")},
-            {icon = "≡", color = stemColors[3], title = T("help_feature_bass"), desc = T("help_feature_bass_desc")},
-            {icon = "✦", color = stemColors[4], title = T("help_feature_other"), desc = T("help_feature_other_desc")},
-        }
-        local featureY = contentY + PS(welcomeSpacing.featuresTop or 100)
-        local featureSpacing = PS(welcomeSpacing.featureSpacing or 50)
-        local leftCol = PS(welcomeSpacing.leftCol or 40) + textOffsetX
-
-        for i, feat in ipairs(features) do
-            -- Colored icon/badge
-            gfx.set(feat.color[1], feat.color[2], feat.color[3], 0.9)
-            gfx.circle(
-                leftCol + PS(welcomeSpacing.badgeOffsetX or 15),
-                featureY + PS(welcomeSpacing.badgeOffsetY or 12),
-                PS(welcomeSpacing.badgeRadius or 18),
-                1,
-                1
-            )
-
-            -- Feature title (theme-aware)
-            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-            gfx.setfont(1, "Arial", PS(welcomeFonts.featureTitle or 16), string.byte('b'))
-            gfx.x = leftCol + PS(welcomeSpacing.featureTextOffsetX or 45)
-            gfx.y = featureY
-            gfx.drawstr(feat.title)
-
-            -- Feature description (theme-aware)
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 0.9)
-            gfx.setfont(1, "Arial", PS(welcomeFonts.featureDesc or 13))
-            gfx.x = leftCol + PS(welcomeSpacing.featureTextOffsetX or 45)
-            gfx.y = featureY + PS(welcomeSpacing.featureDescOffsetY or 22)
-            gfx.drawstr(feat.desc)
-
-            featureY = featureY + featureSpacing
-        end
-
-        -- Version removed from Welcome (requested).
-
     elseif helpState.currentTab == 2 then
         -- === QUICK START TAB + AUDIO REACTIVE ===
-        local helpLayoutTokens = (UI_TOKENS and UI_TOKENS.helpLayout) or {}
-
-        local quickStartAudio = UI_BACKGROUNDS.drawQuickStartBackground({
+        UI_BACKGROUNDS.drawQuickStartBackground({
             w = w,
             h = h,
             contentY = contentY,
@@ -7664,103 +7357,24 @@ local function drawArtGallery()
             drawProceduralArtInternal = drawProceduralArtInternal,
             SETTINGS = SETTINGS,
         })
-        local audioPeak = quickStartAudio.audioPeak or 0
-
-        UI_BACKGROUNDS.handleStandardHelpBackgroundClick({
-            mouseDown = mouseDown,
-            wasMouseDown = helpState.wasMouseDown,
-            mx = mx,
-            my = my,
-            clickStartX = helpState.clickStartX,
-            clickStartY = helpState.clickStartY,
-            h = h,
-            UI = UI,
-            PS = PS,
-            onGenerateArt = generateNewArt,
-        })
-
-        drawHelpQuickStartHeader(w, contentY, textOffsetX, PS)
-
-        local quickStartFrame = UI_HELP_LAYOUT.computeContentFrame({
-            tokens = helpLayoutTokens,
-            S = PS,
-            w = w,
-            h = h,
-            contentY = contentY,
-            textOffsetX = textOffsetX,
-        })
-        local panelX = quickStartFrame.x
-        local panelY = quickStartFrame.y
-        local panelH = quickStartFrame.h
-
-        -- Steps - LARGER with more detail (all translated)
-        local steps = {
-            {num = "1", title = T("help_step1_title"), desc = T("help_step1_desc"),
-             detail = T("help_step1_detail")},
-            {num = "2", title = T("help_step2_title"), desc = T("help_step2_desc"),
-             detail = T("help_step2_detail")},
-            {num = "3", title = T("help_step3_title"), desc = T("help_step3_desc"),
-             detail = T("help_step3_detail")},
-        }
-        local stepY = panelY + PS(20)
-        local stepSpacing = (panelH - PS(40)) / 3
-
-        for i, step in ipairs(steps) do
-            -- Step number circle
-            local circleX = panelX + PS(40)
-            local circleR = PS(22)
-            local circleY = stepY + PS(18)
-
-            -- Glow effect behind circle
-            for r = circleR + PS(6), circleR, -PS(2) do
-                gfx.set(stemColors[i][1], stemColors[i][2], stemColors[i][3], 0.15 + audioPeak * 0.2)
-                gfx.circle(circleX, circleY, r, 1, 1)
-            end
-
-            gfx.set(stemColors[i][1], stemColors[i][2], stemColors[i][3], 1)
-            gfx.circle(circleX, circleY, circleR, 1, 1)
-            gfx.set(1, 1, 1, 1) -- White number
-            gfx.setfont(1, "Arial", PS(18), string.byte('b'))
-            local numW, numH = gfx.measurestr(step.num)
-            gfx.x = circleX - numW / 2
-            gfx.y = circleY - numH / 2
-            gfx.drawstr(step.num)
-
-            -- Step title (high contrast)
-            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-            gfx.setfont(1, "Arial", PS(16), string.byte('b'))
-            gfx.x = circleX + circleR + PS(20)
-            gfx.y = circleY - PS(18)
-            gfx.drawstr(step.title)
-
-            -- Step description (forced contrast)
-            gfx.setfont(1, "Arial", PS(13))
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            gfx.x = circleX + circleR + PS(20)
-            gfx.y = circleY + PS(4)
-            gfx.drawstr(step.desc)
-
-            stepY = stepY + stepSpacing
+        drawHelpPage(contentY - textOffsetY)
+        if not helpLinkHover then
+            UI_BACKGROUNDS.handleStandardHelpBackgroundClick({
+                mouseDown = mouseDown,
+                wasMouseDown = helpState.wasMouseDown,
+                mx = mx,
+                my = my,
+                clickStartX = helpState.clickStartX,
+                clickStartY = helpState.clickStartY,
+                h = h,
+                UI = UI,
+                PS = PS,
+                onGenerateArt = generateNewArt,
+            })
         end
 
-        -- Pro tip at bottom (blinking text)
-        local proTipText = T("help_pro_tip")
-        gfx.setfont(1, "Arial", PS(13), string.byte('b'))
-        local blink = 0.6 + math.sin(time * 4) * 0.4
-        if SETTINGS.darkMode then
-            gfx.set(stemColors[4][1], stemColors[4][2], stemColors[4][3], blink)
-        else
-            gfx.set(stemColors[4][1] * 0.7, stemColors[4][2] * 0.7, stemColors[4][3] * 0.7, 0.9)
-        end
-        local ptW = gfx.measurestr(proTipText)
-        gfx.x = (w - ptW) / 2 + textOffsetX
-        gfx.y = panelY + panelH - PS(30)
-        gfx.drawstr(proTipText)
-
-    elseif helpState.currentTab == 3 then
-        -- === STEMS TAB - COMPREHENSIVE STEM INFO ===
-        local helpLayoutTokens = (UI_TOKENS and UI_TOKENS.helpLayout) or {}
-        -- Subtle procedural art background (aligned with standard Help tabs)
+    elseif helpState.currentTab == 3 or helpState.currentTab == 4 then
+        -- === STEMS AND FILES ===
         UI_BACKGROUNDS.drawStandardHelpBackground({
             w = w,
             h = h,
@@ -7769,229 +7383,21 @@ local function drawArtGallery()
             drawProceduralArt = drawProceduralArt,
             SETTINGS = SETTINGS,
         })
-
-        UI_BACKGROUNDS.handleStandardHelpBackgroundClick({
-            mouseDown = mouseDown,
-            wasMouseDown = helpState.wasMouseDown,
-            mx = mx,
-            my = my,
-            clickStartX = helpState.clickStartX,
-            clickStartY = helpState.clickStartY,
-            h = h,
-            UI = UI,
-            PS = PS,
-            onGenerateArt = generateNewArt,
-        })
-
-        local stemTitle = T("help_stems_title")
-        local subText = T("help_stems_sub")
-        local stemsHeader = UI_HELP_LAYOUT.computeHeaderLayout({
-            tokens = helpLayoutTokens,
-            S = PS,
-            w = w,
-            contentY = contentY,
-            textOffsetX = textOffsetX,
-            title = stemTitle,
-            subtitle = subText,
-        })
-
-        -- Title (theme-aware)
-        gfx.setfont(1, "Arial", stemsHeader.titleFont, string.byte('b'))
-        gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-        gfx.x = stemsHeader.titleX
-        gfx.y = stemsHeader.titleY
-        gfx.drawstr(stemTitle)
-
-        -- Subtitle (translated, theme-aware)
-        gfx.setfont(1, "Arial", stemsHeader.subtitleFont)
-        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-        gfx.x = stemsHeader.subtitleX
-        gfx.y = stemsHeader.subtitleY
-        gfx.drawstr(subText)
-
-        local stemsFrame = UI_HELP_LAYOUT.computeContentFrame({
-            tokens = helpLayoutTokens,
-            S = PS,
-            w = w,
-            h = h,
-            contentY = contentY,
-            textOffsetX = textOffsetX,
-        })
-        local stemsBody = UI_HELP_LAYOUT.computeBodyColumn({
-            tokens = helpLayoutTokens,
-            S = PS,
-            frame = stemsFrame,
-            bodyWrapWidth = helpLayoutTokens.stemsBodyWrapWidth or helpLayoutTokens.bodyWrapWidth,
-        })
-        local cardX = stemsBody.x
-        local cardCenterX = cardX + PS(35)
-        local textX = cardX + PS(70)
-
-        -- Stem explanations - All translated
-        local stems = {
-            {name = T("stem_vocals"), color = stemColors[1], desc = T("help_stem_vocals_desc"),
-             uses = T("help_stem_vocals_uses")},
-            {name = T("stem_drums"), color = stemColors[2], desc = T("help_stem_drums_desc"),
-             uses = T("help_stem_drums_uses")},
-            {name = T("stem_bass"), color = stemColors[3], desc = T("help_stem_bass_desc"),
-             uses = T("help_stem_bass_uses")},
-            {name = T("stem_other"), color = stemColors[4], desc = T("help_stem_other_desc"),
-             uses = T("help_stem_other_uses")},
-        }
-
-        local stemY = stemsFrame.y
-        local cardH = PS(65)
-        local cardGap = PS(10)
-
-        for i, stem in ipairs(stems) do
-            -- Color accent bar on left (no card background)
-            gfx.set(stem.color[1], stem.color[2], stem.color[3], 1)
-            gfx.rect(cardX, stemY, PS(8), cardH, 1)
-
-            -- Stem icon circle
-            gfx.set(stem.color[1], stem.color[2], stem.color[3], 0.9)
-            gfx.circle(cardCenterX, stemY + cardH/2, PS(20), 1, 1)
-
-            -- Letter in circle (always white for contrast on colored circle)
-            gfx.set(1, 1, 1, 1)
-            gfx.setfont(1, "Arial", PS(16), string.byte('b'))
-            local letter = stem.name:sub(1, 1)
-            local lW = gfx.measurestr(letter)
-            gfx.x = cardCenterX - lW/2
-            gfx.y = stemY + cardH/2 - PS(9)
-            gfx.drawstr(letter)
-
-            -- Stem name - darker in light mode for readability
-            if SETTINGS.darkMode then
-                gfx.set(stem.color[1], stem.color[2], stem.color[3], 1)
-            else
-                gfx.set(stem.color[1] * 0.7, stem.color[2] * 0.7, stem.color[3] * 0.7, 1)
-            end
-            gfx.setfont(1, "Arial", PS(18), string.byte('b'))
-            gfx.x = textX
-            gfx.y = stemY + PS(8)
-            gfx.drawstr(stem.name)
-
-            -- Contains description (theme-aware)
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            gfx.setfont(1, "Arial", PS(12))
-            gfx.x = textX
-            gfx.y = stemY + PS(28)
-            gfx.drawstr(stem.desc)
-
-            -- Use cases (if space) (theme-aware)
-            if contentH > PS(350) then
-                gfx.set(THEME.textHint[1], THEME.textHint[2], THEME.textHint[3], 0.9)
-                gfx.setfont(1, "Arial", PS(10))
-                gfx.x = textX
-                gfx.y = stemY + PS(45)
-                gfx.drawstr(stem.uses)
-            end
-
-            stemY = stemY + cardH + cardGap
+        drawHelpPage(contentY - textOffsetY)
+        if not helpLinkHover then
+            UI_BACKGROUNDS.handleStandardHelpBackgroundClick({
+                mouseDown = mouseDown,
+                wasMouseDown = helpState.wasMouseDown,
+                mx = mx,
+                my = my,
+                clickStartX = helpState.clickStartX,
+                clickStartY = helpState.clickStartY,
+                h = h,
+                UI = UI,
+                PS = PS,
+                onGenerateArt = generateNewArt,
+            })
         end
-
-        -- 6-stem model note (translated, better styled)
-        if contentH > PS(400) then
-            local stemsCenterX = stemsBody.x + stemsBody.w / 2
-            -- Blinking indicator
-            local blink6 = 0.7 + math.sin(time * 3) * 0.3
-            gfx.setfont(1, "Arial", PS(13), string.byte('b'))
-            gfx.set(stemColors[4][1], stemColors[4][2], stemColors[4][3], blink6)
-            local model6Title = T("help_6stem_title")
-            local m6W = gfx.measurestr(model6Title)
-            gfx.x = stemsCenterX - m6W / 2
-            gfx.y = stemY + PS(10)
-            gfx.drawstr(model6Title)
-
-            gfx.setfont(1, "Arial", PS(11))
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            local model6Desc = T("help_6stem_desc")
-            local m6dW = gfx.measurestr(model6Desc)
-            gfx.x = stemsCenterX - m6dW / 2
-            gfx.y = stemY + PS(28)
-            gfx.drawstr(model6Desc)
-        end
-
-    elseif helpState.currentTab == 4 then
-        -- === REAPER FILES TAB ===
-        local helpLayoutTokens = (UI_TOKENS and UI_TOKENS.helpLayout) or {}
-
-        -- Subtle procedural art background (gated by FX toggle)
-        UI_BACKGROUNDS.drawStandardHelpBackground({
-            w = w,
-            h = h,
-            time = time,
-            UI = UI,
-            drawProceduralArt = drawProceduralArt,
-            SETTINGS = SETTINGS,
-        })
-
-        -- Click for new art (same area rules as Gallery)
-        if not mouseDown and helpState.wasMouseDown then
-            local tabAreaBottom = UI(40)
-            local closeBtnTop = h - UI(50)
-            local startY = helpState.clickStartY or my
-            if startY > tabAreaBottom and startY < closeBtnTop then
-                local dx = mx - (helpState.clickStartX or mx)
-                local dy = my - (helpState.clickStartY or my)
-                local dragThreshold = PS(6)
-                if (dx * dx + dy * dy) <= (dragThreshold * dragThreshold) then
-                    generateNewArt()
-                end
-            end
-        end
-
-        drawHelpReaperHeader(w, contentY, textOffsetX, PS)
-
-        local reaperFrame = UI_HELP_LAYOUT.computeContentFrame({
-            tokens = helpLayoutTokens,
-            S = PS,
-            w = w,
-            h = h,
-            contentY = contentY,
-            textOffsetX = textOffsetX,
-        })
-        local panelX = reaperFrame.x
-        local panelY = reaperFrame.y
-
-        local bodyColumn = UI_HELP_LAYOUT.computeBodyColumn({
-            tokens = helpLayoutTokens,
-            S = PS,
-            frame = reaperFrame,
-            bodyWrapWidth = helpLayoutTokens.reaperBodyWrapWidth or helpLayoutTokens.bodyWrapWidth,
-        })
-        local sectionX = bodyColumn.x
-        local sectionY = panelY + PS(helpLayoutTokens.panelInnerPadding or 15)
-        local maxW = bodyColumn.w
-        local sectionGap = PS(helpLayoutTokens.sectionGap or 12)
-
-        local function drawHelpSection(titleKey, bodyKey)
-            local title = T(titleKey)
-            local body = T(bodyKey)
-            gfx.setfont(1, "Arial", PS(16), string.byte('b'))
-            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-            gfx.x = sectionX
-            gfx.y = sectionY
-            gfx.drawstr(title)
-            sectionY = sectionY + PS(20)
-
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            gfx.setfont(1, "Arial", PS(12))
-            local lines = _wrapTextToWidth(body or "", maxW)
-            for _, ln in ipairs(lines) do
-                gfx.x = sectionX
-                gfx.y = sectionY
-                gfx.drawstr(ln)
-                sectionY = sectionY + PS(16)
-            end
-            sectionY = sectionY + sectionGap
-        end
-
-        drawHelpSection("help_reaper_selection_title", "help_reaper_selection_body")
-        drawHelpSection("help_reaper_temp_title", "help_reaper_temp_body")
-        drawHelpSection("help_reaper_logs_title", "help_reaper_logs_body")
-        drawHelpSection("help_reaper_cleanup_title", "help_reaper_cleanup_body")
 
     elseif helpState.currentTab == 6 then
         -- === ABOUT TAB ===
@@ -8017,15 +7423,15 @@ local function drawArtGallery()
         -- Draw the procedural art with zoom and rotation
         drawProceduralArt(zoomedX, zoomedY, zoomedW, zoomedH, time, helpState.rotation, true)
 
-        -- Readability overlay removed (requested): avoid large rectangular "panel" look.
+        drawHelpPage(tabAreaH + UI(80))
 
-        -- Content
+        -- The logo, subtitle and version keep their place above the page.
         local centerX = w / 2 + textOffsetX
-        local contentY = tabAreaH + PS(aboutSpacing.contentTop or 30) + textOffsetY
+        local contentY = tabAreaH + UI(8) + textOffsetY
 
         -- Title (big animated STEMwerk)
         do
-            local fontSize = PS(aboutFonts.title or 34)
+            local fontSize = UI(aboutFonts.title or 34)
             local titleW = measureStemwerkLogo(fontSize, "Arial", true)
             local titleX = centerX - titleW / 2
             local titleY = contentY
@@ -8034,7 +7440,7 @@ local function drawArtGallery()
                 y = titleY,
                 fontSize = fontSize,
                 time = os.clock(),
-                amp = PS(2),
+                amp = UI(2),
                 speed = 3,
                 phase = 0.2,
                 alphaStem = 1.0,
@@ -8044,10 +7450,10 @@ local function drawArtGallery()
             })
         end
 
-        contentY = contentY + PS(aboutSpacing.titleToSubtitleGap or 36)
+        contentY = contentY + UI(aboutSpacing.titleToSubtitleGap or 36)
 
         -- Subtitle
-        gfx.setfont(1, "Arial", PS(aboutFonts.subtitle or 12))
+        gfx.setfont(1, "Arial", UI(aboutFonts.subtitle or 12))
         gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
         local subtitle = T("about_subtitle")
         local subW = gfx.measurestr(subtitle)
@@ -8059,115 +7465,13 @@ local function drawArtGallery()
             local bi = PATH_STATE.helper.readBuildInfo and PATH_STATE.helper.readBuildInfo(script_path) or {}
             local verLine = (T("about_version") or "Version") .. " " .. tostring(APP_VERSION or "")
             if bi.channel == "development" then verLine = verLine .. "  ·  " .. (T("about_build_development") or "Development build (not a public release)") end
-            gfx.setfont(1, "Arial", PS(math.max(8, (aboutFonts.subtitle or 12) - 3)))
+            gfx.setfont(1, "Arial", UI(math.max(8, (aboutFonts.subtitle or 12) - 3)))
             gfx.set(THEME.textHint[1], THEME.textHint[2], THEME.textHint[3], 1)
             local verW = gfx.measurestr(verLine)
             gfx.x = centerX - verW / 2
-            gfx.y = contentY + PS(15)
+            gfx.y = contentY + UI(15)
             gfx.drawstr(verLine)
         end
-
-        contentY = contentY + PS(aboutSpacing.subtitleToFeaturesGap or 24)
-        -- Give the tab title/subtitle area a bit more breathing room before "Features".
-        contentY = contentY + PS(aboutSpacing.preFeaturesGap or 10)
-
-        -- (Credits moved to bottom corners - see after content section)
-
-        -- Two-column information layout (Features + Support).
-        local leftColX = math.floor(w * 0.08)
-        local rightColX = math.floor(w * 0.55)
-        local colW = math.max(PS(180), math.floor(w * 0.38))
-        local rightColMaxW = math.max(PS(170), w - rightColX - math.floor(w * 0.08))
-        colW = math.min(colW, rightColMaxW)
-        local leftY = contentY
-        local rightY = contentY
-        local creditY = h - UI(aboutSpacing.creditsBottom or 18)
-        local contentBottom = creditY - PS(24)
-
-        local headingSize = PS(aboutFonts.featuresTitle or 12)
-        local bodySize = PS(aboutFonts.feature or 10)
-        local rowGap = PS(aboutSpacing.featureRowGap or 16)
-        local sectionGap = PS(aboutSpacing.featuresTitleToListGap or 20)
-
-        -- Left column: Features
-        do
-            gfx.setfont(1, "Arial", headingSize, string.byte('b'))
-            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-            local featuresTitle = T("about_features_title")
-            gfx.x = leftColX
-            gfx.y = leftY
-            gfx.drawstr(featuresTitle)
-            leftY = leftY + sectionGap
-
-            gfx.setfont(1, "Arial", bodySize)
-            local features = {
-                {color = stemColors[1], text = T("about_feature_1")},
-                {color = stemColors[2], text = T("about_feature_2")},
-                {color = stemColors[3], text = T("about_feature_3")},
-                {color = stemColors[4], text = T("about_feature_4")},
-                {color = stemColors[5], text = T("about_feature_5")},
-            }
-            local bullet = "●"
-            local bulletW = gfx.measurestr(bullet)
-            local bulletGap = PS(aboutSpacing.featureBulletGap or 10)
-            local textW = math.max(PS(120), colW - bulletW - bulletGap)
-
-            for _, feat in ipairs(features) do
-                local wrapped = _wrapTextToWidth(feat.text or "", textW)
-                for i, ln in ipairs(wrapped) do
-                    if leftY + rowGap > contentBottom then
-                        break
-                    end
-                    if i == 1 then
-                        gfx.set(feat.color[1], feat.color[2], feat.color[3], 0.8)
-                        gfx.x = leftColX
-                        gfx.y = leftY
-                        gfx.drawstr(bullet)
-                    end
-                    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-                    gfx.x = leftColX + bulletW + bulletGap
-                    gfx.y = leftY
-                    gfx.drawstr(ln)
-                    leftY = leftY + rowGap
-                end
-            end
-        end
-
-        -- Right column: Support
-        do
-            gfx.setfont(1, "Arial", headingSize, string.byte('b'))
-            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-            local supportTitle = T("help_native_support") or "Support"
-            gfx.x = rightColX
-            gfx.y = rightY
-            gfx.drawstr(supportTitle)
-            rightY = rightY + sectionGap
-
-            gfx.setfont(1, "Arial", bodySize)
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            local supportLines = {
-                T("help_native_support_intro") or "If setup or processing fails:",
-                "- " .. (T("help_native_support_use_bundle") or "Use Save Support Bundle."),
-                "- " .. (T("help_native_support_no_payloads") or "Do not send audio, project, or model files unless asked."),
-                "- " .. (T("help_native_support_context") or "Include your OS, REAPER version, selected model/device, and what you tried."),
-            }
-            for _, line in ipairs(supportLines) do
-                local wrapped = _wrapTextToWidth(tostring(line), colW)
-                for _, ln in ipairs(wrapped) do
-                    if rightY + rowGap > contentBottom then
-                        break
-                    end
-                    gfx.x = rightColX
-                    gfx.y = rightY
-                    gfx.drawstr(ln)
-                    rightY = rightY + rowGap
-                end
-            end
-        end
-
-        contentY = math.max(leftY, rightY) + PS(aboutSpacing.featuresToCreditsGap or 20)
-
-        -- (Tip removed; replaced by tooltip on the help hint icon)
 
         -- Bottom credits (left/right corners)
         do
@@ -12192,62 +11496,6 @@ function GUI._handleNoSelection()
         GUI.noSelectionFrames = 0
     end
     return false
-end
-
-drawHelpQuickStartHeader = function(w, contentY, textOffsetX, PS)
-    local function PX(val) return (PS and PS(val)) or val end
-    local qsTitle = getLangText("help_quickstart_title", "Quick Start")
-    local subText = getLangText("help_quickstart_sub", "A fast guide to getting stems in REAPER.")
-    local helpLayoutTokens = (UI_TOKENS and UI_TOKENS.helpLayout) or {}
-    local header = UI_HELP_LAYOUT.computeHeaderLayout({
-        tokens = helpLayoutTokens,
-        S = PX,
-        w = w,
-        contentY = contentY,
-        textOffsetX = textOffsetX,
-        title = qsTitle,
-        subtitle = subText,
-    })
-
-    gfx.setfont(1, "Arial", header.titleFont, string.byte('b'))
-    gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-    gfx.x = header.titleX
-    gfx.y = header.titleY
-    gfx.drawstr(qsTitle)
-
-    gfx.setfont(1, "Arial", header.subtitleFont)
-    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    gfx.x = header.subtitleX
-    gfx.y = header.subtitleY
-    gfx.drawstr(subText)
-end
-
-drawHelpReaperHeader = function(w, contentY, textOffsetX, PS)
-    local function PX(val) return (PS and PS(val)) or val end
-    local repTitle = getLangText("help_reaper_title", "REAPER")
-    local repSub = getLangText("help_reaper_sub", "Selection, temp files, and cleanup")
-    local helpLayoutTokens = (UI_TOKENS and UI_TOKENS.helpLayout) or {}
-    local header = UI_HELP_LAYOUT.computeHeaderLayout({
-        tokens = helpLayoutTokens,
-        S = PX,
-        w = w,
-        contentY = contentY,
-        textOffsetX = textOffsetX,
-        title = repTitle,
-        subtitle = repSub,
-    })
-
-    gfx.setfont(1, "Arial", header.titleFont, string.byte('b'))
-    gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-    gfx.x = header.titleX
-    gfx.y = header.titleY
-    gfx.drawstr(repTitle)
-
-    gfx.setfont(1, "Arial", header.subtitleFont)
-    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    gfx.x = header.subtitleX
-    gfx.y = header.subtitleY
-    gfx.drawstr(repSub)
 end
 
 local STEM_NAME_KEY_BY_ID = {
@@ -27459,11 +26707,55 @@ function checkQuickPreset()
             selectQuickWorkflow(DKS_WORKFLOW.WORKFLOW_DRUMKIT, DKS_WORKFLOW.SOURCE_DIRECT)
         elseif preset == DEREVERB_WORKFLOW.WORKFLOW_DEREVERB then
             selectQuickWorkflow(DEREVERB_WORKFLOW.WORKFLOW_DEREVERB, DEREVERB_WORKFLOW.SOURCE_NORMAL)
+        elseif DEREVERB_WORKFLOW.plusSpec(preset) then
+            -- No dialog has filled the device list yet: use the last known one, else ask now.
+            DEVICE_RUNTIME.applyLastKnownDevices()
+            if not DEREVERB_WORKFLOW.findPlusDevice(preset, DEREVERB_WORKFLOW.getDeviceSelection(preset), RUNTIME_PLUS_DEVICES) then
+                DEVICE_RUNTIME.refreshRuntimeDevices(true)
+            end
+            DEREVERB_WORKFLOW.selectPlusWorkflow(preset)
         end
 
         return true  -- Quick mode, skip dialog
     end
     return false
+end
+
+-- A toolbar button for a component that is not there says so, and offers Component Setup.
+-- Without this the run would quietly become a Stem Split.
+function HELPERS.stopUnavailableQuickWorkflow()
+    if reaper.GetExtState(EXT_SECTION, "quick_run") ~= "1" then return false end
+    local preset = reaper.GetExtState(EXT_SECTION, "quick_preset")
+    local component, labelKey
+    if DEREVERB_WORKFLOW.plusSpec(preset) then
+        component, labelKey = preset, DEREVERB_WORKFLOW.plusSpec(preset).labelKey
+    elseif preset == DKS_WORKFLOW.SOURCE_EXTRACT and not intelMacDksPolicyBlocked() then
+        component, labelKey = "drum_separation", "workflow_edks_label"
+    elseif DKS_WORKFLOW.isDirectPreset(preset) and not intelMacDksPolicyBlocked() then
+        component, labelKey = "drum_separation", "workflow_drumkit_label"
+    end
+    if not component or isWorkflowComponentAvailable(component) then return false end
+
+    for _, key in ipairs({ "quick_run", "quick_preset", "active_workflow_mode", "active_workflow_source" }) do
+        reaper.DeleteExtState(EXT_SECTION, key, false)
+    end
+    local internalDir = script_path .. "_internal/"
+    local notice = dofile(internalDir .. "STEMwerk_Notice.lua")
+    local tr = notice.load(internalDir)
+    local content = { title = string.format(tr("notice_component_missing"), tr(labelKey)),
+        lines = { tr("notice_component_missing_hint") }, buttons = {
+            { id = "components", label = tr("notice_show_components"), primary = true },
+            { id = "close", label = tr("notice_close") } } }
+    local function choose(id, window)
+        if window then window.close() end
+        if id ~= "components" then return end
+        local command = reaper.AddRemoveReaScript(true, 0, script_path .. "STEMwerk-SETUP.lua", true)
+        if command and command > 0 then reaper.Main_OnCommand(command, 0) end
+    end
+    if not notice.open({ content = function() return content end, choose = choose }) then
+        choose(notice.plain(content))
+    end
+    return true
 end
 
 -- Check for quick command mode (called from toolbar scripts)
@@ -27531,7 +26823,7 @@ main = function()
     perfMark("loadSettings() done")
 
     -- Quick command mode (toolbar direct tools): run and exit without opening the main UI.
-    if checkQuickCommand() then
+    if checkQuickCommand() or HELPERS.stopUnavailableQuickWorkflow() then
         return
     end
 

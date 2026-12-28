@@ -92,7 +92,7 @@ De-installeren verwijdert STEMwerk-runtime-data en geinstalleerde STEMwerk REAPE
 4. Voorkeurshelper voor eenmalige registratie:
    `STEMwerk_Setup_Toolbar.lua`
 5. Als je de helper niet wilt gebruiken, laad dan alleen:
-   `STEMwerk-SETUP.lua`, `STEMwerk.lua`, `STEMwerk_Drum_Kit_Split.lua`, `STEMwerk_De-Reverb.lua`, `STEMwerk_Explode_Takes.lua`
+   `STEMwerk-SETUP.lua`, `STEMwerk.lua`, `STEMwerk_Drum_Kit_Split.lua`, `STEMwerk_Direct_Kit.lua`, `STEMwerk_Vocals_HQ.lua`, `STEMwerk_De-Reverb.lua`, `STEMwerk_Explode_Takes.lua`
 6. Laad niet zomaar elk `.lua`-bestand in deze map.
 7. Laad geen bestanden uit `_internal\`.
 8. `STEMwerk_AI_Separate.lua` is alleen een compatibiliteitswrapper voor oudere installs en is niet nodig bij een verse installatie.
@@ -153,8 +153,10 @@ Normaal gebruik:
 - `Stemwerk: Drums Only`
 - `Stemwerk: Bass Only`
 - `Stemwerk: All Stems`
-- `Stemwerk: Drum Kit Split`
-- `Stemwerk: De-Reverb (Dry + Reverb)`
+- `Stemwerk: Kit Split`
+- `Stemwerk: Direct Kit`
+- `Stemwerk: Vocals HQ`
+- `Stemwerk: Vocals De-Reverb`
 - `Stemwerk: Explode Takes (In Place)` voor geselecteerde multi-take-items
 
 Support en herstel:

@@ -582,16 +582,10 @@ local function _wrapTextToWidth(s, w)
     if #tostring(s) * 8 <= w then return {{ s }} end
     return {{ tostring(s):sub(1, 20), tostring(s):sub(21) }}
 end
-local function drawUtilityBackButton() return false end
-local shortLines = {{ "Short line 1", "Short line 2" }}
-local longLines = {{}}
-for i = 1, 45 do longLines[i] = "Help instruction line #" .. i .. " describing STEMwerk controls" end
-local function getHelpTabContent_Welcome() return shortLines end
-local function getHelpTabContent_Workflow() return longLines end
-local function getHelpTabContent_WorkflowTwoCol() return {{ __columns = true, left = function() return longLines end, right = function() return shortLines end }} end
-local function getHelpTabContent_Stems() return longLines end
-local function getHelpTabContent_Modes() return shortLines end
-local function getHelpTabContent_Shortcuts() return shortLines end
+PATH_STATE = {{ helper = {{}} }}
+script_path = ""
+T = function(key) return key:match("^guide_look") and (key .. " "):rep(14) or key end
+UI_HELP = dofile([[{UI_DRAW_LUA.parent / "STEMwerk_UI_Help.lua"}]])
 {_extract_lua_function(MAIN_LUA.read_text(encoding="utf-8"), "drawUtilityNativeHelpWindow")}
 local function frame(mx, my, cap, wheel, key)
     gfx.mouse_x, gfx.mouse_y, gfx.mouse_cap = mx, my, cap

@@ -297,13 +297,15 @@ For normal use:
 - `STEMwerk: Drums Only`
 - `STEMwerk: Bass Only`
 - `STEMwerk: All Stems`
-- `STEMwerk: Drum Kit Split`
-- `STEMwerk: De-Reverb (Dry + Reverb)`
+- `STEMwerk: Kit Split`
+- `STEMwerk: Direct Kit`
+- `STEMwerk: Vocals HQ`
+- `STEMwerk: Vocals De-Reverb`
 - `STEMwerk: Explode Takes (In Place)`
 
 Windows installer note:
 - If STEMwerk does not appear in REAPER Actions after install, open `Actions -> Show action list -> ReaScript: Add...` and first try `STEMwerk_Setup_Toolbar.lua` from `%APPDATA%\REAPER\Scripts\STEMwerk-reaper`.
-- If you prefer manual registration, load only `STEMwerk-SETUP.lua`, `STEMwerk.lua`, `STEMwerk_Drum_Kit_Split.lua`, `STEMwerk_De-Reverb.lua`, and `STEMwerk_Explode_Takes.lua`.
+- If you prefer manual registration, load only `STEMwerk-SETUP.lua`, `STEMwerk.lua`, `STEMwerk_Drum_Kit_Split.lua`, `STEMwerk_Direct_Kit.lua`, `STEMwerk_Vocals_HQ.lua`, `STEMwerk_De-Reverb.lua`, and `STEMwerk_Explode_Takes.lua`.
 - Do not load every `.lua` file in that folder, and do not load files under `scripts/reaper/_internal/`.
 - `STEMwerk_AI_Separate.lua` is a compatibility wrapper for older action bindings and is not needed on a fresh install.
 

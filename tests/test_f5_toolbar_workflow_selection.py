@@ -31,7 +31,9 @@ TOOLBAR = {
     "STEMwerk_Drums_Only.lua": ("drums", "", ""),
     "STEMwerk_Bass_Only.lua": ("bass", "", ""),
     "STEMwerk_Drum_Kit_Split.lua": ("dks_extract", "drumkit", "dks_extract"),
-    "STEMwerk_De-Reverb.lua": ("dereverb", "dereverb", "normal"),
+    "STEMwerk_Direct_Kit.lua": ("dks_direct", "drumkit", "dks_direct"),
+    "STEMwerk_Vocals_HQ.lua": ("vocals_hq", "vocals_hq", "normal"),
+    "STEMwerk_De-Reverb.lua": ("vocal_dereverb", "vocal_dereverb", "normal"),
 }
 
 
@@ -72,6 +74,14 @@ end
 for _, n in ipairs({ "applyPresetKaraoke", "applyPresetVocalsOnly", "applyPresetDrumsOnly", "applyPresetAll" }) do
   _G[n] = function() calls[#calls + 1] = n .. ":" .. ((STEMS == STANDARD) and "standard" or "plus") end
 end
+DEVICE_RUNTIME = {
+  applyLastKnownDevices = function() calls[#calls + 1] = "last_known"; RUNTIME_PLUS_DEVICES = ARGS.known and PLUS_LIST or nil end,
+  refreshRuntimeDevices = function() calls[#calls + 1] = "asked"; RUNTIME_PLUS_DEVICES = PLUS_LIST end,
+  startRuntimeDeviceProbeAsync = function() calls[#calls + 1] = "late" end,
+}
+PLUS_LIST = { vocals_hq = { { id = "cpu", identity = "cpu" } }, vocal_dereverb = { { id = "cpu", identity = "cpu" } } }
+isWorkflowComponentAvailable = function() return true end
+T = function(key) return key end
 -- state restored at launch from a persisted Vocals HQ selection
 ext["STEMwerk/active_workflow_mode"] = "vocals_hq"
 ext["STEMwerk/active_workflow_source"] = "normal"
@@ -94,15 +104,17 @@ print("{" .. table.concat({
 """
 
 
-def _run_preset(tmp_path: Path, preset: str) -> dict:
+def _run_preset(tmp_path: Path, preset: str, known: bool = True) -> dict:
     text = MAIN.read_text(encoding="utf-8")
     chunk = "\n".join([
-        "ARGS = " + "{ dks = %s, dereverb = %s, preset = %s }" % (
+        "ARGS = " + "{ dks = %s, dereverb = %s, preset = %s, known = %s }" % (
             json.dumps(str(REAPER / "_internal/STEMwerk_DrumKit_Workflow.lua")),
             json.dumps(str(REAPER / "_internal/STEMwerk_Dereverb_Workflow.lua")),
-            json.dumps(preset)),
+            json.dumps(preset), str(known).lower()),
         HARNESS,
         _function(text, "local function clearDialogWorkflowSelection()"),
+        _function(text, "function DEREVERB_WORKFLOW.selectPlusWorkflow(mode)"),
+        _function(text, "function DEREVERB_WORKFLOW.getDeviceSelection(mode)"),
         _function(text, "function checkQuickPreset()"),
         FOOTER,
     ])
@@ -121,12 +133,21 @@ def test_toolbar_action_runs_its_own_workflow_after_a_restored_plus_workflow(tmp
     assert out["quick"] is True
     assert (out["mode"], out["source"]) == (mode, source)
     assert (out["settings_mode"], out["settings_source"]) == (mode, source)
-    assert out["standard_stems"] is True
+    assert out["standard_stems"] is (mode not in ("vocals_hq", "vocal_dereverb"))
     assert out["calls"].startswith("stemset:false")
     expected = {"all": "applyPresetAll", "karaoke": "applyPresetKaraoke",
                 "vocals": "applyPresetVocalsOnly", "drums": "applyPresetDrumsOnly"}.get(preset)
     if expected:
         assert out["calls"].endswith(f"{expected}:standard")
+
+
+@pytest.mark.skipif(LUA is None, reason="needs a Lua interpreter")
+@pytest.mark.parametrize("known", [True, False])
+def test_vocal_actions_have_a_device_list_before_the_run(tmp_path, known):
+    """Without a dialog nothing had asked which devices exist, and the run was refused."""
+    calls = _run_preset(tmp_path, "vocals_hq", known)["calls"].split(",")
+    assert "last_known" in calls and "late" not in calls
+    assert ("asked" in calls) is (not known)
 
 
 def test_quick_preset_reset_precedes_every_preset_branch():

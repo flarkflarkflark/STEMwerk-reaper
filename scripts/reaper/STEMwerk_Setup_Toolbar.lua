@@ -5,7 +5,7 @@
 --   Adds/refreshes STEMwerk scripts in the Action List and offers the STEMwerk toolbar.
 --   One question in a STEMwerk window, then a component check in the background.
 --   Registers the dedicated "Stemwerk: Explode Takes (In Place)" quick action.
---   Also registers "Stemwerk: Drum Kit Split" without adding it to the default toolbar.
+--   Buttons for Kit Split, Direct Kit, Vocals HQ and Vocals De-Reverb; an existing STEMwerk toolbar gets them after a question.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
 
 pcall(dofile, (debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "") .. "_internal/STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
@@ -156,6 +156,8 @@ local scriptFiles = {
     "STEMwerk-SETUP.lua",
     "STEMwerk_Save_Support_Bundle.lua",
     "STEMwerk_Drum_Kit_Split.lua",
+    "STEMwerk_Direct_Kit.lua",
+    "STEMwerk_Vocals_HQ.lua",
     "STEMwerk_De-Reverb.lua",
     "STEMwerk_Explode_Takes.lua",
     "STEMwerk_Karaoke.lua",
@@ -165,48 +167,18 @@ local scriptFiles = {
     "STEMwerk_All_Stems.lua",
 }
 
-local toolbarIcons = {
-    {
-        source1x = joinPath(toolbarAssetDir, "strips_90x30", "stemwerk_main_90x30.png"),
-        source2x = joinPath(toolbarAssetDir, "strips_180x60", "stemwerk_main_180x60.png"),
-        targets = {"stemwerk_main.png"},
-    },
-    {
-        source1x = joinPath(toolbarAssetDir, "strips_90x30", "stemwerk_setup_90x30.png"),
-        source2x = joinPath(toolbarAssetDir, "strips_180x60", "stemwerk_setup_180x60.png"),
-        targets = {"stemwerk_setup.png"},
-    },
-    {
-        source1x = joinPath(toolbarAssetDir, "strips_90x30", "stemwerk_karaoke_90x30.png"),
-        source2x = joinPath(toolbarAssetDir, "strips_180x60", "stemwerk_karaoke_180x60.png"),
-        targets = {"stemwerk_karaoke.png"},
-    },
-    {
-        source1x = joinPath(toolbarAssetDir, "strips_90x30", "stemwerk_vocals_only_90x30.png"),
-        source2x = joinPath(toolbarAssetDir, "strips_180x60", "stemwerk_vocals_only_180x60.png"),
-        targets = {"stemwerk_vocals_only.png"},
-    },
-    {
-        source1x = joinPath(toolbarAssetDir, "strips_90x30", "stemwerk_drums_only_90x30.png"),
-        source2x = joinPath(toolbarAssetDir, "strips_180x60", "stemwerk_drums_only_180x60.png"),
-        targets = {"stemwerk_drums_only.png"},
-    },
-    {
-        source1x = joinPath(toolbarAssetDir, "strips_90x30", "stemwerk_bass_only_90x30.png"),
-        source2x = joinPath(toolbarAssetDir, "strips_180x60", "stemwerk_bass_only_180x60.png"),
-        targets = {"stemwerk_bass_only.png"},
-    },
-    {
-        source1x = joinPath(toolbarAssetDir, "strips_90x30", "stemwerk_all_stems_90x30.png"),
-        source2x = joinPath(toolbarAssetDir, "strips_180x60", "stemwerk_all_stems_180x60.png"),
-        targets = {"stemwerk_all_stems.png", "toolbar_6stem.png"},
-    },
-    {
-        source1x = joinPath(toolbarAssetDir, "strips_90x30", "stemwerk_explode_takes_90x30.png"),
-        source2x = joinPath(toolbarAssetDir, "strips_180x60", "stemwerk_explode_takes_180x60.png"),
-        targets = {"stemwerk_explode_takes.png"},
-    },
+-- One strip per screen scale: 100% in toolbar_icons, 150% and 200% in its subfolders.
+local iconScales = {
+    { size = "90x30", folder = "" },
+    { size = "135x45", folder = "150" },
+    { size = "180x60", folder = "200" },
 }
+
+local iconNames = {
+    "main", "setup", "karaoke", "vocals_only", "drums_only", "bass_only", "all_stems",
+    "kit_split", "direct_kit", "vocals_hq", "vocals_dereverb", "explode_takes",
+}
+local iconAliases = { all_stems = "toolbar_6stem.png" }
 
 local toolbarEntries = {
     {script = "STEMwerk-SETUP.lua", label = "Setup", icon = "stemwerk_setup.png"},
@@ -218,8 +190,20 @@ local toolbarEntries = {
     {script = "STEMwerk_Bass_Only.lua", label = "Bass Only", icon = "stemwerk_bass_only.png"},
     {script = "STEMwerk_Karaoke.lua", label = "Karaoke", icon = "stemwerk_karaoke.png"},
     {separator = true},
+    {script = "STEMwerk_Drum_Kit_Split.lua", label = "Kit Split", icon = "stemwerk_kit_split.png", component = true},
+    {script = "STEMwerk_Direct_Kit.lua", label = "Direct Kit", icon = "stemwerk_direct_kit.png", component = true},
+    {script = "STEMwerk_Vocals_HQ.lua", label = "Vocals HQ", icon = "stemwerk_vocals_hq.png", component = true},
+    {script = "STEMwerk_De-Reverb.lua", label = "Vocals De-Reverb", icon = "stemwerk_vocals_dereverb.png", component = true},
+    {separator = true, component = true},
     {script = "STEMwerk_Explode_Takes.lua", label = "Explode Takes", icon = "stemwerk_explode_takes.png"},
 }
+
+-- An Intel Mac only runs Stem Split, so the four component buttons are left out there.
+if tostring(reaper and reaper.GetOS and reaper.GetOS() or ""):match("^OSX") then
+    for index = #toolbarEntries, 1, -1 do
+        if toolbarEntries[index].component then table.remove(toolbarEntries, index) end
+    end
+end
 
 local function registerScripts()
     local resolved = {}
@@ -353,6 +337,32 @@ local function appendSection(lines, replacementLines)
     return out
 end
 
+-- The component buttons that an existing STEMwerk toolbar does not have yet, as lines for its end.
+local function missingButtonLines(section, lines, actionMap)
+    local present, nextIndex = {}, 0
+    for i = section.first + 1, section.last do
+        local index, id = lines[i]:match("^item_(%d+)=(%S+)")
+        if index then
+            present[id] = true
+            nextIndex = math.max(nextIndex, tonumber(index) + 1)
+        end
+    end
+    local added = {}
+    for _, entry in ipairs(toolbarEntries) do
+        local resolved = entry.component and entry.script and actionMap[entry.script]
+        if resolved and not present[resolved.namedId] then
+            if #added == 0 then
+                added[1] = "item_" .. tostring(nextIndex) .. "=-1"
+                nextIndex = nextIndex + 1
+            end
+            added[#added + 1] = "icon_" .. tostring(nextIndex) .. "=" .. entry.icon
+            added[#added + 1] = "item_" .. tostring(nextIndex) .. "=" .. resolved.namedId .. " STEMwerk: " .. entry.label
+            nextIndex = nextIndex + 1
+        end
+    end
+    return added
+end
+
 local function buildToolbarWritePlan(actionMap)
     local resourcePath = reaper and reaper.GetResourcePath and reaper.GetResourcePath() or ""
     if resourcePath == "" then
@@ -389,10 +399,32 @@ local function buildToolbarWritePlan(actionMap)
         slot = slot,
         sectionName = sectionName,
         sectionLines = sectionLines,
+        missingButtons = existing and missingButtonLines(existing, lines, actionMap) or {},
     }
 end
 
--- Adds the toolbar in a free slot; an existing STEMwerk toolbar is never changed.
+-- Adds the missing buttons at the end of the user's own STEMwerk toolbar; nothing else changes.
+local function writeMissingButtons(plan)
+    local backupOk, backupInfo = backupMenuFile(plan.menuPath)
+    if not backupOk then return false, backupInfo end
+    local last = plan.existing.first
+    for i = plan.existing.first + 1, plan.existing.last do
+        if trim(plan.lines[i]) ~= "" then last = i end
+    end
+    local out = {}
+    for i, line in ipairs(plan.lines) do
+        out[#out + 1] = line
+        if i == last then
+            for _, added in ipairs(plan.missingButtons) do out[#out + 1] = added end
+        end
+    end
+    if not writeFile(plan.menuPath, joinLines(out)) then
+        return false, "failed to write " .. tostring(plan.menuPath)
+    end
+    return true, "backup: " .. tostring(backupInfo)
+end
+
+-- Adds the toolbar in a free slot; never over an existing STEMwerk toolbar.
 local function writeStemwerkToolbar(plan)
     if plan.existing then return false, "a STEMwerk toolbar already exists" end
 
@@ -421,27 +453,19 @@ local function installToolbarIcons()
     end
 
     local toolbarRoot = joinPath(resourcePath, "Data", "toolbar_icons")
-    local toolbar200 = joinPath(toolbarRoot, "200")
-    ensureDir(toolbarRoot)
-    ensureDir(toolbar200)
-
-    local installed = {}
-    local missing = {}
-
-    for _, icon in ipairs(toolbarIcons) do
-        local have1x = fileExists(icon.source1x)
-        local have2x = fileExists(icon.source2x)
-        if not have1x or not have2x then
-            if not have1x then missing[#missing + 1] = icon.source1x end
-            if not have2x then missing[#missing + 1] = icon.source2x end
-        else
-            for _, name in ipairs(icon.targets) do
-                local okBase, errBase = copyFile(icon.source1x, joinPath(toolbarRoot, name))
-                local ok200, err200 = copyFile(icon.source2x, joinPath(toolbar200, name))
-                if okBase and ok200 then
-                    installed[#installed + 1] = name
-                else
-                    return false, errBase or err200 or ("failed to install " .. tostring(name))
+    local installed, missing = {}, {}
+    for _, scale in ipairs(iconScales) do
+        local target = scale.folder == "" and toolbarRoot or joinPath(toolbarRoot, scale.folder)
+        ensureDir(target)
+        for _, name in ipairs(iconNames) do
+            local source = joinPath(toolbarAssetDir, "strips_" .. scale.size, "stemwerk_" .. name .. "_" .. scale.size .. ".png")
+            if not fileExists(source) then
+                missing[#missing + 1] = source
+            else
+                for _, fileName in ipairs({ "stemwerk_" .. name .. ".png", iconAliases[name] }) do
+                    local ok, err = copyFile(source, joinPath(target, fileName))
+                    if not ok then return false, err end
+                    installed[#installed + 1] = fileName
                 end
             end
         end
@@ -450,7 +474,6 @@ local function installToolbarIcons()
     if #missing > 0 then
         return false, "Missing toolbar icon strip(s):\n" .. table.concat(missing, "\n")
     end
-
     return true, toolbarRoot, installed
 end
 
@@ -488,8 +511,21 @@ local tr = notice.load(internalDir)
 local quickCheck = dofile(internalDir .. "STEMwerk_Quick_Check.lua")
 
 local hasToolbar = plan ~= nil and plan.existing ~= nil
+local BUTTONS_ASKED = "toolbar_new_buttons_asked"
 local state = (plan and not plan.existing) and "question" or "checking"
-local restartNeeded, addFailed, job = false, false, nil
+if hasToolbar and #plan.missingButtons > 0 and reaper.GetExtState("STEMwerk", BUTTONS_ASKED) ~= "1" then
+    state = "buttons"
+end
+local restartNeeded, buttonsAdded, addFailed, job = false, false, false, nil
+
+-- Asked once: who says no, or removes a button later, is not asked again.
+local function answerButtons(add)
+    if reaper.SetExtState then reaper.SetExtState("STEMwerk", BUTTONS_ASKED, "1", true) end
+    if not add then return end
+    local ok, info = writeMissingButtons(plan)
+    debugConsole("toolbar buttons: " .. tostring(info))
+    addFailed, buttonsAdded = not ok, ok
+end
 
 local function addToolbar()
     local ok, info = writeStemwerkToolbar(plan)
@@ -520,6 +556,7 @@ local function hintLines()
     local lines = {}
     if addFailed then lines[#lines + 1] = tr("notice_toolbar_failed") end
     if restartNeeded then lines[#lines + 1] = tr("notice_toolbar_restart") end
+    if buttonsAdded then lines[#lines + 1] = tr("notice_buttons_restart") end
     lines[#lines + 1] = hasToolbar and tr("notice_ready_icon")
         or string.format(tr("notice_ready_action"), actionName())
     return lines
@@ -533,6 +570,11 @@ local function content()
     if state == "question" then
         return { title = tr("notice_toolbar_question"), lines = {}, buttons = {
             { id = "add", label = tr("notice_toolbar_add"), primary = true },
+            { id = "later", label = tr("notice_not_now") } } }
+    end
+    if state == "buttons" then
+        return { title = tr("notice_buttons_question"), lines = { tr("notice_buttons_explain") }, buttons = {
+            { id = "add", label = tr("notice_buttons_add"), primary = true },
             { id = "later", label = tr("notice_not_now") } } }
     end
     if state == "checking" then
@@ -587,6 +629,12 @@ local function choose(id, window)
         state = "checking"
         return
     end
+    if state == "buttons" then
+        if id == nil then return end
+        answerButtons(id == "add")
+        state = "checking"
+        return
+    end
     if job then
         quickCheck.stop(job)
         job = nil
@@ -598,6 +646,7 @@ end
 if not notice.open({ content = content, choose = choose, tick = tick }) then
     -- No window can be drawn: the question and the result as plain REAPER boxes.
     if state == "question" and notice.plain(content()) == "add" then addToolbar() end
+    if state == "buttons" then answerButtons(notice.plain(content()) == "add") end
     if hasToolbar or addFailed then
         notice.plain({ title = "", lines = hintLines(), buttons = { { id = "close" } } })
     end

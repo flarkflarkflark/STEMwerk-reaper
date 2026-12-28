@@ -246,7 +246,7 @@ def test_german_edks_copy_uses_correct_zuerst_spelling():
         Path(__file__).parent.parent.parent / "i18n" / "languages.lua",
         Path(__file__).parent.parent.parent / "scripts" / "reaper" / "i18n" / "languages.lua",
     ]
-    keys = ("tooltip_preset_edks", "edks_planned_message", "help_step3_detail", "help_6stem_desc")
+    keys = ("tooltip_preset_edks", "edks_planned_message")
 
     for file_path in files:
         block = extract_language_block(file_path, "de")

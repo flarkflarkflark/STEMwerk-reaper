@@ -96,7 +96,7 @@ Uninstall removes STEMwerk runtime data and installed STEMwerk REAPER scripts. I
 4. Preferred one-time registration helper:
    `STEMwerk_Setup_Toolbar.lua`
 5. If you do not want to use the helper, manually load only:
-   `STEMwerk-SETUP.lua`, `STEMwerk.lua`, `STEMwerk_Drum_Kit_Split.lua`, `STEMwerk_De-Reverb.lua`, `STEMwerk_Explode_Takes.lua`
+   `STEMwerk-SETUP.lua`, `STEMwerk.lua`, `STEMwerk_Drum_Kit_Split.lua`, `STEMwerk_Direct_Kit.lua`, `STEMwerk_Vocals_HQ.lua`, `STEMwerk_De-Reverb.lua`, `STEMwerk_Explode_Takes.lua`
 6. Do not load every `.lua` file in the folder.
 7. Do not load files under `_internal\`.
 8. `STEMwerk_AI_Separate.lua` is a compatibility wrapper for older installs and is not needed on a fresh install.
@@ -157,8 +157,10 @@ Normal use:
 - `Stemwerk: Drums Only`
 - `Stemwerk: Bass Only`
 - `Stemwerk: All Stems`
-- `Stemwerk: Drum Kit Split`
-- `Stemwerk: De-Reverb (Dry + Reverb)`
+- `Stemwerk: Kit Split`
+- `Stemwerk: Direct Kit`
+- `Stemwerk: Vocals HQ`
+- `Stemwerk: Vocals De-Reverb`
 - `Stemwerk: Explode Takes (In Place)` for selected multi-take items
 
 Support and repair:

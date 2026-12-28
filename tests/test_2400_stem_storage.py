@@ -438,7 +438,7 @@ def test_texts_are_translated_and_no_longer_promise_temp():
         for key in ("stem_storage_unsaved_note", "stem_storage_move_failed_note", "stem_storage_prompt_title",
                     "stem_storage_prompt_body", "stem_storage_prompt_switch", "stem_storage_prompt_keep"):
             _value(block, key)
-        assert unsafe[language] not in _value(block, "help_reaper_temp_body")
+        assert unsafe[language] not in _value(block, "guide_storage_temp")
         assert "Temp" not in _value(block, "main_plus_output_fixed")
         assert "plus_requires_temp_storage" not in block
 

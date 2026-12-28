@@ -189,17 +189,14 @@ assert(checked >= 15, "only " .. checked .. " stage strings found")
     [
         ("nl", {
             "components_step_counter": "Stap %d van %d",
-            "help_native_steps": "Stappen",
-            "help_quickstart_sub": "Volg deze simpele stappen om je audio te scheiden",
+            "guide_quickstart_sub": "In vier stappen van nummer naar stems",
             # English says "first step" here, so the translations do too.
             "tooltip_main_kit_six_stem": "in de eerste stap",
         }),
         ("de", {
             "components_step_counter": "Schritt %d von %d",
-            "help_native_steps": "Schritte",
-            "help_quickstart_sub": "Folgen Sie diesen einfachen Schritten um Ihr Audio zu trennen",
+            "guide_quickstart_sub": "In vier Schritten vom Song zu den Stems",
             "help_quickstart_title": "Erste Schritte",
-            "help_native_support_context": "die getesteten Schritte angeben",
             "tooltip_main_kit_six_stem": "im ersten Schritt",
         }),
     ],
