@@ -5,6 +5,7 @@ REAPER in UTF-8. A command that is all UTF-8 or all ANSI arrives whole; one that
 The simulated REAPER below starts programs in that same way.
 """
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -130,6 +131,44 @@ def test_an_ansi_path_from_elsewhere_is_repaired_in_the_command(tmp_path):
     command = '"C:\\Users\\Jörg Muñoz\\a.exe" "'.encode("cp1252") + 'C:\\Users\\Jörg Muñoz\\b%1.py"'.encode()
     _values, _lines, commands = run(tmp_path, "Jörg Muñoz", f"reaper.ExecProcess({lua_bytes(command)}, -1)")
     assert started(commands[-1], "cp1252") == '"C:\\Users\\Jörg Muñoz\\a.exe" "C:\\Users\\Jörg Muñoz\\b%1.py"'
+
+
+def read_by_windows_script_host(content, page):
+    """The value of `cmd = ...` as wscript.exe computes it: the file is read in the ANSI code page."""
+    line = next(row for row in content.decode(page).splitlines() if row.startswith("cmd = "))
+    parts = []
+    for text, code in re.findall(r'"((?:[^"]|"")*)"|ChrW\((\d+)\)', line[6:]):
+        parts.append(chr(int(code)) if code else text.replace('""', '"'))
+    return "".join(parts).encode("utf-16", "surrogatepass").decode("utf-16")
+
+
+@pytest.mark.parametrize("name,page", [*CASES, ("a😀b", "cp1252")])
+def test_processing_is_started_through_a_file_that_windows_reads_in_ansi(tmp_path, name, page):
+    """Seen on 28 December 2026: processing stayed at "Starting backend" because the .vbs file held UTF-8."""
+    folder = f"C:\\Users\\{name}\\AppData\\Local\\Temp\\STEMwerk_1"
+    body = f"""
+local system, written = dofile(INTERNAL .. "STEMwerk_System.lua"), {{}}
+io.open = function(path) return {{ write = function(_, text) written[path] = text return true end, close = function() return true end }} end
+os.remove = function() end
+if system.configure then system.configure({{ OS = "Windows", PATH_SEP = "\\\\" }}) end
+local folder, opts = {lua_bytes(folder)}, {{}}
+for _, key in ipairs({{ "pythonPath", "separatorScript", "inputFile", "outputDir", "model", "device", "stdoutFile", "stderrFile",
+    "pidFile", "doneFile", "exitCodeFile", "execLogPath", "jobTag", "runId", "jobId", "runDirName", "runStartedUtc" }}) do opts[key] = folder end
+opts.psPath, opts.vbsPath = folder .. "\\\\run_hidden.ps1", folder .. "\\\\run_hidden.vbs"
+local launcher, problem = system.writeWindowsProcessLauncher(opts)
+print("vbs " .. hex(written[opts.vbsPath] or problem))
+"""
+    _values, lines, _ = run(tmp_path, name, body, page=page)
+    content = bytes.fromhex(next(row[1] for row in lines if row[0] == "vbs"))
+    assert content.isascii()
+    assert read_by_windows_script_host(content, page).replace('"', "").endswith(f"-File {folder}\\run_hidden.ps1")
+
+
+def test_no_other_code_writes_a_path_into_a_vbs_file():
+    for path in REAPER.rglob("*.lua"):
+        text = path.read_text(encoding="utf-8")
+        if "WScript.Shell" in text:
+            assert "windowsVbsLiteral(" in text and "escVbs" not in text, path.name
 
 
 def test_nothing_changes_on_other_systems(tmp_path):

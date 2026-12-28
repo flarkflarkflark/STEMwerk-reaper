@@ -369,12 +369,23 @@ local function windowsPsLiteral(value)
 end
 M.windowsPsLiteral = windowsPsLiteral
 
+-- Windows reads a .vbs file in the ANSI code page, so letters such as "ö" are written as character codes.
 local function windowsVbsLiteral(value)
     if value == nil then return nil end
     local text = tostring(value)
     if text:find("%z") or text:find("[\r\n]") then return nil end
-    return '"' .. text:gsub('"', '""') .. '"'
+    text = text:gsub('"', '""')
+    if text:find("[\128-\255]") and utf8 and utf8.len(text) then
+        text = text:gsub("[\194-\244][\128-\191]+", function(letter)
+            local code = utf8.codepoint(letter)
+            if code < 0x10000 then return '" & ChrW(' .. code .. ') & "' end
+            code = code - 0x10000
+            return ('" & ChrW(%d) & ChrW(%d) & "'):format(0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF))
+        end)
+    end
+    return '"' .. text .. '"'
 end
+M.windowsVbsLiteral = windowsVbsLiteral
 
 local function writeLauncherFile(path, content)
     local file = io.open(path, "w")

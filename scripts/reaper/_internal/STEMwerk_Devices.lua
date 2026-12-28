@@ -822,10 +822,6 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
             return false
         end
 
-        local function escVbs(s)
-            return tostring(s or ""):gsub('"', '""')
-        end
-
         local psPath = probeDir .. C.PATH_SEP .. "run_probe_hidden.ps1"
         local psScript = io.open(psPath, "w")
         if not psScript then
@@ -904,7 +900,7 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
         end
         local psCmd = quotedPowerShell .. " -NoProfile -ExecutionPolicy Bypass -File " .. quotedPsPath
         vbsFile:write('Set sh = CreateObject("WScript.Shell")\n')
-        vbsFile:write('cmd = "' .. escVbs(psCmd) .. '"\n')
+        vbsFile:write("cmd = " .. systemHelper.windowsVbsLiteral(psCmd) .. "\n")
         vbsFile:write('sh.Run cmd, 0, False\n')
         if not vbsFile:close() then
             RUNTIME_DEVICE_PROBE.active = false
