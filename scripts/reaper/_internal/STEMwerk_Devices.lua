@@ -58,7 +58,7 @@ local function writeSuccessfulDeviceProbeCache(out, now)
     return ok and true or false
 end
 
-local function readFreshDeviceProbeCache(now)
+local function readFreshDeviceProbeCache(now, allowExpired)
     local path = deviceProbeCachePath()
     if not path then return nil, "path_unavailable" end
     local f = io.open(path, "r")
@@ -75,8 +75,9 @@ local function readFreshDeviceProbeCache(now)
     if not cachedAt then return nil, "timestamp_missing" end
     if tostring(cachedPython) ~= tostring(PYTHON_PATH or "") then return nil, "python_changed" end
     if tostring(cachedSeparator) ~= tostring(SEPARATOR_SCRIPT or "") then return nil, "separator_changed" end
-    if (now or os.time()) - cachedAt > DEVICE_PROBE_CACHE_TTL_SECONDS then return nil, "expired" end
-    return content, "fresh"
+    local expired = (now or os.time()) - cachedAt > DEVICE_PROBE_CACHE_TTL_SECONDS
+    if expired and not allowExpired then return nil, "expired" end
+    return content, expired and "expired" or "fresh", cachedAt
 end
 
 local function sanitizeFriendlyName(name)
@@ -1078,6 +1079,44 @@ function DEVICE_RUNTIME.applyFreshDeviceProbeCache(opts)
     return true, "fresh"
 end
 
+-- The list of the last check, also when it is older. The dialog shows it at once and still starts a
+-- new check; nothing changes on screen unless that check finds something else.
+function DEVICE_RUNTIME.applyLastKnownDevices()
+    local content = readFreshDeviceProbeCache(os.time(), true)
+    local devices, envJson, skipNote
+    if content then devices, envJson, skipNote = parseDeviceListFromPythonOutput(content) end
+    if not devices then return false end
+    RUNTIME_DEVICE_SKIP_NOTE = skipNote
+    DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, os.time(), { skipQuickBench = true })
+    markDeviceUiSource("last_known")
+    return true
+end
+
+-- Setup leaves a mark with its closing time. One check after it is enough: every later STEMwerk
+-- window in the same REAPER session still sees that mark.
+function DEVICE_RUNTIME.refreshDevicesAfterSetup(mark)
+    local closedAt = tonumber(tostring(mark or ""):match("^(%d+)"))
+    local content, _, checkedAt = readFreshDeviceProbeCache(os.time())
+    if content and closedAt and checkedAt > closedAt then return false end
+    return DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(true)
+end
+
+-- Before a run. Asking PyTorch again takes seconds in which nothing seems to happen, so it is only
+-- done when no recent check covers the chosen device. The worker checks the device itself as well
+-- and refuses to continue on the CPU when a chosen graphics card is gone.
+function DEVICE_RUNTIME.refreshRuntimeDevicesForRun(requestedDevice)
+    local request = string.lower(tostring(requestedDevice or ""))
+    if request == "cpu" then return false end
+    if DEVICE_RUNTIME.applyFreshDeviceProbeCache({ skipQuickBench = true }) then
+        if request == "" or request == "auto" then return false end
+        for _, device in ipairs(RUNTIME_DEVICES or {}) do
+            if string.lower(tostring(device.id or "")) == request then return false end
+        end
+    end
+    DEVICE_RUNTIME.refreshRuntimeDevices(true)
+    return true
+end
+
 function DEVICE_RUNTIME.refreshRuntimeDevices(force)
     force = force or false
     local now = os.time()
@@ -1137,6 +1176,7 @@ function DEVICE_RUNTIME.refreshRuntimeDevices(force)
             debugLog("  probe cmd1 output:\n" .. snippet)
         end
         devices, envJson, RUNTIME_DEVICE_SKIP_NOTE = parseDeviceListFromPythonOutput(out1)
+        if devices then writeSuccessfulDeviceProbeCache(out1, now) end
         debugLog("  probe cmd1 parsed devices=" .. tostring(devices and #devices or 0))
     end
     if not devices then

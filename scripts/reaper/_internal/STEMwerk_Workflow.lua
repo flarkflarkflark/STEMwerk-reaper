@@ -287,8 +287,8 @@ local function preflightNormalWorkflowDeviceRoute(runOptions)
     debugLog("normal_workflow_device_ui=" .. tostring(SETTINGS.device or ""))
     debugLog("normal_workflow_device_snapshot=" .. tostring(requestedUiDevice))
 
-    if type(C.refreshRuntimeDevices) == "function" then
-        C.refreshRuntimeDevices(true)
+    if type(C.refreshRuntimeDevicesForRun) == "function" then
+        C.refreshRuntimeDevicesForRun(requestedUiDevice)
     end
 
     local liveIds = collectRuntimeDeviceIds()
@@ -536,6 +536,8 @@ function WORKFLOW.startSeparationProcess(inputFile, outputDir, model, runOptions
     launchState._runtimeSelected = nil
     launchState._normalizedDeviceRequest = nil
     launchState._backendRuntime = nil
+    launchState._previewRuntime = nil
+    launchState._previewDeviceName = nil
     launchState._effectiveDevice = nil
     launchState._drumsepHelperDeviceArg = nil
     launchState._runtimeGpuCapable = nil

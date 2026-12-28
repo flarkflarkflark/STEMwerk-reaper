@@ -1515,6 +1515,8 @@ begin
 #endif
     DeleteFile(GetRuntimeBasePath + '\state\installer_result.env');
     DeleteFile(GetRuntimeBasePath + '\state\installer_cancel.flag');
+    // REAPER asks again which graphics cards the new installation can use.
+    DeleteFile(GetRuntimeBasePath + '\state\device_probe_cache.txt');
     DeleteFile(GetRuntimeBasePath + '\logs\installer_progress.env');
     ProgressValues := '';
     CancelRequested := False;

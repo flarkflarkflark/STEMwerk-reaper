@@ -14660,8 +14660,8 @@ function dialogLoop()
             SW_SETUP.invalidateComponentReadinessCache()
         end
         restoreDialogWorkflowSelection()
-        if DEVICE_RUNTIME and DEVICE_RUNTIME.startRuntimeDeviceProbeAsync then
-            DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(true)
+        if DEVICE_RUNTIME and DEVICE_RUNTIME.refreshDevicesAfterSetup then
+            DEVICE_RUNTIME.refreshDevicesAfterSetup(lastCompRefresh)
         end
     end
 
@@ -14756,7 +14756,6 @@ end
 showStemSelectionDialog = function()
     ACTIVE_RUN_CONFIG = nil
     loadSettings()
-    restoreDialogWorkflowSelection()
     PROCESS_AUDIBILITY_SOLO_ACTIVE = nil
     perfMark("showStemSelectionDialog(): loadSettings done")
     if not GUI.modal then
@@ -14782,12 +14781,17 @@ showStemSelectionDialog = function()
     local liveProbeCacheApplied, liveProbeCacheReason = applyFreshDeviceProbeCache(cacheOpts)
     local cachedDevicesApplied = false
     if not liveProbeCacheApplied then
+        cachedDevicesApplied = DEVICE_RUNTIME.applyLastKnownDevices()
+    end
+    if not liveProbeCacheApplied and not cachedDevicesApplied then
         cachedDevicesApplied = applyCachedRuntimeDevices(cacheOpts)
     end
     if not cachedDevicesApplied and not RUNTIME_DEVICES then
         RUNTIME_DEVICES = runtimeDeviceSafeList()
         RUNTIME_DEVICE_UI_SEED_SOURCE = "fallback"
     end
+    -- After the device list: Vocals HQ and De-Reverb start a check of their own when it is empty.
+    restoreDialogWorkflowSelection()
 
     local dialogW, dialogH, posX, posY = GUI.applyLiveGeometry(840, 600)
     if dialogW < GUI.minW or dialogH < GUI.minH then
@@ -16350,6 +16354,8 @@ function parseRuntimeMetadataFromLogFile(logFile, maxLines)
         if previewDeviceId and (not info.devId or info.devId == "") then
             info.devId = previewDeviceId
         end
+        local previewRuntime, previewName = line:match("^normal_workflow_device_in_use=([%w_]+)|([^\r\n]*)")
+        if previewRuntime then info.previewRuntime, info.previewDeviceName = previewRuntime, previewName end
         local backend = line:match("^backend=([%w_:%-]+)")
         if backend and backend ~= "" then
             info.backendRuntime = backend
@@ -16587,6 +16593,8 @@ function refreshProgressRuntimeMetadataFromLogFile(force)
     progressState._runtimeSelected = info.runtimeSelected or progressState._runtimeSelected
     progressState._normalizedDeviceRequest = info.normalizedRequest or progressState._normalizedDeviceRequest
     progressState._backendRuntime = info.backendRuntime or progressState._backendRuntime
+    progressState._previewRuntime = info.previewRuntime or progressState._previewRuntime
+    progressState._previewDeviceName = info.previewDeviceName or progressState._previewDeviceName
     progressState._effectiveDevice = info.effectiveDevice or progressState._effectiveDevice
     progressState._runtimeGpuCapable = info.gpuCapable or progressState._runtimeGpuCapable
     progressState._runtimeDeviceNames = info.runtimeDeviceNames or progressState._runtimeDeviceNames
@@ -17304,7 +17312,7 @@ function deriveMultiTrackRuntimeFooter(job)
     elseif job.workflowMode == "vocal_dereverb" then
         stage = job.stageIndex or UI_PROGRESS.inferPlusStageIndex(job.workflowMode, job.rawStage or job.stage, job.rawPercent)
     end
-    local backend, deviceName = job.runtimeSelected, job.deviceName
+    local backend, deviceName = job.runtimeSelected or job.previewRuntime, job.deviceName or job.previewDeviceName
     if stage == 1 then
         backend, deviceName = job.stage1Runtime, job.stage1DeviceName
     elseif stage == 2 then
@@ -17493,6 +17501,7 @@ function updateMultiTrackJobRuntimeMetadata(job, finished)
     local info = parseRuntimeMetadataFromLogFile(job.logFile, finished and 0 or 400)
     job.runtimeMetadataConfirmed = info.observedBackend ~= nil
     job.runtimeSelected = info.observedBackend
+    job.previewRuntime, job.previewDeviceName = info.previewRuntime, info.previewDeviceName
     job.backendRuntime = info.observedBackend
     job.selectedBackend = info.selectedBackend
     job.selectedDevice = info.effectiveDevice or info.drumsepHelperDeviceArg
@@ -18366,12 +18375,12 @@ function drawProgressWindow()
         if UI_PROGRESS and type(UI_PROGRESS.formatProcessingHardwareSummary) == "function" then
             hwSummary, hwTooltip = UI_PROGRESS.formatProcessingHardwareSummary({
                 stageIdx = activeStageIdx,
-                runtimeSelected = progressState._runtimeSelected,
+                runtimeSelected = progressState._runtimeSelected or progressState._previewRuntime,
                 backendRuntime = progressState._backendRuntime,
                 effectiveDevice = progressState._effectiveDevice,
                 stage1Runtime = progressState._stage1Runtime,
                 stage2Runtime = progressState._stage2Runtime,
-                deviceName = progressState._deviceName,
+                deviceName = progressState._deviceName or progressState._previewDeviceName,
                 stage1DeviceName = progressState._stage1DeviceName,
                 stage2DeviceName = progressState._stage2DeviceName,
                 cpuDeviceName = progressState._cpuDeviceName,
@@ -18564,7 +18573,7 @@ WORKFLOW.configure({
     drawProgressWindow            = drawProgressWindow,
     cancelPressed                 = UI_PROGRESS.cancelPressed,
     refreshPythonPathFromExtState = refreshPythonPathFromExtState,
-    refreshRuntimeDevices         = refreshRuntimeDevices,
+    refreshRuntimeDevicesForRun   = DEVICE_RUNTIME.refreshRuntimeDevicesForRun,
     recordTimingEvent             = writeTimingEvent,
     effectiveRunDevice            = effectiveRunDevice,
     verifyProcessingAssetsReady   = verifyProcessingAssetsReady,
@@ -20783,8 +20792,8 @@ function resultWindowLoop()
             SW_SETUP.invalidateComponentReadinessCache()
         end
         restoreDialogWorkflowSelection()
-        if DEVICE_RUNTIME and DEVICE_RUNTIME.startRuntimeDeviceProbeAsync then
-            DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(true)
+        if DEVICE_RUNTIME and DEVICE_RUNTIME.refreshDevicesAfterSetup then
+            DEVICE_RUNTIME.refreshDevicesAfterSetup(lastCompRefresh)
         end
     end
 

@@ -2453,6 +2453,86 @@ def _drumsep_state_python_candidates(state: Dict[str, str], fallback: Path) -> L
     return candidates
 
 
+# Asking the DrumSep environment whether it works starts a second Python with PyTorch: 7 to 9 s before
+# every Kit Split and Direct Kit on Windows. The answer is remembered after a run that succeeded, and
+# asked again when the environment, a graphics card, its driver or STEMwerk itself has changed.
+_DRUMSEP_CHECK_VERSION = "1"
+_drumsep_checks_used: Dict[str, Dict[str, Any]] = {}
+
+
+def _drumsep_check_file() -> Optional[Path]:
+    bases = _runtime_base_candidates()
+    return bases[0] / "state" / "drumsep_runtime_check.json" if bases else None
+
+
+def _drumsep_check_identity(python_path: Path, needs: Dict[str, bool]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """(entry name, everything the answer depends on), or None when something cannot be read."""
+    if not _is_windows_runtime():
+        return None
+    try:
+        from stemwerk_core import separator
+
+        cards = sorted({name for name, _memory in core_devices.dxgi_dedicated_memory()
+                        if name != "Microsoft Basic Render Driver"})
+        if not cards and any(needs.values()):
+            return None
+        drivers = {}
+        for name in cards:
+            try:
+                drivers[name] = separator._windows_driver_version(name)
+            except LookupError:  # a virtual or remote display
+                drivers[name] = "unknown"
+        environment = python_path.parent.parent
+        packages = environment / "Lib" / "site-packages"
+        stamps = {}
+        for path in (python_path, environment / "pyvenv.cfg", packages, packages / "torch" / "version.py",
+                     packages / "onnxruntime" / "__init__.py", packages / "audio_separator" / "__init__.py"):
+            stat = path.stat()
+            stamps[str(path)] = [stat.st_mtime_ns, 0 if path.is_dir() else stat.st_size]
+        name = "|".join([str(python_path).lower(), *sorted(key for key, needed in needs.items() if needed)])
+        return name, {
+            "check": _DRUMSEP_CHECK_VERSION,
+            "stemwerk": separator._stemwerk_version(),
+            "windows": separator._windows_build(),
+            "drivers": drivers,
+            "stamps": stamps,
+        }
+    except Exception:
+        return None
+
+
+def _read_drumsep_checks() -> Dict[str, Any]:
+    try:
+        entries = json.loads(_drumsep_check_file().read_text(encoding="utf-8"))["entries"]
+        return entries if isinstance(entries, dict) else {}
+    except Exception:
+        return {}
+
+
+def _settle_drumsep_checks(code: int) -> None:
+    """Keep the answers behind a run that succeeded; after any other run they are asked again."""
+    if not _drumsep_checks_used:
+        return
+    known = _read_drumsep_checks()
+    entries = {key: value for key, value in known.items() if key not in _drumsep_checks_used}
+    if code == 0:
+        entries.update(_drumsep_checks_used)
+    _drumsep_checks_used.clear()
+    if entries == known:
+        return
+    temporary = None
+    try:
+        path = _drumsep_check_file()
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps({"schema": 1, "entries": entries}, indent=2), encoding="utf-8")
+        os.replace(temporary, path)
+    except Exception as exc:  # never a reason to fail the run: it is simply asked again
+        print(f"drumsep_runtime_check_not_saved={type(exc).__name__}", file=sys.stderr)
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+
+
 def _probe_drumsep_runtime_candidates(
     candidates: List[Path],
     require_gpu: bool = False,
@@ -2494,6 +2574,28 @@ def _probe_drumsep_runtime_candidates(
 
 
 def _verify_drumsep_runtime(
+    python_path: Path,
+    require_gpu: bool = False,
+    require_mps: bool = False,
+    require_cuda: bool = False,
+    require_directml: bool = False,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    identity = _drumsep_check_identity(python_path, {
+        "gpu": require_gpu, "mps": require_mps, "cuda": require_cuda, "directml": require_directml})
+    if identity is not None:
+        known = _read_drumsep_checks().get(identity[0])
+        if isinstance(known, dict) and known.get("facts") == identity[1] and isinstance(known.get("payload"), dict):
+            print("drumsep_runtime_check=skipped_verified_earlier", file=sys.stderr)
+            _drumsep_checks_used[identity[0]] = known
+            return True, "verified_earlier", dict(known["payload"])
+    ok, detail, payload = _ask_drumsep_runtime(
+        python_path, require_gpu, require_mps, require_cuda, require_directml)
+    if ok and identity is not None:
+        _drumsep_checks_used[identity[0]] = {"facts": identity[1], "payload": payload}
+    return ok, detail, payload
+
+
+def _ask_drumsep_runtime(
     python_path: Path,
     require_gpu: bool = False,
     require_mps: bool = False,
@@ -4533,6 +4635,19 @@ def _build_env_json() -> Dict[str, object]:
         pass
 
     return env
+
+
+def _emit_device_in_use(device: Optional[str], name: str) -> None:
+    """Tell REAPER which device this run is about to use, for the progress window.
+
+    Proof of what really ran follows at the end (``runtime_selected``) and replaces this.
+    """
+    try:
+        runtime = core_devices.runtime_kind_for_device(device)
+    except Exception:  # only a label: never a reason to fail the run
+        return
+    if runtime in {"cuda", "rocm", "directml", "mps"}:
+        print(f"normal_workflow_device_in_use={runtime}|{str(name or '').strip()}", file=sys.stderr)
 
 
 def _emit_runtime_diagnostics(selected_device: Optional[str]) -> Dict[str, object]:
@@ -6664,16 +6779,20 @@ def _remember_directml_selfchecks(code):
     separator = sys.modules.get("stemwerk_core.separator")
     if code == 0 and separator is not None:
         separator.commit_directml_selfchecks()
+    _settle_drumsep_checks(code)
     return code
 
 
 def _leave(code):
     """End the process with this exit code.
 
-    With torch-directml loaded, Python's own teardown costs about half a second that REAPER waits for. Every
-    file is closed by then, so only the exit handlers and the flushes are still needed.
+    With torch-directml loaded, Python's own teardown costs about half a second that REAPER waits for, and
+    a graphics card used through CUDA has the same teardown. Every file is closed by then, so only the exit
+    handlers and the flushes are still needed.
     """
-    if sys.platform == "win32" and "torch_directml" in sys.modules:
+    torch = sys.modules.get("torch")
+    if sys.platform == "win32" and ("torch_directml" in sys.modules
+                                    or (torch is not None and torch.cuda.is_initialized())):
         import atexit
 
         atexit._run_exitfuncs()
@@ -7298,6 +7417,7 @@ def main():
         runtime_env = _emit_runtime_diagnostics(resolved_device)
         _enable_torch_weights_only_compat(run_model, resolved_device)
 
+        _emit_device_in_use(resolved_device, preview_device_name)
         emit_phase("model_setup_start")
         sep = StemSeparator(model=run_model, device=resolved_device)
         emit_phase("model_setup_end")
