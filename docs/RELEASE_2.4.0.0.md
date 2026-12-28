@@ -1,0 +1,61 @@
+# STEMwerk 2.4.0.0
+
+## What is new
+
+- Four components, chosen in Setup: Stem Split, Kit Split (with Direct Kit), Vocals HQ and Vocals De-Reverb. Setup downloads the models from their original source.
+- Vocals HQ gives vocals and instrumental in the best quality. Vocals De-Reverb gives the dry vocal, its reverb and the instrumental.
+- A new Setup on Windows that shows what is happening, and that opens REAPER with the STEMwerk toolbar at the end.
+- Everything runs on the graphics card with NVIDIA (6 GB or more for Vocals HQ and De-Reverb). Other cards share the work with the processor.
+- New stems go to the project folder by default, so they stay with your project.
+- Windows user names with letters such as "ñ", "ä" and "ö" work.
+- New toolbar icons with a button for every workflow, and a Help window that is written again in English, Dutch and German.
+
+What you used to do with the presets is now called Stem Split. The presets are still there.
+
+## Tested hardware
+
+STEMwerk supports more hardware than we can test ourselves. These combinations were used during the development of 2.4:
+
+| System | Hardware | Used for |
+|---|---|---|
+| Windows 11 | GeForce RTX 3060 Laptop, 6 GB | All workflows on the graphics card |
+| Windows 11 | Radeon RX 9070 | All workflows on the graphics card |
+| Windows 11 (virtual machine) | No graphics card | All components on the processor |
+| Linux | Radeon RX 9070; GeForce RTX 3060 Laptop | To be repeated with the final version |
+| macOS | Apple M1, 8 GB | To be repeated with the final version |
+
+GeForce RTX 50-series (Blackwell) support came in 2.3.1.2 and uses the same CUDA version. Vocals HQ and Vocals De-Reverb have not been tried on it yet.
+
+Good to know:
+
+- Vocals HQ and Vocals De-Reverb use the graphics card with NVIDIA from 6 GB and with a Radeon RX from 12 GB. Otherwise they use the processor, which can take up to an hour for three minutes of music.
+- On an Intel Mac only Stem Split is available, on the processor.
+- With NVIDIA on Windows a first installation of everything needs about 19 GB of free disk space.
+
+Does something not work on your computer? Run "STEMwerk: Save Support Bundle" and [tell us on GitHub](https://github.com/flarkflarkflark/STEMwerk-reaper/issues). The bundle holds no audio, and your user name and song titles are taken out.
+
+## Files
+
+| File | For |
+|---|---|
+| `STEMwerk-Setup-2.4.0.0.exe` | Windows |
+| `STEMwerk-Setup-2.4.0.0-bundled.exe` | Windows, with Python and FFmpeg included |
+| `STEMwerk-2.4.0.0.pkg` | macOS |
+| `STEMwerk-2.4.0.0-bundled-apple-silicon.pkg` | macOS on Apple Silicon, with Python and FFmpeg included |
+| `STEMwerk-2.4.0.0-x86_64.AppImage` | Linux |
+| `SHA256SUMS-2.4.0.0.txt` | Checksums of the installers |
+
+## Thank you
+
+STEMwerk is free and open source, and it stands on the work of others. A warm thank you to:
+
+- **Demucs**, by Alexandre Défossez and Meta AI Research: Stem Split
+- **aufr33** and **jarredou**: the DrumSep model behind Kit Split and Direct Kit
+- **ViperX**: the BS-Roformer model behind Vocals HQ
+- **FoxJoy**: the Reverb HQ model behind Vocals De-Reverb
+- **Ultimate Vocal Remover** (Anjok07, aufr33 and contributors), for making these models known and available
+- **python-audio-separator**, by Andrew Beveridge: the engine that runs them
+- The **PyTorch**, **ONNX Runtime** and **FFmpeg** projects
+- Everyone who tested STEMwerk and reported problems
+
+The models remain the work of their authors, under their own terms. Are you one of them, and would you like something changed? Please open an issue or write to flarkaudio@pm.me.

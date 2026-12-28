@@ -16,6 +16,7 @@ copy_linux_payload() {
     --exclude='__MACOSX/' \
     --exclude='__pycache__/' \
     --exclude='sync_to_reaper.sh' \
+    --exclude='python_override_test.txt' \
     --exclude='STEMwerk_Enable_Debug.lua' \
     --exclude='STEMwerk_Disable_Debug.lua' \
     --exclude='STEMwerk_Set_PythonPath.lua' \

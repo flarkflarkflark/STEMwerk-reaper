@@ -5404,7 +5404,7 @@ def test_shipped_readme_identifies_current_public_2311_release_and_assets():
     from tools.version_contract import read_versions
 
     target_version = read_versions(Path.cwd())[1]
-    assert target_version == "2.3.1.3"
+    assert target_version == "2.4.0.0"
 
     readme = Path("README.md").read_text(encoding="utf-8")
     _assert_readme_release_contract(readme, target_version)
@@ -5422,7 +5422,7 @@ def test_shipped_readme_release_contract_rejects_stale_mutations():
     from tools.version_contract import read_versions
 
     target_version = read_versions(Path.cwd())[1]
-    assert target_version == "2.3.1.3"
+    assert target_version == "2.4.0.0"
     real_readme = Path("README.md").read_text(encoding="utf-8")
 
     def mutate(anchor, inserted_line):

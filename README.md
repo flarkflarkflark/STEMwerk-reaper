@@ -9,29 +9,30 @@ Split vocals, drums, bass, and more directly in your DAW for practical productio
 STEMwerk-reaper is a REAPER script package that runs high-quality stem separation on selected items or time selections and brings the results back into your project as new tracks or in-place takes. It uses a Python backend and keeps processing on your machine.
 
 ## Release status
-This README describes STEMwerk `2.3.1.3`, the current release.
+This README describes STEMwerk `2.4.0.0`.
 
-- `2.3.1.3` is the current release for the 2.3 line and is published as a tagged GitHub Release.
-- It hardens Setup/Repair and DrumSep reliability: Windows repair dispatch stays outside REAPER, Linux gfx1031 overrides reach single-item workers, runtime verification allows slow healthy DrumSep startup, explicit CPU remains selected for Windows NVIDIA DrumSep/Kit Split, and the bundled Windows FFmpeg download uses its reproducible pinned release URL.
-- The previous `2.3.1.2` release added Windows NVIDIA Blackwell support and cross-platform DrumSep/Kit Split correctness fixes validated on real hardware; those fixes remain included in `2.3.1.3`.
-- The current official macOS artifacts are `STEMwerk-2.3.1.3.pkg` and `STEMwerk-2.3.1.3-bundled-apple-silicon.pkg`. The bundled artifact is runtime-only and contains no models.
-- Previous release artifacts must not be treated as the current `2.3.1.3` macOS artifacts.
-- `2.3.1.1` was a macOS Apple Silicon FFmpeg hotfix (pinned, self-contained Apple Silicon FFmpeg/ffprobe payload and fail-closed package audits); it is now the previous 2.3 release baseline.
-- `2.3.1.0` introduced macOS online Repair and moved required model installation into Setup/Repair.
-- `2.3.0.7` was a ReaPack distribution hotfix on top of `2.3.0.6` (Linux ReaPack fix for the missing managed diffq wheel).
-- `2.3.0.6` was a previous installer release before `2.3.1.0`.
-- `2.3.0.0` is the original historical 2.3 full-release baseline.
-- The ReaPack index declares `2.3.1.3`; the currently downloadable assets are on the published release page.
-- GitHub Release (current): <https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.3.1.3>
-- GitHub Release (previous scripts / ReaPack hotfix): <https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.3.0.7>
-- GitHub Release (previous installer assets): <https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.3.0.6>
+- Downloads: <https://github.com/flarkflarkflark/STEMwerk-reaper/releases>. Windows has a standard installer and a bundled one that includes Python and FFmpeg; macOS has a package for every Mac and a bundled one for Apple Silicon; Linux has an AppImage.
+- Models are not part of the installers. Setup downloads the ones you choose from their original source.
+- Notes for this version: [docs/RELEASE_2.4.0.0.md](docs/RELEASE_2.4.0.0.md)
 - ReaPack index: <https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/main/index.xml>
 
 For full release notes, asset checksums, and current download details, use the published GitHub Release pages.
 
 ![STEMwerk in action](docs/assets/stemwerk_fullscreen.gif)
 
-## What's new in 2.3.1.3
+## What's new in 2.4.0.0
+
+- Four components, chosen in Setup: Stem Split, Kit Split (with Direct Kit), Vocals HQ and Vocals De-Reverb. Setup downloads the models from their original source.
+- Vocals HQ gives vocals and instrumental in the best quality. Vocals De-Reverb gives the dry vocal, its reverb and the instrumental.
+- A new Setup on Windows that shows what is happening, and that opens REAPER with the STEMwerk toolbar at the end.
+- Everything runs on the graphics card with NVIDIA (6 GB or more for Vocals HQ and De-Reverb). Other cards share the work with the processor.
+- New stems go to the project folder by default, so they stay with your project.
+- Windows user names with letters such as "ñ", "ä" and "ö" work.
+- New toolbar icons with a button for every workflow, and a Help window that is written again in English, Dutch and German.
+
+Happy with STEMwerk? It is free and stays free. [Treat flarkAUDIO to some vinyl on Ko-fi](https://ko-fi.com/flarkaudio).
+
+## What was new in 2.3.1.3
 
 - Windows Setup/Repair and Rebuild requests launched from inside REAPER now hand off safely instead of attempting repair work in the REAPER process.
 - On Linux AMD Radeon RX 6700-series (Navi 22 / `gfx1031`) GPUs, the ROCm compatibility override now reaches single-item workers as well as multi-item processing. This is a compatibility workaround, not an AMD-officially-supported ROCm configuration.
@@ -177,25 +178,25 @@ Other compatible hardware may work, but absence from this table means **not indi
 ### Recommended install path
 - Windows users: use the current Windows installer for both first-time installs and updates. ReaPack is not the recommended Windows install/update route.
 - macOS users: use the `.pkg` installer, or ReaPack for existing installs (ReaPack remains the preferred update path for scripts and actions).
-- Linux users: use ReaPack (preferred update path for scripts and actions) or the `STEMwerk-2.3.1.3-x86_64.AppImage` release asset.
+- Linux users: use ReaPack (preferred update path for scripts and actions) or the `STEMwerk-2.4.0.0-x86_64.AppImage` release asset.
 
 After install or update, use `STEMwerk: Setup` (`STEMwerk-SETUP.lua`) when runtime verification or repair is needed, then launch `STEMwerk: Main` (`STEMwerk.lua`).
 
 Windows installer note: the installer copies the REAPER script payload to `%APPDATA%\REAPER\Scripts\STEMwerk-reaper`, but REAPER action entries may still need to be registered from inside REAPER. If `STEMwerk:` actions are missing, open `Actions -> Show action list -> ReaScript: Add...`, load `STEMwerk_Setup_Toolbar.lua`, and cancel the toolbar prompt if you only need action registration.
 
-### GitHub release assets for 2.3.1.3
-`2.3.1.3` is published at the [current GitHub Release](https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.3.1.3) with these five platform assets and the checksum manifest:
+### GitHub release assets for 2.4.0.0
+`2.4.0.0` is published at the [current GitHub Release](https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.4.0.0) with these five platform assets and the checksum manifest:
 
 | File | Description |
 |---|---|
-| `STEMwerk-Setup-2.3.1.3.exe` | Windows standard installer |
-| `STEMwerk-Setup-2.3.1.3-bundled.exe` | Windows bundled installer |
-| `STEMwerk-2.3.1.3.pkg` | macOS installer |
-| `STEMwerk-2.3.1.3-bundled-apple-silicon.pkg` | macOS Apple Silicon bundled recovery installer |
-| `STEMwerk-2.3.1.3-x86_64.AppImage` | Linux AppImage |
-| `SHA256SUMS-2.3.1.3.txt` | SHA256 manifest |
+| `STEMwerk-Setup-2.4.0.0.exe` | Windows standard installer |
+| `STEMwerk-Setup-2.4.0.0-bundled.exe` | Windows bundled installer |
+| `STEMwerk-2.4.0.0.pkg` | macOS installer |
+| `STEMwerk-2.4.0.0-bundled-apple-silicon.pkg` | macOS Apple Silicon bundled recovery installer |
+| `STEMwerk-2.4.0.0-x86_64.AppImage` | Linux AppImage |
+| `SHA256SUMS-2.4.0.0.txt` | SHA256 manifest |
 
-Linux `.deb`, `.rpm` and Arch packages are not part of the published `2.3.1.3` asset set; the AppImage is the Linux release asset.
+Linux `.deb`, `.rpm` and Arch packages are not part of the published `2.4.0.0` asset set; the AppImage is the Linux release asset.
 
 ### Historical 2.3.1.0 / 2.3.1.1 artifact evidence
 The repository retains the previous `2.3.1.0`, `2.3.1.1`, and `2.3.1.2` cross-platform artifact names and checksum inventory as historical release evidence. They are not the current `2.3.1.3` release assets.
@@ -245,7 +246,7 @@ STEMwerk processes audio locally. It only connects to network services when requ
 ### Recommended
 1. Windows: use the current Windows installer release asset.
 2. macOS: use the current `.pkg` installer or install through ReaPack.
-3. Linux: use ReaPack or the current `STEMwerk-2.3.1.3-x86_64.AppImage` release asset.
+3. Linux: use ReaPack or the current `STEMwerk-2.4.0.0-x86_64.AppImage` release asset.
 4. In REAPER, run `STEMwerk: Setup` (`STEMwerk-SETUP.lua`) when prompted or when runtime verification or repair is needed.
 5. Start the main UI with `STEMwerk: Main` (`STEMwerk.lua`).
 
@@ -281,10 +282,10 @@ After installing or updating via ReaPack, run `STEMwerk: Setup` once.
 > **Windows note**: ReaPack is not the recommended Windows install or update route. Use the current Windows installer for both first-time installs and updates.
 
 ## Windows Notes
-- The current stable Windows target is `2.3.1.3`.
+- The current stable Windows target is `2.4.0.0`.
 - The small Windows patch-only path is retired.
-- Existing Windows users should uninstall older STEMwerk versions first, then install the full online or bundled `2.3.1.3` installer.
-- NVIDIA users on an existing Windows install: running the `2.3.1.3` installer (Repair) automatically detects and migrates a CUDA runtime from the previous `2.3.1.1` release; no manual steps are required.
+- Existing Windows users should uninstall older STEMwerk versions first, then install the full online or bundled `2.4.0.0` installer.
+- NVIDIA users on an existing Windows install: running the `2.4.0.0` installer (Repair) automatically detects and migrates a CUDA runtime from the previous `2.3.1.1` release; no manual steps are required.
 - After install, run `STEMwerk-SETUP.lua` once to verify paths and runtime state.
 - If setup still reports missing runtime or bootstrap pieces, rerun the installer first, then rerun `STEMwerk-SETUP.lua`.
 

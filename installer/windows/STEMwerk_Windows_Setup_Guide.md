@@ -1,6 +1,6 @@
 ﻿# STEMwerk Windows Setup Guide
 
-This guide is for the Windows installer build of STEMwerk 2.3.1.3.
+This guide is for the Windows installer build of STEMwerk 2.4.0.0.
 
 ## What the installer attempts to do
 
@@ -16,7 +16,7 @@ If you saw an error during setup, or the `STEMwerk: Setup` screen reports a prob
 
 The Windows installer remains the recommended fresh-install and repair route on Windows.
 
-On a computer that does not have STEMwerk yet, download the installer, then install `2.3.1.3` fresh.
+On a computer that does not have STEMwerk yet, download the installer, then install `2.4.0.0` fresh.
 
 To update an older Windows STEMwerk install, run the new installer over it. Do not uninstall first: the installer updates the scripts and the runtime in place and keeps your models.
 
@@ -26,7 +26,7 @@ To update an older Windows STEMwerk install, run the new installer over it. Do n
 - `bundled installer`: includes Python and FFmpeg. It is not an offline installer: setup still downloads the Python packages and the models, so it needs an internet connection
 - `offline-bundled ... allmodels installer`: includes the bundled runtime payloads needed for a fully offline install for its target backend
 
-The large offline allmodels installers remain on the `2.3.0.0` release line and are still valid unless you specifically need the latest Windows setup/runtime fixes from `2.3.1.3`.
+The large offline allmodels installers remain on the `2.3.0.0` release line and are still valid unless you specifically need the latest Windows setup/runtime fixes from `2.4.0.0`.
 
 ## Offline allmodels variants
 

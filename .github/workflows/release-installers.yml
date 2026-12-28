@@ -35,6 +35,10 @@ on:
         description: "Also build a bundled Windows installer with Python + FFmpeg included."
         required: false
         default: "false"
+      rc_label:
+        description: "Label for a test build, e.g. RC1. Shown by the Windows Setup. A labelled build gets no checksum manifest and can therefore never be published."
+        required: false
+        default: ""
 permissions:
   contents: write
   actions: read
@@ -166,6 +170,7 @@ jobs:
     runs-on: windows-latest
     env:
       STEMWERK_VERSION: ${{ needs.resolve-mode.outputs.version }}
+      STEMWERK_RELEASE_LABEL: ${{ github.event.inputs.rc_label }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -376,7 +381,7 @@ jobs:
 
   checksums:
     needs: [resolve-mode, windows-exe, macos-pkg, linux-packages]
-    if: ${{ needs.resolve-mode.outputs.mode == 'build' }}
+    if: ${{ needs.resolve-mode.outputs.mode == 'build' && github.event.inputs.rc_label == '' }}
     runs-on: ubuntu-latest
     env:
       STEMWERK_VERSION: ${{ needs.resolve-mode.outputs.version }}
@@ -449,6 +454,15 @@ jobs:
           path: artifacts
           pattern: installers-*
           merge-multiple: true
+
+      # A labelled test build (rc_label) has no manifest, so it stops here.
+      - name: Require the checksum manifest of the validated build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          ls SHA256SUMS-*.txt
+          sha256sum --check SHA256SUMS-*.txt
 
       - name: Publish release assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2

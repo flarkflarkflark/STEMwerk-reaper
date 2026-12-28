@@ -109,7 +109,10 @@ def reapack_snapshot(base_url):
     for source in version.findall("source"):
         path = unquote(urlsplit(source.text).path.split("/", 4)[4])
         paths.append((source, path))
+    listed = {path for _, path in paths}
     for name in DEVELOPMENT_PAYLOAD:
+        if f"scripts/reaper/_internal/{name}" in listed:
+            continue
         source = ET.SubElement(version, "source", {"file": f"../_internal/{name}", "type": "file"})
         paths.append((source, f"scripts/reaper/_internal/{name}"))
     for source, path in paths:
