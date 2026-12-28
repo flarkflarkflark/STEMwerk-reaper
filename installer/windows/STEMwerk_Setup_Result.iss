@@ -59,7 +59,7 @@ begin
       'ein Schritt konnte nicht gestartet werden')
   else if (Code = 'missing_bootstrap') or (Code = 'missing_component_setup') then
     Result := LText('installer files are missing', 'er ontbreken installerbestanden', 'Installationsdateien fehlen')
-  else if (Pos('component_', Code) = 1) or (Pos('runtime_', Code) = 1) or (Code = 'verify_failed') then
+  else if (Pos('component_', Code) = 1) or (Pos('runtime_', Code) = 1) or (Code = 'verify_failed') or (Code = 'verification_failed') then
     Result := LText('a component does not work', 'een onderdeel werkt niet', 'eine Komponente funktioniert nicht')
   else
     Result := LText('the installation did not finish', 'de installatie is niet afgerond',

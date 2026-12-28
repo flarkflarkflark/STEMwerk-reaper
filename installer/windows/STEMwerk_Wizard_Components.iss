@@ -141,7 +141,7 @@ begin
   else
     Result := ReadInstallerResult('STATUS_REASON');
   // Nothing works without these files, so they are the cause and not the component.
-  if (Pos('component_', Result) = 1) or (Pos('runtime_', Result) = 1) or (Result = 'verify_failed') then
+  if (Pos('component_', Result) = 1) or (Pos('runtime_', Result) = 1) or (Result = 'verify_failed') or (Result = 'verification_failed') then
   begin
     if ReadInstallerResult('VCPP_RUNTIME_STATUS') <> '' then
       Result := 'vcpp_files';
@@ -205,7 +205,7 @@ begin
     Result := LText('Installer files are missing; download the installer again.',
       'Er ontbreken installerbestanden; download de installer opnieuw.',
       'Installationsdateien fehlen; lade den Installer erneut herunter.')
-  else if (Pos('component_', Code) = 1) or (Pos('runtime_', Code) = 1) or (Code = 'verify_failed') then
+  else if (Pos('component_', Code) = 1) or (Pos('runtime_', Code) = 1) or (Code = 'verify_failed') or (Code = 'verification_failed') then
     Result := LText('The installed Python packages did not pass verification.',
       'De geïnstalleerde Python-pakketten kwamen niet door de controle.',
       'Die installierten Python-Pakete haben die Prüfung nicht bestanden.')

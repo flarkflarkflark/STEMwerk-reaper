@@ -133,6 +133,60 @@ def test_windows_profile_accepts_the_directml_onnxruntime_distribution():
     assert "missing_required_distribution:onnxruntime" not in report["errors"]
 
 
+class Installed:
+    _path = None
+
+    def __init__(self, name, version, *requires):
+        self.metadata, self.version, self.requires = {"Name": name}, version, list(requires)
+
+
+def cuda_runtime(torch="2.7.1+cu128", onnxruntime="onnxruntime"):
+    """What the installer puts in the NVIDIA runtime, seen on an RTX 3060 laptop on 28 December 2026."""
+    have = {"audio-separator": ("0.24.4", "torch (<2.5,>=2.3)", "onnxruntime (>=1.17) ; extra == 'cpu'",
+                                "onnxruntime-gpu (>=1.17) ; extra == 'gpu'"),
+            "julius": ("0.2.7", "torch<2.5,>=2.3"), "torch": (torch,), onnxruntime: ("1.32.0",)}
+    for name in setup.MAIN_REQUIRED_DISTRIBUTIONS:
+        if name != "onnxruntime":
+            have.setdefault(name, ("1.0",))
+    return [Installed(name, *row) for name, row in have.items()]
+
+
+def cuda_errors(profile="windows-cuda", **changes):
+    report = setup.evaluate_main_runtime_dependencies(
+        profile=profile, check_imports=False, distributions=cuda_runtime(**changes))
+    return [error for error in report["errors"] if error.startswith(("conflicting_", "missing_required_"))]
+
+
+def test_the_nvidia_runtime_that_setup_installs_passes_its_own_check():
+    assert cuda_errors() == []
+
+
+def test_only_the_exact_nvidia_pytorch_is_accepted():
+    for torch in ("2.7.1+cu121", "2.8.0+cu128", "2.7.1"):
+        assert len(cuda_errors(torch=torch)) == 2
+    # The other runtimes keep the version these packages ask for.
+    assert len([e for e in cuda_errors(profile="windows-cpu") if e.startswith("conflicting_")]) == 2
+
+
+def test_check_and_installer_name_the_same_nvidia_packages():
+    text = (ROOT / "STEMwerk_Bootstrap_Windows.ps1").read_text(encoding="utf-8-sig")
+    version = re.search(r'\$torchCudaVersion = "([^"]+)"', text)[1] + re.search(r'\$torchCudaSuffix = "([^"]+)"', text)[1]
+    assert version == setup.WINDOWS_CUDA_TORCH
+    assert '"torchvision==$torchVisionCudaVersion$torchCudaSuffix", "onnxruntime")' in text
+
+
+def test_a_refused_component_leaves_its_reason_in_the_log(tmp_path):
+    (tmp_path / "logs").mkdir()
+    setup.log_failed_check(tmp_path, "normal_stems", "cuda", {
+        "cuda": "backend_unverified", "runtime_details": {"cuda": "dependency_consistency_failed"}},
+        {"dependency_consistency": {"ok": False, "errors": ["missing_required_distribution:example"]}})
+    log = (tmp_path / "logs/components.log").read_text(encoding="utf-8")
+    assert "COMPONENT_CHECK=normal_stems backend=cuda state=backend_unverified" in log
+    assert "COMPONENT_CHECK_ERROR=missing_required_distribution:example" in log
+    for name in ("STEMwerk_Setup_Result.iss", "STEMwerk_Wizard_Components.iss"):
+        assert "= 'verification_failed') then" in (ROOT.parents[1] / "installer/windows" / name).read_text(encoding="utf-8-sig")
+
+
 def test_drum_runtime_paths_use_the_host_venv_layout(tmp_path):
     relative = setup.drum_python(tmp_path, "directml").relative_to(tmp_path).as_posix()
     tail = "Scripts/python.exe" if os.name == "nt" else "bin/python"

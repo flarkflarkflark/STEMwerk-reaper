@@ -40,6 +40,11 @@ CUDA_PROFILE_NON_TORCH_PINS = (
     "audio-separator", "numpy", "onnx", "onnxruntime", "onnx2torch",
     "numba", "llvmlite", "librosa", "scipy", "soundfile", "ml-collections",
 )
+# The NVIDIA runtime on Windows uses a newer PyTorch than these two packages name, because newer
+# cards need it ($torchCudaVersion in STEMwerk_Bootstrap_Windows.ps1). Exactly this version is accepted.
+WINDOWS_CUDA_TORCH = "2.7.1+cu128"
+WINDOWS_CUDA_ACCEPTED_CONFLICTS = frozenset({
+    ("audio-separator", "torch", WINDOWS_CUDA_TORCH), ("julius", "torch", WINDOWS_CUDA_TORCH)})
 AUDIO_SEPARATOR_RUNTIME_IMPORTS = (
     "beartype",
     "diffq",
@@ -552,6 +557,7 @@ def evaluate_distribution_consistency(
     *,
     required_roots=(),
     allowed_missing=None,
+    accepted_conflicts=(),
     component_groups=None,
     distributions=None,
     environ=None,
@@ -662,7 +668,8 @@ def evaluate_distribution_consistency(
                     errors.append(f"missing_dependency:{pkg}:{req}")
                 continue
             dep_version, _ = installed[dep]
-            if not req.specifier.contains(dep_version, prereleases=True):
+            if (not req.specifier.contains(dep_version, prereleases=True)
+                    and (pkg, dep, str(dep_version)) not in accepted_conflicts):
                 errors.append(f"conflicting_dependency:{pkg}:{dep}=={dep_version}:{req}")
                 conflicting_packages.add(dep)
                 continue
@@ -712,8 +719,8 @@ def evaluate_main_runtime_dependencies(
     required_roots = ("audio-separator",) if scope == "audio_separator" else MAIN_REQUIRED_DISTRIBUTIONS
     if str(profile).startswith("windows-"):
         # ONNX Runtime ships under a different distribution name per Windows backend.
-        onnxruntime = {"windows-directml": "onnxruntime-directml",
-                       "windows-cuda": "onnxruntime-gpu"}.get(profile, "onnxruntime")
+        # The NVIDIA runtime uses the plain one: PyTorch does the work on the card, as on Linux.
+        onnxruntime = {"windows-directml": "onnxruntime-directml"}.get(profile, "onnxruntime")
         required_roots = tuple(onnxruntime if name == "onnxruntime" else name for name in required_roots)
     expected_pins = {
         name: version for name, version in _expected_main_pins(profile=profile, scope=scope).items()
@@ -772,6 +779,7 @@ def evaluate_main_runtime_dependencies(
     metadata_report = (
         evaluate_distribution_consistency(
             required_roots=required_roots,
+            accepted_conflicts=WINDOWS_CUDA_ACCEPTED_CONFLICTS if profile == "windows-cuda" else (),
             component_groups={
                 name: contract["distributions"] for name, contract in MAIN_COMPONENT_GROUPS.items()
             },
@@ -2472,6 +2480,22 @@ def bootstrap(base, cache, mode, backend, *, drum_source=None, verify_cpu=False)
         write_provisioning_attempt(base, record)
 
 
+def log_failed_check(base, component, backend, verdict, probes):
+    """Write down why the final check refuses a component; the installation itself logged no error."""
+    consistency = probes.get("dependency_consistency") or {}
+    lines = [f"COMPONENT_CHECK={component} backend={backend} state={verdict.get(backend)}"
+             f" detail={verdict.get('runtime_details', {}).get(backend, '')}"]
+    lines += [f"COMPONENT_CHECK_ERROR={_sanitize_failure_detail(error)}" for error in consistency.get("errors", ())]
+    lines += [f"COMPONENT_CHECK_ERROR={_sanitize_failure_detail(error)}"
+              for group in (probes.get("component_dependency_consistency") or {}).values()
+              for error in group.get("errors", ())]
+    try:
+        with (base / "logs" / "components.log").open("a", encoding="utf-8") as log:
+            log.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
 def _windows_bootstrap_process(base, cache, mode, backend, *, drum_source=None, verify_cpu=False,
                                attempt_id=""):
     env = {**os.environ, "STEMWERK_COMPONENT_MODEL_DIR": str(cache),
@@ -3103,8 +3127,10 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 # Ignore prior stale failure for cid itself when evaluating its fresh verification attempt.
                 fresh_ver = {k: v for k, v in state.get("component_verification", {}).items() if k != cid}
                 check_state = {**state, "component_verification": fresh_ver}
-                if readiness(current, probes, base, hardware, cache=cache, state=check_state,
-                             drum_runtime=drum_preference)[cid][target_backend] != "ready":
+                verdict = readiness(current, probes, base, hardware, cache=cache, state=check_state,
+                                    drum_runtime=drum_preference)[cid]
+                if verdict[target_backend] != "ready":
+                    log_failed_check(base, cid, target_backend, verdict, probes)
                     raise ValueError("verification_failed")
                 asset_stamps = {}
                 for asset in current["assets"].values():
