@@ -33,6 +33,7 @@ Source: "..\..\scripts\reaper\_internal\STEMwerk_Dereverb_Import.lua"; DestDir: 
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Dereverb_Workflow.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Devices.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Notice.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Windows_Names.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Quick_Check.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_DKS_Import.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_DrumKit_Workflow.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion

@@ -8,6 +8,8 @@
 --   Also registers "Stemwerk: Drum Kit Split" without adding it to the default toolbar.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
 
+pcall(dofile, (debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "") .. "_internal/STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
+
 local function msgBox(title, text, type)
     return reaper.ShowMessageBox(tostring(text), tostring(title), type or 0)
 end

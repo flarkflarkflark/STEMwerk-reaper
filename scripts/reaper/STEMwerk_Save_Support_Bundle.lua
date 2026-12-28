@@ -5,6 +5,8 @@
 --   Collects a read-only STEMwerk support bundle with runtime diagnostics, logs, and temp-folder inventory.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
 
+pcall(dofile, (debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "") .. "_internal/STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
+
 local EXT_SECTION = "STEMwerk"
 local PROVISIONING
 
@@ -318,7 +320,10 @@ local function openPath(path)
     end
     local rc, out
     if OS == "Windows" then
-        rc, out = execCommand("explorer.exe", {path}, 1000)
+        -- With a time limit REAPER starts it hidden and ends it again; without SWS nothing appeared.
+        if path:find('["%z\r\n]') or not (reaper and reaper.ExecProcess) then return false end
+        reaper.ExecProcess('explorer.exe "' .. path .. '"', -1)
+        return true
     elseif OS == "macOS" then
         rc, out = execCommand("open", {path}, 1000)
     else
@@ -376,6 +381,7 @@ local function classifyHomeRoot(pathLower)
     end
     addHome(os.getenv("HOME"))
     addHome(os.getenv("USERPROFILE"))
+    if STEMWERK_WINDOWS_NAMES then addHome(STEMWERK_WINDOWS_NAMES.raw("USERPROFILE")) end  -- older logs hold it in ANSI
     local homeDrive = os.getenv("HOMEDRIVE")
     local homePath = os.getenv("HOMEPATH")
     if type(homeDrive) == "string" and homeDrive ~= "" and type(homePath) == "string" and homePath ~= "" then
@@ -469,6 +475,7 @@ local function redactIdentity(text)
         end)
     end
     local homes = { os.getenv("HOME"), os.getenv("USERPROFILE") }
+    if STEMWERK_WINDOWS_NAMES then homes[#homes + 1] = STEMWERK_WINDOWS_NAMES.raw("USERPROFILE") end
     if os.getenv("HOMEPATH") then homes[#homes + 1] = (os.getenv("HOMEDRIVE") or "") .. os.getenv("HOMEPATH") end
     for _, name in pairs(homes) do
         local home = trim(name):gsub("[/\\]+$", "")
@@ -568,6 +575,7 @@ local function sanitizeTextContent(text)
     end
     addSpacedHome(os.getenv("HOME"))
     addSpacedHome(os.getenv("USERPROFILE"))
+    if STEMWERK_WINDOWS_NAMES then addSpacedHome(STEMWERK_WINDOWS_NAMES.raw("USERPROFILE")) end
     local hd, hp = os.getenv("HOMEDRIVE"), os.getenv("HOMEPATH")
     if type(hd) == "string" and hd ~= "" and type(hp) == "string" and hp ~= "" then
         addSpacedHome(hd .. hp)

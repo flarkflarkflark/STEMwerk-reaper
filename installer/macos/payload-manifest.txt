@@ -155,6 +155,7 @@ scripts/reaper/vendor/wheels/darwin-x86_64-cp312/stemwerk_core-0.1.1-py3-none-an
 scripts/reaper/_internal/STEMwerk_Setup_Components.lua	_internal/STEMwerk_Setup_Components.lua
 scripts/reaper/_internal/STEMwerk_Setup_Model.lua	_internal/STEMwerk_Setup_Model.lua
 scripts/reaper/_internal/STEMwerk_Notice.lua	_internal/STEMwerk_Notice.lua
+scripts/reaper/_internal/STEMwerk_Windows_Names.lua	_internal/STEMwerk_Windows_Names.lua
 scripts/reaper/_internal/STEMwerk_Quick_Check.lua	_internal/STEMwerk_Quick_Check.lua
 scripts/reaper/_internal/stemwerk_components.json	_internal/stemwerk_components.json
 scripts/reaper/_internal/stemwerk_component_setup.py	_internal/stemwerk_component_setup.py

@@ -22,6 +22,7 @@ local function msgBox(title, text, type)
 end
 
 local rawScriptDir = getScriptDir()
+pcall(dofile, rawScriptDir .. "_internal/STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
 local PATH_HELPER = nil
 local helperOk, helperMod = pcall(dofile, rawScriptDir .. "_internal/STEMwerk_Path_Helper.lua")
 if helperOk and type(helperMod) == "table" then

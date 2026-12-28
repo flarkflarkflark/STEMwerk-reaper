@@ -65,6 +65,7 @@ UI = UI or {}
  local info = debug.getinfo(1, "S")
 local script_path = info.source:match("@?(.*[/\\])")
 if not script_path then script_path = "" end
+pcall(dofile, script_path .. "_internal/STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
 local repo_root = script_path:match("(.*/)") or ""
 
 local PATH_STATE = { helper = nil, installCache = nil }

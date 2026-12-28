@@ -16,6 +16,8 @@
 --   on the same language setting.
 -- - Use EN as default/fallback when unset or unknown.
 
+pcall(dofile, (debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "") .. "STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
+
 local EXT_SECTION = "STEMwerk"
 local BOOTSTRAP_GUARD_STALE_SECONDS = 600
 local BOOTSTRAP_GUARD_STARTUP_GRACE_SECONDS = 8
@@ -4445,6 +4447,10 @@ local function openPath(path)
     -- or throws: the desktop application may already have been launched.
     if reaper and reaper.CF_ShellExecute then
         pcall(reaper.CF_ShellExecute, path)
+        return true
+    end
+    if OS == "Windows" and reaper and reaper.ExecProcess and not path:find('["\r\n]') then
+        reaper.ExecProcess('explorer.exe "' .. path .. '"', -1)
         return true
     end
     local opener = (OS == "macOS") and "/usr/bin/open" or (OS == "Linux") and "xdg-open" or nil

@@ -90,6 +90,7 @@ required	common	scripts/reaper/_internal/STEMwerk_I18N.lua
 required	common	scripts/reaper/_internal/STEMwerk_Log.lua
 required	common	scripts/reaper/_internal/STEMwerk_Messages.lua
 required	common	scripts/reaper/_internal/STEMwerk_Notice.lua
+required	common	scripts/reaper/_internal/STEMwerk_Windows_Names.lua
 required	common	scripts/reaper/_internal/STEMwerk_Path_Helper.lua
 required	common	scripts/reaper/_internal/STEMwerk_Progress_Render.lua
 required	common	scripts/reaper/_internal/STEMwerk_Main_Context.lua
