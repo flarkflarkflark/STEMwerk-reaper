@@ -8,7 +8,7 @@ const
 
 var
   RsTitle, RsText, RsSaved, RsDetailsLink, RsGuideLink: TNewStaticText;
-  RsRetryButton, RsSupportButton, RsHelpButton, RsCloseButton: TNewButton;
+  RsRetryButton, RsSupportButton, RsHelpButton, RsForumButton, RsCloseButton: TNewButton;
   RsDetailsOpen, RsJustClose: Boolean;
   RsReaperExe: string;
   RsReaperState: Integer;
@@ -118,9 +118,9 @@ begin
       'Download de installer opnieuw en start hem.',
       'Lade den Installer erneut herunter und starte ihn.')
   else
-    Result := LText('Try again; if it fails again, save the Support Bundle and send it along with your question on GitHub.',
-      'Probeer het opnieuw; mislukt het weer, sla dan de Support Bundle op en stuur die mee met je vraag op GitHub.',
-      'Versuche es erneut; schlägt es wieder fehl, speichere das Support-Bundle und sende es mit deiner Frage auf GitHub.');
+    Result := LText('Try again; if it fails again, save the Support Bundle and send it along with your question.',
+      'Probeer het opnieuw; mislukt het weer, sla dan de Support Bundle op en stuur die mee met je vraag.',
+      'Versuche es erneut; schlägt es wieder fehl, speichere das Support-Bundle und sende es mit deiner Frage.');
 end;
 
 function ReadyComponentNames: string;
@@ -261,10 +261,14 @@ end;
 
 procedure ResultHelpClick(Sender: TObject);
 var
+  Url: string;
   ErrorCode: Integer;
 begin
-  ShellExecAsOriginalUser('open', 'https://github.com/flarkflarkflark/STEMwerk-reaper/issues', '', '',
-    SW_SHOWNORMAL, ewNoWait, ErrorCode);
+  if Sender = RsForumButton then
+    Url := 'https://forum.cockos.com/showthread.php?t=308112'
+  else
+    Url := 'https://github.com/flarkflarkflark/STEMwerk-reaper/issues';
+  ShellExecAsOriginalUser('open', Url, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
 end;
 
 procedure ResultGuideClick(Sender: TObject);
@@ -308,8 +312,12 @@ begin
   RsSupportButton.OnClick := @SaveSupportBundleClick;
   RsHelpButton := TNewButton.Create(WizardForm);
   RsHelpButton.Parent := WizardForm.FinishedPage;
-  RsHelpButton.Caption := LText('Get help on GitHub', 'Hulp op GitHub', 'Hilfe auf GitHub');
+  RsHelpButton.Caption := LText('Help on GitHub', 'Hulp op GitHub', 'Hilfe auf GitHub');
   RsHelpButton.OnClick := @ResultHelpClick;
+  RsForumButton := TNewButton.Create(WizardForm);
+  RsForumButton.Parent := WizardForm.FinishedPage;
+  RsForumButton.Caption := LText('Help on the REAPER forum', 'Hulp op het REAPER-forum', 'Hilfe im REAPER-Forum');
+  RsForumButton.OnClick := @ResultHelpClick;
   RsDetailsLink := CreateResultLink(ScaleX(28));
   RsDetailsLink.OnClick := @ResultDetailsClick;
   RsGuideLink := CreateResultLink(ScaleX(150));
@@ -488,12 +496,15 @@ begin
   RsRetryButton.Visible := ResultFailed;
   RsSupportButton.Visible := ResultFailed;
   RsHelpButton.Visible := ResultFailed;
+  RsForumButton.Visible := ResultFailed;
   RsSaved.Visible := False;
   if ResultFailed then
   begin
     RsRetryButton.SetBounds(L, Y, ScaleX(140), ScaleY(26));
     RsSupportButton.SetBounds(L + ScaleX(148), Y, ScaleX(180), ScaleY(26));
-    RsHelpButton.SetBounds(L + ScaleX(336), Y, ScaleX(150), ScaleY(26));
+    Y := Y + ScaleY(32);
+    RsHelpButton.SetBounds(L, Y, ScaleX(140), ScaleY(26));
+    RsForumButton.SetBounds(L + ScaleX(148), Y, ScaleX(180), ScaleY(26));
     Y := Y + ScaleY(32);
     // Room for this text is only taken once there is something to say.
     RsSaved.SetBounds(L, Y, W, ScaleY(30));
