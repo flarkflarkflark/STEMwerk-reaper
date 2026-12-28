@@ -63,6 +63,34 @@ def test_a_short_name_is_not_cut_out_of_a_longer_one(tmp_path):
     assert od13._run_lua(program, tmp_path).splitlines() == ["[HOME_DIR]\\x", "u00f6 ö \\u000a"]
 
 
+@od13.pytestmark_lua
+@pytest.mark.parametrize("name,encoding", [
+    ("Jörg Muñoz", "cp850"), ("Jörg Muñoz", "cp437"), ("Jörg Muñoz", "cp1252"), ("Łukasz Żak", "cp852"),
+    ("Łukasz Żak", "ascii"), ("Иван Петров", "cp866"), ("山田 太郎", "cp932"),
+])
+def test_logs_in_the_code_page_of_the_console(tmp_path, name, encoding):
+    """components-console.log of a real bundle still held "Mu?oz" after the first space."""
+    path = f"C:\\Users\\{name}\\AppData\\Local\\STEMwerk\\.venv"
+    fixture = tmp_path / "log.txt"
+    fixture.write_bytes(f"Requirement satisfied in {path}\\Lib (1.0)\n".encode(encoding, "replace"))
+    home = od13._literal(f"C:\\Users\\{name}")
+    program = (od13._preamble(SOURCE, "Linux").replace('OS = "Linux"', 'OS = "Windows"')
+               + f"os.getenv = function(key) if key == 'USERPROFILE' then return {home} end end\n"
+               + f"io.write(sanitizeTextContent(readFile({od13._literal(str(fixture))}, 'rb')))")
+    expected = "Requirement satisfied in [HOME_DIR]\\AppData\\Local\\STEMwerk\\.venv\\Lib (1.0)\n"
+    assert od13._run_lua(program, tmp_path) == expected
+
+
+@od13.pytestmark_lua
+def test_titles_in_our_own_log_are_hidden(tmp_path):
+    fixture = od13._fixture(tmp_path, "log.txt", 'a source_track_name="My \\"new\\" song" source_item_name="My song.wav"\n'
+                                                 'b source_track_name="" source_item_name="x" n=6\n')
+    program = od13._preamble(SOURCE, "Linux") + f"io.write(sanitizeTextContent(readFile({od13._literal(str(fixture))}, 'rb')))"
+    assert od13._run_lua(program, tmp_path).splitlines() == [
+        'a source_track_name="[MEDIA_NAME]" source_item_name="[MEDIA_NAME]"',
+        'b source_track_name="" source_item_name="[MEDIA_NAME]" n=6']
+
+
 @pytest.mark.skipif(PWSH is None, reason="needs PowerShell")
 @pytest.mark.parametrize("name", NAMES)
 def test_bundle_of_setup(tmp_path, name):

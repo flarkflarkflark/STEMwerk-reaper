@@ -462,7 +462,7 @@ end
 -- copied logs. Only the home root and the computer name are replaced: media names,
 -- relative bundle paths and the rest of the report stay readable. A home root also
 -- counts in the middle of a token, as in PATH lists, file:// URLs and C:\\ escapes.
-local function redactIdentity(text)
+local function redactIdentity(text, ownHomeOnly)
     local result = tostring(text or "")
     -- JSON writes "ö" as \u00f6. Read those letters first: the name in a path is not recognized otherwise.
     if result:find("\\u%x%x%x%x") then
@@ -508,7 +508,9 @@ local function redactIdentity(text)
                 else
                     part = home:match("^[\128-\255]+", at)
                     if part then
-                        pattern = pattern .. "[\128-\255]+"
+                        -- Any encoding: UTF-8, the ANSI or the console code page, and the letters or
+                        -- question marks that a program puts there when it does not know them.
+                        pattern = pattern .. "[%w?\128-\255]+"
                     else
                         part = home:sub(at, at)
                         pattern = pattern .. (part:match("%a") and "[" .. part:lower() .. part:upper() .. "]" or part:gsub("%W", "%%%0"))
@@ -519,10 +521,18 @@ local function redactIdentity(text)
             replaceHome(pattern)
         end
     end
+    if ownHomeOnly then return result end
     replaceHome("/var/home/[^/\\%s\"'<>:;,]+")
     replaceHome("/home/[^/\\%s\"'<>:;,]+")
     replaceHome("/Users/[^/\\%s\"'<>:;,]+")
     replaceHome("%a:[/\\]+[Uu][Ss][Ee][Rr][Ss][/\\]+[^/\\%s\"'<>:;,]+")
+    -- Titles of tracks and items in STEMwerk's own log, written with %q.
+    for _, key in ipairs({"source_track_name", "source_item_name"}) do
+        result = result:gsub("(" .. key .. "=\")([^\r\n]*)", function(start, rest)
+            if rest:sub(1, 1) == '"' then return nil end
+            return start .. "[MEDIA_NAME]" .. (rest:gsub('\\\\', "/"):gsub('\\"', "'"):match('^[^"]*(".*)$') or "")
+        end)
+    end
     -- The computer name as printed by `uname -a` and by audio-separator's platform line.
     result = result:gsub("(System: %S+ Node: )%S+( Release: )", "%1[HOST_NAME]%2")
     result = result:gsub("(Linux )%S+( %d+%.%d+%S* #)", "%1[HOST_NAME]%2")
@@ -641,6 +651,8 @@ local function sanitizeTextContent(text)
         end
         sanitized = table.concat(outParts)
     end
+    -- Before paths are read up to the first space, which would leave the second half of a name.
+    sanitized = redactIdentity(sanitized, true)
     sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+)", sanitizeAbsolutePathToken)
     sanitized = sanitized:gsub("(/[^%s\"'<>]+)", sanitizeAbsolutePathToken)
     return redactIdentity(sanitized)
