@@ -644,3 +644,13 @@ def test_german_component_rows_keep_the_noun_capitalised(tmp_path):
                     str(repo), "de", "reaper_native", "dark", str(output), ""], check=True, capture_output=True)
     drawn = output.read_text(encoding="utf-8")
     assert "Modell-Download" in drawn and "modell-download" not in drawn
+
+
+def test_disk_space_counts_the_two_cuda_environments():
+    """A first installation with NVIDIA needs about 20 GB, not 5 (measured on 28 December 2026)."""
+    wizard = (ROOT.parents[1] / "installer/windows/STEMwerk_Wizard_Components.iss").read_text(encoding="utf-8")
+    body = wizard.split("function AddedComponentsMB", 1)[1].split("\nfunction ", 1)[0]
+    assert "Nvidia := (ChosenBackend <> 'cpu') and (Pos('nvidia', Lowercase(GpuStem)) > 0);" in body
+    assert "'\\.venv\\Scripts\\python.exe') then\n    Result := Result + 6144;" in body
+    assert "'\\.venv-drumsep-cuda\\Scripts\\python.exe') then\n      Result := Result + 7680;" in body
+    assert 5120 + 6144 + 7680 + 768 > 19 * 1024

@@ -1020,6 +1020,10 @@ function WORKFLOW.progressLoop()
     local state = C.progressState
     if not state.plusValidation and not state.plusValidationResult and loopNow >= (state.nextPollAt or 0) then
         C.progressState.nextPollAt = loopNow + UI_PACING.progressPollInterval
+        if C.endRunThatNeverStarted then
+            C.endRunThatNeverStarted({ startTime = state.startTime, pidFile = state.pidFile, logFile = state.logFile,
+                exitCodeFile = state.exitCodeFile, doneFile = tostring(state.outputDir) .. PATH_SEP .. "done.txt" })
+        end
         local prevPercent = C.progressState.percent or 0
         WORKFLOW.updateProgressFromFile()
         if prevPercent < 87 and C.progressState.percent >= 87 then
@@ -1350,6 +1354,7 @@ function WORKFLOW.finishSeparationCallback(plusValidationResult)
                             local log = SW_LOG.readFileSnippet(C.progressState.logFile, math.huge) or ""
                             local message = log:find("_directml_selfcheck_failed", 1, true)
                                 and C.T("plus_gpu_selfcheck_failed")
+                                or log:find("worker_never_started", 1, true) and C.T("worker_never_started")
                                 or (C.T("plus_worker_failed") .. "\n\n" .. tostring(gateReason) .. "\n" .. detail)
                             C.showMessage(plusRun.title, message, "error", false)
                         else

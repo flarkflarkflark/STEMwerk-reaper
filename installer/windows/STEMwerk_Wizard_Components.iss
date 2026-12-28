@@ -320,10 +320,23 @@ end;
 // yet, on top of MinimumFreeSpaceMB (which covers Stem Split). The
 // figures are measured installed sizes: the DrumSep environment and model, and
 // the vocal models that Vocals HQ and Vocals De-Reverb share.
+// With NVIDIA each environment holds its own CUDA files: 7.0 GB for Stem Split and
+// about the same for Kit Split, plus the packages while they are being unpacked
+// (measured on 28 December 2026).
 function AddedComponentsMB: Cardinal;
+var
+  Nvidia: Boolean;
 begin
   Result := 0;
-  if ComponentChecks[1].Checked and (Pos(',' + ComponentId(1) + ',', InstalledComponents) = 0) then
+  Nvidia := (ChosenBackend <> 'cpu') and (Pos('nvidia', Lowercase(GpuStem)) > 0);
+  if Nvidia and not FileExists(GetRuntimeBasePath + '\.venv\Scripts\python.exe') then
+    Result := Result + 6144;
+  if Nvidia and ComponentChecks[1].Checked then
+  begin
+    if not FileExists(GetRuntimeBasePath + '\.venv-drumsep-cuda\Scripts\python.exe') then
+      Result := Result + 7680;
+  end
+  else if ComponentChecks[1].Checked and (Pos(',' + ComponentId(1) + ',', InstalledComponents) = 0) then
     Result := Result + 2560;
   if (ComponentChecks[2].Checked or ComponentChecks[3].Checked) and
      (Pos(',' + ComponentId(2) + ',', InstalledComponents) = 0) and

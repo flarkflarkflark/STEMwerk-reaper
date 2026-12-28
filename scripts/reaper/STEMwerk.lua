@@ -1730,6 +1730,9 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
     local lowerLog = string.lower(tostring(logSnippet or ""))
     local lowerCmd = string.lower(tostring(cmdLine or ""))
     local isDirectDksCmd = lowerCmd:find("workflow%-source", 1, false) and lowerCmd:find("dks_direct", 1, true)
+    if lowerLog:find("stemwerk_error_class=worker_never_started", 1, true) then
+        return T("worker_never_started") .. "\n\nLog: " .. tostring(logPath or "unknown")
+    end
     local hasFallbackModelMissing = lowerLog:find("not found in supported model files", 1, true)
         and lowerLog:find("model file", 1, true)
     if lowerLog:find("error_reason=drumsep_backend_runtime_limited", 1, true)
@@ -18553,6 +18556,7 @@ WORKFLOW.configure({
     isAbsolutePath                = isAbsolutePath,
     quoteArg                      = quoteArg,
     writeWindowsProcessLauncher   = SYSTEM.writeWindowsProcessLauncher,
+    endRunThatNeverStarted        = SYSTEM.endRunThatNeverStarted,
     shellQuoteSingle              = shellQuoteSingle,
     execProcess                   = execProcess,
     directExecProcess             = function(cmd, timeout)
@@ -23665,6 +23669,7 @@ _sep.updateAllJobsProgress = function()
             end
             if not job.done then updateMultiTrackJobRuntimeMetadata(job) end
 
+            SYSTEM.endRunThatNeverStarted(job)
             -- Check if done
             local doneFile = io.open(job.doneFile, "r")
             local terminal = doneFile and doneFile:read("*l")

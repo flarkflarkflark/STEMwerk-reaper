@@ -538,6 +538,31 @@ function M.writeWindowsProcessLauncher(opts)
     return { psPath = opts.psPath, vbsPath = opts.vbsPath, command = wscriptQuoted .. " " .. vbsPathQuoted }
 end
 
+-- The Windows launcher writes a process id as soon as Python runs. When there is none after this time, a
+-- virus scanner or a Windows setting stopped the launcher and nothing will follow. The run then ends like
+-- any other failed run, with its own explanation, instead of waiting for ever.
+local WORKER_START_LIMIT_SECONDS = 90
+
+function M.endRunThatNeverStarted(run)
+    if currentOS() ~= "Windows" or not run.startTime or not run.pidFile
+        or os.time() - run.startTime < WORKER_START_LIMIT_SECONDS then
+        return false
+    end
+    for _, path in ipairs({ run.pidFile, run.doneFile }) do
+        local file = io.open(path, "r")
+        if file then file:close(); return false end
+    end
+    local function put(path, mode, text)
+        local file = path and io.open(path, mode)
+        if file then file:write(text); file:close() end
+        return file ~= nil
+    end
+    put(run.pidFile .. ".cancel", "w", "") -- a launcher that is only very late stops its worker again
+    put(run.logFile, "a", "STEMWERK_ERROR_CLASS=worker_never_started\n")
+    put(run.exitCodeFile, "w", "-1\n")
+    return put(run.doneFile, "w", "ERROR\n")
+end
+
 function M.execHidden(cmd)
     cmd = tostring(cmd or "")
     if cmd == "" or cmd:find("%z") or cmd:find("[\r\n]") then return false end
