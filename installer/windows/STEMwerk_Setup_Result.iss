@@ -8,7 +8,7 @@ const
 
 var
   RsTitle, RsText, RsSaved, RsDetailsLink, RsGuideLink: TNewStaticText;
-  RsRetryButton, RsSupportButton, RsCloseButton: TNewButton;
+  RsRetryButton, RsSupportButton, RsHelpButton, RsCloseButton: TNewButton;
   RsDetailsOpen, RsJustClose: Boolean;
   RsReaperExe: string;
   RsReaperState: Integer;
@@ -118,9 +118,9 @@ begin
       'Download de installer opnieuw en start hem.',
       'Lade den Installer erneut herunter und starte ihn.')
   else
-    Result := LText('Try again; if it fails again, save the Support Bundle and send it along with your question.',
-      'Probeer het opnieuw; mislukt het weer, sla dan de Support Bundle op en stuur die mee met je vraag.',
-      'Versuche es erneut; schlägt es wieder fehl, speichere das Support-Bundle und sende es mit deiner Frage.');
+    Result := LText('Try again; if it fails again, save the Support Bundle and send it along with your question on GitHub.',
+      'Probeer het opnieuw; mislukt het weer, sla dan de Support Bundle op en stuur die mee met je vraag op GitHub.',
+      'Versuche es erneut; schlägt es wieder fehl, speichere das Support-Bundle und sende es mit deiner Frage auf GitHub.');
 end;
 
 function ReadyComponentNames: string;
@@ -259,6 +259,14 @@ begin
   ApplyResultDetails;
 end;
 
+procedure ResultHelpClick(Sender: TObject);
+var
+  ErrorCode: Integer;
+begin
+  ShellExecAsOriginalUser('open', 'https://github.com/flarkflarkflark/STEMwerk-reaper/issues', '', '',
+    SW_SHOWNORMAL, ewNoWait, ErrorCode);
+end;
+
 procedure ResultGuideClick(Sender: TObject);
 var
   ErrorCode: Integer;
@@ -298,6 +306,10 @@ begin
   RsSupportButton.Parent := WizardForm.FinishedPage;
   RsSupportButton.Caption := LText('Save Support Bundle', 'Support Bundle opslaan', 'Support-Bundle speichern');
   RsSupportButton.OnClick := @SaveSupportBundleClick;
+  RsHelpButton := TNewButton.Create(WizardForm);
+  RsHelpButton.Parent := WizardForm.FinishedPage;
+  RsHelpButton.Caption := LText('Get help on GitHub', 'Hulp op GitHub', 'Hilfe auf GitHub');
+  RsHelpButton.OnClick := @ResultHelpClick;
   RsDetailsLink := CreateResultLink(ScaleX(28));
   RsDetailsLink.OnClick := @ResultDetailsClick;
   RsGuideLink := CreateResultLink(ScaleX(150));
@@ -475,11 +487,13 @@ begin
 
   RsRetryButton.Visible := ResultFailed;
   RsSupportButton.Visible := ResultFailed;
+  RsHelpButton.Visible := ResultFailed;
   RsSaved.Visible := False;
   if ResultFailed then
   begin
     RsRetryButton.SetBounds(L, Y, ScaleX(140), ScaleY(26));
     RsSupportButton.SetBounds(L + ScaleX(148), Y, ScaleX(180), ScaleY(26));
+    RsHelpButton.SetBounds(L + ScaleX(336), Y, ScaleX(150), ScaleY(26));
     Y := Y + ScaleY(32);
     // Room for this text is only taken once there is something to say.
     RsSaved.SetBounds(L, Y, W, ScaleY(30));

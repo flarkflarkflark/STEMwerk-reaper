@@ -75,6 +75,30 @@ def test_setup_gives_kit_split_the_nvidia_card_on_windows():
     assert setup.drum_runtime_preference({}, system="Linux") == "cpu"
 
 
+@pytest.mark.parametrize("source,prefix", [("cpu", "DRUMSEP_"), ("cuda", "DRUMSEP_CUDA_"), ("directml", "DRUMSEP_DIRECTML_")])
+def test_setup_reads_back_the_kit_split_state_that_windows_writes(tmp_path, monkeypatch, source, prefix):
+    """On 28 December 2026 a passed check on an RTX 3060 was refused: Setup read other names than Windows wrote."""
+    script = (ROOT / "STEMwerk_Bootstrap_Windows.ps1").read_text(encoding="utf-8-sig")
+    writer = {"cpu": "WriteDrumsepState", "cuda": "WriteDrumsepCudaState", "directml": "WriteDrumsepDirectmlState"}[source]
+    body = script[script.index("function " + writer + "("):]
+    body = body[:body.index("\n}")]
+    keys = re.findall(r'"([A-Z_]+)=', body)
+    assert {prefix + "MODEL_STATUS", prefix + "PYTHON", "STATUS"} <= set(keys)
+    python = setup.drum_python(tmp_path, source)
+    python.parent.mkdir(parents=True)
+    python.write_text("")
+    (tmp_path / "state").mkdir()
+    values = {key: "ok" if key.endswith("STATUS") else "" for key in keys} | {prefix + "PYTHON": str(python)}
+    marker = setup.drum_marker_path(tmp_path, source)
+    marker.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+    monkeypatch.setattr(setup, "drum_identity", lambda *a, **k: "a" * 64)
+    state = {"drum_verification": {source: {"status": "ok", "source": source, "identity": "a" * 64}}}
+    probes = {"drum_sources": {source: {"cpu": True, source: True}}}
+    assert setup.drum_readiness(tmp_path, tmp_path, probes, state, source) == (True, None)
+    marker.write_text(marker.read_text().replace(prefix + "MODEL_STATUS=ok", prefix + "MODEL_STATUS=missing"))
+    assert setup.drum_readiness(tmp_path, tmp_path, probes, state, source)[0] is False
+
+
 def test_the_nvidia_memory_limit_is_the_same_in_setup_and_processing():
     text = (ROOT.parents[1] / "installer/windows/STEMwerk_Detect_Gpu.ps1").read_text(encoding="utf-8-sig")
     limit = re.search(r"\$plusNvidiaMinimumBytes = ([0-9.]+)GB", text)[1]

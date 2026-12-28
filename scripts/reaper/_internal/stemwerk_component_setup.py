@@ -1336,6 +1336,8 @@ def verified_drum_source(base, cache, state, backend, *, legacy_setup=None):
     if source == backend:
         marker = drum_marker(base, source)
         prefix = {"rocm": "DRUMSEP_ROCM_", "directml": "DRUMSEP_DIRECTML_"}.get(source, "DRUMSEP_")
+        if source == "cuda" and "DRUMSEP_CUDA_MODEL_STATUS" in marker:  # as the Windows bootstrap writes it
+            prefix = "DRUMSEP_CUDA_"
         if marker.get("STATUS") != "ok" or marker.get(prefix + "MODEL_STATUS") != "ok":
             return None, marker.get("STATUS_REASON") or "verify_failed"
         marker_python = marker.get(prefix + "PYTHON")
@@ -2502,8 +2504,10 @@ def log_failed_check(base, component, backend, verdict, probes):
     lines = [f"COMPONENT_CHECK={component} backend={backend} state={verdict.get(backend)}"
              f" detail={verdict.get('runtime_details', {}).get(backend, '')}"]
     lines += [f"COMPONENT_CHECK_ERROR={_sanitize_failure_detail(error)}" for error in consistency.get("errors", ())]
+    groups = probes.get("drum_dependency_consistency" if component == "drum_separation"
+                        else "component_dependency_consistency")
     lines += [f"COMPONENT_CHECK_ERROR={_sanitize_failure_detail(error)}"
-              for group in (probes.get("component_dependency_consistency") or {}).values()
+              for group in (groups or {}).values()
               for error in group.get("errors", ())]
     try:
         with (base / "logs" / "components.log").open("a", encoding="utf-8") as log:
