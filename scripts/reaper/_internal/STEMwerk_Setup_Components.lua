@@ -381,6 +381,7 @@ function M.open(ctx)
     local view, job, activeProgress, lastOutcome, confirmState
     local reportedWheelUses = 0
     local planCurrent = false
+    local viewFromLastSession = false
     local applyOperation
     local sessionProvisionedOk = false
     local failedReadiness = {}
@@ -816,6 +817,19 @@ function M.open(ctx)
         return tr("components_idle_changes_ready"), "idle"
     end
 
+    local function selectFromView()
+        for _, id in ipairs(ids) do
+            selected[id] = contains(view.state and view.state.selected, id) or (id == "normal_stems")
+        end
+        local supported = supportedBackends()
+        local pref = view.backend_mode or view.preferred_backend
+        if pref and contains(supported, pref) then
+            backendMode = pref
+        elseif not contains(supported, backendMode) then
+            backendMode = supported[1] or "cpu"
+        end
+    end
+
     local function poll()
         if not job then return end
         local result, progress, done = ctx.poll(job)
@@ -839,6 +853,9 @@ function M.open(ctx)
         local action = job.action
         job = nil
         activeProgress = nil
+        -- What the last session saw does not outlive a check that failed.
+        if viewFromLastSession and not (result and result.ok) then view = nil end
+        viewFromLastSession = false
 
         if action == "apply" then
             applyOperation.workerSucceeded = result and result.ok == true
@@ -886,15 +903,7 @@ function M.open(ctx)
             local supported = supportedBackends()
             if action == "inspect" then
                 drumRuntime = nil
-                for _, id in ipairs(ids) do
-                    selected[id] = contains(view.state and view.state.selected, id) or (id == "normal_stems")
-                end
-                local pref = view.backend_mode or view.preferred_backend
-                if pref and contains(supported, pref) then
-                    backendMode = pref
-                elseif not contains(supported, backendMode) then
-                    backendMode = supported[1] or "cpu"
-                end
+                selectFromView()
             elseif not contains(supported, backendMode) then
                 backendMode = supported[1] or "cpu"
             end
@@ -2735,7 +2744,15 @@ function M.open(ctx)
     local defaultH = math.floor(model.GEOMETRY.defaultH * userScale + 0.5)
     windowTitle = setupTitle()
     gfx.init(windowTitle, defaultW, defaultH)
-    if inspects then launch("inspect", true) end
+    if inspects then
+        launch("inspect", true)
+        -- Shown while the check runs. Without a current plan nothing can be changed with it.
+        view = job and ctx.lastView and ctx.lastView() or nil
+        if view then
+            viewFromLastSession = true
+            selectFromView()
+        end
+    end
     tick()
 end
 

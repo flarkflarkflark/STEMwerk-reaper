@@ -11642,6 +11642,34 @@ do
             local rc, out = setupPosixCapture(checkCmd, 1500)
             return rc == 0 and trim(out) == "alive"
         end
+        -- The result of the last check is shown at once when the window opens, while a new check runs.
+        -- It only counts while the installation it describes is unchanged.
+        local lastViewPath = runtime and runtime.runtimeState and (runtime.runtimeState .. PATH_SEP .. "component_view.json")
+        local function installationMark()
+            local sum = 5381
+            for _, name in ipairs({ "components.json", "bootstrap.env", "installer_result.env" }) do
+                local content = readComponentText(runtime.runtimeState .. PATH_SEP .. name) or ""
+                for i = 1, #content do sum = (sum * 33 + content:byte(i)) % 4294967296 end
+                sum = (sum * 33 + #content) % 4294967296
+            end
+            return string.format("STEMWERK_COMPONENT_VIEW=1 %s %08x", tostring(SETUP_VERSION), sum)
+        end
+        local function saveLastView(eventsRaw)
+            local line
+            for candidate in tostring(eventsRaw or ""):gmatch("[^\r\n]+") do
+                if candidate:find('"event": "result"', 1, true) then line = candidate end
+            end
+            local file = line and lastViewPath and io.open(lastViewPath, "wb")
+            if not file then return end
+            file:write(installationMark(), "\n", line, "\n")
+            file:close()
+        end
+        local function readLastView()
+            local mark, line = tostring(lastViewPath and readComponentText(lastViewPath) or ""):match("^([^\n]+)\n([^\n]+)\n$")
+            if not mark or mark ~= installationMark() then return nil end
+            local ok, result = pcall(function() return OptionalModels.lastResult(OptionalModels.parseLines(line .. "\n")) end)
+            return ok and type(result) == "table" and result.ok == true and result or nil
+        end
         local function summarizeProgress(events, action, job)
             local previous = job and job.progress
             local summary = previous and { stage = previous.stage, component = previous.component,
@@ -11791,6 +11819,7 @@ do
                 if not result.ok and errTail ~= "" then
                     result.detail = errTail
                 end
+                if result.ok and job.action == "inspect" then saveLastView(eventsRaw) end
                 return result, summary, true
             end
             -- Bounded watchdog applies only to local read-only probes (inspect/plan).
@@ -11885,6 +11914,7 @@ do
                 saveSettings()
             end,
             canApply = (OS == "Linux") or (OS == "macOS" and (MAC_ARCH == "arm64" or MAC_ARCH == "aarch64")), launch = launch, poll = poll,
+            lastView = windowsHost and readLastView or nil,
             initialSource = (function()
                 local saved = trim(getExt and getExt("lastLocalModelSource") or "")
                 if saved ~= "" and isDirectory and isDirectory(saved) then return saved end
