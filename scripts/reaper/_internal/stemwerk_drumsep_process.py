@@ -434,7 +434,11 @@ def _uvr_equivalent_mdxc_reconstruction(concrete, mix):
     batches = [chunks[i : i + concrete.batch_size] for i in range(0, len(chunks), concrete.batch_size)]
 
     overlap_width = chunk_size - hop_size
-    accumulator = torch.zeros(num_stems, 2, overlap_width) if num_stems > 1 else torch.zeros(2, overlap_width)
+    # The whole length at once. Growing it with every chunk copied all earlier audio again each time:
+    # more than 100 GB for a song of 3:30, and four times as much for one twice as long.
+    total_width = overlap_width + hop_size * len(chunks)
+    accumulator = torch.zeros(num_stems, 2, total_width) if num_stems > 1 else torch.zeros(2, total_width)
+    position = 0
 
     # tqdm only wraps the iterable: iteration count, order and every tensor
     # operation below are untouched. It restores the real per-batch progress
@@ -448,9 +452,10 @@ def _uvr_equivalent_mdxc_reconstruction(concrete, mix):
             single_batch_result = concrete.model_run(batch.to(concrete.torch_device))
             for individual_output in single_batch_result:
                 individual_output_cpu = individual_output.cpu()
-                merged_head = accumulator[..., -overlap_width:] + individual_output_cpu[..., :overlap_width]
-                fresh_tail = individual_output_cpu[..., overlap_width:]
-                accumulator = torch.cat([accumulator[..., :-overlap_width], merged_head, fresh_tail], -1)
+                fresh = position + overlap_width
+                accumulator[..., position:fresh] += individual_output_cpu[..., :overlap_width]
+                accumulator[..., fresh:position + chunk_size] = individual_output_cpu[..., overlap_width:]
+                position += hop_size
 
     inferenced_outputs = accumulator[..., overlap_width : -(pad_size + overlap_width)] / concrete.overlap
     return {

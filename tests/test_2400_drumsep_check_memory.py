@@ -111,8 +111,54 @@ def test_a_damaged_memory_file_only_means_asking_again(laptop):
     assert json.loads((laptop.base / "state/drumsep_runtime_check.json").read_text(encoding="utf-8"))["schema"] == 1
 
 
+@pytest.fixture
+def linux_laptop(tmp_path, monkeypatch, laptop):
+    base = tmp_path / "STEMwerk"
+    packages = base / ".venv-drumsep-cuda/lib/python3.12/site-packages"
+    python = base / ".venv-drumsep-cuda/bin/python"
+    for path in (python, base / ".venv-drumsep-cuda/pyvenv.cfg", packages / "torch/version.py",
+                 packages / "onnxruntime/__init__.py", packages / "audio_separator/__init__.py"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+    python.chmod(0o755)
+    (base / "state").mkdir()
+    proc = tmp_path / "proc"
+    (proc / "gpus/0000:01:00.0").mkdir(parents=True)
+    (proc / "version").write_text("NVRM version: 610.10\n", encoding="utf-8")
+    (proc / "gpus/0000:01:00.0/information").write_text(
+        "Model: \t\t NVIDIA GeForce RTX 3060 Laptop GPU\nIRQ: 1\n", encoding="utf-8")
+    monkeypatch.setattr(worker, "_is_windows_runtime", lambda: False)
+    monkeypatch.setattr(worker, "_runtime_base_candidates", lambda: [base])
+    monkeypatch.setattr(worker, "_NVIDIA_PROC", proc)
+    monkeypatch.setattr(worker.sys, "platform", "linux")
+    if not hasattr(os, "uname"):
+        monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(release="7.3"), raising=False)
+    laptop.python, laptop.packages, laptop.proc = python, packages, proc
+    return laptop
+
+
+def test_linux_with_nvidia_asks_once(linux_laptop):
+    assert run(linux_laptop) == (True, "ok", PAYLOAD)
+    assert run(linux_laptop) == (True, "verified_earlier", PAYLOAD)
+    assert linux_laptop.asked == 1
+    (linux_laptop.proc / "version").write_text("NVRM version: 611.00\n", encoding="utf-8")
+    run(linux_laptop)
+    assert linux_laptop.asked == 2
+    linux_laptop.version = "2.4.0.0 b"
+    run(linux_laptop)
+    assert linux_laptop.asked == 3
+
+
+def test_linux_without_nvidia_still_asks(linux_laptop):
+    (linux_laptop.proc / "version").unlink()
+    run(linux_laptop)
+    run(linux_laptop)
+    assert linux_laptop.asked == 2
+
+
 def test_other_systems_always_ask(laptop, monkeypatch):
     monkeypatch.setattr(worker, "_is_windows_runtime", lambda: False)
+    monkeypatch.setattr(worker.sys, "platform", "darwin")
     run(laptop)
     run(laptop)
     assert laptop.asked == 2

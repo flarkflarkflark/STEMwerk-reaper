@@ -52,10 +52,49 @@ def test_source_does_not_use_unfold_for_mdxc_chunk_building():
     assert "unfold(" not in body
     assert "while pos + chunk_size <= mix.shape[1]:" in body
     assert "torch.stack(chunk_list)" in body
-    # The corrected accumulation: sequential incremental merge, not an
-    # indexed range-add into a pre-sized buffer.
-    assert "accumulator[..., -overlap_width:] + individual_output_cpu[..., :overlap_width]" in body
-    assert "torch.cat([accumulator[..., :-overlap_width], merged_head, fresh_tail], -1)" in body
+    # The chunks are added in order: first the overlap, then the new part. What matters is the result;
+    # test_reconstruction_is_bit_identical_to_the_growing_buffer compares it with the reviewed version.
+    assert "accumulator[..., position:fresh] += individual_output_cpu[..., :overlap_width]" in body
+    assert "torch.cat([accumulator" not in body
+
+
+@pytest.mark.parametrize("seconds,overlap,batch_size", [(3, 8, 1), (7.3, 4, 3), (5, 2, 1), (11, 8, 4)])
+def test_reconstruction_is_bit_identical_to_the_growing_buffer(seconds, overlap, batch_size):
+    """The buffer no longer grows with every chunk (29 Dec 2026); not one sample may change by that."""
+    torch = pytest.importorskip("torch")
+    module = _load_helper()
+    torch.manual_seed(1)
+    keys = list(module.DIRECT_DEMIX_KEYS)
+
+    class Model:
+        num_target_instruments = len(keys)
+
+        def __call__(self, batch):
+            return torch.stack([torch.tanh(batch * (index + 1.3)) * 0.37 for index in range(len(keys))], 1)
+
+    concrete = SimpleNamespace(
+        model_run=Model(), override_model_segment_size=False, overlap=overlap, batch_size=batch_size,
+        torch_device="cpu", model_data_cfgdict=SimpleNamespace(
+            inference=SimpleNamespace(dim_t=256), audio=SimpleNamespace(hop_length=512),
+            training=SimpleNamespace(instruments=keys)))
+    mix = torch.randn(2, int(seconds * 44100) + 17)
+
+    chunk = 512 * 255
+    hop = chunk // overlap
+    pad = hop - (mix.shape[1] - chunk) % hop
+    padded = torch.cat([torch.zeros(2, chunk - hop), mix, torch.zeros(2, pad + chunk - hop)], 1)
+    chunks = torch.stack([padded[:, at:at + chunk] for at in range(0, padded.shape[1] - chunk + 1, hop)])
+    width = chunk - hop
+    grown = torch.zeros(len(keys), 2, width)
+    for start in range(0, len(chunks), batch_size):
+        for output in Model()(chunks[start:start + batch_size]):
+            head = grown[..., -width:] + output[..., :width]
+            grown = torch.cat([grown[..., :-width], head, output[..., width:]], -1)
+    expected = (grown[..., width:-(pad + width)] / overlap).numpy()
+
+    result = module._uvr_equivalent_mdxc_reconstruction(concrete, mix)
+    for index, key in enumerate(keys):
+        assert result[key].shape == expected[index].shape and (result[key] == expected[index]).all(), key
 
 
 def test_run_uvr_equivalent_mdxc_separation_guards_return_none_for_unsupported_models():

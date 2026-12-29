@@ -2468,7 +2468,7 @@ def _drumsep_check_file() -> Optional[Path]:
 def _drumsep_check_identity(python_path: Path, needs: Dict[str, bool]) -> Optional[Tuple[str, Dict[str, Any]]]:
     """(entry name, everything the answer depends on), or None when something cannot be read."""
     if not _is_windows_runtime():
-        return None
+        return _drumsep_check_identity_nvidia_linux(python_path, needs)
     try:
         from stemwerk_core import separator
 
@@ -2495,6 +2495,44 @@ def _drumsep_check_identity(python_path: Path, needs: Dict[str, bool]) -> Option
             "stemwerk": separator._stemwerk_version(),
             "windows": separator._windows_build(),
             "drivers": drivers,
+            "stamps": stamps,
+        }
+    except Exception:
+        return None
+
+
+_NVIDIA_PROC = Path("/proc/driver/nvidia")
+
+
+def _drumsep_check_identity_nvidia_linux(
+        python_path: Path, needs: Dict[str, bool]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """The same for Linux with NVIDIA, where the check took 6 s before every run. Other systems still ask."""
+    if not sys.platform.startswith("linux") or needs.get("mps") or needs.get("directml"):
+        return None
+    try:
+        from stemwerk_core import separator
+
+        driver = (_NVIDIA_PROC / "version").read_text(encoding="utf-8", errors="replace")
+        cards = sorted(line.split(":", 1)[1].strip() for path in (_NVIDIA_PROC / "gpus").glob("*/information")
+                       for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                       if line.startswith("Model"))
+        if not cards:
+            return None
+        environment = python_path.parent.parent
+        (packages,) = (environment / "lib").glob("python3.*/site-packages")
+        stamps = {}
+        for path in (python_path, environment / "pyvenv.cfg", packages, packages / "torch" / "version.py",
+                     packages / "onnxruntime" / "__init__.py", packages / "audio_separator" / "__init__.py"):
+            stat = path.stat()
+            stamps[str(path)] = [stat.st_mtime_ns, 0 if path.is_dir() else stat.st_size]
+        name = "|".join([str(python_path), *sorted(key for key, needed in needs.items() if needed)])
+        return name, {
+            "check": _DRUMSEP_CHECK_VERSION,
+            "stemwerk": separator._stemwerk_version(),
+            "kernel": os.uname().release,
+            "driver": driver,
+            "cards": cards,
+            "visible": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
             "stamps": stamps,
         }
     except Exception:
