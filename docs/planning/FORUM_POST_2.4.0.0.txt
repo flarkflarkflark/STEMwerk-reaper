@@ -64,9 +64,12 @@ Please do not use ReaPack or the ReaperPkg on Windows. They only bring the scrip
 [b]macOS[/b]
 
 [list]
-[*][i]STEMwerk-2.4.0.0.pkg[/i]
-[*][i]STEMwerk-2.4.0.0-bundled-apple-silicon.pkg[/i], with Python and FFmpeg included
+[*][b]Apple Silicon (M1 or newer):[/b] [i]STEMwerk-2.4.0.0-bundled-apple-silicon.pkg[/i], with Python and FFmpeg included
+[*][b]Intel:[/b] [i]STEMwerk-2.4.0.0.pkg[/i]
+[*]Updating on Apple Silicon? Take the bundled package again if you had it before. The small one stops when it finds the bundled version.
+[*]Does macOS block the package? System Settings → Privacy & Security → Open Anyway
 [*]Script updates also come through ReaPack
+[*]After every installation or update: open REAPER and run [i]STEMwerk: Setup[/i] once. Not in the Action List yet? Choose ReaScript: Add... and load [i]STEMwerk_Setup_Toolbar.lua[/i] from ~/Library/Application Support/REAPER/Scripts/STEMwerk-reaper
 [/list]
 
 [b]Linux[/b]

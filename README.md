@@ -27,7 +27,7 @@ You choose in Setup which of these you want. Setup downloads the models from the
 | System | Install and update with |
 |---|---|
 | Windows | The Setup from the [releases page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases), also for updates |
-| macOS | The `.pkg` from the [releases page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases); script updates also through ReaPack |
+| macOS | The `.pkg` from the [releases page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases): the bundled one for Apple Silicon, the small one for Intel ([which package?](#macos-which-package)); script updates also through ReaPack |
 | Linux | ReaPack, or the AppImage from the [releases page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases) |
 
 Then run `STEMwerk: Setup` in REAPER if it asks for it, and start `STEMwerk: Main`. More detail is under [Installation](#installation).
@@ -238,6 +238,19 @@ After installing or updating via ReaPack, run `STEMwerk: Setup` once.
 With REAPER 7.86 or newer you can drag `STEMwerk-2.4.0.0.ReaperPkg` onto the REAPER window. Then run `STEMwerk_Setup_Toolbar` and `STEMwerk-SETUP` from the Action List.
 
 > **Windows note**: do not use the REAPER package on Windows. Use the Windows installer.
+
+## macOS: which package?
+
+| Your Mac | First installation | Update |
+|---|---|---|
+| Apple Silicon (M1 or newer) | `STEMwerk-2.4.0.0-bundled-apple-silicon.pkg` | The same kind of package as before |
+| Intel | `STEMwerk-2.4.0.0.pkg` | `STEMwerk-2.4.0.0.pkg` |
+
+- Not sure which Mac you have? Open the Apple menu and choose About This Mac. "Chip: Apple" means Apple Silicon.
+- The small package also works on Apple Silicon, but Setup then downloads more. It stops when the bundled version is already installed; your installation stays as it was. Use the bundled package in that case.
+- Does macOS block the package? Open System Settings, Privacy & Security, and choose Open Anyway.
+- After every installation or update, also through ReaPack: open REAPER and run `STEMwerk: Setup` once.
+- Is STEMwerk not in the Action List yet? Choose `Actions -> Show action list -> ReaScript: Add...` and load `STEMwerk_Setup_Toolbar.lua` from `~/Library/Application Support/REAPER/Scripts/STEMwerk-reaper`. It adds the actions and the toolbar.
 
 ## Windows Notes
 - The current stable Windows target is `2.4.0.0`.

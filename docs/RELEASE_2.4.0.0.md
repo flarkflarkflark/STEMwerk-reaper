@@ -40,13 +40,26 @@ Does something not work on your computer? Run "STEMwerk: Save Support Bundle" an
 |---|---|
 | `STEMwerk-Setup-2.4.0.0.exe` | Windows |
 | `STEMwerk-Setup-2.4.0.0-bundled.exe` | Windows, with Python and FFmpeg included |
-| `STEMwerk-2.4.0.0.pkg` | macOS |
-| `STEMwerk-2.4.0.0-bundled-apple-silicon.pkg` | macOS on Apple Silicon, with Python and FFmpeg included |
+| `STEMwerk-2.4.0.0.pkg` | macOS on Intel (also works on Apple Silicon, with more to download) |
+| `STEMwerk-2.4.0.0-bundled-apple-silicon.pkg` | macOS on Apple Silicon, recommended; with Python and FFmpeg included |
 | `STEMwerk-2.4.0.0-x86_64.AppImage` | Linux |
 | `STEMwerk-2.4.0.0.ReaperPkg` | Linux and macOS only, with REAPER 7.86 or newer: drag it onto REAPER |
 | `SHA256SUMS-2.4.0.0.txt` | Checksums of the installers |
 
 On Windows, always use the Setup, also for updates. ReaPack is meant for Linux and macOS: it only brings the scripts.
+
+### macOS: which package?
+
+| Your Mac | First installation | Update |
+|---|---|---|
+| Apple Silicon (M1 or newer) | `STEMwerk-2.4.0.0-bundled-apple-silicon.pkg` | The same kind of package as before |
+| Intel | `STEMwerk-2.4.0.0.pkg` | `STEMwerk-2.4.0.0.pkg` |
+
+- Not sure which Mac you have? Open the Apple menu and choose About This Mac. "Chip: Apple" means Apple Silicon.
+- The small package also works on Apple Silicon, but Setup then downloads more. It stops when the bundled version is already installed; your installation stays as it was. Use the bundled package in that case.
+- Does macOS block the package? Open System Settings, Privacy & Security, and choose Open Anyway.
+- After every installation or update, also through ReaPack: open REAPER and run `STEMwerk: Setup` once.
+- Is STEMwerk not in the Action List yet? Choose `Actions -> Show action list -> ReaScript: Add...` and load `STEMwerk_Setup_Toolbar.lua` from `~/Library/Application Support/REAPER/Scripts/STEMwerk-reaper`. It adds the actions and the toolbar.
 
 ## Thank you
 
