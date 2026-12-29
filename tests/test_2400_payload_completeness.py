@@ -103,7 +103,10 @@ def linux_package():
 
 
 def reapack_package():
-    """The checked-in index plus the modules the release index generator adds."""
+    """The checked-in index itself: the REAPER package is built from it, and it is what gets published.
+
+    Until 29 December 2026 this added the modules of a development generator, which hid that the index
+    and the REAPER package held no Component Setup."""
     shipped = set()
     for source in ET.parse(ROOT / "index.xml").getroot().iter("source"):
         path = unquote(urlsplit(source.text.strip()).path).split("/", 4)[4]
@@ -111,11 +114,7 @@ def reapack_package():
             shipped.add(path[len("scripts/reaper/"):])
         else:
             shipped.add(path)
-    spec = importlib.util.spec_from_file_location(
-        "_payload_builder", ROOT / "tools/build_modular_setup_resources.py")
-    builder = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(builder)
-    return shipped | {f"_internal/{name}" for name in builder.DEVELOPMENT_PAYLOAD}
+    return shipped
 
 
 PACKAGES = {

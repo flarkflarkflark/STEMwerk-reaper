@@ -116,6 +116,11 @@ required	common	scripts/reaper/_internal/STEMwerk_UI_Window.lua
 required	common	scripts/reaper/_internal/STEMwerk_Window.lua
 required	common	scripts/reaper/_internal/STEMwerk_Workflow.lua
 required	common	scripts/reaper/_internal/stemwerk_drumsep_launcher.py
+required	common	scripts/reaper/_internal/STEMwerk_Setup_Components.lua
+required	common	scripts/reaper/_internal/stemwerk_component_setup.py
+required	common	scripts/reaper/_internal/stemwerk_components.json
+required	common	scripts/reaper/_internal/stemwerk_core_models.json
+required	common	scripts/reaper/_internal/stemwerk_wheel_cache.py
 required	common	scripts/reaper/_internal/stemwerk_drumsep_process.py
 required	common	scripts/reaper/_internal/stemwerk_model_catalog.py
 required	common	scripts/reaper/_internal/stemwerk_model_provision.py

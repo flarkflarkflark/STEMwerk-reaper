@@ -50,6 +50,13 @@ def test_every_file_of_the_reapack_index_is_inside(package):
             assert stored == (ROOT / "scripts/reaper" / name).read_bytes(), name
 
 
+def test_component_setup_is_inside(package):
+    """RC2 had none of these; it worked only on a computer with an older STEMwerk."""
+    for name in ("stemwerk_component_setup.py", "stemwerk_components.json", "stemwerk_core_models.json",
+                 "stemwerk_wheel_cache.py", "stemwerk_model_provision.py", "STEMwerk_Setup_Components.lua"):
+        assert FOLDER + "_internal/" + name in package, name
+
+
 def test_only_real_actions_reach_the_action_list(package):
     manifest = package["reaper-package-info.txt"].decode()
     skipped = re.findall(r"^SCRIPT_NO_REG (.+)$", manifest, re.M)
