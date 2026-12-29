@@ -1254,8 +1254,7 @@ def drum_identity(base, cache, source, *, stage_g=False, stable=False, legacy_se
 
 def _drum_identity_digest(pins, stamps, *, stage_g=False, source="cpu", legacy_setup=None):
     digest = hashlib.sha256(json.dumps([pins, stamps]).encode("utf-8"))
-    bootstrap_script = "STEMwerk_Bootstrap_Windows.ps1" if is_windows() else "STEMwerk_Bootstrap_Linux.sh"
-    source_files = (HERE / "stemwerk_drumsep_process.py", HERE.parent / bootstrap_script,
+    source_files = (HERE / "stemwerk_drumsep_process.py", HERE.parent / bootstrap_script_name(),
                     HERE.parent / "vendor/stemwerk-core/src/stemwerk_core/devices.py")
     if source == "cuda":
         source_files += (HERE / "stemwerk_component_setup.py", HERE / "stemwerk_wheel_cache.py",
@@ -2433,6 +2432,9 @@ def supersede_unselected_attempts(base, selected, backend):
 
 
 def bootstrap_script_name():
+    # The macOS packages hold only their own script; reading another one stopped every installation there.
+    if platform.system() == "Darwin":
+        return "STEMwerk_Bootstrap_macOS.sh"
     return "STEMwerk_Bootstrap_Windows.ps1" if is_windows() else "STEMwerk_Bootstrap_Linux.sh"
 
 
@@ -3381,6 +3383,18 @@ def run_job(prefix, argv):
     return code
 
 
+def log_unexpected_stop(base, action, exc):
+    """Setup can stop before any component has a receipt; without this line the log stayed empty."""
+    log = base / "logs/components.log"
+    if action != "apply" or not log.is_file() or is_link(log):
+        return
+    try:
+        with log.open("a", encoding="utf-8") as out:
+            out.write("Setup stopped: %s: %s\n" % (exc.__class__.__name__, exc))
+    except OSError:
+        pass
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv[:1] == ["--job-prefix"] and len(argv) >= 2:
@@ -3571,6 +3585,7 @@ def main(argv=None):
         return 2
     except (ValueError, OSError, KeyError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) else "io_error"
+        log_unexpected_stop(args.base, args.action, exc)
         emit({"event": "result", "ok": False, "reason": reason})
         return 2
 

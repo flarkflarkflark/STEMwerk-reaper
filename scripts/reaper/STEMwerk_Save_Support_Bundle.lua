@@ -2852,7 +2852,8 @@ function PROVISIONING.validId(id)
 end
 
 PROVISIONING.sourceFiles = {
-    SOURCE_SHA256 = OS == "Windows" and "STEMwerk_Bootstrap_Windows.ps1" or "STEMwerk_Bootstrap_Linux.sh",
+    SOURCE_SHA256 = OS == "Windows" and "STEMwerk_Bootstrap_Windows.ps1"
+        or OS == "macOS" and "STEMwerk_Bootstrap_macOS.sh" or "STEMwerk_Bootstrap_Linux.sh",
     SETUP_SOURCE_SHA256 = "_internal/stemwerk_component_setup.py",
     POLICY_SOURCE_SHA256 = "_internal/stemwerk_components.json",
     WHEEL_CACHE_SOURCE_SHA256 = "_internal/stemwerk_wheel_cache.py",
@@ -2914,7 +2915,15 @@ function PROVISIONING.safeFile(path)
             "$f = $p.FullName; while ($p) { if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }; $p = $p.Parent }; Write-Output $f", 5000)
         return rc == 0 and normalizePath(trim(out)) == normalizePath(path)
     end
-    local rc, out = execCommand("realpath", {"-e", "--", path}, 5000)
+    local rc, out
+    if OS == "macOS" then
+        -- realpath there knows no -e, and older versions have no realpath, so Setup's log and receipts
+        -- were left out of every bundle from a Mac.
+        rc, out = execCommand("/bin/sh", {"-c",
+            '[ -f "$1" ] && [ ! -L "$1" ] && d=$(cd "${1%/*}" && pwd -P) && printf "%s/%s" "$d" "${1##*/}"', "sh", path}, 5000)
+    else
+        rc, out = execCommand("realpath", {"-e", "--", path}, 5000)
+    end
     return rc == 0 and normalizePath(trim(out)) == normalizePath(path)
 end
 
