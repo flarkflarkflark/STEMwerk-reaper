@@ -63,6 +63,7 @@ for _, visual in ipairs({ true, false }) do
             box = { x = 18, y = 90, w = win[1], h = win[2] }
             local result = HELP.draw({ page = HELP.page(tab, T, { visual = visual, version = "2.4.0.0" }),
                 x = box.x, y = box.y, w = box.w, h = box.h, scale = win[3], smallest = 0.45, centered = visual,
+                grow = visual and { body = 1.18, head = 1.1 } or { body = 1.28, head = 1.18, title = 1.15 },
                 mx = -1, my = -1, iconDir = "x/", style = style })
             if result.maxScroll > 0 then bad[#bad + 1] = "height " .. result.height end
             for _, b in ipairs(bad) do print("BAD", tab, visual, win[1], b) end
@@ -71,6 +72,27 @@ for _, visual in ipairs({ true, false }) do
     end
 end
 for _, key in ipairs(missing) do print("MISSING", key) end
+""")
+    assert out == ""
+
+
+@pytest.mark.parametrize("lang", ["en", "nl", "de"])
+def test_larger_reading_text_is_never_smaller_than_without_it(lang):
+    """Icons and space give way first, so asking for larger text helps on full pages too."""
+    out = run(lang, r"""
+for _, visual in ipairs({ true, false }) do
+    for tab = 1, 6 do
+        for _, win in ipairs({ { 640, 300, 1 }, { 730, 330, 1 }, { 1500, 800, 2 } }) do
+            box = { x = 0, y = 0, w = win[1], h = win[2] }
+            local function body(grow)
+                return HELP.draw({ page = HELP.page(tab, T, { visual = visual }), x = 0, y = 0, w = win[1], h = win[2],
+                    scale = win[3], smallest = 0.5, centered = visual, mx = -1, my = -1, style = style, grow = grow }).body
+            end
+            local plain, large = body(nil), body({ body = 1.28, head = 1.18, title = 1.15 })
+            if large < plain or (win[1] == 1500 and not visual and large < plain * 1.1) then print(tab, visual, win[1], plain, large) end
+        end
+    end
+end
 """)
     assert out == ""
 

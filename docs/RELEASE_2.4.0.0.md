@@ -43,7 +43,10 @@ Does something not work on your computer? Run "STEMwerk: Save Support Bundle" an
 | `STEMwerk-2.4.0.0.pkg` | macOS |
 | `STEMwerk-2.4.0.0-bundled-apple-silicon.pkg` | macOS on Apple Silicon, with Python and FFmpeg included |
 | `STEMwerk-2.4.0.0-x86_64.AppImage` | Linux |
+| `STEMwerk-2.4.0.0.ReaperPkg` | Linux and macOS only, with REAPER 7.86 or newer: drag it onto REAPER |
 | `SHA256SUMS-2.4.0.0.txt` | Checksums of the installers |
+
+On Windows, always use the Setup, also for updates. ReaPack is meant for Linux and macOS: it only brings the scripts.
 
 ## Thank you
 

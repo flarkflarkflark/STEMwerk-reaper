@@ -280,7 +280,12 @@ To add the repository:
 
 After installing or updating via ReaPack, run `STEMwerk: Setup` once.
 
-> **Windows note**: ReaPack is not the recommended Windows install or update route. Use the current Windows installer for both first-time installs and updates.
+> **Windows note**: ReaPack is not the recommended Windows install or update route. Use the current Windows installer for both first-time installs and updates. ReaPack only updates the scripts, while the installer also updates Python, the libraries and the models.
+
+### REAPER package (Linux and macOS only)
+With REAPER 7.86 or newer you can drag `STEMwerk-2.4.0.0.ReaperPkg` onto the REAPER window. Then run `STEMwerk_Setup_Toolbar` and `STEMwerk-SETUP` from the Action List.
+
+> **Windows note**: do not use the REAPER package on Windows. Use the Windows installer.
 
 ## Windows Notes
 - The current stable Windows target is `2.4.0.0`.

@@ -21,12 +21,13 @@ def between(start, end):
 
 READER = r"""
 OS, PATH_SEP, SCRIPT_DIR, INSTALL = "Windows", "\\", "%(scripts)s", {}
-starts, broken = 0, %(broken)s
+starts, broken, hangs = 0, %(broken)s, %(hangs)d
 local function slashes(path) return (tostring(path):gsub("\\", "/")) end
 function fileExists(path) local f = io.open(slashes(path), "rb"); if f then f:close(); return true end; return false end
 reaper = { ExecProcess = function(command)
     starts = starts + 1
     if broken then return "1\n" end
+    if starts <= hangs then return "259\n" end
     local script = command:match('%%-Command" "(.*)"$')
     local file = "%(tmp)s/script.ps1"
     local f = assert(io.open(file, "wb")); f:write("\239\187\191" .. script); f:close()
@@ -46,9 +47,9 @@ print("starts", starts)
 """
 
 
-def read(tmp_path, base, names, broken=False):
+def read(tmp_path, base, names, broken=False, hangs=0):
     script = READER % {
-        "scripts": REAPER, "tmp": tmp_path, "base": base, "broken": "true" if broken else "false",
+        "scripts": REAPER, "tmp": tmp_path, "base": base, "broken": "true" if broken else "false", "hangs": hangs,
         "names": ", ".join(f'"{name}"' for name in names),
         "helpers": between("local function trim(value)", "local function fileExists(path)")
         + between("local function quoteArg(arg)", "local function openPath(path)"),
@@ -88,7 +89,20 @@ def test_without_an_answer_every_file_is_asked_as_before(tmp_path):
     (base / "state/bootstrap.env").write_text("SCHEMA=1\n", encoding="utf-8")
     answers = read(tmp_path, base, ["state/bootstrap.env", "state/provisioning_attempt.env"], broken=True)
     assert answers["state/bootstrap.env"] == answers["state/provisioning_attempt.env"] == "false"
-    assert answers["starts"] == "7"  # the common question, five checksums, one existing file
+    assert answers["starts"] == "8"  # the common question twice, five checksums, one existing file
+
+
+@needs_lua
+@pytest.mark.skipif(PWSH is None, reason="needs PowerShell")
+def test_a_start_that_hangs_is_tried_once_more(tmp_path):
+    """On 29 Dec 2026 the only start hung for 20 seconds, and 30 separate questions took 24 seconds more."""
+    base = tmp_path / "STEMwerk"
+    (base / "state").mkdir(parents=True)
+    (base / "state/bootstrap.env").write_text("SCHEMA=1\n", encoding="utf-8")
+    answers = read(tmp_path, base, ["state/bootstrap.env"], hangs=1)
+    assert answers["state/bootstrap.env"] == "true"
+    assert answers["starts"] == "2"
+    assert "ipairs({ 6000, 14000 })" in SOURCE
 
 
 STEPS = r"""

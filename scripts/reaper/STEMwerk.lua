@@ -5742,13 +5742,13 @@ local function drawUtilityNativeHelpWindow()
     local pad = math.max(12, math.floor(math.min(w, h) * 0.025))
     local helpScale = math.max(1.0, math.min(1.65, math.min(w / 760, h / 520)))
     local function HS(val) return math.floor(val * helpScale + 0.5) end
-    local topH = HS(58)
+    local topH = HS(50)
     col(border, 0.5)
     gfx.line(0, topH, w, topH)
 
     gfx.setfont(1, "Arial", HS(22), string.byte('b'))
     col(text, 1)
-    gfx.x, gfx.y = pad, 12
+    gfx.x, gfx.y = pad, HS(12)
     gfx.drawstr(tr("help_native_title", "STEMwerk Help"))
     gfx.setfont(1, "Arial", HS(12))
     col(muted, 1)
@@ -5791,11 +5791,11 @@ local function drawUtilityNativeHelpWindow()
 
     local tabY = topH + pad
     local tabX = pad
-    local tabH = HS(36)
+    local tabH = HS(34)
     local clickedTab = nil
     for i, tab in ipairs(tabs) do
-        gfx.setfont(1, "Arial", HS(13))
-        local tabW = math.max(HS(86), gfx.measurestr(tab) + HS(24))
+        gfx.setfont(1, "Arial", HS(14.3))
+        local tabW = math.max(HS(86), gfx.measurestr(tab) + HS(20))
         local hover = mx >= tabX and mx <= tabX + tabW and my >= tabY and my <= tabY + tabH
         col((helpState.currentTab == i) and activeBg or (hover and panel or bg), 1)
         gfx.rect(tabX, tabY, tabW, tabH, 1)
@@ -5845,15 +5845,15 @@ local function drawUtilityNativeHelpWindow()
     end
     local helpPage = UI_HELP.draw({
         page = UI_HELP.page(helpState.currentTab, tr, { version = APP_VERSION, build = buildLine }),
-        x = contentX + HS(6), y = contentY + HS(14), w = contentW - HS(26), h = contentH - HS(14),
-        scale = helpScale, scroll = helpState.nativeScroll or 0, clip = true, mx = mx, my = my,
+        x = contentX + HS(6), y = contentY + HS(10), w = contentW - HS(26), h = contentH - HS(10),
+        scale = helpScale, grow = { body = 1.28, head = 1.18, title = 1.15 }, smallest = 0.7, scroll = helpState.nativeScroll or 0, clip = true, mx = mx, my = my,
         iconDir = script_path .. "assets/toolbar_icons/strips_180x60/",
         style = { text = text, dim = muted, border = border, dark = dark, plain = true,
             accent = dark and _tc(T_.accentText, { 0.55, 0.80, 0.60 }) or { 0.16, 0.40, 0.22 },
             link = dark and { 0.45, 0.72, 1.0 } or { 0.05, 0.32, 0.65 } },
     })
     if helpPage.url and mouseDown and not helpState.wasMouseDown then UI_HELP.openUrl(helpPage.url) end
-    local visibleContentH = math.max(lineH, contentH - HS(14))
+    local visibleContentH = math.max(lineH, contentH - HS(10))
     local totalContentH = helpPage.height
     local maxNativeScroll = helpPage.maxScroll
     local curWheel = gfx.mouse_wheel or 0
@@ -6208,7 +6208,7 @@ local function drawArtGallery()
     -- Tab widths (shrink tab font if needed on small windows)
     local tabWidths = {}
     local totalTabW = 0
-    local tabFont = UI(11)
+    local tabFont = UI(12)
     gfx.setfont(1, "Arial", tabFont)
     for i, tab in ipairs(tabs) do
         tabWidths[i] = gfx.measurestr(tab) + UI(20)
@@ -6330,7 +6330,7 @@ local function drawArtGallery()
             page = UI_HELP.page(helpState.currentTab, T, { visual = true }),
             x = math.floor((w - width) / 2), y = top, w = width, h = bottom - top,
             offsetX = textOffsetX, offsetY = textOffsetY, centered = true,
-            scale = baseScale * 0.80 * helpState.textZoom, smallest = 0.6, mx = mx, my = my,
+            scale = baseScale * 0.80 * helpState.textZoom, smallest = 0.6, grow = { body = 1.18, head = 1.1 }, mx = mx, my = my,
             iconDir = script_path .. "assets/toolbar_icons/strips_180x60/",
             style = { text = THEME.text, border = THEME.border, shadow = 0.55, dark = SETTINGS.darkMode,
                 dim = SETTINGS.darkMode and { 0.84, 0.84, 0.88 } or { 0.22, 0.22, 0.26 },

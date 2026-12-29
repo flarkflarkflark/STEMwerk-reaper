@@ -2877,8 +2877,18 @@ function PROVISIONING.readAhead()
             .. literal(joinPath(INSTALL.scriptsDir or SCRIPT_DIR, name)) .. ").Hash; if ($h) { 'HASH' + $t + '" .. key .. "' + $t + $h };"
     end
     script[#script + 1] = "'END'"
-    local rc, out = execPowerShell(table.concat(script, " "), 20000)
-    if rc ~= 0 or not ("\n" .. tostring(out)):match("\nEND%s*$") then return end
+    -- This start once hung for the full 20 seconds, after which every answer was asked one by one
+    -- (29 Dec 2026). A second start costs a second; together they still wait 20 seconds at most.
+    local out
+    for attempt, limit in ipairs({ 6000, 14000 }) do
+        local rc, answer = execPowerShell(table.concat(script, " "), limit)
+        if rc == 0 and ("\n" .. tostring(answer)):match("\nEND%s*$") then
+            out, PROVISIONING.readAheadResult = answer, "ok, start " .. attempt
+            break
+        end
+        PROVISIONING.readAheadResult = "failed, last exit " .. tostring(rc)
+    end
+    if not out then return end
     local known = { files = {}, hashes = {} }
     for line in tostring(out):gmatch("[^\r\n]+") do
         local kind, first, second = line:match("^(%u+)\t([^\t]+)\t?(%x*)$")
@@ -3161,6 +3171,7 @@ function PROVISIONING.collect(context, roots, destinationRoot, copiedFiles, summ
     end
     for key, hash in pairs(context.sources) do note("candidate." .. key, hash) end
     note("collected_utc", context.now)
+    note("read_ahead", PROVISIONING.readAheadResult or "not used")
     note("limits.attempts", PROVISIONING.maxAttempts)
     note("limits.receipt_bytes", PROVISIONING.maxReceiptBytes)
     note("limits.total_receipt_bytes", byteLimit)

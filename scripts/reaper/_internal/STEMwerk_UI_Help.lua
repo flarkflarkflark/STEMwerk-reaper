@@ -188,9 +188,10 @@ local function wrapped(text, width)
 end
 
 -- Places the blocks of one column; returns what to draw and the height.
-local function placeColumn(blocks, width, s)
+local function placeColumn(blocks, width, s, grow)
     local ops, y = {}, 0
     local function S(value) return math.floor(value * s + 0.5) end
+    local BODY, HEAD = 13 * grow.body, grow.head
     local function op(entry) ops[#ops + 1] = entry end
     local function text(value, x, size, bold, color, right)
         gfx.setfont(1, "Arial", S(size), bold and string.byte("b") or 0)
@@ -203,34 +204,34 @@ local function placeColumn(blocks, width, s)
         local top = y
         if block.type == "head" then
             if index > 1 then y = y + S(9) end
-            text(block.text, 0, 15, true, "accent")
+            text(block.text, 0, 15 * HEAD, true, "accent")
             y = y + S(3)
         elseif block.type == "text" then
-            text(block.text, 0, 13, false, "dim")
+            text(block.text, 0, BODY, false, "dim")
             y = y + S(4)
         elseif block.type == "link" then
-            text(block.text, 0, 13, true, "link")
+            text(block.text, 0, BODY, true, "link")
             op({ kind = "link", x = 0, y = top, w = width, h = y - top, url = block.url })
             y = y + S(5)
         elseif block.type == "bullet" then
-            op({ kind = "dot", x = S(5), y = y + S(9), r = S(4), color = block.color })
+            op({ kind = "dot", x = S(5), y = y + S(BODY * 0.66), r = S(4), color = block.color })
             if block.tight then
-                gfx.setfont(1, "Arial", S(13), string.byte("b"))
+                gfx.setfont(1, "Arial", S(BODY), string.byte("b"))
                 local titleWidth = gfx.measurestr(block.title .. "  ")
-                op({ kind = "text", x = S(16), y = y, size = S(13), bold = true, color = "text", text = block.title })
-                text(block.text, S(16) + titleWidth, 13, false, "dim")
+                op({ kind = "text", x = S(16), y = y, size = S(BODY), bold = true, color = "text", text = block.title })
+                text(block.text, S(16) + titleWidth, BODY, false, "dim")
                 y = y + S(1)
             else
-                text(block.title, S(16), 13, true, "text")
-                text(block.text, S(16), 13, false, "dim")
+                text(block.title, S(16), BODY, true, "text")
+                text(block.text, S(16), BODY, false, "dim")
                 y = y + S(5)
             end
         elseif block.type == "keys" then
             for _, row in ipairs(block.rows) do
-                op({ kind = "key", x = 0, y = y, w = S(66), h = S(18), size = S(12), text = row[1] })
+                op({ kind = "key", x = 0, y = y, w = S(66 * grow.body), h = S(18 * grow.body), size = S(12 * grow.body), text = row[1] })
                 y = y + S(1)
-                text(row[2], S(76), 13, false, "dim")
-                y = y + S(4)
+                text(row[2], S(76 * grow.body), BODY, false, "dim")
+                y = y + S(3)
             end
         elseif block.type == "card" or block.type == "step" then
             local side, gap = S(44), S(14)
@@ -240,31 +241,31 @@ local function placeColumn(blocks, width, s)
                 op({ kind = "number", x = side / 2, y = y + side / 2, r = side * 0.42, color = block.color, text = block.number, size = S(18) })
             end
             y = y + S(3)
-            text(block.title, side + gap, 16, true, "text")
-            text(block.text, side + gap, 13, false, "dim")
-            y = math.max(y, top + side) + S(12)
+            text(block.title, side + gap, 16 * HEAD, true, "text")
+            text(block.text, side + gap, BODY, false, "dim")
+            y = math.max(y, top + side) + S(8)
         elseif block.type == "chips" then
             local side, gap = S(38), S(12)
             op({ kind = "icon", x = 0, y = y, side = side, name = block.icon, color = GREEN })
-            text(block.title, side + gap, 14, true, "text")
-            gfx.setfont(1, "Arial", S(12), string.byte("b"))
-            local x, height = side + gap, S(18)
+            text(block.title, side + gap, 14 * HEAD, true, "text")
+            gfx.setfont(1, "Arial", S(12 * grow.body), string.byte("b"))
+            local x, height = side + gap, S(18 * grow.body)
             for _, item in ipairs(block.items) do
                 local w = gfx.measurestr(item[1]) + S(14)
                 if x > side + gap and x + w > width then
                     x, y = side + gap, y + height + S(4)
                 end
-                op({ kind = "chip", x = x, y = y, w = w, h = height, size = S(12), color = item[2], text = item[1] })
+                op({ kind = "chip", x = x, y = y, w = w, h = height, size = S(12 * grow.body), color = item[2], text = item[1] })
                 x = x + w + S(5)
             end
-            y = math.max(y + height, top + side) + S(12)
+            y = math.max(y + height, top + side) + S(8)
         end
     end
     return ops, y
 end
 
 -- Places a whole page at scale s. Two columns become one when the window is narrow.
-local function placePage(page, width, s, centered)
+local function placePage(page, width, s, centered, grow)
     local ops, y = {}, 0
     local function S(value) return math.floor(value * s + 0.5) end
     local function add(list, dx, dy)
@@ -281,22 +282,22 @@ local function placePage(page, width, s, centered)
             y = y + S(size * 1.25)
         end
     end
-    if page.title then heading(page.title, page.titleSize or (centered and 25 or 19), true, "text") end
-    if page.subtitle then heading(page.subtitle, 13, false, "dim") end
+    if page.title then heading(page.title, (page.titleSize or (centered and 25 or 19)) * grow.title, true, "text") end
+    if page.subtitle then heading(page.subtitle, 13 * grow.body, false, "dim") end
     if y > 0 then y = y + S(centered and 14 or 10) end
 
     local left, right = page.columns[1], page.columns[2]
     if right and width >= S(460) then
         local gap = S(30)
         local leftWidth = math.floor((width - gap) * (page.ratio or 0.5))
-        local leftOps, leftHeight = placeColumn(left, leftWidth, s)
-        local rightOps, rightHeight = placeColumn(right, width - gap - leftWidth, s)
+        local leftOps, leftHeight = placeColumn(left, leftWidth, s, grow)
+        local rightOps, rightHeight = placeColumn(right, width - gap - leftWidth, s, grow)
         add(leftOps, 0, y)
         add(rightOps, leftWidth + gap, y)
         y = y + math.max(leftHeight, rightHeight)
     else
         for _, column in ipairs(page.columns) do
-            local list, height = placeColumn(column, width, s)
+            local list, height = placeColumn(column, width, s, grow)
             add(list, 0, y)
             y = y + height + S(6)
         end
@@ -305,15 +306,19 @@ local function placePage(page, width, s, centered)
 end
 
 -- style: { text, dim, accent, link, border, shadow (0..1), dark, plain }
--- Returns { height, maxScroll, url (link under the mouse), scale }.
+-- grow: { body, head, title }, how much larger each kind of text may be than the page itself.
+-- Returns { height, maxScroll, url (link under the mouse), scale, body (size of the reading text) }.
 function M.draw(ctx)
     local style = ctx.style
     local s = ctx.scale
-    local ops, height = placePage(ctx.page, ctx.w, s, ctx.centered)
+    -- When a page is too long, icons and space shrink with the text, so larger text keeps its lead.
+    local grow = {}
+    for _, part in ipairs({ "body", "head", "title" }) do grow[part] = ctx.grow and ctx.grow[part] or 1 end
+    local ops, height = placePage(ctx.page, ctx.w, s, ctx.centered, grow)
     local smallest = ctx.scale * (ctx.smallest or 0.72)
     while height > ctx.h and s > smallest do
-        s = math.max(smallest, s * 0.95)
-        ops, height = placePage(ctx.page, ctx.w, s, ctx.centered)
+        s = math.max(smallest, s * 0.97)
+        ops, height = placePage(ctx.page, ctx.w, s, ctx.centered, grow)
     end
     local function S(value) return math.floor(value * s + 0.5) end
     local maxScroll = math.max(0, height - ctx.h)
@@ -339,7 +344,7 @@ function M.draw(ctx)
         return y >= ctx.y - 1 and y + h <= ctx.y + ctx.h + 1
     end
 
-    local result = { height = height, maxScroll = maxScroll, scale = s }
+    local result = { height = height, maxScroll = maxScroll, scale = s, body = 13 * s * grow.body }
     local overLink
     for _, e in ipairs(ops) do
         if e.kind == "link" and ctx.mx >= ox + e.x and ctx.mx <= ox + e.x + e.w

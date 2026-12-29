@@ -25,9 +25,18 @@ def test_manifest_and_information(package):
     assert 'NAME "STEMwerk"' in manifest and 'VERSION "2.4.0.0 RC1"' in manifest
     # REAPER shows at most about 16 KB.
     assert len(package["STEMwerk-info.txt"]) < 16000
-    supported = ("Scripts/", "os_mac/Scripts/")
+    supported = ("Scripts/", "os_mac/Scripts/", "os_linux/Scripts/")
     for name in package:
         assert name in ("reaper-package-info.txt", "STEMwerk-info.txt") or name.startswith(supported), name
+
+
+def test_the_package_is_for_linux_and_macos(package):
+    """Windows needs the Setup. REAPER warns there when no os_ folder matches, unless OS_NO_WARN is set."""
+    assert "OS_NO_WARN" not in package["reaper-package-info.txt"].decode()
+    systems = {name.split("/", 1)[0] for name in package if name.startswith("os_")}
+    assert systems == {"os_mac", "os_linux"}
+    information = package["STEMwerk-info.txt"].decode()
+    assert information.index("ON WINDOWS: DO NOT USE THIS FILE") < information.index("NEXT STEP")
 
 
 def test_every_file_of_the_reapack_index_is_inside(package):
