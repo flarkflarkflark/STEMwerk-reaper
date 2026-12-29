@@ -511,7 +511,7 @@ def test_verified_roformer_binds_before_construction_and_transfers_after_strict_
 
         def to(self, device):
             assert device == "cuda:1"
-            assert self.attention.flash_attn is core._rocm_math_sdpa
+            assert self.attention.flash_attn is (core._cuda_sdpa if backend == "cuda" else core._rocm_math_sdpa)
             events.append("transfer")
             return self
 

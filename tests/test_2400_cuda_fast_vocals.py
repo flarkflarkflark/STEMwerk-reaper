@@ -1,4 +1,4 @@
-"""Vocals HQ on NVIDIA under Windows runs in half precision, and falls back when a card cannot do that."""
+"""Vocals HQ on NVIDIA runs in half precision, and falls back when a card cannot do that."""
 import contextlib
 import sys
 from pathlib import Path
@@ -64,9 +64,9 @@ def test_the_attention_gives_the_same_answer():
     assert torch.allclose(core._cuda_sdpa(q, k, v), core._rocm_math_sdpa(q, k, v), atol=1e-5)
 
 
-def test_only_windows_with_nvidia_takes_this_route():
+def test_only_nvidia_takes_this_route():
     source = Path(core.__file__).read_text(encoding="utf-8")
-    assert 'fast_cuda = bool(cuda_adapter) and sys.platform == "win32"' in source
+    assert "fast_cuda = bool(cuda_adapter)\n" in source
     assert "_cuda_sdpa if fast_cuda else _rocm_math_sdpa" in source
     worker = (ROOT / "scripts/reaper/audio_separator_process.py").read_text(encoding="utf-8")
     assert worker.count("getattr(engine, 'attention', 'math')") == 2

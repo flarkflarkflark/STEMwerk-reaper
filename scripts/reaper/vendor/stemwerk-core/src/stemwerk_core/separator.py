@@ -1016,8 +1016,8 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
         from audio_separator.separator.uvr_lib_v5.roformer.bs_roformer import BSRoformer
         from ml_collections import ConfigDict
 
-        # Measured on Windows only. Linux with NVIDIA keeps its own proven route until it is measured there.
-        fast_cuda = bool(cuda_adapter) and sys.platform == "win32"
+        # Measured on an RTX 3060 laptop: Windows 270 to 102 s for 4:00, Linux 241 to 93 s for 3:30.
+        fast_cuda = bool(cuda_adapter)
 
         class LocalRoformer(MDXCSeparator):
             chunk_progress = None
