@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_release_workflow_builds_official_source_online_and_bundled_packages() -> None:
     workflow = (ROOT / ".github/workflows/release-installers.yml").read_text(encoding="utf-8")
     macos_job = workflow[workflow.index("  macos-pkg:"):workflow.index("  linux-packages:")]
-    assert "runs-on: macos-14" in macos_job
+    assert "runs-on: macos-15" in macos_job  # GitHub retired macos-14 on 2 November 2026
     assert "tools/build_macos_apple_silicon_payload.py" in macos_job
     assert "tools/macos_managed_python.py --print-artifact-field" in macos_job
     assert "--managed-python-artifact" in macos_job

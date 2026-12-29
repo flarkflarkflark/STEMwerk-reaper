@@ -237,7 +237,7 @@ jobs:
     if: ${{ needs.resolve-mode.outputs.mode == 'build' }}
     # Pin the Apple Silicon runner OS. Exact Xcode/SDK/clang versions are recorded
     # in SOURCE_PROVENANCE.json instead of claiming byte-identical reproducibility.
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       STEMWERK_VERSION: ${{ needs.resolve-mode.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
