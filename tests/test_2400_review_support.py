@@ -23,6 +23,7 @@ pytestmark = pytest.mark.skipif(not LUA, reason="lua is not installed")
 SOURCE_FILES = (
     "STEMwerk_Bootstrap_Linux.sh",
     "STEMwerk_Bootstrap_Windows.ps1",
+    "STEMwerk_Bootstrap_macOS.sh",
     "_internal/stemwerk_component_setup.py",
     "_internal/stemwerk_components.json",
     "_internal/stemwerk_wheel_cache.py",
@@ -127,6 +128,7 @@ def install(tmp_path, monkeypatch, system, machine, backend, components):
         setup.venv_python(base / ".venv").parent.mkdir(parents=True)
         setup.venv_python(base / ".venv").write_bytes(b"")
     monkeypatch.setattr(setup, "runtime_probes", lambda *a, **k: probes)
+    monkeypatch.setattr(setup.platform, "system", lambda: system)
 
     def bootstrap_process(base, cache, mode, target, *, drum_source=None, verify_cpu=False, attempt_id=""):
         (base / "state").mkdir(parents=True, exist_ok=True)
