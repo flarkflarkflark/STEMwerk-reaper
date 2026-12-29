@@ -93,7 +93,7 @@ Free disk space for a first installation:
 
 STEMwerk supports CPU processing on the platforms listed below. GPU acceleration depends on the operating system, driver, installed runtime and selected separation method. **This is a tested-hardware reference, not an exhaustive GPU certification list**; supported backend does not mean that every GPU model and every workflow has been validated.
 
-Vocals HQ and Vocals De-Reverb ask the most. They use the graphics card with NVIDIA from 6 GB and with a Radeon RX from 12 GB. Otherwise they use the processor, which can take up to an hour for three minutes of music. The two have not been tried on RTX 50-series yet.
+Vocals HQ and Vocals De-Reverb ask the most. They use the graphics card with NVIDIA from 6 GB and with a Radeon RX from 12 GB. Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes. The two have not been tried on RTX 50-series yet.
 
 | Platform | Backend | Named hardware with validation evidence | Scope / qualification |
 |---|---|---|---|

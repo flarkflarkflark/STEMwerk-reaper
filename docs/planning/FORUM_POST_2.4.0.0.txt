@@ -90,7 +90,7 @@ After ReaPack or the ReaperPkg, run [i]STEMwerk: Setup[/i] once. It installs wha
 
 [list]
 [*]A graphics card is much faster. Without one STEMwerk uses the processor.
-[*]Vocals HQ and Vocals De-Reverb use the graphics card with NVIDIA from 6 GB and with a Radeon RX from 12 GB. Otherwise they use the processor, which can take up to an hour for three minutes of music. Try a short piece first.
+[*]Vocals HQ and Vocals De-Reverb use the graphics card with NVIDIA from 6 GB and with a Radeon RX from 12 GB. Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes. Try a short piece first.
 [*]On an Intel Mac only Stem Split is available.
 [*]Windows with an NVIDIA card and all components needs about 19 GB of free disk space during installation.
 [*]After Setup everything works offline.

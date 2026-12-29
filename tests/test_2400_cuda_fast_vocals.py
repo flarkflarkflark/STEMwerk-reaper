@@ -1,4 +1,4 @@
-"""Vocals HQ on NVIDIA runs in half precision, and falls back when a card cannot do that."""
+"""Vocals HQ on NVIDIA, and on AMD under Linux, runs in half precision, and falls back when a card cannot do that."""
 import contextlib
 import sys
 from pathlib import Path
@@ -61,12 +61,12 @@ def test_the_attention_gives_the_same_answer():
     torch = pytest.importorskip("torch")
     torch.manual_seed(1)
     q, k, v = (torch.randn(20, 8, 62, 64) for _ in range(3))
-    assert torch.allclose(core._cuda_sdpa(q, k, v), core._rocm_math_sdpa(q, k, v), atol=1e-5)
+    assert torch.allclose(core._fast_sdpa(q, k, v), core._math_sdpa(q, k, v), atol=1e-5)
 
 
-def test_only_nvidia_takes_this_route():
+def test_nvidia_and_amd_take_this_route_and_a_mac_does_not():
     source = Path(core.__file__).read_text(encoding="utf-8")
-    assert "fast_cuda = bool(cuda_adapter)\n" in source
-    assert "_cuda_sdpa if fast_cuda else _rocm_math_sdpa" in source
+    assert 'fast_gpu = gpu_device is not None and not directml and device != "mps"' in source
+    assert "_fast_sdpa if fast_gpu else _math_sdpa" in source
     worker = (ROOT / "scripts/reaper/audio_separator_process.py").read_text(encoding="utf-8")
     assert worker.count("getattr(engine, 'attention', 'math')") == 2

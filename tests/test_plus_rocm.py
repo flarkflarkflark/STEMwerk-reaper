@@ -511,7 +511,7 @@ def test_verified_roformer_binds_before_construction_and_transfers_after_strict_
 
         def to(self, device):
             assert device == "cuda:1"
-            assert self.attention.flash_attn is (core._cuda_sdpa if backend == "cuda" else core._rocm_math_sdpa)
+            assert self.attention.flash_attn is core._fast_sdpa
             events.append("transfer")
             return self
 
@@ -627,7 +627,7 @@ def test_math_sdpa_bounds_independent_batches_and_restores_kernel_policy(monkeyp
 
     monkeypatch.setattr(functional, "scaled_dot_product_attention", observe)
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-        actual = core._rocm_math_sdpa(q, k, v)
+        actual = core._math_sdpa(q, k, v)
         assert torch.backends.cuda.flash_sdp_enabled()
         assert not torch.backends.cuda.math_sdp_enabled()
     assert batches == [8, 8, 1]

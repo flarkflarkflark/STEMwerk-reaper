@@ -818,7 +818,7 @@ def _read_local_roformer_config(verified_yaml):
 _ROCM_SDPA_BATCH_SIZE = 8
 
 
-def _rocm_math_sdpa(q, k, v):
+def _math_sdpa(q, k, v):
     import torch
     from torch.nn.attention import SDPBackend, sdpa_kernel
     from torch.nn.functional import scaled_dot_product_attention
@@ -834,7 +834,7 @@ def _rocm_math_sdpa(q, k, v):
         ])
 
 
-def _cuda_sdpa(q, k, v):
+def _fast_sdpa(q, k, v):
     from torch.nn.attention import SDPBackend, sdpa_kernel
     from torch.nn.functional import scaled_dot_product_attention
 
@@ -844,10 +844,11 @@ def _cuda_sdpa(q, k, v):
 
 
 def _half_precision_network(model):
-    """The network in half precision (fp16), 2.7 times as fast on an RTX 3060 as the ROCm route in float32.
+    """The network in half precision (fp16): 2.7 times as fast as the math route in float32 on an RTX 3060,
+    11 times on an RX 9070 (Linux).
 
-    On four minutes of music the vocal differs 67 dB below its own level, a silent null test (28 December
-    2026). A card that cannot do this gives values that are not finite: that block and the rest then run in
+    The vocal differs 67 to 71 dB below its own level, a silent null test on the RTX 3060 under Windows
+    (28 December 2026). A card that cannot do this gives values that are not finite: that block and the rest then run in
     full precision.
     """
     import torch
@@ -1016,8 +1017,10 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
         from audio_separator.separator.uvr_lib_v5.roformer.bs_roformer import BSRoformer
         from ml_collections import ConfigDict
 
-        # Measured on an RTX 3060 laptop: Windows 270 to 102 s for 4:00, Linux 241 to 93 s for 3:30.
-        fast_cuda = bool(cuda_adapter)
+        # NVIDIA, and AMD through ROCm (PyTorch calls both "cuda"). Measured: RTX 3060 laptop 270 to 102 s
+        # for 4:00 on Windows and 241 to 93 s for 3:30 on Linux; RX 9070 on Linux 104 to 9 s for 0:48.
+        # On Apple Silicon this was not faster, so MPS keeps the math route.
+        fast_gpu = gpu_device is not None and not directml and device != "mps"
 
         class LocalRoformer(MDXCSeparator):
             chunk_progress = None
@@ -1046,12 +1049,12 @@ def load_local_roformer(model_dir, assets, *, device="cpu", cuda_adapter=""):
 
                     # Override this model's dispatch. The upstream method
                     # re-enables alternate kernels inside its own context.
-                    self.attention = "fast_fp16" if fast_cuda else "math"
+                    self.attention = "fast_fp16" if fast_gpu else "math"
                     for module in model.modules():
                         if isinstance(module, Attend) and module.flash:
-                            module.flash_attn = _cuda_sdpa if fast_cuda else _rocm_math_sdpa
+                            module.flash_attn = _fast_sdpa if fast_gpu else _math_sdpa
                 self.model_run = model.to(self.torch_device).eval()
-                if fast_cuda:
+                if fast_gpu:
                     self.model_run = _half_precision_network(self.model_run)
 
             def demix(self, mix):
