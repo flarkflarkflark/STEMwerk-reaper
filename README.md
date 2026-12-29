@@ -2,11 +2,35 @@
   <img src="https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/main/installer/assets/stemwerk.png" alt="STEMwerk" width="64">
 </p>
 
-Local-first stem separation inside REAPER (open source, ReaPack).<br>
-Split vocals, drums, bass, and more directly in your DAW for practical production, editing, remix, and karaoke workflows.
+# STEMwerk for REAPER
 
-## What is STEMwerk-reaper?
-STEMwerk-reaper is a REAPER script package that runs high-quality stem separation on selected items or time selections and brings the results back into your project as new tracks or in-place takes. It uses a Python backend and keeps processing on your machine.
+Split a song into stems without leaving REAPER. Select an item, a track or a time range, click Process, and the stems appear on new tracks in the right place.
+
+STEMwerk is free and open source, runs on Windows, macOS and Linux, and works on your own computer. Your audio is never uploaded.
+
+![STEMwerk in action](docs/assets/stemwerk_fullscreen.gif)
+
+## What it does
+
+| Workflow | Use it for | You get |
+|---|---|---|
+| **Stem Split** | A whole song | Vocals, drums, bass and other; with the 6-Stem model also guitar and piano |
+| **Kit Split** | A whole song or a mixed loop | Kick, snare, toms, hi-hat, ride and crash |
+| **Direct Kit** | A drum track you already have | The same six drum parts, without the first step |
+| **Vocals HQ** | The cleanest vocal | Vocals and instrumental |
+| **Vocals De-Reverb** | A vocal without its room | Dry vocal, vocal reverb and instrumental |
+
+You choose in Setup which of these you want. Setup downloads the models from their original source.
+
+## Get STEMwerk
+
+| System | Install and update with |
+|---|---|
+| Windows | The Setup from the [releases page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases), also for updates |
+| macOS | The `.pkg` from the [releases page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases); script updates also through ReaPack |
+| Linux | ReaPack, or the AppImage from the [releases page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases) |
+
+Then run `STEMwerk: Setup` in REAPER if it asks for it, and start `STEMwerk: Main`. More detail is under [Installation](#installation).
 
 ## Release status
 This README describes STEMwerk `2.4.0.0`, the current release.
@@ -19,8 +43,6 @@ This README describes STEMwerk `2.4.0.0`, the current release.
 
 For full release notes, asset checksums, and current download details, use the published GitHub Release pages.
 
-![STEMwerk in action](docs/assets/stemwerk_fullscreen.gif)
-
 ## What's new in 2.4.0.0
 
 - Four components, chosen in Setup: Stem Split, Kit Split (with Direct Kit), Vocals HQ and Vocals De-Reverb. Setup downloads the models from their original source.
@@ -32,67 +54,6 @@ For full release notes, asset checksums, and current download details, use the p
 - New toolbar icons with a button for every workflow, and a Help window that is written again in English, Dutch and German.
 
 Happy with STEMwerk? It is free and stays free. [Treat flarkAUDIO to some vinyl on Ko-fi](https://ko-fi.com/flarkaudio).
-
-## What was new in 2.3.1.3
-
-- Windows Setup/Repair and Rebuild requests launched from inside REAPER now hand off safely instead of attempting repair work in the REAPER process.
-- On Linux AMD Radeon RX 6700-series (Navi 22 / `gfx1031`) GPUs, the ROCm compatibility override now reaches single-item workers as well as multi-item processing. This is a compatibility workaround, not an AMD-officially-supported ROCm configuration.
-- DrumSep runtime verification now allows up to 120 seconds, avoiding false setup failures on slow but healthy startup.
-- An explicit CPU choice for Windows NVIDIA DrumSep and Kit Split is preserved end to end instead of being redirected back to CUDA.
-- The bundled Windows installer now downloads the pinned FFmpeg archive through the stable release-asset URL, restoring reproducible fresh builds.
-
-### Installer interface improvements
-
-- **Windows installer:** Refreshed the welcome and finish pages, with native light/dark theme support, theme-aware text and consistent STEMwerk wizard artwork in both appearances.
-- **macOS PKG installers:** Added STEMwerk artwork to the native installer window, with dedicated branding validation.
-
-### Related issue context
-
-- **#127 (Drum Kit Separation Fail):** The DrumSep runtime verification timeout was increased to 120 seconds to reduce false failures on slow but healthy startups. A final retest on the reporter's machine is still pending; the entire issue is not claimed resolved.
-- **#118 (Windows NVIDIA/Blackwell):** CUDA runtime compatibility was addressed in 2.3.1.2 and remains included in 2.3.1.3. See the historical section below.
-
-## Historical: what was new in 2.3.1.2
-Windows NVIDIA Blackwell (RTX 50-series) hotfix (issue #118):
-- The Windows CUDA backend now installs `torch==2.7.1+cu128` / `torchvision==0.22.1+cu128` / `torchaudio==2.7.1+cu128` (previously `2.4.1+cu121`), adding the compiled kernels Blackwell (sm_120) GPUs need. Validated on real Blackwell hardware and on this line's regression machine (RTX 3060, sm_86); Windows CPU and DirectML keep their existing, independently-pinned torch stacks.
-- The separate Drum Kit Split (DrumSep) CUDA runtime is migrated the same way, independently of Normal Stems.
-- Setup/Repair now detects an existing `2.3.1.1`-era cu121 install and rebuilds it to the matched cu128 stack automatically; an already-correct cu128 runtime is verified and left alone instead of being reinstalled on every Repair.
-- CUDA readiness verification now launches a real kernel (not just `torch.cuda.is_available()`), so a stale or broken CUDA runtime is caught and repaired before a separation run starts instead of failing partway through.
-- A CUDA architecture/kernel failure is now classified and surfaced as such, instead of falling through as a generic error or being confused with a model-download/network failure.
-- Fixed an offline Drum Kit Split NVIDIA payload defect where both `onnxruntime` and `onnxruntime-gpu` could be requested together, which could silently leave CUDA acceleration unavailable.
-
-DrumSep / Kit Split correctness fixes (all platforms):
-- UVR-equivalent DrumSep MDXC reconstruction: forensic A/B testing against real UVR 5.6.0 output (byte-identical checkpoint, YAML config, source audio, and settings) found the DrumSep MDXC path (the Jarredou MDX23C model) diverged meaningfully only on the Snare stem. Reproducing UVR's own chunk-building and accumulation strategy for that path closes the gap: Snare correlation against real UVR output moves from 0.68 to 0.9998, verified on real CUDA hardware through both the direct helper CLI and the production Direct Kit / Kit Split entrypoints.
-- DrumSep no longer pre-attenuates already near-full-scale source audio before separation: `normalization_threshold` is now explicitly set to `1.0` (audio-separator's previous default of `0.9` discarded headroom with no clipping-prevention benefit), matching UVR's own default of no output-level renormalization.
-- macOS DrumSep now always routes through the same UVR-equivalent MDXC reconstruction used on Windows/Linux, instead of a legacy direct-demix path that bypassed it.
-- Kit Split (Drum Kit extraction) now identifies each separator output by the generator's own stem token instead of substring-matching the output filename, so a source file whose name happens to contain a stem-like word can no longer be misclassified.
-- A stem-amplification default that silently drifted across audio-separator versions (`0.6` on macOS's bundled `0.23.0`, `0.0` on Windows/Linux's `0.34.1`) is now explicitly disabled everywhere, version-neutrally, so naturally-quiet DrumSep stems (Toms/Ride/Crash) are no longer force-amplified on macOS while Windows/Linux left them untouched.
-
-## Historical: what was new in 2.3.0.6 / 2.3.0.7
-2.3.0.6 (narrow corrective release on the official 2.3.0.4 line):
-- Intel Mac Drum Kit Split crash fixed; when a kit split genuinely cannot run, STEMwerk now fails with a safe, explicit message instead of crashing.
-- DrumSep / Direct Kit checkpoint resolution fixed: the audio-separator catalog checkpoint resolves to the managed canonical checkpoint and configuration; no more processing-time checkpoint alias copies.
-- Verify / Check-only is strictly read-only and no longer writes to your settings.
-- Auto device selection on GPU-less machines now selects the best available device instead of silently failing.
-- Runtime verification imports NumPy and Numba and runs a compiled Numba JIT probe; the macOS constraints pin NumPy 1.26.4 as the numba-compatible combination.
-- Apple Silicon Repair safety: Repair verifies the complete bundled recovery payload before any `.venv` rebuild cleanup; a bundled Apple Silicon installer ships as a `2.3.0.6` release asset.
-- Support bundle diagnostics now include current runs, current-session evidence, and policy events.
-- Various i18n corrections (including restored German umlauts).
-
-2.3.0.7 (ReaPack distribution hotfix):
-- Fixes ReaPack installs on Linux (managed Python 3.12) failing Setup/Repair with `audio_separator_install_failed`: the managed diffq wheel was missing from the ReaPack package.
-- Recovery on Linux: update via ReaPack, then run `STEMwerk: Setup` → Repair once.
-- No new installer assets — the `2.3.0.6` packages and checksums remain current; scripts update via ReaPack.
-
-## Historical known issue: Apple Silicon Repair (2.3.0.6/2.3.0.7)
-This issue applied to the old `2.3.0.6`/`2.3.0.7` releases and is fixed in current versions (`2.3.1.0` introduced a proper online Repair; `2.3.1.1` ships the portable arm64 FFmpeg/ffprobe payload in the bundled Apple Silicon package).
-
-On those old releases, Setup → Repair on Apple Silicon required the bundled payload. If Repair failed with `apple_silicon_requires_bundled_payload` (or a numpy/numba conflict), the workaround was:
-1. Download `STEMwerk-2.3.0.6-bundled-apple-silicon.pkg` from the [2.3.0.6 release page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.3.0.6).
-2. Install that pkg FIRST.
-3. Then run `STEMwerk: Setup` → Repair in REAPER.
-4. Afterwards, let ReaPack update you to `2.3.0.7`.
-
-On `2.3.0.6`/`2.3.0.7`, installing the small `STEMwerk-2.3.0.6.pkg` over a bundled install removed the bundled payload. A proper online Repair (no bundled payload needed) shipped in `2.3.1.0`.
 
 ## Platform screenshots
 ### Windows
@@ -108,19 +69,14 @@ On `2.3.0.6`/`2.3.0.7`, installing the small `STEMwerk-2.3.0.6.pkg` over a bundl
 ![STEMwerk 2.3 macOS Kit Split](docs/assets/stemwerk-2.3-macos-kit-split.png)
 
 ## Features
-- Stem separation for vocals, drums, bass, other, and drum-kit workflows
-- Time selection and per-item workflows for multi-item tracks
-- New-tracks or in-place replacement as takes
-- Presets for quick workflows
-- Batch and multi-track processing queue
-- Device selection with CPU and GPU fallback
-- Local-first processing with transparent logs
-
-## Who is this for?
-- Producers and remixers who need quick stems without leaving REAPER
-- Editors and podcasters cleaning dialog or music beds
-- Sound designers and educators building isolated parts
-- Anyone who wants a fast local stem workflow
+- Works on selected items, selected tracks or a time selection
+- Stems on new tracks, in a folder, or in place as takes
+- Presets such as Karaoke, and a toolbar button for every workflow
+- A queue for several items or tracks
+- A choice between the graphics card and the processor
+- Two looks: the calm REAPER Native and the colorful flarkAUDIO Visual
+- English, Dutch and German, with a Help window in each
+- A Support Bundle for bug reports, without audio, your user name or song titles
 
 ## Requirements
 - 64-bit REAPER
@@ -128,15 +84,16 @@ On `2.3.0.6`/`2.3.0.7`, installing the small `STEMwerk-2.3.0.6.pkg` over a bundl
 - Internet access is recommended for first-time setup, runtime/package installation, and first model download
 - Enough free disk space for runtime files, package cache, temporary files, model cache, and output stems
 
-Recommended free space:
-- Windows standard installer: at least 8 GB free during first setup
-- Windows NVIDIA CUDA and Linux ROCm setups may need more
-- Bundled installers include Python and FFmpeg, but can still require backend package and model downloads
-- Large offline allmodels installers need additional free space for the installer itself, extracted assets, cache, and output stems
+Free disk space for a first installation:
+- Windows with an NVIDIA card and all components: about 19 GB; Stem Split alone needs about 11 GB
+- Other systems: at least 8 GB; Linux with ROCm may need more
+- The bundled installers include Python and FFmpeg, but still download the other packages and the models
 
-### GPU compatibility and tested hardware (2.3.1.3)
+### GPU compatibility and tested hardware
 
 STEMwerk supports CPU processing on the platforms listed below. GPU acceleration depends on the operating system, driver, installed runtime and selected separation method. **This is a tested-hardware reference, not an exhaustive GPU certification list**; supported backend does not mean that every GPU model and every workflow has been validated.
+
+Vocals HQ and Vocals De-Reverb ask the most. They use the graphics card with NVIDIA from 6 GB and with a Radeon RX from 12 GB. Otherwise they use the processor, which can take up to an hour for three minutes of music. The two have not been tried on RTX 50-series yet.
 
 | Platform | Backend | Named hardware with validation evidence | Scope / qualification |
 |---|---|---|---|
@@ -199,11 +156,6 @@ Windows installer note: the installer copies the REAPER script payload to `%APPD
 
 Linux `.deb`, `.rpm` and Arch packages are not part of the published `2.4.0.0` asset set; the AppImage is the Linux release asset.
 
-### Historical 2.3.1.0 / 2.3.1.1 artifact evidence
-The repository retains the previous `2.3.1.0`, `2.3.1.1`, and `2.3.1.2` cross-platform artifact names and checksum inventory as historical release evidence. They are not the current `2.3.1.3` release assets.
-
-GitHub also provides automatic source archives (`.zip` / `.tar.gz`) on the release page, but those are not the recommended end-user downloads.
-
 ### Large offline allmodels installers (separate / optional)
 These large offline/full installers deliberately remain on the `2.3.0.0` line and are not rebuilt for hotfix releases. They remain available separately for users who specifically want the larger offline allmodels installers with bundled runtime/model payloads. They are not part of the current `2.3.1.3` main-artifact matrix; the current bundled Apple Silicon package is runtime-only and contains no models.
 
@@ -226,7 +178,7 @@ Approximate model-cache downloads:
 - `Fast` (`htdemucs`): about 84 MB
 - `Quality` (`htdemucs_ft`): about 337 MB
 - `6-Stem` (`htdemucs_6s`): about 55 MB
-- Kit Split (DrumSep) models are handled by the separate DrumSep runtime and model setup and can require additional downloads.
+- Kit Split, Vocals HQ and Vocals De-Reverb each have their own model. Setup shows the size before it downloads.
 
 Bundled installers include Python + FFmpeg, but not necessarily every backend package and model cache. Large offline/allmodels installers are separate assets for users who need more complete offline model payloads.
 
@@ -329,3 +281,77 @@ Internal or troubleshooting content:
 - Check the STEMwerk logs shown by the setup/runtime flow to identify the failing step.
 - CPU is the safest fallback path if CUDA, DirectML, ROCm, or MPS is unavailable on your machine.
 - On Windows, if bootstrap or runtime files are missing, rerun the installer first and then rerun `STEMwerk: Setup`.
+
+## Thank you
+
+STEMwerk stands on the work of others: **Demucs** by Alexandre Défossez and Meta AI, the **DrumSep** model by aufr33 and jarredou, the **Vocals HQ** model by ViperX, the **Reverb HQ** model by FoxJoy, **Ultimate Vocal Remover** by Anjok07, aufr33 and contributors, and **python-audio-separator** by Andrew Beveridge. The models remain the work of their authors, under their own terms.
+
+Questions or ideas? Join the [topic on the REAPER forum](https://forum.cockos.com/showthread.php?t=308112) or [open an issue](https://github.com/flarkflarkflark/STEMwerk-reaper/issues).
+
+# Older releases
+
+## Historical: what was new in 2.3.1.3
+
+- Windows Setup/Repair and Rebuild requests launched from inside REAPER now hand off safely instead of attempting repair work in the REAPER process.
+- On Linux AMD Radeon RX 6700-series (Navi 22 / `gfx1031`) GPUs, the ROCm compatibility override now reaches single-item workers as well as multi-item processing. This is a compatibility workaround, not an AMD-officially-supported ROCm configuration.
+- DrumSep runtime verification now allows up to 120 seconds, avoiding false setup failures on slow but healthy startup.
+- An explicit CPU choice for Windows NVIDIA DrumSep and Kit Split is preserved end to end instead of being redirected back to CUDA.
+- The bundled Windows installer now downloads the pinned FFmpeg archive through the stable release-asset URL, restoring reproducible fresh builds.
+
+### Installer interface improvements
+
+- **Windows installer:** Refreshed the welcome and finish pages, with native light/dark theme support, theme-aware text and consistent STEMwerk wizard artwork in both appearances.
+- **macOS PKG installers:** Added STEMwerk artwork to the native installer window, with dedicated branding validation.
+
+### Related issue context
+
+- **#127 (Drum Kit Separation Fail):** The DrumSep runtime verification timeout was increased to 120 seconds to reduce false failures on slow but healthy startups. A final retest on the reporter's machine is still pending; the entire issue is not claimed resolved.
+- **#118 (Windows NVIDIA/Blackwell):** CUDA runtime compatibility was addressed in 2.3.1.2 and remains included in 2.3.1.3. See the historical section below.
+
+## Historical: what was new in 2.3.1.2
+Windows NVIDIA Blackwell (RTX 50-series) hotfix (issue #118):
+- The Windows CUDA backend now installs `torch==2.7.1+cu128` / `torchvision==0.22.1+cu128` / `torchaudio==2.7.1+cu128` (previously `2.4.1+cu121`), adding the compiled kernels Blackwell (sm_120) GPUs need. Validated on real Blackwell hardware and on this line's regression machine (RTX 3060, sm_86); Windows CPU and DirectML keep their existing, independently-pinned torch stacks.
+- The separate Drum Kit Split (DrumSep) CUDA runtime is migrated the same way, independently of Normal Stems.
+- Setup/Repair now detects an existing `2.3.1.1`-era cu121 install and rebuilds it to the matched cu128 stack automatically; an already-correct cu128 runtime is verified and left alone instead of being reinstalled on every Repair.
+- CUDA readiness verification now launches a real kernel (not just `torch.cuda.is_available()`), so a stale or broken CUDA runtime is caught and repaired before a separation run starts instead of failing partway through.
+- A CUDA architecture/kernel failure is now classified and surfaced as such, instead of falling through as a generic error or being confused with a model-download/network failure.
+- Fixed an offline Drum Kit Split NVIDIA payload defect where both `onnxruntime` and `onnxruntime-gpu` could be requested together, which could silently leave CUDA acceleration unavailable.
+
+DrumSep / Kit Split correctness fixes (all platforms):
+- UVR-equivalent DrumSep MDXC reconstruction: forensic A/B testing against real UVR 5.6.0 output (byte-identical checkpoint, YAML config, source audio, and settings) found the DrumSep MDXC path (the Jarredou MDX23C model) diverged meaningfully only on the Snare stem. Reproducing UVR's own chunk-building and accumulation strategy for that path closes the gap: Snare correlation against real UVR output moves from 0.68 to 0.9998, verified on real CUDA hardware through both the direct helper CLI and the production Direct Kit / Kit Split entrypoints.
+- DrumSep no longer pre-attenuates already near-full-scale source audio before separation: `normalization_threshold` is now explicitly set to `1.0` (audio-separator's previous default of `0.9` discarded headroom with no clipping-prevention benefit), matching UVR's own default of no output-level renormalization.
+- macOS DrumSep now always routes through the same UVR-equivalent MDXC reconstruction used on Windows/Linux, instead of a legacy direct-demix path that bypassed it.
+- Kit Split (Drum Kit extraction) now identifies each separator output by the generator's own stem token instead of substring-matching the output filename, so a source file whose name happens to contain a stem-like word can no longer be misclassified.
+- A stem-amplification default that silently drifted across audio-separator versions (`0.6` on macOS's bundled `0.23.0`, `0.0` on Windows/Linux's `0.34.1`) is now explicitly disabled everywhere, version-neutrally, so naturally-quiet DrumSep stems (Toms/Ride/Crash) are no longer force-amplified on macOS while Windows/Linux left them untouched.
+
+## Historical: what was new in 2.3.0.6 / 2.3.0.7
+2.3.0.6 (narrow corrective release on the official 2.3.0.4 line):
+- Intel Mac Drum Kit Split crash fixed; when a kit split genuinely cannot run, STEMwerk now fails with a safe, explicit message instead of crashing.
+- DrumSep / Direct Kit checkpoint resolution fixed: the audio-separator catalog checkpoint resolves to the managed canonical checkpoint and configuration; no more processing-time checkpoint alias copies.
+- Verify / Check-only is strictly read-only and no longer writes to your settings.
+- Auto device selection on GPU-less machines now selects the best available device instead of silently failing.
+- Runtime verification imports NumPy and Numba and runs a compiled Numba JIT probe; the macOS constraints pin NumPy 1.26.4 as the numba-compatible combination.
+- Apple Silicon Repair safety: Repair verifies the complete bundled recovery payload before any `.venv` rebuild cleanup; a bundled Apple Silicon installer ships as a `2.3.0.6` release asset.
+- Support bundle diagnostics now include current runs, current-session evidence, and policy events.
+- Various i18n corrections (including restored German umlauts).
+
+2.3.0.7 (ReaPack distribution hotfix):
+- Fixes ReaPack installs on Linux (managed Python 3.12) failing Setup/Repair with `audio_separator_install_failed`: the managed diffq wheel was missing from the ReaPack package.
+- Recovery on Linux: update via ReaPack, then run `STEMwerk: Setup` → Repair once.
+- No new installer assets — the `2.3.0.6` packages and checksums remain current; scripts update via ReaPack.
+
+## Historical known issue: Apple Silicon Repair (2.3.0.6/2.3.0.7)
+This issue applied to the old `2.3.0.6`/`2.3.0.7` releases and is fixed in current versions (`2.3.1.0` introduced a proper online Repair; `2.3.1.1` ships the portable arm64 FFmpeg/ffprobe payload in the bundled Apple Silicon package).
+
+On those old releases, Setup → Repair on Apple Silicon required the bundled payload. If Repair failed with `apple_silicon_requires_bundled_payload` (or a numpy/numba conflict), the workaround was:
+1. Download `STEMwerk-2.3.0.6-bundled-apple-silicon.pkg` from the [2.3.0.6 release page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.3.0.6).
+2. Install that pkg FIRST.
+3. Then run `STEMwerk: Setup` → Repair in REAPER.
+4. Afterwards, let ReaPack update you to `2.3.0.7`.
+
+On `2.3.0.6`/`2.3.0.7`, installing the small `STEMwerk-2.3.0.6.pkg` over a bundled install removed the bundled payload. A proper online Repair (no bundled payload needed) shipped in `2.3.1.0`.
+
+## Historical 2.3.1.0 / 2.3.1.1 artifact evidence
+The repository retains the previous `2.3.1.0`, `2.3.1.1`, and `2.3.1.2` cross-platform artifact names and checksum inventory as historical release evidence. They are not the current `2.3.1.3` release assets.
+
+GitHub also provides automatic source archives (`.zip` / `.tar.gz`) on the release page, but those are not the recommended end-user downloads.
