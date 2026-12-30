@@ -1,4 +1,8 @@
 """Managed, ABI/platform/index-keyed shared wheel cache for STEMwerk environments."""
+
+# Setup may start on the Python 3.9 of Apple, before STEMwerk has its own Python.
+from __future__ import annotations
+
 import argparse
 import base64
 import contextlib

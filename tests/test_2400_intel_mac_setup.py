@@ -3,6 +3,7 @@
 RC3 on a MacBook Pro 11,2 (30 December 2026) showed a note about Windows there, never checked
 anything and handed over to the old Setup menu.
 """
+import ast
 import os
 import shutil
 import subprocess
@@ -204,3 +205,24 @@ def test_a_mac_never_reads_about_windows():
     text = (ROOT / "i18n/languages.lua").read_text(encoding="utf-8")
     lines = [line for line in text.splitlines() if "components_mac_first_install =" in line]
     assert len(lines) == 3 and not any("Windows" in line for line in lines)
+
+
+@pytest.mark.parametrize("name", ["stemwerk_component_setup.py", "stemwerk_wheel_cache.py", "stemwerk_model_provision.py",
+                                  "stemwerk_drum_identity.py"])
+def test_setup_starts_on_the_python_of_apple(name):
+    """/usr/bin/python3 is 3.9: a new Mac installation has no other Python when the screen opens.
+
+    RC3 stopped there, also on Apple Silicon: "unsupported operand type(s) for |" in the wheel cache.
+    """
+    tree = ast.parse((INTERNAL / name).read_text(encoding="utf-8"), feature_version=(3, 9))
+    if any(isinstance(node, ast.ImportFrom) and node.module == "__future__" for node in tree.body):
+        return
+    notes = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arguments = node.args
+            notes += [item.annotation for item in arguments.posonlyargs + arguments.args + arguments.kwonlyargs]
+            notes.append(node.returns)
+        elif isinstance(node, ast.AnnAssign):
+            notes.append(node.annotation)
+    assert not any(isinstance(part, ast.BitOr) for note in notes if note for part in ast.walk(note))
