@@ -75,7 +75,6 @@ for _, n in ipairs({ "applyPresetKaraoke", "applyPresetVocalsOnly", "applyPreset
   _G[n] = function() calls[#calls + 1] = n .. ":" .. ((STEMS == STANDARD) and "standard" or "plus") end
 end
 DEVICE_RUNTIME = {
-  keepChosenDevice = function(check) return check() end,
   applyLastKnownDevices = function() calls[#calls + 1] = "last_known"; RUNTIME_PLUS_DEVICES = ARGS.known and PLUS_LIST or nil end,
   refreshRuntimeDevices = function() calls[#calls + 1] = "asked"; RUNTIME_PLUS_DEVICES = PLUS_LIST end,
   startRuntimeDeviceProbeAsync = function() calls[#calls + 1] = "late" end,

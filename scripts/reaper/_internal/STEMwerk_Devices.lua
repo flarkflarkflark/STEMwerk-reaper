@@ -506,7 +506,103 @@ local function filterExplicitMpsDevices(devices, envJson)
     return filtered
 end
 
+-- The device the user chose, kept apart from SETTINGS.device: reading a list of devices replaces a
+-- setting that is not in it, and a number alone does not say which card it was. With two cards
+-- "directml:0" becomes "directml" when one is gone, and that is the other card.
+local function isCard(id)
+    id = tostring(id or ""):lower()
+    return id ~= "" and id ~= "auto" and id ~= "cpu"
+end
+
+-- "rtx 3060", "9070 xt" or "780m"; empty for a name that does not tell which card it is.
+local function cardModel(name)
+    name = tostring(name or ""):lower()
+    if name:match("^directml") then return "" end
+    local number, suffix = name:match("(%d%d%d+m?)%s*(%a*)")
+    if not number then return "" end
+    return (suffix == "xt" or suffix == "xtx" or suffix == "ti" or suffix == "super") and (number .. " " .. suffix) or number
+end
+
+local function chosenDevice()
+    local stored = reaper and reaper.GetExtState and reaper.GetExtState("STEMwerk", "chosen_device") or ""
+    local id, name = tostring(stored):match("^([^|]+)|(.*)$")
+    return id, name or ""
+end
+
+function DEVICE_RUNTIME.rememberChosenDevice(id, name)
+    if reaper and reaper.SetExtState then
+        reaper.SetExtState("STEMwerk", "chosen_device", tostring(id) .. "|" .. tostring(name or ""):gsub("[|\r\n]", " "), true)
+    end
+end
+
+-- A choice of an earlier version has no record yet.
+local function rememberEarlierChoice()
+    if not chosenDevice() and SETTINGS and isCard(SETTINGS.device) then
+        DEVICE_RUNTIME.rememberChosenDevice(SETTINGS.device, "")
+    end
+end
+
+-- The chosen card in a list: the same number with a name that does not contradict it, or the same
+-- card under another number. nil when it is not there.
+function DEVICE_RUNTIME.findChosenDevice(list)
+    local id, name = chosenDevice()
+    if not id or not isCard(id) then return nil end
+    id = id:lower()
+    local kind, number = id:match("^(%a+):?(%d*)$")
+    local model = cardModel(name)
+    local function fits(dev)
+        local other = cardModel(dev.fullName or dev.name)
+        return model == "" or other == "" or model == other
+    end
+    for _, dev in ipairs(list or {}) do
+        if tostring(dev.id or ""):lower() == id and fits(dev) then return dev end
+    end
+    for _, dev in ipairs(list or {}) do
+        local devId = tostring(dev.id or ""):lower()
+        if kind and devId:match("^(%a+)") == kind then
+            if model ~= "" and cardModel(dev.fullName or dev.name) == model then return dev end
+            -- "cuda" and "cuda:0" are two names for the first card.
+            if fits(dev) and ((number == "" and devId:match(":0$")) or (number == "0" and devId == kind)) then return dev end
+        end
+    end
+    return nil
+end
+
+-- After reading a list: back to the chosen card when it is there, never to another one.
+function DEVICE_RUNTIME.followChosenDevice(list)
+    if not (SETTINGS and isCard((chosenDevice()))) then return end
+    local dev = DEVICE_RUNTIME.findChosenDevice(list)
+    if dev then
+        local name = dev.fullName or dev.name
+        if cardModel(name) == "" then name = select(2, chosenDevice()) end
+        DEVICE_RUNTIME.rememberChosenDevice(dev.id, name)
+    end
+    local device = dev and dev.id or (isCard(SETTINGS.device) and "auto" or SETTINGS.device)
+    if SETTINGS.device ~= device then
+        SETTINGS.device = device
+        if saveSettings then saveSettings() end
+    end
+end
+
+-- Before a run: the name of a chosen card that is not there, or nil. Direct Kit has its own runtime
+-- with its own list of devices, so there only a contradiction counts.
+function DEVICE_RUNTIME.missingChosenDevice(direct)
+    rememberEarlierChoice()
+    local id, name = chosenDevice()
+    if not isCard(id) then return nil end
+    if not direct or OS == "macOS" then
+        DEVICE_RUNTIME.refreshRuntimeDevicesForRun(id)
+        if DEVICE_RUNTIME.findChosenDevice(RUNTIME_DEVICES) then return nil end
+    elseif isCard(SETTINGS.device) then
+        local known = false
+        for _, dev in ipairs(RUNTIME_DEVICES or {}) do known = known or dev.id == id end
+        if not known or DEVICE_RUNTIME.findChosenDevice(RUNTIME_DEVICES) then return nil end
+    end
+    return name ~= "" and name or id
+end
+
 function DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, now, opts)
+    rememberEarlierChoice()
     now = now or os.time()
     opts = opts or {}
     local skipQuickBench = (OS == "Windows") and (opts.skipQuickBench == true)
@@ -740,6 +836,7 @@ function DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, now, opt
             if saveSettings then saveSettings() end
         end
     end
+    DEVICE_RUNTIME.followChosenDevice(RUNTIME_DEVICES)
     return true
 end
 
@@ -1105,24 +1202,6 @@ end
 -- done when no recent check covers the chosen device. The worker checks the device itself as well
 -- and refuses to continue on the CPU when a chosen graphics card is gone.
 function DEVICE_RUNTIME.refreshRuntimeDevicesForRun(requestedDevice)
-    return DEVICE_RUNTIME.keepChosenDevice(function() return DEVICE_RUNTIME.checkDevicesForRun(requestedDevice) end)
-end
-
--- Reading the list of devices replaces a chosen device that is not in it. The dialog shows that,
--- but a toolbar button has no dialog: the first click was refused, and the second one then ran on
--- the CPU without a word. So the choice stays until the user makes another one.
-function DEVICE_RUNTIME.keepChosenDevice(check)
-    local chosen = SETTINGS and SETTINGS.device
-    local result = check()
-    local id = string.lower(tostring(chosen or ""))
-    if id ~= "" and id ~= "auto" and id ~= "cpu" and SETTINGS.device ~= chosen then
-        SETTINGS.device = chosen
-        if saveSettings then saveSettings() end
-    end
-    return result
-end
-
-function DEVICE_RUNTIME.checkDevicesForRun(requestedDevice)
     local request = string.lower(tostring(requestedDevice or ""))
     if request == "cpu" then return false end
     if DEVICE_RUNTIME.applyFreshDeviceProbeCache({ skipQuickBench = true }) then
@@ -1145,6 +1224,7 @@ function DEVICE_RUNTIME.refreshRuntimeDevices(force)
     if not force and DEVICE_RUNTIME.applyCachedRuntimeDevices() then
         return
     end
+    rememberEarlierChoice()
 
     debugLog("=== Device probe: refreshRuntimeDevices() ===")
     debugLog("  PYTHON_PATH=" .. tostring(PYTHON_PATH))
@@ -1412,6 +1492,7 @@ if env.get('directml_possible'):
         SETTINGS.device = "auto"
         saveSettings()
     end
+    DEVICE_RUNTIME.followChosenDevice(RUNTIME_DEVICES)
 end
 
 function DEVICE_RUNTIME.applyCachedRuntimeDevices(opts)
@@ -1542,16 +1623,13 @@ function DEVICE_RUNTIME.normalizeRequestedDeviceForRuntime(requestedDevice)
     if req == "directml" then
         return firstNumbered("directml") or (hasId("directml") and "directml") or req
     end
-    if req:match("^directml:%d+$") then
-        return (hasId("directml") and "directml") or firstNumbered("directml") or req
-    end
+    -- A number that is not in the list is passed on as it is: the worker refuses it.
+    if req == "directml:0" then return hasId("directml") and "directml" or req end
 
     if req == "cuda" then
         return firstNumbered("cuda") or (hasId("cuda") and "cuda") or req
     end
-    if req:match("^cuda:%d+$") then
-        return firstNumbered("cuda") or (hasId("cuda") and "cuda") or req
-    end
+    if req == "cuda:0" then return hasId("cuda") and "cuda" or req end
 
     return req
 end

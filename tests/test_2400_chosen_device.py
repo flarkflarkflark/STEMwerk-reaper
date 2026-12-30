@@ -145,32 +145,178 @@ def test_items_are_counted_on_their_own_track():
 end""") == "T [1/2] T [2/2] T [1/2] T [2/2]"
 
 
-@pytest.mark.parametrize("chosen, saved", [("cuda:0", "cuda:0"), ("mps", "mps"), ("directml:0", "directml:0"),
-                                           ("auto", "auto"), ("cpu", "cpu")])
-@pytest.mark.parametrize("found", ["nil", '{ { id = "auto" }, { id = "cpu", name = "CPU", type = "cpu" } }'])
-def test_a_second_click_on_a_toolbar_button_still_asks_for_the_chosen_card(tmp_path, chosen, saved, found):
-    """The list of devices replaced the setting, so only the first click was refused."""
+HEAD = """
+debugLog = function() end
+local ext, stored = {}, nil
+reaper = { GetExtState = function(_, k) return ext[k] or "" end, SetExtState = function(_, k, v) ext[k] = v end }
+isGpuLikeDevice = function(d) return d.type == "cuda" or d.type == "directml" or d.type == "mps" end
+buildRuntimeGpuUiLabel = function(d) return d.name end
+saveSettings = function() stored = SETTINGS.device end
+local function card(id, name) return { id = id, name = name, type = id:match("^%a+") } end
+"""
+
+
+def scenario(tmp_path, body, os_name="Windows", arch="x86_64"):
     path = tmp_path / "devices.lua"
     path.write_text(DEVICES, encoding="utf-8")
-    code = f"""
-OS, ARCH = "Linux", "x86_64"
-debugLog = function() end
-SETTINGS = {{ device = "{chosen}" }}
-local stored = "{chosen}"
-saveSettings = function() stored = SETTINGS.device end
-isGpuLikeDevice = function() return false end
+    return lua(f"""OS, ARCH = "{os_name}", "{arch}"
+{HEAD}
 local D = dofile("{path}")
 D.configure({{ OS = OS, ARCH = ARCH, PATH_SEP = "/", getHome = function() return "{tmp_path}" end,
-  debugLog = debugLog, T = function(k) return k end, DEVICES = {{}} }})
+  T = function(k) return k end, DEVICES = {{}} }})
+local found = {{}}
 D.applyFreshDeviceProbeCache = function() return false end
-D.refreshRuntimeDevices = function() D.applyRuntimeDevicesFromParsed({found}, nil, 1, {{ skipQuickBench = true }}) end
-for click = 1, 2 do
-  D.refreshRuntimeDevicesForRun(SETTINGS.device)
-  print(SETTINGS.device, stored)
+D.refreshRuntimeDevices = function()
+  local list = nil
+  if found then list = {{}} for i, d in ipairs(found) do list[i] = card(d.id, d.name) end end
+  D.applyRuntimeDevicesFromParsed(list, '{{"mps_available": true}}', 1, {{ skipQuickBench = true }})
 end
-SETTINGS.device = "{chosen}"
-D.refreshRuntimeDevices()
-print(SETTINGS.device)"""
-    words = lua(code).split()
-    assert words[:4] == [saved] * 4
-    assert words[4] == ("cpu" if chosen == "cpu" else "cpu" if chosen == "mps" and found != "nil" else "auto")
+{body}""").split("\n")
+
+
+BOTH = '{ card("directml:0", "AMD Radeon RX 9070"), card("directml:1", "AMD Radeon 780M Graphics") }'
+
+
+@pytest.mark.parametrize("chosen, name, now, device", [
+    # two cards, and one of them is gone: the other one gets the name "directml"
+    ("directml:0", "AMD Radeon RX 9070", '{ card("directml", "AMD Radeon 780M Graphics") }', None),
+    ("directml:1", "AMD Radeon 780M Graphics", '{ card("directml", "AMD Radeon RX 9070") }', None),
+    ("directml:0", "AMD Radeon RX 9070", '{ card("directml", "AMD Radeon RX 9070") }', "directml"),
+    ("directml", "AMD Radeon 780M Graphics", BOTH, "directml:1"),  # the same card, another number
+    ("directml:1", "AMD Radeon 780M Graphics", BOTH, "directml:1"),
+    ("cuda:1", "NVIDIA GeForce RTX 3060", '{ card("cuda:0", "NVIDIA GeForce RTX 4090") }', None),
+    ("cuda:0", "NVIDIA GeForce RTX 3060", '{ card("cuda:0", "NVIDIA GeForce RTX 4090") }', None),
+    ("cuda:0", "AMD Radeon RX 9070", '{ card("cuda:0", "AMD Radeon RX 9070 XT") }', None),
+    ("cuda:0", "AMD Radeon RX 9070", "{}", None),
+    ("cuda:0", "AMD Radeon RX 9070", "nil", None),  # the check itself failed
+    # a name that says nothing is no reason to refuse
+    ("directml:0", "AMD Radeon RX 9070", '{ card("directml", "DirectML GPU 0") }', "directml"),
+    ("cuda:0", "", '{ card("cuda:0", "NVIDIA GeForce RTX 3060 Laptop GPU") }', "cuda:0"),
+    ("directml:1", "", '{ card("directml", "AMD Radeon RX 9070") }', None),  # a choice of an earlier version
+])
+def test_a_run_needs_the_very_card_that_was_chosen(tmp_path, chosen, name, now, device):
+    """Each run is a click on a toolbar button: also the second one is refused, and nothing is changed for good."""
+    os_name = "Windows" if chosen.startswith("directml") else "Linux"
+    remember = f'D.rememberChosenDevice("{chosen}", "{name}")' if name else ""
+    out = scenario(tmp_path, f"""SETTINGS = {{ device = "{chosen}" }}
+{remember}
+found = {now}
+for click = 1, 2 do local missing = D.missingChosenDevice(false); print(missing and "missing" or SETTINGS.device) end
+D.missingChosenDevice(false)
+found = {{ card("{chosen}", "{name}") }}
+print(D.missingChosenDevice(false) and "missing" or SETTINGS.device)""", os_name)
+    assert out[:2] == [device or "missing"] * 2
+    if device is None:
+        assert out[2] == chosen  # connected again: it is used again
+
+
+@pytest.mark.parametrize("choice", ["auto", "cpu"])
+def test_auto_and_cpu_never_stop_a_run(tmp_path, choice):
+    assert scenario(tmp_path, f"""SETTINGS = {{ device = "{choice}" }}
+D.rememberChosenDevice("{choice}", "x")
+found = nil
+print(D.missingChosenDevice(false), SETTINGS.device)""") == [f"nil\t{choice}"]
+
+
+def test_a_new_choice_ends_the_refusal(tmp_path):
+    assert scenario(tmp_path, """SETTINGS = { device = "directml:0" }
+D.rememberChosenDevice("directml:0", "AMD Radeon RX 9070")
+print(D.missingChosenDevice(false))
+D.rememberChosenDevice("auto", "Auto")
+print(D.missingChosenDevice(false))""") == ["AMD Radeon RX 9070", "nil"]
+
+
+def test_direct_kit_goes_by_its_own_list_unless_the_card_is_another_one(tmp_path):
+    out = scenario(tmp_path, """SETTINGS = { device = "cuda:0" }
+D.rememberChosenDevice("cuda:0", "AMD Radeon RX 9070")
+print(D.missingChosenDevice(true))
+RUNTIME_DEVICES = { { id = "cpu" } }
+print(D.missingChosenDevice(true))
+RUNTIME_DEVICES = { card("cuda:0", "AMD Radeon 780M Graphics") }
+print(D.missingChosenDevice(true))
+RUNTIME_DEVICES = { card("cuda:0", "AMD Radeon RX 9070") }
+print(D.missingChosenDevice(true))
+SETTINGS.device = "auto"
+print(D.missingChosenDevice(true))""", "Linux")
+    assert out == ["nil", "nil", "AMD Radeon RX 9070", "nil", "AMD Radeon RX 9070"]
+
+
+@pytest.mark.parametrize("requested, present, sent", [
+    ("directml:1", "directml", "directml:1"), ("directml:0", "directml", "directml"),
+    ("directml:1", "directml:0", "directml:1"), ("directml", "directml:0", "directml:0"),
+    ("cuda:1", "cuda:0", "cuda:1"), ("cuda:0", "cuda:0", "cuda:0"), ("cuda", "cuda:0", "cuda:0"),
+])
+def test_the_worker_gets_the_number_that_was_chosen(tmp_path, requested, present, sent):
+    assert scenario(tmp_path, f"""SETTINGS = {{ device = "auto" }}
+RUNTIME_DEVICES = {{ card("{present}", "x") }}
+print(D.normalizeRequestedDeviceForRuntime("{requested}"))""") == [sent]
+
+
+@pytest.mark.parametrize("requested, effective, other", [
+    ("cuda:1", "cuda:0", True), ("directml:1", "directml", True), ("directml:0", "directml:1", True),
+    ("cuda:0", "cpu", True), ("mps", "cpu", True), ("directml:0", "directml", False), ("cuda:1", "cuda:1", False),
+    ("cuda", "cuda:0", False), ("directml", "directml:0", False), ("auto", "cuda:1", False), ("cpu", "cpu", False),
+])
+def test_the_worker_refuses_another_card(requested, effective, other):
+    assert _load_audio_separator_process_module()._is_another_device(requested, effective) is other
+
+
+def test_kit_split_refuses_another_card_in_its_first_stage(tmp_path, monkeypatch, capsys):
+    code, calls = run_worker(tmp_path, monkeypatch, "dks_extract", "cuda:1", "cuda:0|Other card")
+    assert code != 0 and calls == []
+
+
+@pytest.mark.parametrize("device, requested, variable, value", [
+    ("cuda", "cuda:1", "CUDA_VISIBLE_DEVICES", "1"), ("rocm", "cuda:1", "HIP_VISIBLE_DEVICES", "1"),
+    ("cuda", "cuda:0", "CUDA_VISIBLE_DEVICES", None), ("rocm", "auto", "HIP_VISIBLE_DEVICES", None),
+    ("cpu", "cpu", "CUDA_VISIBLE_DEVICES", ""),
+])
+def test_the_drum_helper_sees_only_a_second_card_that_was_chosen(tmp_path, monkeypatch, device, requested, variable, value):
+    module = _load_audio_separator_process_module()
+    seen = {}
+    monkeypatch.setattr(module, "_emit_drumsep_subprocess_env_diagnostics", lambda _diag: None)
+    real = module.build_drumsep_subprocess_env
+
+    def build(*args):
+        env, diag = real(*args)
+        seen["env"] = env
+        return env, diag
+
+    monkeypatch.setattr(module, "build_drumsep_subprocess_env", build)
+    monkeypatch.setattr(module, "_drumsep_launcher_path", lambda: tmp_path / "missing.py")
+    ok, _, reason, _ = module._run_direct_dks_drumsep_helper(
+        tmp_path / "in.wav", tmp_path, str(tmp_path), Path("/rt/bin/python"), "m", "m",
+        device=device, requested_device=requested)
+    assert not ok and reason == "drumsep_helper_failed"
+    assert seen["env"].get(variable) == value
+
+
+def test_the_run_is_stopped_before_anything_is_read_or_written():
+    body = MAIN[MAIN.index("function runSeparationWorkflow("):]
+    stop = body.index("DEVICE_RUNTIME.missingChosenDevice(isDirectDKS)")
+    assert stop < body.index("getComponentReadiness") and "not plusSpec and" in body[stop - 40:stop]
+    for name in ("i18n/languages.lua", "scripts/reaper/i18n/languages.lua"):
+        assert (ROOT / name).read_text(encoding="utf-8").count("chosen_device_missing = ") == 3
+
+
+@pytest.mark.parametrize("found, missing", [('{ card("mps", "Apple MPS") }', False), ("{}", True)])
+def test_a_chosen_mps_is_kept_or_refused(tmp_path, found, missing):
+    out = scenario(tmp_path, f"""SETTINGS = {{ device = "mps" }}
+D.rememberChosenDevice("mps", "Apple MPS")
+found = {found}
+print(D.missingChosenDevice(true), SETTINGS.device)
+print(D.missingChosenDevice(false), SETTINGS.device)""", "macOS", "arm64")
+    assert [line.startswith("Apple MPS") for line in out] == [missing] * 2
+    if not missing:
+        assert out == ["nil\tmps"] * 2
+
+
+def test_the_documents_name_what_was_tested():
+    readme, notes = ((ROOT / name).read_text(encoding="utf-8") for name in ("README.md", "docs/RELEASE_2.4.0.0.md"))
+    for text in (readme, notes):
+        assert "brew install ffmpeg" in text and "not signed or notarized" in text
+        assert "15.7.9" in text and "26.7.3" in text and "RTX 3060 Laptop" in text
+    for language in ("", ".nl", ".de"):
+        guide = (ROOT / f"installer/windows/STEMwerk_Windows_Setup_Guide{language}.md").read_text(encoding="utf-8-sig")
+        section = guide[guide.index("Vocals De-Reverb\n\n- "):]
+        assert section.index("NVIDIA: ") < section.index("6 GB") < section.index("RTX 3060 Laptop")

@@ -11015,7 +11015,11 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
     end
     local requestedDevice = tostring(SETTINGS.device or "")
     local explicitNvidia = managedNvidia and (requestedDevice == "cuda" or requestedDevice:match("^cuda:%d+$"))
-    if not selectedDeviceValid and not explicitNvidia then
+    local chosen = DEVICE_RUNTIME.findChosenDevice(deviceList)
+    if chosen and SETTINGS.device ~= chosen.id then
+        SETTINGS.device = chosen.id
+        if saveSettings then saveSettings() end
+    elseif not selectedDeviceValid and not explicitNvidia then
         SETTINGS.device = directDksRoute and "auto" or "cpu"
         if saveSettings then saveSettings() end
     end
@@ -11341,6 +11345,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         -- Fit adapter names before drawing them so the model number stays visible.
         if drawRadio(col4X, deviceY, SETTINGS.device == device.id, label, nil, deviceBoxW, nil, nil, deviceFont(label), true) then
             SETTINGS.device = device.id
+            DEVICE_RUNTIME.rememberChosenDevice(device.id, device.fullName or device.name)
             saveSettings()
         end
         local descKey = deviceDescKeys[device.id] or "device_auto_desc"
@@ -25806,6 +25811,16 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
     if workflowSourceState ~= "" then
         reaper.DeleteExtState(EXT_SECTION, "active_workflow_source", false)
     end
+    -- A chosen card that is gone stops the run until the user chooses again. Vocals HQ and
+    -- Vocals De-Reverb keep a device of their own and check it themselves.
+    local missingDevice = not plusSpec and DEVICE_RUNTIME.missingChosenDevice(isDirectDKS)
+    if missingDevice then
+        ACTIVE_RUN_CONFIG, PROCESS_SELECTION_SNAPSHOT = nil, nil
+        isProcessingActive = false
+        showMessage(T("device") or "Device", string.format(T("chosen_device_missing"), missingDevice), "warning", false)
+        return
+    end
+    captureActiveRunConfig()
     local component = isDrumKitWorkflow and "drum_separation"
         or (plusSpec and workflowModeState) or (isDereverbWorkflow and "vocal_dereverb")
         or "normal_stems"
@@ -26734,12 +26749,10 @@ function checkQuickPreset()
             selectQuickWorkflow(DEREVERB_WORKFLOW.WORKFLOW_DEREVERB, DEREVERB_WORKFLOW.SOURCE_NORMAL)
         elseif DEREVERB_WORKFLOW.plusSpec(preset) then
             -- No dialog has filled the device list yet: use the last known one, else ask now.
-            DEVICE_RUNTIME.keepChosenDevice(function()
-                DEVICE_RUNTIME.applyLastKnownDevices()
-                if not DEREVERB_WORKFLOW.findPlusDevice(preset, DEREVERB_WORKFLOW.getDeviceSelection(preset), RUNTIME_PLUS_DEVICES) then
-                    DEVICE_RUNTIME.refreshRuntimeDevices(true)
-                end
-            end)
+            DEVICE_RUNTIME.applyLastKnownDevices()
+            if not DEREVERB_WORKFLOW.findPlusDevice(preset, DEREVERB_WORKFLOW.getDeviceSelection(preset), RUNTIME_PLUS_DEVICES) then
+                DEVICE_RUNTIME.refreshRuntimeDevices(true)
+            end
             DEREVERB_WORKFLOW.selectPlusWorkflow(preset)
         end
 

@@ -7966,7 +7966,7 @@ def test_normal_workflow_python_logs_live_device_preview_and_blocks_cpu_only_gpu
     assert "normal_workflow_backend_preview_device=" in script
     assert "normal_workflow_backend_preview_name=" in script
     assert "normal_workflow_backend_fallback_reason=live_runtime_cpu_only" in script
-    assert "if _is_unexpected_cpu_downgrade(device_preference, preview_device_id):" in script
+    assert "if _is_another_device(device_preference, preview_device_id):" in script
 
 
 def test_audio_separator_runtime_diagnostics_include_cuda_visibility():

@@ -3670,6 +3670,13 @@ def _run_direct_dks_drumsep_helper(
     if cuda_uuid:
         helper_env["CUDA_VISIBLE_DEVICES"] = cuda_uuid
         helper_env_diag["drumsep_cuda_visible_devices"] = cuda_uuid
+    else:
+        # The helper always uses the first card it sees, so a second card has to be the only one.
+        number = re.fullmatch(r"cuda:([1-9]\d*)", str(requested_device or "").strip().lower())
+        variable = {"cuda": "CUDA_VISIBLE_DEVICES", "rocm": "HIP_VISIBLE_DEVICES"}.get(device)
+        if number and variable and not helper_env.get(variable):
+            helper_env[variable] = number[1]
+            print(f"drumsep_helper_visible_card={number[1]}", file=sys.stderr)
     _emit_drumsep_subprocess_env_diagnostics(helper_env_diag)
 
     launcher_path = _drumsep_launcher_path()
@@ -4167,6 +4174,15 @@ def _is_unexpected_cpu_downgrade(requested_device: str, preview_device: str) -> 
     if effective != "cpu":
         return False
     return requested not in ("", "auto", "cpu")
+
+
+def _is_another_device(requested_device: str, preview_device: str) -> bool:
+    """A chosen device that is gone: the CPU, or a card with another number, would do the work."""
+    if _is_unexpected_cpu_downgrade(requested_device, preview_device):
+        return True
+    requested = re.fullmatch(r"(cuda|directml):(\d+)", str(requested_device or "").strip().lower())
+    effective = re.fullmatch(r"(cuda|directml)(?::(\d+))?", str(preview_device or "").strip().lower())
+    return bool(requested and effective and int(requested[2]) != int(effective[2] or 0))
 
 
 def _map_reaper_stems_from_result(result: Any, output_root: Path) -> Dict[str, str]:
@@ -5492,7 +5508,7 @@ def _run_dereverb_route(args, model_cache_dir, device_preference, write_done, be
     print(f"backend={backend}", file=sys.stderr)
     if backend == "cpu" or str(resolved_device or "").strip().lower() == "cpu":
         _emit_cpu_device_identity()
-    if _is_unexpected_cpu_downgrade(device_preference, preview_device_id):
+    if _is_another_device(device_preference, preview_device_id):
         print("normal_workflow_backend_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
         print(
             "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live Stem Split runtime.",
@@ -7072,7 +7088,7 @@ def main():
         print(f"dks_extract_intermediate_dir={stage1_root}", file=sys.stderr)
         print(f"dks_extract_stage2_dir={stage2_root}", file=sys.stderr)
         # The same rule as for Stem Split: a chosen card that is not there is refused.
-        if _is_unexpected_cpu_downgrade(stage1_requested, stage1_preview_device):
+        if _is_another_device(stage1_requested, stage1_preview_device):
             print("dks_extract_stage1_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
             print(
                 "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live Stem Split runtime.",
@@ -7457,7 +7473,7 @@ def main():
     print(f"backend={backend}", file=sys.stderr)
     if backend == "cpu" or str(resolved_device or "").strip().lower() == "cpu":
         _emit_cpu_device_identity()
-    if _is_unexpected_cpu_downgrade(device_preference, preview_device_id):
+    if _is_another_device(device_preference, preview_device_id):
         print("normal_workflow_backend_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
         print(
             "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live Stem Split runtime.",
