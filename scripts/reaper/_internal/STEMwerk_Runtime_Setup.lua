@@ -1180,7 +1180,8 @@ function M.getComponentReadiness(component)
         if isAppleSilicon then
             if not mainPythonOk then return false end
             local mpsOk = drumVerificationBackendOk(drumSection, "mps")
-            local cpuOk = drumVerificationBackendOk(drumSection, "cpu")
+            -- Both use the same runtime, and MPS is only verified when the CPU works too.
+            local cpuOk = mpsOk or drumVerificationBackendOk(drumSection, "cpu")
             if mpsOk or cpuOk then
                 return true, { mps = mpsOk, cpu = cpuOk }
             end

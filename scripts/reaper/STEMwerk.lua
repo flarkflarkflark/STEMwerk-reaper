@@ -25797,6 +25797,7 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
         local device = tostring(SETTINGS.device or "auto"):lower()
         local cudaRequested = device == "cuda" or device:match("^cuda:%d+$")
         local gpuReady = compReadiness.backends.rocm or (cudaRequested and compReadiness.backends.cuda)
+            or (device == "mps" and compReadiness.backends.mps)
         -- PyTorch names AMD ROCm adapters cuda:N too: only a named NVIDIA device gets the NVIDIA CUDA reason.
         local nvidiaRequested = false
         if cudaRequested then

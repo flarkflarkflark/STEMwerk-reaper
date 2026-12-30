@@ -2024,6 +2024,10 @@ def runtime_probes(base, system, machine=None):
     if is_macos(system):
         vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
         result = run_probe(venv_python(base / ".venv"), APPLE_MPS_PROBE, vendor_core)
+        if not result and is_apple_silicon(system, machine):
+            # No PyTorch to ask yet. Every Apple Silicon Mac has the graphics that MPS needs, so
+            # Setup plans for it at once; Apply asks PyTorch after the installation.
+            return {"platform": "darwin-arm64", "mps_built": True, "mps_available": True, "mps_assumed": True}
         if not result or result.get("probe_timeout"):
             return result or {}
         if not is_apple_silicon(system, machine):
@@ -3145,8 +3149,13 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                     if runtime_missing:
                         exists = venv_python(base / ".venv").is_file()
                         permit_runtime("normal_stems", "macos-bootstrap", target_backend, exists)
+                        mps_assumed = probes.get("mps_assumed")
                         bootstrap_macos(base, target_backend, emit)
                         probes = runtime_probes(base, system, machine)
+                        if (mps_assumed and requested_backend == "auto" and target_backend == "mps"
+                                and not probes.get("mps_available") and (probes.get("main") or {}).get("cpu")):
+                            # PyTorch cannot use the graphics here after all: the person confirms the CPU plan.
+                            raise ReplanRequired("plan_changed")
                         still_missing = (
                             not probes.get("drum_sources", {}).get(target_backend)
                             if cid == "drum_separation"
@@ -3165,7 +3174,10 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                         emit({"event": "stage", "stage": "verify", "component": cid, "backend": target_backend})
                         if not probes.get("drum_sources", {}).get(target_backend):
                             raise ValueError("runtime_unverified")
-                        receipts[target_backend] = {"status": "ok", "source": target_backend, "verified_backend": target_backend}
+                        # One runtime serves the CPU and MPS, and the probe has just tried both.
+                        for name in ("cpu", "mps"):
+                            if probes["drum_sources"].get(name):
+                                receipts[name] = {"status": "ok", "source": name, "verified_backend": name}
                         state = {**state, "drum_verification": receipts}
                     elif preverified_drum is None:
                         ensure_drum_runtime(base, cache, target_backend, receipts, emit,
