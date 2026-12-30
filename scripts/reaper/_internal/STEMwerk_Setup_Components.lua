@@ -524,6 +524,24 @@ function M.open(ctx)
         return formatSize(bytes, tr)
     end
 
+    -- True when the only runtime work in the plan is a repair that runs solely
+    -- after a failed check, so its size is not something to expect.
+    local function runtimeOnlyIfNeeded()
+        local runtime = view and view.operations and view.operations.runtime
+        if type(runtime) ~= "table" or next(runtime) == nil then return false end
+        for id in pairs(runtime) do
+            if not contains(view.check_first, id) then return false end
+        end
+        return true
+    end
+
+    local function planRowValue(row)
+        if not row.known and tostring(row.id):find("runtime", 1, true) and runtimeOnlyIfNeeded() then
+            return tr("components_plan_if_repair"), true
+        end
+        return sizeOrUnknown(row.value), row.known
+    end
+
     -- Planned per-component actions for the CURRENT selection (presentation of the
     -- existing plan; selection and installation state stay separate).
     local function plannedAction(id, verdict)
@@ -531,6 +549,8 @@ function M.open(ctx)
         local runtime = operations and operations.runtime and operations.runtime[id]
         if operations and contains(operations.remove_components, id) then
             return { id = id, action = "remove", class = verdict.class }
+        elseif selected[id] and runtime and contains(view.check_first, id) then
+            return { id = id, action = "verify", class = verdict.class, runtime = runtime, checkFirst = true }
         elseif selected[id] and runtime then
             return { id = id, action = runtime.action, class = verdict.class, runtime = runtime }
         elseif verdict.action then
@@ -556,6 +576,9 @@ function M.open(ctx)
     end
 
     local function plannedActionLabel(item, compact)
+        if item.checkFirst then
+            return tr(compact and "components_act_verify" or "components_act_check_first")
+        end
         if item.runtime then
             local label = tr("components_act_runtime_" .. item.action)
             if compact then return label end
@@ -1005,8 +1028,10 @@ function M.open(ctx)
                 hasInstall = true
             end
             if type(ops.runtime) == "table" then
-                for _, rop in pairs(ops.runtime) do
-                    if type(rop) == "table" then
+                for id, rop in pairs(ops.runtime) do
+                    if contains(view.check_first, id) then
+                        hasVerify = true
+                    elseif type(rop) == "table" then
                         if rop.action == "repair" then hasRepair = true
                         elseif rop.action == "install" then hasInstall = true end
                     end
@@ -1042,7 +1067,7 @@ function M.open(ctx)
         end
         local labelKey = "components_apply_changes"
         if pending.hasVerify and not pending.hasInstall and not pending.hasRepair and not pending.hasRemove then
-            labelKey = "components_verify_only"
+            labelKey = view.verify_only and "components_verify_only" or "components_verify_action"
         elseif pending.hasInstall and not pending.hasRepair and not pending.hasVerify and not pending.hasRemove then
             labelKey = "components_install_action"
         elseif pending.hasRepair and not pending.hasInstall and not pending.hasVerify and not pending.hasRemove then
@@ -1074,6 +1099,9 @@ function M.open(ctx)
         if hasInstall and not hasRepair and #removals == 0 then
             titleKey = "components_confirm_title_install"
         elseif hasRepair and not hasInstall and #removals == 0 then
+            titleKey = "components_confirm_title_repair"
+        end
+        if pending.hasVerify and not hasInstall and not hasRepair and #removals == 0 then
             titleKey = "components_confirm_title_repair"
         end
         if view.verify_only then titleKey = "components_confirm_title_verify" end
@@ -1566,10 +1594,11 @@ function M.open(ctx)
             doc[#doc + 1] = { gap = 6 }
             doc[#doc + 1] = { text = title, font = FONT.body, bold = true, color = fg }
             for _, row in ipairs(rows) do
-                if not row.known then anyUnknown = true end
+                local value, known = planRowValue(row)
+                if not known then anyUnknown = true end
                 doc[#doc + 1] = {
-                    kv = true, label = tr("components_plan_" .. row.id), value = sizeOrUnknown(row.value),
-                    labelColor = muted, valueColor = row.known and fg or tone("caution"), indent = 6,
+                    kv = true, label = tr("components_plan_" .. row.id), value = value,
+                    labelColor = muted, valueColor = known and fg or tone("caution"), indent = 6,
                 }
             end
         end
@@ -1803,8 +1832,9 @@ function M.open(ctx)
         end
         for _, row in ipairs(confirmState.rows) do
             if row.group == "acquire" then
-                doc[#doc + 1] = { kv = true, label = tr("components_plan_" .. row.id), value = sizeOrUnknown(row.value),
-                    labelColor = muted, valueColor = row.known and fg or tone("caution"), font = FONT.small }
+                local value, known = planRowValue(row)
+                doc[#doc + 1] = { kv = true, label = tr("components_plan_" .. row.id), value = value,
+                    labelColor = muted, valueColor = known and fg or tone("caution"), font = FONT.small }
             end
         end
         if #confirmState.removals > 0 then
@@ -1949,7 +1979,8 @@ function M.open(ctx)
             if selected[id] then selCount = selCount + 1 end
         end
         local acquire = sizeOrUnknown(tonumber(plan.download_bytes))
-        if est.runtime_needed then
+        local showRuntime = est.runtime_needed and not runtimeOnlyIfNeeded()
+        if showRuntime then
             acquire = acquire .. " + " .. tr("components_plan_download_runtime") .. ": "
                 .. sizeOrUnknown(est.runtime_download_unknown and nil or tonumber(est.runtime_download_bytes))
         end
@@ -1958,7 +1989,7 @@ function M.open(ctx)
         local row1Right = tr("components_plan_acquire") .. ": " .. acquire
         local row2Left = tr("components_recommended") .. ": " .. recText
         local row2Right = tr("components_plan_storage") .. ": " .. sizeOrUnknown(tonumber(est.model_storage_delta_bytes or plan.model_bytes))
-        if est.runtime_needed then
+        if showRuntime then
             row2Right = row2Right .. " (+ " .. tr("components_plan_installed_runtime") .. ": " .. tr("components_plan_unknown") .. ")"
         end
 

@@ -361,3 +361,51 @@ def test_gui_requires_a_second_confirmation_for_the_revised_plan(language):
     root = Path(__file__).resolve().parents[1]
     subprocess.run(["lua", str(root / "tests/support/run_modular_setup_headless.lua"),
                     str(root), language, "classic", "light", "", "apply_replan"], check=True)
+
+
+# An earlier STEMwerk left a working Kit Split that this Setup never checked.
+KIT = "normal_stems,drum_separation"
+
+
+def forget_kit_split(fixture, **report):
+    state = setup.load_state(fixture.base, fixture.cache, "Linux", "x86_64")
+    setup.save_state(fixture.base, {**state, "selected": ["normal_stems"], "drum_verification": {},
+                                    "component_verification": {"normal_stems": {"status": "ok", "backend": "cuda"}}})
+    fixture.probes["drum_dependency_consistency"] = {"cpu": {"ok": True, **report}}
+
+
+@pytest.mark.parametrize("report", [{}, {"legacy_julius_candidate": True}])
+def test_an_unchecked_kit_split_is_checked_and_nothing_is_installed(fixture, report):
+    forget_kit_split(fixture, **report)
+    plan = fixture.plan(selected=KIT)
+    assert plan["check_first"] == ["drum_separation"] and plan["verify_only"] is False
+    before = fixture.contents(".venv", ".venv-drumsep", "models")
+    code, result = fixture.apply(plan, selected=KIT)
+    assert code == 0, result
+    assert fixture.calls == ["drumsep-verify-only"]
+    assert fixture.contents(".venv", ".venv-drumsep", "models") == before
+    after = fixture.plan(selected=KIT)
+    assert after["readiness"]["drum_separation"]["cpu"] == "ready" and after["check_first"] == []
+
+
+def test_a_failed_check_is_repaired_in_the_same_run(fixture):
+    forget_kit_split(fixture)
+    plan = fixture.plan(selected=KIT)
+    fixture.repairable_failure = True
+    assert fixture.apply(plan, selected=KIT)[0] == 0
+    assert fixture.calls == ["drumsep-verify-only", "drumsep-runtime"]
+
+
+def test_a_known_defect_is_announced_as_a_repair(fixture):
+    forget_kit_split(fixture, ok=False)
+    plan = fixture.plan(selected=KIT)
+    assert plan["operations"]["runtime"]["drum_separation"]["action"] == "repair"
+    assert plan["check_first"] == []
+
+
+@pytest.mark.parametrize("lang", ["en", "nl", "de"])
+def test_the_screen_announces_the_check_and_not_a_repair(lang):
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(["lua", str(root / "tests/support/run_modular_setup_headless.lua"), str(root), lang,
+                             "classic", "dark", "", "check_first"], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr

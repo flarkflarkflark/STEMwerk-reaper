@@ -430,6 +430,17 @@ componentModule.open({
                 snapshot.operations.runtime.drum_separation = {action = "repair", backend = "cuda"}
             end
             pollQueue = {{ snapshot, nil, true }}
+        elseif scenario == "check_first" and action == "plan" then
+            local snapshot = makeView(selection, backend)
+            snapshot.state.selected, snapshot.runtime_present = {"normal_stems"}, true
+            snapshot.plan.download_bytes, snapshot.plan.local_bytes, snapshot.plan.model_bytes = 0, 0, 0
+            snapshot.readiness.normal_stems = {cpu = "ready", rocm = "ready", models_ready = true}
+            snapshot.readiness.drum_separation = {cpu = "runtime_unverified", rocm = "backend_unverified", models_ready = true}
+            snapshot.operations = {runtime = {drum_separation = {action = "repair", backend = "cpu"}}}
+            snapshot.check_first = {"drum_separation"}
+            snapshot.storage_estimate = {runtime_needed = true, runtime_download_unknown = true, model_storage_delta_bytes = 0,
+                cached_wheel_bytes = 0, peak_temp_bytes = 0, free_bytes = 99435646976}
+            pollQueue = {{ snapshot, nil, true }}
         elseif scenario == "timeout" and action == "plan" then
             pollQueue = {
                 { { ok = false, reason = "probe_timeout" }, nil, true },
@@ -447,6 +458,28 @@ componentModule.open({
         return makeView("normal_stems", "auto"), nil, true
     end,
 })
+
+if scenario == "check_first" then
+    gfx.w, gfx.h = 1400, 1100 -- the whole plan in view
+    for _ = 1, 8 do stepFrame() end
+    clickLabel(text("components_drum_separation"))
+    for _ = 1, 4 do stepFrame() end
+    local function firstWord(key) return text(key):match("^%S+ %S+") end
+    local shown = allText()
+    assert(shown:find(text("components_act_verify"), 1, true))
+    assert(shown:find(firstWord("components_act_check_first"), 1, true))
+    assert(shown:find(firstWord("components_plan_if_repair"), 1, true))
+    assert(shown:find(text("components_verify_action"), 1, true))
+    assert(not shown:find(text("components_act_runtime_repair"), 1, true), "a check is not announced as a repair")
+    assert(not shown:find(text("components_plan_unknown"), 1, true), "no unknown download is announced")
+    clickLabel(text("components_verify_action"), 700)
+    shown = allText()
+    assert(shown:find(firstWord("components_confirm_title_repair"), 1, true), shown)
+    assert(shown:find(firstWord("components_confirm_consequence"), 1, true), "a possible repair is still consented to")
+    clickLabel(text("components_confirm_go"))
+    assert(dispatched[#dispatched - 1].action == "apply")
+    return
+end
 
 if platformFresh then
     assert(#dispatched == 0 and platformStarts == 0)

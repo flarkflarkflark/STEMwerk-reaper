@@ -2983,6 +2983,30 @@ def planned_operations(base, plan, before, state, backend, probes, ready, *, ver
     return operations
 
 
+# The runtime is there, only its check is missing or out of date.
+_UNCHECKED_DRUM_REASONS = frozenset({
+    "receipt_missing", "runtime_changed", "drumsep_dependency_legacy_unverified", PROBE_TIMEOUT_REASON,
+})
+
+
+def checked_before_repair(base, operations, readiness_map, probes, target):
+    """Components with a planned repair that has no known cause.
+
+    Apply checks the existing DrumSep runtime first and repairs it only when
+    that check fails. The person has to read that, not "repair".
+    """
+    if operations["runtime"].get("drum_separation", {}).get("action") != "repair":
+        return []
+    row = readiness_map["drum_separation"]
+    dependencies = probes.get("drum_dependency_consistency") or {}
+    if (row.get("verification_failed")
+            or (row.get("runtime_details") or {}).get(target) not in _UNCHECKED_DRUM_REASONS
+            or any((dependencies.get(source) or {}).get("ok") is False
+                   for source in existing_drum_sources(base, target))):
+        return []
+    return ["drum_separation"]
+
+
 def plan_identity(base, cache, system, machine, components, requested, effective, operations, *, verify_only,
                   drum_runtime="saved"):
     # This is a digest of the displayed operation set, not a credential. The
@@ -3555,6 +3579,7 @@ def main(argv=None):
         verify_only = (managed_platform
                        and can_verify_drum_only(plan, state, readiness_map, effective_backend, drum_preference))
         operations = approved_id = None
+        check_first = []
         if managed_platform:
             operations = planned_operations(args.base, plan, before_plan, state, effective_backend, probes, readiness_map,
                                             verify_only=verify_only, drum_runtime=drum_preference,
@@ -3562,6 +3587,8 @@ def main(argv=None):
             approved_id = plan_identity(args.base, args.models, system, machine, plan["components"],
                                         requested_mode, effective_backend, operations, verify_only=verify_only,
                                         drum_runtime=drum_request)
+            check_first = checked_before_repair(args.base, operations, readiness_map, probes,
+                                                drum_target(effective_backend, drum_preference))
         storage_estimate = compute_storage_estimate(
             args.base, plan, readiness_map, wc_summary, effective_backend, verify_only=verify_only,
             operations=operations, drum_runtime=drum_preference,
@@ -3572,6 +3599,7 @@ def main(argv=None):
             "plan": plan,
             "plan_id": approved_id,
             "operations": operations,
+            "check_first": check_first,
             "state": state,
             "available": available,
             "estimates": estimates,
