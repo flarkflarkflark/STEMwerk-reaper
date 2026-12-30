@@ -2,6 +2,9 @@
 <installer-gui-script minSpecVersion="1">
     <title>STEMwerk</title>
     <background file="stemwerk.png" mime-type="image/png" alignment="bottomleft" scaling="none"/>
+    <!-- Without this there is no logo in dark mode. A file of its own: productbuild can crash when both name the same one. -->
+    <background-darkAqua file="stemwerk-dark.png" mime-type="image/png" alignment="bottomleft" scaling="none"/>
+    <welcome file="welcome.rtf" mime-type="text/rtf"/>
     <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>
     <choices-outline>
         <line choice="default">

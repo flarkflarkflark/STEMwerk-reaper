@@ -128,6 +128,10 @@ python3 "$BRANDING_RENDERER" \
   "$BRANDING_RESIZE" \
   "$INSTALLER_RESOURCES/stemwerk.png"
 rm -f "$BRANDING_RESIZE"
+cp "$INSTALLER_RESOURCES/stemwerk.png" "$INSTALLER_RESOURCES/stemwerk-dark.png"
+for language in en nl de; do
+  cp -R "$ROOT_DIR/installer/macos/resources/$language.lproj" "$INSTALLER_RESOURCES/"
+done
 
 PAYLOAD_ROOT="$STAGE/Users/Shared/STEMwerk-reaper"
 awk -F '\t' '
