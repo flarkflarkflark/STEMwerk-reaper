@@ -16,7 +16,7 @@ local function directoryExists(path)
     return systemHelper.directoryExists(path)
 end
 local DEVICE_PROBE_CACHE_TTL_SECONDS = 600
-local DEVICE_PROBE_CACHE_VERSION = "1"
+local DEVICE_PROBE_CACHE_VERSION = "2"
 
 function DEVICE_RUNTIME.configure(ctx)
     for k, v in pairs(ctx or {}) do
@@ -318,6 +318,11 @@ local function parseDeviceListFromPythonOutput(out)
             if id and id ~= "" then
                 devices[#devices + 1] = { id = id, name = name ~= "" and name or id, type = typ or "", desc = "" }
             end
+        elseif line:match("^STEMWERK_DEVICE_IDENTITY\t") then
+            local id, identity = line:match("^STEMWERK_DEVICE_IDENTITY\t([%w:]+)\t([%w%.]+)$")
+            for _, dev in ipairs(devices) do
+                if id and dev.id == id then dev.identity = identity end
+            end
         elseif line:match("^STEMWERK_PLUS_DEVICE\t") then
             local mode, id, backend, identity, name = line:match(
                 "^STEMWERK_PLUS_DEVICE\t([%w_]+)\t([%w_:]+)\t([%w_]+)\t([%w]+)\t([^\t]+)$")
@@ -525,14 +530,45 @@ end
 
 local function chosenDevice()
     local stored = reaper and reaper.GetExtState and reaper.GetExtState("STEMwerk", "chosen_device") or ""
-    local id, name = tostring(stored):match("^([^|]+)|(.*)$")
-    return id, name or ""
+    local id, name, identity = tostring(stored):match("^([^|]+)|([^|]*)|?([^|]*)$")
+    return id, name or "", identity or ""
 end
 
-function DEVICE_RUNTIME.rememberChosenDevice(id, name)
-    if reaper and reaper.SetExtState then
-        reaper.SetExtState("STEMwerk", "chosen_device", tostring(id) .. "|" .. tostring(name or ""):gsub("[|\r\n]", " "), true)
+-- Two descriptions of one card, as far as can be told: by identity when both have one, else by model.
+local function sameCard(name, identity, dev)
+    if identity ~= "" and dev.identity then return identity == dev.identity end
+    local model, other = cardModel(name), cardModel(dev.fullName or dev.name)
+    return model == "" or other == "" or model == other
+end
+
+-- "cuda" and "cuda:0" are two names for the first card.
+local function sameNumber(a, b)
+    a, b = tostring(a or ""):lower(), tostring(b or ""):lower()
+    return a == b or a:gsub(":0$", "") == b:gsub(":0$", "")
+end
+
+function DEVICE_RUNTIME.rememberChosenDevice(id, name, identity)
+    if not identity then
+        -- Direct Kit has a list of its own, without identities.
+        for _, dev in ipairs(RUNTIME_DEVICES or {}) do
+            if isCard(id) and dev.identity and sameNumber(dev.id, id) and sameCard(name, "", dev) then identity = dev.identity end
+        end
     end
+    if reaper and reaper.SetExtState then
+        local clean = tostring(name or ""):gsub("[|\r\n]", " ")
+        reaper.SetExtState("STEMwerk", "chosen_device", table.concat({ tostring(id), clean, identity or "" }, "|"), true)
+    end
+end
+
+function DEVICE_RUNTIME.chosenDeviceName()
+    local id, name = chosenDevice()
+    return name ~= "" and name or id or ""
+end
+
+-- The worker refused the chosen device, so the list on disk is out of date.
+function DEVICE_RUNTIME.forgetDeviceList()
+    local path = deviceProbeCachePath()
+    if path then os.remove(path) end
 end
 
 -- A choice of an earlier version has no record yet.
@@ -542,30 +578,22 @@ local function rememberEarlierChoice()
     end
 end
 
--- The chosen card in a list: the same number with a name that does not contradict it, or the same
--- card under another number. nil when it is not there.
+-- The chosen card in a list, also under another number; nil when it is not there or when more than
+-- one card could be the one.
 function DEVICE_RUNTIME.findChosenDevice(list)
-    local id, name = chosenDevice()
+    local id, name, identity = chosenDevice()
     if not id or not isCard(id) then return nil end
-    id = id:lower()
-    local kind, number = id:match("^(%a+):?(%d*)$")
-    local model = cardModel(name)
-    local function fits(dev)
-        local other = cardModel(dev.fullName or dev.name)
-        return model == "" or other == "" or model == other
-    end
+    local others = {}
     for _, dev in ipairs(list or {}) do
-        if tostring(dev.id or ""):lower() == id and fits(dev) then return dev end
-    end
-    for _, dev in ipairs(list or {}) do
-        local devId = tostring(dev.id or ""):lower()
-        if kind and devId:match("^(%a+)") == kind then
-            if model ~= "" and cardModel(dev.fullName or dev.name) == model then return dev end
-            -- "cuda" and "cuda:0" are two names for the first card.
-            if fits(dev) and ((number == "" and devId:match(":0$")) or (number == "0" and devId == kind)) then return dev end
+        local kind = tostring(dev.id or ""):lower():match("^(%a+)")
+        if kind == id:lower():match("^(%a+)") and sameCard(name, identity, dev) then
+            if sameNumber(dev.id, id) then return dev end
+            if (identity ~= "" and dev.identity) or cardModel(name) ~= "" and cardModel(dev.fullName or dev.name) ~= "" then
+                others[#others + 1] = dev
+            end
         end
     end
-    return nil
+    return #others == 1 and others[1] or nil
 end
 
 -- After reading a list: back to the chosen card when it is there, never to another one.
@@ -573,9 +601,9 @@ function DEVICE_RUNTIME.followChosenDevice(list)
     if not (SETTINGS and isCard((chosenDevice()))) then return end
     local dev = DEVICE_RUNTIME.findChosenDevice(list)
     if dev then
-        local name = dev.fullName or dev.name
-        if cardModel(name) == "" then name = select(2, chosenDevice()) end
-        DEVICE_RUNTIME.rememberChosenDevice(dev.id, name)
+        local _, name, identity = chosenDevice()
+        if cardModel(dev.fullName or dev.name) ~= "" then name = dev.fullName or dev.name end
+        DEVICE_RUNTIME.rememberChosenDevice(dev.id, name, dev.identity or identity)
     end
     local device = dev and dev.id or (isCard(SETTINGS.device) and "auto" or SETTINGS.device)
     if SETTINGS.device ~= device then
@@ -584,21 +612,36 @@ function DEVICE_RUNTIME.followChosenDevice(list)
     end
 end
 
--- Before a run: the name of a chosen card that is not there, or nil. Direct Kit has its own runtime
--- with its own list of devices, so there only a contradiction counts.
+-- Before a run: the name of a chosen card that is not there, or nil. The list may be ten minutes
+-- old here; the worker checks the card again. Direct Kit has its own runtime, which can use a card
+-- that this list does not know; then the worker asks that runtime.
 function DEVICE_RUNTIME.missingChosenDevice(direct)
     rememberEarlierChoice()
-    local id, name = chosenDevice()
+    local id, _, identity = chosenDevice()
     if not isCard(id) then return nil end
-    if not direct or OS == "macOS" then
+    local kept = SETTINGS.device
+    if not direct or OS == "macOS" or identity == "" or not isCard(kept) then
         DEVICE_RUNTIME.refreshRuntimeDevicesForRun(id)
-        if DEVICE_RUNTIME.findChosenDevice(RUNTIME_DEVICES) then return nil end
-    elseif isCard(SETTINGS.device) then
-        local known = false
-        for _, dev in ipairs(RUNTIME_DEVICES or {}) do known = known or dev.id == id end
-        if not known or DEVICE_RUNTIME.findChosenDevice(RUNTIME_DEVICES) then return nil end
     end
-    return name ~= "" and name or id
+    local dev = DEVICE_RUNTIME.findChosenDevice(RUNTIME_DEVICES)
+    if dev then
+        if not sameNumber(SETTINGS.device, dev.id) then
+            SETTINGS.device = dev.id
+            if saveSettings then saveSettings() end
+        end
+        return nil
+    end
+    if direct and isCard(kept) and OS ~= "macOS" then
+        local others = false
+        for _, dev in ipairs(RUNTIME_DEVICES or {}) do
+            others = others or tostring(dev.id or ""):match("^%a+") == id:match("^%a+")
+        end
+        if not RUNTIME_DEVICES or (identity == "" and not others) then
+            SETTINGS.device = kept
+            return nil
+        end
+    end
+    return DEVICE_RUNTIME.chosenDeviceName()
 end
 
 function DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, now, opts)
@@ -1586,7 +1629,19 @@ function DEVICE_RUNTIME.applyTrustedWindowsRuntimeState(state)
     return true
 end
 
+-- The device argument of the worker. A chosen card goes with its identity ("cuda:1=..."), because
+-- the list of devices here can be ten minutes old; the worker looks for that very card.
 function DEVICE_RUNTIME.normalizeRequestedDeviceForRuntime(requestedDevice)
+    local device = DEVICE_RUNTIME.presentDeviceNumber(requestedDevice)
+    local id, name, identity = chosenDevice()
+    if not isCard(device) or device == "mps" or not isCard(id) then return device end
+    if identity == "" and cardModel(name) ~= "" then
+        identity = "m" .. name:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    end
+    return identity ~= "" and (device .. "=" .. identity) or device
+end
+
+function DEVICE_RUNTIME.presentDeviceNumber(requestedDevice)
     local rawReq = tostring(requestedDevice or "auto")
     local req = rawReq:gsub("^%s+", ""):gsub("%s+$", ""):lower()
     if req == "" then return "auto" end

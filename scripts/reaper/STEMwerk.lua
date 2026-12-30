@@ -1741,6 +1741,12 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
     if lowerLog:find("stemwerk_error_class=worker_never_started", 1, true) then
         return T("worker_never_started") .. "\n\nLog: " .. tostring(logPath or "unknown")
     end
+    if lowerLog:find("stemwerk_error_class=chosen_device_missing", 1, true)
+        or lowerLog:find("runtime device fallback blocked", 1, true) then
+        DEVICE_RUNTIME.forgetDeviceList()
+        return string.format(T("chosen_device_missing"), DEVICE_RUNTIME.chosenDeviceName())
+            .. "\n\nLog: " .. tostring(logPath or "unknown")
+    end
     local hasFallbackModelMissing = lowerLog:find("not found in supported model files", 1, true)
         and lowerLog:find("model file", 1, true)
     if lowerLog:find("error_reason=drumsep_backend_runtime_limited", 1, true)
@@ -10663,6 +10669,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
             fullName = base.fullName or base.name or base.id,
             uiName = base.uiName or base.name or base.id,
             type = base.type or "",
+            identity = base.identity,
             desc = base.desc,
             descKey = base.descKey,
             available = available,
@@ -10909,6 +10916,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
                     existing.fullName = rd.fullName or rd.name or existing.fullName
                     existing.uiName = rd.uiName or existing.uiName
                     existing.type = rd.type or existing.type
+                    existing.identity = rd.identity or existing.identity
                     existing.desc = rd.desc or existing.desc
                     existing.descKey = rd.descKey or existing.descKey
                     existing.available = true
@@ -11345,7 +11353,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         -- Fit adapter names before drawing them so the model number stays visible.
         if drawRadio(col4X, deviceY, SETTINGS.device == device.id, label, nil, deviceBoxW, nil, nil, deviceFont(label), true) then
             SETTINGS.device = device.id
-            DEVICE_RUNTIME.rememberChosenDevice(device.id, device.fullName or device.name)
+            DEVICE_RUNTIME.rememberChosenDevice(device.id, device.fullName or device.name, device.identity)
             saveSettings()
         end
         local descKey = deviceDescKeys[device.id] or "device_auto_desc"

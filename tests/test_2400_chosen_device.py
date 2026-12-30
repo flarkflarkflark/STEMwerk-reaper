@@ -1,5 +1,8 @@
 """A chosen graphics card never runs on the CPU without a word, and the CPU is never shown as a card."""
 import subprocess
+import sys
+import time
+import types
 from pathlib import Path
 
 import pytest
@@ -77,11 +80,11 @@ def test_the_drum_stage_refuses_the_cpu_for_a_chosen_card(tmp_path, monkeypatch,
 @pytest.mark.parametrize("devices", ["nil", '{{id="auto"},{id="cpu"}}', '{{id="cpu"},{id="mps"}}'])
 def test_a_chosen_mps_reaches_the_worker_also_without_a_device_list(os_name, arch, expected, devices):
     platform = _extract_lua_function(DEVICES, "isAppleSiliconMpsPlatform")
-    normalize = _extract_lua_function(DEVICES, "DEVICE_RUNTIME.normalizeRequestedDeviceForRuntime")
+    normalize = _extract_lua_function(DEVICES, "DEVICE_RUNTIME.presentDeviceNumber")
     assert lua(f"""OS, ARCH, C, DEVICE_RUNTIME, RUNTIME_DEVICES = "{os_name}", "{arch}", {{}}, {{}}, {devices}
 {platform}
 {normalize}
-print(DEVICE_RUNTIME.normalizeRequestedDeviceForRuntime("mps"))""") == expected
+print(DEVICE_RUNTIME.presentDeviceNumber("mps"))""") == expected
 
 
 NAMES = {
@@ -226,19 +229,22 @@ D.rememberChosenDevice("auto", "Auto")
 print(D.missingChosenDevice(false))""") == ["AMD Radeon RX 9070", "nil"]
 
 
-def test_direct_kit_goes_by_its_own_list_unless_the_card_is_another_one(tmp_path):
-    out = scenario(tmp_path, """SETTINGS = { device = "cuda:0" }
+@pytest.mark.parametrize("main_list, setting, result", [
+    ("nil", "cuda:0", "nil cuda:0"),  # not read yet: the worker checks
+    ('{ card("cpu", "CPU") }', "cuda:0", "nil cuda:0"),  # only the Kit Split runtime supports the card
+    ('{ card("cuda:0", "AMD Radeon 780M Graphics") }', "cuda:0", "AMD Radeon RX 9070"),
+    ('{ card("cuda:0", "AMD Radeon RX 9070") }', "cuda:0", "nil cuda:0"),
+    ('{ card("cuda:0", "AMD Radeon RX 9070") }', "auto", "nil cuda:0"),
+    ('{ card("cuda:1", "AMD Radeon RX 9070") }', "cuda:0", "nil cuda:1"),
+])
+def test_direct_kit_may_use_a_card_that_only_its_own_runtime_knows(tmp_path, main_list, setting, result):
+    out = scenario(tmp_path, f"""SETTINGS = {{ device = "{setting}" }}
 D.rememberChosenDevice("cuda:0", "AMD Radeon RX 9070")
-print(D.missingChosenDevice(true))
-RUNTIME_DEVICES = { { id = "cpu" } }
-print(D.missingChosenDevice(true))
-RUNTIME_DEVICES = { card("cuda:0", "AMD Radeon 780M Graphics") }
-print(D.missingChosenDevice(true))
-RUNTIME_DEVICES = { card("cuda:0", "AMD Radeon RX 9070") }
-print(D.missingChosenDevice(true))
-SETTINGS.device = "auto"
-print(D.missingChosenDevice(true))""", "Linux")
-    assert out == ["nil", "nil", "AMD Radeon RX 9070", "nil", "AMD Radeon RX 9070"]
+RUNTIME_DEVICES, found = {main_list}, {main_list}
+D.refreshRuntimeDevicesForRun = function() if RUNTIME_DEVICES then D.refreshRuntimeDevices() end end
+local missing = D.missingChosenDevice(true)
+print(missing or "nil " .. SETTINGS.device)""", "Linux")
+    assert out == [result]
 
 
 @pytest.mark.parametrize("requested, present, sent", [
@@ -320,3 +326,164 @@ def test_the_documents_name_what_was_tested():
         guide = (ROOT / f"installer/windows/STEMwerk_Windows_Setup_Guide{language}.md").read_text(encoding="utf-8-sig")
         section = guide[guide.index("Vocals De-Reverb\n\n- "):]
         assert section.index("NVIDIA: ") < section.index("6 GB") < section.index("RTX 3060 Laptop")
+
+
+# A list of devices on disk of up to ten minutes old: REAPER believes it, so the worker has to look again.
+
+RX, IGPU, RTX = "AMD Radeon RX 9070", "AMD Radeon 780M Graphics", "NVIDIA GeForce RTX 3060"
+
+
+class Props:
+    def __init__(self, name, uuid="", bus=None):
+        self.name, self.uuid = name, uuid
+        self.pci_domain_id, self.pci_bus_id, self.pci_device_id = 0 if bus is not None else None, bus, 0
+
+
+def worker_with(monkeypatch, kind, cards):
+    """The real worker with these cards; "cuda" stands for NVIDIA and for AMD on Linux."""
+    module = _load_audio_separator_process_module()
+    torch = types.ModuleType("torch")
+    torch.cuda = types.SimpleNamespace(is_available=lambda: kind == "cuda" and bool(cards), device_count=lambda: len(cards),
+                                       get_device_properties=lambda i: Props(*cards[i]))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    module.core_devices = types.SimpleNamespace(directml_adapters=lambda: [c[0] for c in cards] if kind == "directml" else [])
+    return module
+
+
+def ids(kind, cards):
+    return [f"directml:{i}" if len(cards) > 1 else "directml" for i in range(len(cards))] if kind == "directml" \
+        else [f"cuda:{i}" for i in range(len(cards))]
+
+
+def click_with_a_stale_list(tmp_path, monkeypatch, kind, before, chosen, name=None, clicks=2, setting="card"):
+    """What REAPER sends for a click on a toolbar button, with a real list on disk of five minutes old."""
+    module = worker_with(monkeypatch, kind, before)
+    lines = [f"STEMWERK_DEVICE\t{i}\t{c[0]}\t{kind}" for i, c in zip(ids(kind, before), before)]
+    lines += [f"STEMWERK_DEVICE_IDENTITY\t{i}\t{identity}" for i, _, identity in module._live_cards()]
+    (tmp_path / "device_probe_cache.txt").write_text(
+        f"STEMWERK_DEVICE_PROBE_CACHE_VERSION=2\nSTEMWERK_DEVICE_PROBE_CACHE_TIME={int(time.time()) - 300}\n"
+        "STEMWERK_DEVICE_PROBE_CACHE_PYTHON=py\nSTEMWERK_DEVICE_PROBE_CACHE_SEPARATOR=sep\nSTEMWERK_DEVICES_BEGIN\n"
+        "STEMWERK_DEVICE\tauto\tAuto\tauto\nSTEMWERK_DEVICE\tcpu\tCPU\tcpu\n" + "\n".join(lines) + "\nSTEMWERK_DEVICES_END\n")
+    path = tmp_path / "devices.lua"
+    path.write_text(DEVICES, encoding="utf-8")
+    choose = "" if setting == "auto" else f"""
+D.applyFreshDeviceProbeCache({{ skipQuickBench = true }})
+for _, d in ipairs(RUNTIME_DEVICES) do if d.id == "{chosen}" then
+  SETTINGS.device = d.id; D.rememberChosenDevice(d.id, d.fullName or d.name, d.identity) end end"""
+    out = lua(f"""OS, ARCH, PYTHON_PATH, SEPARATOR_SCRIPT = "{'Windows' if kind == 'directml' else 'Linux'}", "x86_64", "py", "sep"
+{HEAD}
+SETTINGS = {{ device = "auto" }}
+local D = dofile("{path}")
+D.configure({{ OS = OS, ARCH = ARCH, PATH_SEP = "/", getHome = function() return "{tmp_path}" end, T = function(k) return k end,
+  DEVICES = {{}}, getRuntimePaths = function() return {{ runtimeState = "{tmp_path}" }} end }})
+D.refreshRuntimeDevices = function() error("the list on disk was not used") end
+{choose}
+for click = 1, {clicks} do
+  assert(not D.missingChosenDevice(false))
+  print(D.normalizeRequestedDeviceForRuntime(SETTINGS.device))
+end""").split("\n")
+    assert len(set(out)) == 1  # the second click asks for the same card
+    return out[0]
+
+
+def run_now(tmp_path, monkeypatch, kind, now, argument, source=""):
+    """The device each stage of the real worker uses, or "refused"."""
+    module = worker_with(monkeypatch, kind, now)
+    used = []
+    (tmp_path / "in.wav").write_bytes(b"RIFF")
+    monkeypatch.setenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", "no")
+    monkeypatch.setenv("AUDIO_SEPARATOR_MODEL_DIR", str(tmp_path / "models"))
+    module._require_core = lambda: None
+    module._emit_source_contamination_diagnostics = lambda: None
+
+    def stem_runtime(device):
+        used.append(device)
+        return device, device, f"{device}|Card", []
+
+    def drum_runtime(device, **_kwargs):
+        used.append(device)
+        raise SystemExit(0)
+
+    module._resolve_normal_runtime_device = stem_runtime
+    module._select_drumsep_runtime = drum_runtime
+    module._resolve_normal_workflow_backend = (lambda device: (_ for _ in ()).throw(SystemExit(0))) if not source else None
+    argv = ["worker", str(tmp_path / "in.wav"), str(tmp_path / "out"), "--model", "htdemucs", "--device", argument]
+    if source:
+        argv += ["--workflow-mode", "drumkit", "--workflow-source", source]
+    monkeypatch.setattr(module.sys, "argv", argv)
+    try:
+        code = module.main()
+    except SystemExit:
+        return used
+    assert code == 2 and used == []
+    return "refused"
+
+
+A, B = "GPU-11111111-2222-3333-4444-555555555555", "GPU-99999999-2222-3333-4444-555555555555"
+STALE = {
+    # kind, cards in the list on disk, chosen, cards now, card that must do the work
+    "first of two is gone, the other takes its name": ("directml", [(RX,), (IGPU,)], "directml:0", [(IGPU,)], None),
+    "first of two is gone, the other takes its number": ("cuda", [(RX, "", 3), (IGPU, "", 9)], "cuda:0", [(IGPU, "", 9)], None),
+    "same card, lower number": ("directml", [(RX,), (IGPU,)], "directml:1", [(IGPU,)], "directml"),
+    "same card, higher number": ("cuda", [(RTX, A)], "cuda:0", [(RTX, B), (RTX, A)], "cuda:1"),
+    "second card, nothing changed": ("directml", [(RX,), (IGPU,)], "directml:1", [(RX,), (IGPU,)], "directml:1"),
+    "second card, both exchanged": ("cuda", [(RTX, A), (RX, B)], "cuda:1", [(RX, B), (RTX, A)], "cuda:0"),
+    "no card left": ("cuda", [(RTX, A)], "cuda:0", [], None),
+    "equal cards with a UUID, the chosen one stays": ("cuda", [(RTX, A), (RTX, B)], "cuda:1", [(RTX, B)], "cuda:0"),
+    "equal cards with a UUID, the chosen one is gone": ("cuda", [(RTX, A), (RTX, B)], "cuda:0", [(RTX, B)], None),
+    "replaced by an equal card": ("cuda", [(RTX, A)], "cuda:0", [(RTX, B)], None),
+    "equal cards without a UUID, both there": ("directml", [(RX,), (RX,)], "directml:1", [(RX,), (RX,)], "directml:1"),
+    "equal cards without a UUID, one gone": ("directml", [(RX,), (RX,)], "directml:0", [(RX,)], None),
+    "equal cards without a UUID, one added": ("directml", [(RX,)], "directml", [(RX,), (RX,)], None),
+    "equal cards told apart by their place": ("cuda", [(RX, "", 3), (RX, "", 9)], "cuda:0", [(RX, "", 9), (RX, "", 3)], "cuda:1"),
+    "a UUID of zeros says nothing": ("cuda", [(RX, "0000"), (RX, "0000")], "cuda:0", [(RX, "0000")], None),
+}
+
+
+@pytest.mark.parametrize("source, stages", [("", 1), ("dks_direct", 1), ("dks_extract", 2)])
+@pytest.mark.parametrize("case", STALE)
+def test_a_stale_list_never_leads_to_another_card(tmp_path, monkeypatch, capsys, case, source, stages):
+    kind, before, chosen, now, expected = STALE[case]
+    argument = click_with_a_stale_list(tmp_path, monkeypatch, kind, before, chosen)
+    assert argument.startswith(chosen + "=")
+    result = run_now(tmp_path, monkeypatch, kind, now, argument, source)
+    err = capsys.readouterr().err
+    if expected is None:
+        assert result == "refused" and "STEMWERK_ERROR_CLASS=chosen_device_missing" in err
+    else:
+        assert result == [expected] * stages
+
+
+def test_auto_is_not_bound_to_a_card_by_a_stale_list(tmp_path, monkeypatch):
+    argument = click_with_a_stale_list(tmp_path, monkeypatch, "directml", [(RX,), (IGPU,)], "", setting="auto")
+    assert argument == "auto"
+    assert run_now(tmp_path, monkeypatch, "directml", [(IGPU,)], argument) == ["auto"]
+
+
+def test_the_refusal_is_explained_and_the_old_list_is_dropped(tmp_path):
+    message = _extract_lua_function(MAIN, "buildKnownSeparationFailureMessage")
+    out = lua(T_STUB + f"""
+T = function(k) return k == "chosen_device_missing" and "not found: %s" or k end
+local dropped = 0
+DEVICE_RUNTIME = {{ forgetDeviceList = function() dropped = dropped + 1 end, chosenDeviceName = function() return "{RX}" end }}
+{message}
+print(buildKnownSeparationFailureMessage("x\\nSTEMWERK_ERROR_CLASS=chosen_device_missing\\n", 2, "", "log.txt"))
+print(dropped)""").split("\n")
+    assert out[0] == f"not found: {RX}" and out[-1] == "1"
+
+
+def test_a_card_that_only_the_drum_runtime_knows_is_found_by_its_name(monkeypatch):
+    module = _load_audio_separator_process_module()
+    argument = lambda name: "m" + name.encode().hex()
+    assert module._find_chosen_card("cuda:0", argument(RX), [("cuda:0", IGPU, ""), ("cuda:1", RX, "")]) == "cuda:1"
+    assert module._find_chosen_card("cuda:0", argument(RX), [("cuda:0", IGPU, "")]) is None
+    assert module._find_chosen_card("cuda:0", argument(RX), [("cuda:0", RX, ""), ("cuda:1", RX, "")]) is None
+    assert module._find_chosen_card("cuda:0", "mzz", [("cuda:0", RX, "")]) is None
+
+
+def test_a_switched_off_card_does_not_give_its_name_to_another_one(monkeypatch):
+    """Windows still lists it, and the names were taken from that list by position."""
+    module = worker_with(monkeypatch, "directml", [(IGPU,)])
+    assert module._with_backend_names([{"id": "cpu", "name": "CPU"}, {"id": "directml", "name": RX}])[1]["name"] == IGPU
+    assert module._with_backend_name("directml", RX) == ("directml", IGPU)
+    assert module._with_backend_name("cuda:0", RTX) == ("cuda:0", RTX)

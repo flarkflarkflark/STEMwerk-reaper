@@ -310,3 +310,21 @@ def test_direct_kit_adapter_name_never_fails_the_run(worker, capsys, monkeypatch
     monkeypatch.setattr(core_devices, "directml_adapters", broken)
     worker._emit_drumsep_directml_adapter_name({"effective_device": "privateuseone:0"})
     assert capsys.readouterr().err == ""
+
+
+def test_a_stale_choice_follows_the_card_or_is_refused(worker, directml):
+    rx, other = "AMD Radeon RX 9070", "AMD Radeon RX 7900 XTX"
+    directml[:] = [other, rx]
+    chosen = worker._plus_directml_identity(1, rx, directml)
+    assert worker._resolve_plus_device("directml:1", "", "vocals_hq", chosen) == ("directml:1", "directml")
+    directml[:] = [rx]  # the first card is gone, so the chosen one moved up
+    assert worker._resolve_plus_device("directml:1", "", "vocals_hq", chosen) == ("directml:0", "directml")
+    directml[:] = [other]
+    with pytest.raises(ValueError, match="vocals_hq_device_unavailable"):
+        worker._resolve_plus_device("directml:1", "", "vocals_hq", chosen)
+    directml[:] = [rx, rx]
+    first = worker._plus_directml_identity(0, rx, directml)
+    assert worker._resolve_plus_device("directml:0", "", "vocals_hq", first) == ("directml:0", "directml")
+    directml[:] = [rx]  # one of two equal cards is gone: which one is left is not known
+    with pytest.raises(ValueError, match="vocals_hq_device_unavailable"):
+        worker._resolve_plus_device("directml:0", "", "vocals_hq", first)

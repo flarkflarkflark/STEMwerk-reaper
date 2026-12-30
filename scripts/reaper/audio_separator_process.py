@@ -1354,6 +1354,16 @@ def _drumsep_runtime_unavailable_reason(runtime_kind: str, runtime_info: Dict[st
     return reason
 
 
+def _refuse_missing_device(device: str, cards: List[Tuple[str, str, str]], write_done) -> int:
+    print("STEMWERK_ERROR_CLASS=chosen_device_missing", file=sys.stderr)
+    print(f"ERROR: the chosen device {device} is not here now; nothing was processed", file=sys.stderr)
+    print("present_devices=" + "|".join(f"{row[0]} {row[1]}" for row in cards), file=sys.stderr)
+    emit_phase("python_error")
+    if write_done:
+        write_done("ERROR")
+    return 2
+
+
 def _refuse_quiet_cpu(requested_device: str, python: Optional[Path], kind: str, info: Dict[str, Any]):
     """A chosen graphics card never becomes the CPU without a word; Auto may choose the CPU.
 
@@ -2162,11 +2172,100 @@ def _require_core() -> None:
         ) from exc
 
     StemSeparator = _StemSeparator
-    get_available_devices = _get_available_devices
-    select_device = _select_device
+    get_available_devices = lambda: _with_backend_names(_get_available_devices())
+    select_device = lambda device="auto": _with_backend_name(*_select_device(device))
     core_devices = _core_devices
     stemwerk_core_file = getattr(_stemwerk_core, "__file__", None)
     _core_loaded = True
+
+
+def _with_backend_names(devices):
+    """Name DirectML cards as the backend does.
+
+    The core takes the names from the list of Windows by position. A card that is switched off is
+    still in that list, so another card got its name.
+    """
+    rows = [row for row in devices if str(row.get("id", "")).startswith("directml")]
+    if rows:
+        try:
+            names = core_devices.directml_adapters()
+        except Exception:
+            names = []
+        for row in rows:
+            index = int(str(row["id"]).partition(":")[2] or 0)
+            if index < len(names) and names[index]:
+                row["name"] = names[index]
+    return devices
+
+
+def _with_backend_name(device_id, name):
+    if not str(device_id).startswith("directml"):
+        return device_id, name
+    return device_id, _with_backend_names([{"id": device_id, "name": name}])[0]["name"]
+
+
+def _live_cards() -> List[Tuple[str, str, str]]:
+    """(device id, name, identity) of every graphics card this Python sees at this moment.
+
+    The identity follows the card, not its number: the UUID where the driver gives one. Without it
+    the name has to do, together with the number of cards of that name, so that one of two equal
+    cards is no longer recognized when the other one is gone.
+    """
+    found = []  # id, name, uuid, place on the bus
+    try:
+        import torch
+
+        for index in range(torch.cuda.device_count() if torch.cuda.is_available() else 0):
+            props = torch.cuda.get_device_properties(index)
+            uuid = re.sub(r"[^0-9a-f]", "", str(getattr(props, "uuid", "") or "").lower())
+            place = [getattr(props, key, None) for key in ("pci_domain_id", "pci_bus_id", "pci_device_id")]
+            found.append((f"cuda:{index}", str(props.name), uuid if uuid.strip("0") else "",
+                          "" if None in place else repr(place)))
+    except Exception as exc:
+        print(f"STEMWERK_DIAG live_cards_cuda_error={type(exc).__name__}:{exc}", file=sys.stderr)
+    try:
+        names = core_devices.directml_adapters()
+    except Exception:
+        names = []  # no torch-directml: every system but Windows with AMD
+    found.extend((f"directml:{index}" if len(names) > 1 else "directml", name, "", "")
+                 for index, name in enumerate(names))
+
+    def digest(value: str, length: int = 16) -> str:
+        return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:length]
+
+    cards = []
+    for index, (device_id, name, uuid, place) in enumerate(found):
+        kind = device_id.partition(":")[0]
+        if uuid and sum(row[2] == uuid for row in found) == 1:
+            identity = "u" + digest(f"{kind}|{uuid}|{name}")
+        else:
+            same = [row for row in found if row[1] == name and row[0].partition(":")[0] == kind]
+            which = digest(place, 8) if len(same) > 1 and place else str(same.index(found[index]))
+            identity = f"n{digest(f'{kind}|{name}')}.{len(same)}.{which}"
+        cards.append((device_id, name, identity))
+    return cards
+
+
+def _card_name(value: Any) -> str:
+    return " ".join(str(value or "").lower().split())
+
+
+def _find_chosen_card(device: str, identity: str, cards: List[Tuple[str, str, str]]) -> Optional[str]:
+    """The present number of the card that REAPER passed as "number=identity"; None when it is gone.
+
+    "m" is followed by the name in hexadecimal, for a card that only the Kit Split runtime lists.
+    """
+    kind = device.partition(":")[0]
+    rows = [row for row in cards if row[0].partition(":")[0] == kind]
+    if identity.startswith("m"):
+        try:
+            name = _card_name(bytes.fromhex(identity[1:]).decode("utf-8", "replace"))
+        except ValueError:
+            return None
+        rows = [row for row in rows if _card_name(row[1]) == name]
+    else:
+        rows = [row for row in rows if row[2] == identity]
+    return rows[0][0] if len(rows) == 1 else None
 
 
 class _TeeTextIO:
@@ -5034,6 +5133,8 @@ def list_devices_machine(skip_devices: Optional[Set[str]] = None):
     print("STEMWERK_HOST_VISIBLE_BEGIN")
     for d in devices:
         print(f"STEMWERK_DEVICE\t{d.get('id','')}\t{d.get('name','')}\t{d.get('type','')}")
+    for card_id, _card, identity in _live_cards():
+        print(f"STEMWERK_DEVICE_IDENTITY\t{card_id}\t{identity}")
 
     skips = _get_device_skips()
     skip_ids = set()
@@ -5711,8 +5812,24 @@ def _plus_directml_qualified():
     )
 
 
-def _plus_directml_identity(index, name):
-    return hashlib.sha256(repr(("directml", index, name)).encode()).hexdigest()
+def _plus_directml_identity(index, name, names=()):
+    """Two equal cards carry their number as well: when one is gone, nothing says which one is left."""
+    count = list(names).count(name)
+    return hashlib.sha256(repr(("directml", index, name) + ((count,) if count > 1 else ())).encode()).hexdigest()
+
+
+def _follow_plus_card(selected, expected, workflow):
+    """(number, identity) of the chosen card now; unchanged when it is not found, so that the check refuses it."""
+    _require_core()
+    if selected.startswith("directml"):
+        names = core_devices.directml_adapters()
+        old = int(selected.partition(":")[2] or 0)
+        for index, name in enumerate(names):
+            if names.count(name) == 1 and _plus_directml_identity(old, name) == expected:
+                return f"directml:{index}", _plus_directml_identity(index, name)
+        return selected, expected
+    now = [row[1] for row in _plus_device_records() if row[0] == workflow and row[4] == expected]
+    return (now[0] if len(now) == 1 else selected), expected
 
 
 def _plus_directml_device_records():
@@ -5726,7 +5843,7 @@ def _plus_directml_device_records():
     for workflow in _PLUS_MODEL_IDS:
         for index, name in enumerate(names):
             if not core_devices.directml_capability_error(name):
-                yield workflow, f"directml:{index}", name, "directml", _plus_directml_identity(index, name)
+                yield workflow, f"directml:{index}", name, "directml", _plus_directml_identity(index, name, names)
 
 
 def _plus_directml_unavailable_records():
@@ -5744,7 +5861,7 @@ def _plus_directml_unavailable_records():
             if problem and re.search(r"\b(radeon|intel)\b", name, re.IGNORECASE):
                 # The suffix tells the screen which reason to show.
                 kind = "directml_unavailable" if problem == "adapter" else f"directml_unavailable_{problem}"
-                yield workflow, f"directml:{index}", name, _plus_directml_identity(index, name), kind
+                yield workflow, f"directml:{index}", name, _plus_directml_identity(index, name, names), kind
 
 
 def _plus_mps_qualified(workflow, torch):
@@ -5994,6 +6111,12 @@ def _resolve_plus_device(device, skip_devices, workflow, expected_adapter="", *,
         CudaDeviceUnavailable, RocmDeviceUnavailable, bind_cuda_device, bind_rocm_device, is_nvidia_cuda_build,
     )
 
+    if expected_adapter and requested != "auto":
+        try:
+            selected, expected_adapter = _follow_plus_card(selected, expected_adapter, workflow)
+        except ValueError:
+            pass  # the checks below name the problem
+
     if sys.platform == "win32" and selected.startswith("directml"):
         if not _plus_directml_qualified():
             raise ValueError(f"{error}:the Plus DirectML route requires audio-separator 0.24.4 and torch-directml")
@@ -6006,7 +6129,7 @@ def _resolve_plus_device(device, skip_devices, workflow, expected_adapter="", *,
         except ValueError as exc:
             raise ValueError(f"{error}:{exc}") from exc
         index = int(selected.partition(":")[2] or 0)
-        if expected_adapter and expected_adapter != _plus_directml_identity(index, name):
+        if expected_adapter and expected_adapter != _plus_directml_identity(index, name, core_devices.directml_adapters()):
             raise ValueError(f"{workflow}_device_unavailable:the visible adapter changed since selection")
         selected = f"directml:{index}"
         if report:
@@ -7038,7 +7161,20 @@ def main():
         benchmark_sampler = BenchmarkResourceSampler(Path(args.output_dir).resolve())
         benchmark_sampler.start()
 
-    device_preference = args.device
+    # REAPER may work with a list of devices of up to ten minutes old. The cards that are here now decide.
+    device_preference, _, chosen_identity = args.device.partition("=")
+    if chosen_identity:
+        chosen_device, live_cards = device_preference, _live_cards()
+        same_backend = [row for row in live_cards if row[0].partition(":")[0] == chosen_device.partition(":")[0]]
+        # Direct Kit can use a card that this runtime does not support; its own runtime is asked below.
+        ask_drum_runtime = (not same_backend and chosen_identity.startswith("m")
+                            and _is_direct_dks_source(args.workflow_mode, args.workflow_source))
+        if not ask_drum_runtime:
+            device_preference = _find_chosen_card(chosen_device, chosen_identity, live_cards)
+            chosen_identity = ""
+            print(f"chosen_device={chosen_device} chosen_device_now={device_preference or 'missing'}", file=sys.stderr)
+            if device_preference is None:
+                return _finish_benchmark_run(benchmark_sampler, _refuse_missing_device(chosen_device, live_cards, write_done))
     if device_preference in skip_devices:
         if (
             sys.platform.startswith("linux")
@@ -7324,6 +7460,14 @@ def main():
             _configure_mps_runtime_fallback("mps", "mps")
         drumsep_python, runtime_kind, runtime_info = _refuse_quiet_cpu(
             device_preference, *_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir)))
+        if chosen_identity and drumsep_python is not None:
+            drum_cards = [(f"cuda:{index}", str(name), "")
+                          for index, name in enumerate(runtime_info.get("device_names") or [])]
+            chosen_device = device_preference
+            device_preference = _find_chosen_card(chosen_device, chosen_identity, drum_cards)
+            print(f"chosen_device={chosen_device} chosen_device_now={device_preference or 'missing'}", file=sys.stderr)
+            if device_preference is None:
+                return _finish_benchmark_run(benchmark_sampler, _refuse_missing_device(chosen_device, drum_cards, write_done))
         print(f"timing_utc={_ts()} drumsep_runtime_select_end", file=sys.stderr)
         if drumsep_python is None:
             reason = _drumsep_runtime_unavailable_reason(runtime_kind, runtime_info, device_preference)
