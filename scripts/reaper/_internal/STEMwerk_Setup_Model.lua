@@ -102,7 +102,11 @@ function M.componentVerdict(view, id, isSelected, backend)
     end
     local row = view.readiness[id]
     if contains(view.state and view.state.ambiguous, id) then
-        return { class = "legacy", action = nil, installed = true }
+        -- Selecting it is the confirmation. Work that follows from it belongs in the plan.
+        local pending = M.backendClass(row, M.componentBackend(view, id, backend))
+        local action = isSelected and ({ not_installed = "install", models_missing = "install_models",
+            models_invalid = "repair", verification_failed = "repair" })[pending] or nil
+        return { class = "legacy", action = action, installed = true }
     end
     backend = M.componentBackend(view, id, backend)
     local cls = M.backendClass(row, backend)

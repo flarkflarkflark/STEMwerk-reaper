@@ -395,6 +395,10 @@ ensure_core_model_cache() {
     log "core_model_prefetch_blocked=${CORE_MODEL_PREFETCH_REASON}"
     return 2
   fi
+  # Hundreds of MB follow; the screen would keep naming the step before it.
+  if [ -n "${STEP_INDEX:-}" ] && command -v set_progress >/dev/null 2>&1; then
+    set_progress "${STEP_INDEX}" "${STEP_TOTAL}" "Downloading models"
+  fi
   _prefetch_path="${PATH:-}"
   _prefetch_ffmpeg_path="${FFMPEG:-}"
   if [ -n "${_prefetch_ffmpeg_path}" ] && [ -x "${_prefetch_ffmpeg_path}" ]; then

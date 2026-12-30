@@ -264,3 +264,45 @@ def test_the_bundled_package_starts_on_its_own_python(tmp_path):
     own.write_text("#!/bin/sh\necho own\n")
     own.chmod(0o755)
     assert started() == "own\n"
+
+
+def test_setup_names_the_model_download(tmp_path):
+    """The screen kept saying "Checking FFmpeg" during 454 MiB of models."""
+    script = (ROOT / "scripts/reaper/STEMwerk_Bootstrap_macOS.sh").read_text(encoding="utf-8")
+    start = script.index("ensure_core_model_cache() {")
+    function = script[start:script.index("\n}\n", start) + 3]
+    log = tmp_path / "log"
+    body = f"""
+LOG_FILE="{log}"; STEP_INDEX=4; STEP_TOTAL=4; FFMPEG=""
+log() {{ :; }}
+set_progress() {{ echo "$1/$2 $3"; }}
+verify_core_model_cache() {{ printf '%s' "$CACHE"; }}
+validate_ffmpeg_pair() {{ [ "$FFMPEG_OK" = yes ]; }}
+{function}
+ensure_core_model_cache /bin/false "{tmp_path}/models" >"{tmp_path}/out" 2>/dev/null; cat "{tmp_path}/out"
+"""
+    def run(cache, ffmpeg):
+        done = subprocess.run(["bash", "-c", body], env={**os.environ, "CACHE": cache, "FFMPEG_OK": ffmpeg}, capture_output=True, text=True)
+        return done.stdout.strip()
+
+    assert run("fast=missing", "yes") == "4/4 Downloading models"
+    assert run("\nfast=ok\nquality=ok\nsixstem=ok\n", "yes") == ""  # nothing to download
+    assert run("fast=missing", "no") == ""  # stopped before the download
+
+
+@pytest.mark.parametrize("state, selected, action", [
+    ("not_installed", True, "install"), ("models_missing", True, "install_models"),
+    ("ready", True, "nil"), ("not_installed", False, "nil"),
+])
+def test_the_confirmation_names_components_whose_models_were_there_already(state, selected, action):
+    """With all four selected on a Mac that still had its models, only Stem Split was named."""
+    model = ROOT / "scripts/reaper/_internal/STEMwerk_Setup_Model.lua"
+    code = f"""local M = dofile("{model}")
+local view = {{ state = {{ selected = {{"normal_stems"}}, ambiguous = {{"drum_separation"}} }},
+  readiness = {{ drum_separation = {{ mps = "{state}", models_ready = true }} }} }}
+local verdict = M.componentVerdict(view, "drum_separation", {str(selected).lower()}, "mps")
+assert(verdict.class == "legacy")
+print(verdict.action)"""
+    done = subprocess.run(["lua", "-e", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == action
