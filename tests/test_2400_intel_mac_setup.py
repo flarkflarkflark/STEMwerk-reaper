@@ -5,9 +5,11 @@ anything and handed over to the old Setup menu.
 """
 import ast
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -187,10 +189,13 @@ def test_the_screen_works_by_itself_and_the_old_menu_is_gone(tmp_path):
 @needs_lua
 @pytest.mark.skipif(not Path("/usr/bin/python3").exists(), reason="needs the system Python path")
 @pytest.mark.parametrize("tools, ready", [(True, "true"), (False, "false")])
-def test_a_mac_without_python_still_installs(tmp_path, tools, ready):
+@pytest.mark.parametrize("arch", ["x86_64", "arm64"])
+def test_a_mac_without_python_still_installs(tmp_path, arch, tools, ready):
     """Without Apple's tools /usr/bin/python3 only offers to download them, so the shell script starts instead."""
-    lines = host(tmp_path, arch="x86_64", python=False, tools=tools)
+    lines = host(tmp_path, arch=arch, python=False, tools=tools)
     assert lines[0].split()[0] == ready
+    if not tools:
+        assert lines[1] == "normal_stems"  # the others can be added as soon as there is a Python
     assert lines[2].split() == ["0", "repair"]
 
 
@@ -226,3 +231,36 @@ def test_setup_starts_on_the_python_of_apple(name):
         elif isinstance(node, ast.AnnAssign):
             notes.append(node.annotation)
     assert not any(isinstance(part, ast.BitOr) for note in notes if note for part in ast.walk(note))
+
+
+@needs_lua
+def test_the_bundled_package_starts_on_its_own_python(tmp_path):
+    """Its Python lay unused while Setup asked for one: a new Apple Silicon Mac could not install."""
+    source = SETUP_LUA.read_text(encoding="utf-8")
+    launch = re.search(r"local componentLaunch = \[=\[(.*?)\]=\]", source).group(1)
+    internal = tmp_path / "Scripts" / "STEMwerk-reaper" / "_internal"
+    internal.mkdir(parents=True)
+    tool = internal / "stemwerk_component_setup.py"
+    tool.write_text("")
+    bundled = internal.parent / "_bundled/macos/apple-silicon/python/bin/python3"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_text('#!/bin/sh\necho bundled "$@"\n')
+    bundled.chmod(0o755)
+    base = tmp_path / "base"
+
+    def started():
+        job = subprocess.run(["/bin/sh", "-c", launch, "sh", str(tool), str(base), "inspect"], check=True,
+                             env={**os.environ, "TMPDIR": str(tmp_path)}, capture_output=True, text=True, timeout=10)
+        folder = Path(job.stdout.strip())
+        for _ in range(200):
+            if (folder / "done").is_file():
+                break
+            time.sleep(0.02)
+        return (folder / "events").read_text(encoding="utf-8")
+
+    assert started().startswith("bundled -I -B ")
+    own = base / "python/bin/python3"
+    own.parent.mkdir(parents=True)
+    own.write_text("#!/bin/sh\necho own\n")
+    own.chmod(0o755)
+    assert started() == "own\n"

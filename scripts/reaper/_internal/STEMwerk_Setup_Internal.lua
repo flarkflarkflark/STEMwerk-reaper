@@ -11488,7 +11488,7 @@ do
         -- ExecProcess can transport one printable argv token, without escapes.
         -- Redirecting the wrapper subshell to "$d/guard" detaches ExecProcess pipes
         -- (preserving U1c) and binds /proc/$!/fd/1 to "$d/guard" for owned-PID checks.
-        local componentLaunch = [=[tool=$1; base=$2; shift 2; python="$base/python/bin/python3"; if [ ! -x "$python" ]; then python=$(command -v python3) || exit 1; fi; umask 077; d=$(mktemp -d "${TMPDIR:-/tmp}/stemwerk-components.XXXXXXXX") || exit 1; ( STEMWERK_COMPONENT_WHEEL_USAGE="$d/wheel-usage" "$python" -I -B "$tool" "$@" > "$d/events" 2> "$d/errors"; printf "%s\n" "$?" > "$d/done" ) </dev/null > "$d/guard" 2>&1 & printf "%s\n" "$!" > "$d/pid"; printf "%s\n" "$d"]=]
+        local componentLaunch = [=[tool=$1; base=$2; shift 2; python="$base/python/bin/python3"; [ -x "$python" ] || python="${tool%/*}/../_bundled/macos/apple-silicon/python/bin/python3"; if [ ! -x "$python" ]; then python=$(command -v python3) || exit 1; fi; umask 077; d=$(mktemp -d "${TMPDIR:-/tmp}/stemwerk-components.XXXXXXXX") || exit 1; ( STEMWERK_COMPONENT_WHEEL_USAGE="$d/wheel-usage" "$python" -I -B "$tool" "$@" > "$d/events" 2> "$d/errors"; printf "%s\n" "$?" > "$d/done" ) </dev/null > "$d/guard" 2>&1 & printf "%s\n" "$!" > "$d/pid"; printf "%s\n" "$d"]=]
         local componentTerminateOwned = [=[pid=$1; dir=$2; [ -n "$pid" ] && [ -n "$dir" ] && [ ! -e "$dir/done" ] || exit 0; if [ -d /proc ]; then [ "$(readlink "/proc/$pid/fd/1" 2>/dev/null)" = "$dir/guard" ] || exit 0; fi; pkill -TERM -P "$pid" 2>/dev/null || true; kill -TERM "$pid" 2>/dev/null || true]=]
 
         local registry = OptionalModels.decodeJson(readComponentText(RAW_SCRIPT_DIR .. "stemwerk_components.json"))
@@ -11854,11 +11854,12 @@ do
             end
             return nil, summary, false
         end
-        -- Component Setup itself runs on Python. An Intel Mac may have none yet: /usr/bin/python3 only offers
-        -- Apple's developer tools then. The macOS installation script needs no Python and brings its own.
+        -- Component Setup itself runs on Python: its own, the one in the bundled package, or that of the system.
+        -- A new Mac may have none: /usr/bin/python3 only offers Apple's developer tools then. The macOS
+        -- installation script needs no Python and brings its own, so it installs Stem Split first there.
         local macReady = OS == "macOS"
-        if macReady and isIntelMacDksUnsupported() then
-            local probe = setupPosixArgvCommand([=[[ -x "$1/python/bin/python3" ] && exit 0; p=$(command -v python3) || exit 1; [ "$p" != /usr/bin/python3 ] || xcode-select -p >/dev/null 2>&1]=], { runtime.base })
+        if macReady then
+            local probe = setupPosixArgvCommand([=[[ -x "$1/python/bin/python3" ] || [ -x "${2%/*}/../_bundled/macos/apple-silicon/python/bin/python3" ] && exit 0; p=$(command -v python3) || exit 1; [ "$p" != /usr/bin/python3 ] || xcode-select -p >/dev/null 2>&1]=], { runtime.base, tool })
             macReady = probe ~= nil and (setupPosixCapture(probe, 5000)) == 0
         end
         M.open({
@@ -11869,7 +11870,7 @@ do
             modelCacheDir = getModelCacheDir(),
             allowed = function(entry)
                 return OS == "Linux" or windowsHost or entry.required or
-                    (OS == "macOS" and (MAC_ARCH == "arm64" or MAC_ARCH == "aarch64"))
+                    (macReady and (MAC_ARCH == "arm64" or MAC_ARCH == "aarch64"))
             end,
             text = T, reason = reason, size = linuxFontSize, color = setupThemeColor,
             brand = drawStemwerkInline, button = drawButton, defer = reaper.defer,
