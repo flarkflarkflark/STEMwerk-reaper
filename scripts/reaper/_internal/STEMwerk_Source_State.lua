@@ -504,6 +504,181 @@ function M.copyExplodedItemAndTakeState(reaper, srcItem, srcTake, dstItem, dstTa
     return true, nil
 end
 
+-- ------------------------------------------------------------------ source range
+
+-- An item can reach past the start or the end of its source. REAPER plays
+-- silence there, or repeats the source when "Loop source" is on, but ffmpeg
+-- only delivers what the file holds. The separation input must cover the full
+-- range, because the stems are attached at source time (len * playrate).
+M.INPUT_RATE = 44100
+-- REAPER estimates the length of these sources; the decoded audio can end a
+-- little earlier. Every other source length is exact.
+M.ESTIMATED_LENGTH_SOURCES = { MP3 = true, VORBIS = true, OPUS = true, VIDEO = true }
+M.ESTIMATED_LENGTH_SLACK = 0.25
+M.EXACT_LENGTH_SLACK = 0.002
+
+-- Describe which parts of the source fill the requested range. Returns nil
+-- when REAPER gives no source length in seconds. A part is { from, len, at }:
+-- source seconds, seconds, and its start in the range in seconds.
+function M.planSourceRange(reaper, take, offset, duration)
+    local source = reaper.GetMediaItemTake_Source(take)
+    if not (source and reaper.GetMediaSourceLength) then return nil end
+    local length, isQN = reaper.GetMediaSourceLength(source)
+    length = num(length, 0)
+    if isQN or length <= 0 then return nil end
+    local item = reaper.GetMediaItemTake_Item and reaper.GetMediaItemTake_Item(take)
+    local loop = item and num(reaper.GetMediaItemInfo_Value(item, "B_LOOPSRC"), 0) > 0 or false
+    local kind = reaper.GetMediaSourceType and reaper.GetMediaSourceType(source, "") or ""
+    local sample = 1 / M.INPUT_RATE
+    local plan = {
+        frames = math.floor(duration * M.INPUT_RATE + 0.5),
+        length = length, loop = loop, parts = {},
+        outside = offset < -sample or offset + duration > length + sample,
+        slack = M.ESTIMATED_LENGTH_SOURCES[kind] and M.ESTIMATED_LENGTH_SLACK or M.EXACT_LENGTH_SLACK,
+    }
+    plan.repeats = loop and plan.outside
+    if plan.repeats then
+        local from = offset % length
+        if length - from < sample then from = 0 end
+        local at = 0
+        while at < duration - sample / 2 do
+            local len = math.min(length - from, duration - at)
+            plan.parts[#plan.parts + 1] = { from = from, len = len, at = at }
+            at, from = at + len, 0
+        end
+    else
+        local from = math.max(0, offset)
+        local finish = plan.outside and math.min(length, offset + duration) or offset + duration
+        if finish - from > sample then
+            plan.parts[1] = { from = from, len = finish - from, at = from - offset }
+        end
+    end
+    return plan
+end
+
+-- Frame count and data position of a FLOAT32 stereo WAV written by ffmpeg.
+function M.floatWavInfo(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local size = f:seek("end")
+    f:seek("set", 0)
+    local head = f:read(12)
+    if not head or #head < 12 or head:sub(1, 4) ~= "RIFF" or head:sub(9, 12) ~= "WAVE" then f:close() return nil end
+    local blockAlign
+    while true do
+        local chunk = f:read(8)
+        if not chunk or #chunk < 8 then f:close() return nil end
+        local id, len = string.unpack("<c4I4", chunk)
+        local at = f:seek()
+        if id == "fmt " then
+            local fmt = f:read(16)
+            if not fmt or #fmt < 16 then f:close() return nil end
+            local _, _, rate, _, align, bits = string.unpack("<I2I2I4I4I2I2", fmt)
+            if rate ~= M.INPUT_RATE or align ~= 8 or bits ~= 32 then f:close() return nil end
+            blockAlign = align
+        elseif id == "data" then
+            f:close()
+            if not blockAlign then return nil end
+            return { frames = math.min(len, size - at) // blockAlign, data = at }
+        end
+        f:seek("set", at + len + len % 2)
+    end
+end
+
+-- Write a FLOAT32 stereo WAV of exactly `frames` frames from file sections
+-- { path, data, frames, at }, sorted by `at`; everything between is silence.
+function M.writeFloatWav(path, frames, sections)
+    local bytes = frames * 8
+    if frames <= 0 or bytes + 36 > 0xFFFFFFFF then return false, "invalid_length" end
+    local out = io.open(path, "wb")
+    if not out then return false, "open_failed" end
+    local input
+    local ok, err = pcall(function()
+        local block = 65536
+        local zeros = string.rep("\0", block)
+        local function write(data) assert(out:write(data), "write_failed") end
+        local function silence(count)
+            local left = count * 8
+            while left > 0 do
+                local n = math.min(left, block)
+                write(n == block and zeros or zeros:sub(1, n))
+                left = left - n
+            end
+        end
+        write(string.pack("<c4I4c4c4I4I2I2I4I4I2I2c4I4", "RIFF", bytes + 36, "WAVE", "fmt ", 16, 3, 2,
+            M.INPUT_RATE, M.INPUT_RATE * 8, 8, 32, "data", bytes))
+        local pos = 0
+        for i, section in ipairs(sections) do
+            local limit = sections[i + 1] and math.min(sections[i + 1].at, frames) or frames
+            if section.at > pos then silence(section.at - pos) pos = section.at end
+            local count = math.min(section.frames, limit - pos)
+            if count > 0 then
+                input = assert(io.open(section.path, "rb"), "open_section_failed")
+                input:seek("set", section.data)
+                local left = count * 8
+                while left > 0 do
+                    local data = input:read(math.min(left, block))
+                    assert(data and #data > 0, "read_failed")
+                    write(data)
+                    left = left - #data
+                end
+                input:close()
+                input = nil
+                pos = pos + count
+            end
+        end
+        silence(frames - pos)
+    end)
+    if input then input:close() end
+    local closed = out:close()
+    if not ok or not closed then
+        os.remove(path)
+        return false, tostring(err or "close_failed")
+    end
+    return true
+end
+
+-- Build the full input for a plan. extract(from, len, path, strict) runs
+-- ffmpeg; the strict run stops at the first decoding error. Audio may only be
+-- missing at the end of the file and by no more than the slack of the source
+-- type. Anything else is a decoding problem and is refused, never filled.
+function M.buildSourceRange(plan, outputPath, extract)
+    local rate = M.INPUT_RATE
+    local cache, temporary, sections = {}, {}, {}
+    local function fetch(part)
+        local key = part.from > 0 and "head" or "cycle"
+        local found = cache[key]
+        if found and found.len >= part.len - 1e-9 then return found end
+        local path = outputPath .. ".range_" .. key .. ".wav"
+        local strictPath = outputPath .. ".range_strict.wav"
+        temporary[#temporary + 1] = path
+        temporary[#temporary + 1] = strictPath
+        extract(part.from, part.len, path, false)
+        extract(part.from, part.len, strictPath, true)
+        local info, strict = M.floatWavInfo(path), M.floatWavInfo(strictPath)
+        if not info or info.frames < 1 then return nil, "no_source_audio" end
+        if not strict or math.abs(strict.frames - info.frames) > 1 then return nil, "source_decode_error" end
+        if info.frames < (part.len - plan.slack) * rate - 1.5 then return nil, "source_incomplete" end
+        found = { path = path, data = info.data, frames = info.frames, len = part.len }
+        cache[key] = found
+        return found
+    end
+    local ok, reason = false, "outside_source"
+    for i, part in ipairs(plan.parts) do
+        local found, why = fetch(part)
+        if not found then reason = why sections = nil break end
+        local at = math.floor(part.at * rate + 0.5)
+        local finish = math.floor((part.at + part.len) * rate + 0.5)
+        sections[i] = { path = found.path, data = found.data, frames = math.min(found.frames, finish - at), at = at }
+    end
+    if sections and #sections > 0 then ok, reason = M.writeFloatWav(outputPath, plan.frames, sections) end
+    for _, path in ipairs(temporary) do
+        os.remove(path)
+        os.remove(path .. ".ffmpeg.log")
+    end
+    return ok, reason
+end
+
 -- ------------------------------------------------------------------ run notes
 
 -- Unique, ordered list of limitation codes collected during one import.

@@ -14730,8 +14730,9 @@ end
 
 -- Run ffmpeg extraction and capture stdout+stderr to a log file for debugging.
 -- Returns: ok(bool), ffmpegLogPath(string), exitCode(number|nil)
-local function runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath, audioFilter)
+local function runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath, audioFilter, strict)
     local logPath = tostring(outputPath) .. ".ffmpeg.log"
+    local strictArg = strict and " -xerror" or ""
     local ffmpegBin = FFMPEG_PATH or "ffmpeg"
 
     local exitCode = nil
@@ -14745,8 +14746,9 @@ local function runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath, 
             filterArg = " -af " .. quoteArg(audioFilter)
         end
         local cmd = string.format(
-            '%s -y -hide_banner -nostats -loglevel error -i %s -ss %.6f -t %.6f%s -ar 44100 -ac 2 -c:a pcm_f32le %s',
+            '%s -y -hide_banner -nostats -loglevel error%s -i %s -ss %.6f -t %.6f%s -ar 44100 -ac 2 -c:a pcm_f32le %s',
             quoteArg(ffmpegBin),
+            strictArg,
             quoteArg(sourceFile),
             offsetSec,
             durationSec,
@@ -14766,8 +14768,8 @@ local function runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath, 
         local filterArg = (type(audioFilter) == "string" and audioFilter ~= "")
             and (" -af " .. shellArg(audioFilter)) or ""
         local cmd = string.format(
-            '%s -y -hide_banner -nostats -loglevel error -i %s -ss %.6f -t %.6f%s -ar 44100 -ac 2 -c:a pcm_f32le %s',
-            shellArg(ffmpegBin), shellArg(sourceFile), offsetSec, durationSec, filterArg, shellArg(outputPath)
+            '%s -y -hide_banner -nostats -loglevel error%s -i %s -ss %.6f -t %.6f%s -ar 44100 -ac 2 -c:a pcm_f32le %s',
+            shellArg(ffmpegBin), strictArg, shellArg(sourceFile), offsetSec, durationSec, filterArg, shellArg(outputPath)
         )
         local ok, _, code = os.execute(cmd .. ' >' .. shellArg(logPath) .. ' 2>&1')
         if ok == true or ok == 0 then exitCode = 0
@@ -14780,6 +14782,32 @@ local function runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath, 
     -- POSIX needs a clean exit status (a stale output file is not success); Windows keeps its original gate.
     local ok = ((OS == "Windows" or exitCode == 0) and sz and sz > 1024)
     return ok, logPath, exitCode
+end
+
+-- Extract the source range of a take. A range inside the source is the plain
+-- ffmpeg extraction. When the item reaches past its source, the input is
+-- completed the way REAPER plays it: silence, or the repeated source with
+-- "Loop source" on. When audio is missing for another reason, the plain result
+-- stays as it is, so the import reports it.
+function extractTakeSourceRange(take, sourceFile, offsetSec, durationSec, outputPath, audioFilter)
+    local ok, logPath, exitCode = runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath, audioFilter)
+    local plan = SOURCE_STATE.planSourceRange(reaper, take, offsetSec, durationSec)
+    if not plan then return ok, logPath, exitCode end
+    local info = ok and SOURCE_STATE.floatWavInfo(outputPath)
+    if ok and not plan.repeats and (not info or info.frames >= plan.frames - 1.5) then
+        return ok, logPath, exitCode
+    end
+    local completePath = tostring(outputPath) .. ".range.wav"
+    local built, reason = SOURCE_STATE.buildSourceRange(plan, completePath, function(from, len, path, strict)
+        return runFfmpegExtract(sourceFile, from, len, path, audioFilter, strict)
+    end)
+    SW_LOG.logExecResult(built and "source_range_completed" or "source_range_not_completed", nil, string.format(
+        "offset=%.6f duration=%.6f source_length=%.6f loop=%s decoded_frames=%d needed_frames=%d reason=%s",
+        offsetSec, durationSec, plan.length, tostring(plan.loop), info and info.frames or 0, plan.frames,
+        built and (plan.repeats and "loop" or "silence") or tostring(reason)))
+    if not built then return ok, logPath, exitCode end
+    os.remove(outputPath)
+    return os.rename(completePath, outputPath) and true or false, logPath, 0
 end
 
 -- Fallback extractor: render audio from REAPER itself (no ffmpeg dependency).
@@ -15171,7 +15199,7 @@ local function renderItemToWav(item, outputPath, explicitRenderStart, explicitRe
     -- For default playback, prefer AudioAccessor to better reflect split context/arrangement.
     if isPartialSlice then
         if hasPlaybackTransform then
-            local ok, ffmpegLog = runFfmpegExtract(sourceFile, renderOffset, renderDuration, outputPath, chanFilter)
+            local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, renderOffset, renderDuration, outputPath, chanFilter)
             if ok then
                 return outputPath, nil, renderStart, renderEnd - renderStart
             end
@@ -15211,7 +15239,7 @@ local function renderItemToWav(item, outputPath, explicitRenderStart, explicitRe
             if fileSizeBytes(outputPath) > -1 and fileSizeBytes(outputPath) <= 1024 then
                 os.remove(outputPath)
             end
-            local ok, ffmpegLog = runFfmpegExtract(sourceFile, renderOffset, renderDuration, outputPath, chanFilter)
+            local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, renderOffset, renderDuration, outputPath, chanFilter)
             if ok then
                 return outputPath, nil, renderStart, renderEnd - renderStart
             end
@@ -15220,7 +15248,7 @@ local function renderItemToWav(item, outputPath, explicitRenderStart, explicitRe
     end
 
     -- Prefer ffmpeg (fast). If it fails, fall back to REAPER AudioAccessor (robust).
-    local ok, ffmpegLog = runFfmpegExtract(sourceFile, renderOffset, renderDuration, outputPath, chanFilter)
+    local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, renderOffset, renderDuration, outputPath, chanFilter)
     if ok then
         return outputPath, nil, renderStart, renderEnd - renderStart
     end
@@ -15320,7 +15348,7 @@ local function renderTimeSelectionToWav(outputPath)
 
         local renderStart = itemPos + selStartInItem
         local renderEnd = itemPos + selEndInItem
-        local ok, ffmpegLog = runFfmpegExtract(sourceFile, sourceOffset, duration, outputPath, chanFilter)
+        local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, sourceOffset, duration, outputPath, chanFilter)
         if ok then
             return outputPath, nil, foundItem
         end
@@ -15390,7 +15418,7 @@ local function renderTimeSelectionToWav(outputPath)
 
     local renderStart = itemPos + selStartInItem
     local renderEnd = itemPos + selEndInItem
-    local ok, ffmpegLog = runFfmpegExtract(sourceFile, sourceOffset, duration, outputPath, chanFilter)
+    local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, sourceOffset, duration, outputPath, chanFilter)
     if ok then
         return outputPath, nil, foundItem
     end
@@ -15564,7 +15592,7 @@ function renderSingleItemToWav(item, outputPath)
         return nil, "Item length is 0s"
     end
 
-    local ok, ffmpegLog = runFfmpegExtract(sourceFile, sourceOffset, duration, outputPath, chanFilter)
+    local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, sourceOffset, duration, outputPath, chanFilter)
     if ok then
         return outputPath, nil
     end
@@ -24753,6 +24781,7 @@ _sep.processAllStemsResult = function()
             job.importedStemPaths = stems
             importPlan.stems = stems
             importPlan.hasStems = true
+            job.hadCompleteOutputs = true
 
             if outputPlan.destination == "new_tracks" then
                 -- New tracks mode: create separate tracks for each stem
@@ -25156,12 +25185,20 @@ _sep.processAllStemsResult = function()
                 "lua_dks_multi_import_total_created=0"
             )
         end
+        -- Every separation finished: only the import into REAPER failed.
+        local importFailed = #(multiTrackQueue.jobs or {}) > 0
+        for _, job in ipairs(multiTrackQueue.jobs or {}) do
+            if not job.hadCompleteOutputs or tonumber(SW_LOG.readExitCode(job.exitCodeFile)) ~= 0 then
+                importFailed = false
+            end
+        end
         -- Preserve diagnostics for all jobs before surfacing the error.
         if multiTrackQueue.jobs then
             for _, job in ipairs(multiTrackQueue.jobs) do
                 if job.trackDir and job.trackDir ~= "" then
                     local ec = SW_LOG.readExitCode(job.exitCodeFile)
-                    SW_LOG.preserveDiagnosticsForRun(job.trackDir, { reason = "no_stems", exitCode = ec })
+                    SW_LOG.preserveDiagnosticsForRun(job.trackDir,
+                        { reason = importFailed and "stem_import_failed" or "no_stems", exitCode = ec })
                 end
             end
         end
@@ -25216,9 +25253,16 @@ _sep.processAllStemsResult = function()
                 .. "If pip refuses (no wheels for your Python version), recreate the venv with Python 3.11/3.12 and reinstall dependencies."
         end
 
+        if importFailed then
+            local lines = sourceFidelityNoteLines()
+            table.insert(lines, 1, T("fidelity_import_failed"))
+            msg = table.concat(lines, "\n")
+        end
+
         -- Importers roll back their own writes before returning zero.
         SOURCE_FIDELITY_NOTES = nil
-        reaper.Undo_EndBlock("STEMwerk: Separation failed (no stems created)", -1)
+        reaper.Undo_EndBlock(importFailed and "STEMwerk: Stem import failed"
+            or "STEMwerk: Separation failed (no stems created)", -1)
         reaper.UpdateArrange()
 
         multiTrackQueue.active = false
@@ -25233,7 +25277,7 @@ _sep.processAllStemsResult = function()
         if multiTrackQueue.runContext then
             SW_LOG.writeCurrentProcessingState(multiTrackQueue.runContext, "failed")
         end
-        showMessage("Separation Failed", msg, "error", false)
+        showMessage(importFailed and SCRIPT_NAME or "Separation Failed", msg, "error", false)
         return
     end
 
@@ -25248,7 +25292,8 @@ _sep.processAllStemsResult = function()
                 SW_LOG.preserveDiagnosticsForRun(job.trackDir, {
                     reason = "partial_dks_multi",
                     exitCode = job.workerExitCode,
-                    errorClass = "drumsep_output_count_mismatch",
+                    errorClass = (expected > 0 and detected >= expected and exitCode == 0)
+                        and "stem_import_failed" or "drumsep_output_count_mismatch",
                     failedJobIndices = multiTrackQueue.dksFailedJobIndices,
                     expectedOutputs = multiTrackQueue.dksExpectedTotalOutputs,
                     createdOutputs = totalStemsCreated,
