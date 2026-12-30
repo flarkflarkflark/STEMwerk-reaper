@@ -533,6 +533,13 @@ local function redactIdentity(text, ownHomeOnly)
             return start .. "[MEDIA_NAME]" .. (rest:gsub('\\\\', "/"):gsub('\\"', "'"):match('^[^"]*(".*)$') or "")
         end)
     end
+    -- Lua shortens a long script path to its last 57 characters, in the middle of the user name:
+    -- "...lark/.config/REAPER/Scripts/". What stands before these folders is never needed.
+    for _, folder in ipairs({"Scripts", "%.config", "%.local", "Library", "AppData"}) do
+        result = result:gsub("%.%.%.[^%s/\\%[.][^/\\\r\n:<>|*\"']*([/\\]+" .. folder .. "[/\\])", "...%1")
+        result = result:gsub("%.%.%.[^%s\\/%[.][^\r\n:<>|*\"'%[]-([/\\]+" .. folder .. "[/\\])", "...%1")
+        result = result:gsub("%.%.%.[/\\][^\r\n:<>|*\"'%[]-([/\\]+" .. folder .. "[/\\])", "...%1")
+    end
     -- The computer name as printed by `uname -a` and by audio-separator's platform line.
     result = result:gsub("(System: %S+ Node: )%S+( Release: )", "%1[HOST_NAME]%2")
     result = result:gsub("(Linux )%S+( %d+%.%d+%S* #)", "%1[HOST_NAME]%2")

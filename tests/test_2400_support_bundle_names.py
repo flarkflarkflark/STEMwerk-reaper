@@ -91,6 +91,27 @@ def test_titles_in_our_own_log_are_hidden(tmp_path):
         'b source_track_name="" source_item_name="[MEDIA_NAME]" n=6']
 
 
+@od13.pytestmark_lua
+@pytest.mark.parametrize("line,expected", [
+    # As found in the bundle of 30 December 2026.
+    ("caller=...lark/.config/REAPER/Scripts/STEMwerk-reaper/STEMwerk.lua:2351",
+     "caller=.../Scripts/STEMwerk-reaper/STEMwerk.lua:2351"),
+    ("caller=.../flark/.config/REAPER/Scripts/STEMwerk-reaper/STEMwerk.lua:9", "caller=.../Scripts/STEMwerk-reaper/STEMwerk.lua:9"),
+    ("...rs/flark/Library/Application Support/REAPER/Scripts/x/a.lua:1: oops", ".../Scripts/x/a.lua:1: oops"),
+    ("...g Mu\u00f1oz\\AppData\\Roaming\\REAPER\\Scripts\\STEMwerk-reaper\\a.lua:7", "...\\Scripts\\STEMwerk-reaper\\a.lua:7"),
+    ("...an Smit/REAPER portable/Scripts/STEMwerk-reaper/a.lua:7", ".../Scripts/STEMwerk-reaper/a.lua:7"),
+    ("...lark/.local/share/STEMwerk/logs/x.log", ".../.local/share/STEMwerk/logs/x.log"),
+    # Nothing to hide here.
+    (".../Scripts/STEMwerk-reaper/STEMwerk.lua:251", ".../Scripts/STEMwerk-reaper/STEMwerk.lua:251"),
+    ("Loading... /opt/Scripts/a.lua", "Loading... /opt/Scripts/a.lua"),
+    ("checking...[STEMWERK_TEMP_DIR]/Scripts/a", "checking...[STEMWERK_TEMP_DIR]/Scripts/a"),
+])
+@pytest.mark.parametrize("function", ["sanitizeTextContent", "redactIdentity"])
+def test_a_path_that_lua_shortened_keeps_no_part_of_the_name(tmp_path, function, line, expected):
+    program = od13._preamble(SOURCE, "Linux") + f"io.write({function}({od13._literal(line)}))"
+    assert od13._run_lua(program, tmp_path) == expected
+
+
 @pytest.mark.skipif(PWSH is None, reason="needs PowerShell")
 @pytest.mark.parametrize("name", NAMES)
 def test_bundle_of_setup(tmp_path, name):
