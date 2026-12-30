@@ -300,8 +300,8 @@ def test_direct_kit_and_kit_split_both_call_shared_resolver():
     text = AUDIO_PROCESS.read_text(encoding="utf-8")
     extract_idx = text.index("_is_extract_dks_source(args.workflow_mode, args.workflow_source)")
     direct_idx = text.index("_is_direct_dks_source(args.workflow_mode, args.workflow_source)")
-    extract_block = text[extract_idx : extract_idx + 3000]
-    direct_block = text[direct_idx : direct_idx + 3000]
+    extract_block = text[extract_idx : extract_idx + 3800]
+    direct_block = text[text.index('print(f"backend_device_arg={device_preference}"', direct_idx) :][:3000]
     assert "_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir))" in extract_block, "Kit Split must use the shared resolver"
     assert "_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir))" in direct_block, "Direct Kit must use the shared resolver"
 

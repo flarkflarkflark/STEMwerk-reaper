@@ -1354,6 +1354,20 @@ def _drumsep_runtime_unavailable_reason(runtime_kind: str, runtime_info: Dict[st
     return reason
 
 
+def _refuse_quiet_cpu(requested_device: str, python: Optional[Path], kind: str, info: Dict[str, Any]):
+    """A chosen graphics card never becomes the CPU without a word; Auto may choose the CPU.
+
+    Some routes of the selection end at the CPU runtime for every request, for example on
+    Linux with a runtime that Component Setup has not recorded yet.
+    """
+    if python is None or not _is_unexpected_cpu_downgrade(requested_device, kind):
+        return python, kind, info
+    device = str(requested_device or "").strip().lower()
+    print(f"drumsep_requested_device_unavailable={device}", file=sys.stderr)
+    nvidia = device.startswith("cuda") and _explicit_gpu_selector_backend(device) == "cuda"
+    return None, "cuda_unavailable" if nvidia else "broken", info
+
+
 def _emit_direct_dks_stage2_runtime_markers(reason: str, python_path: Path, detail: str = "") -> None:
     print("error_stage=stage2_runtime", file=sys.stderr)
     print(f"error_reason={reason}", file=sys.stderr)
@@ -7057,12 +7071,24 @@ def main():
         print(f"dks_extract_stage1_live_device_ids={','.join(live_device_ids)}", file=sys.stderr)
         print(f"dks_extract_intermediate_dir={stage1_root}", file=sys.stderr)
         print(f"dks_extract_stage2_dir={stage2_root}", file=sys.stderr)
+        # The same rule as for Stem Split: a chosen card that is not there is refused.
+        if _is_unexpected_cpu_downgrade(stage1_requested, stage1_preview_device):
+            print("dks_extract_stage1_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
+            print(
+                "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live Stem Split runtime.",
+                file=sys.stderr,
+            )
+            emit_phase("python_error")
+            if write_done:
+                write_done("ERROR")
+            return _finish_benchmark_run(benchmark_sampler, 2)
         emit_phase("stage2_preflight")
         emit_progress(0, "Checking Drum Kit backend...")
         if str(device_preference or "").strip().lower() == "mps":
             _configure_mps_runtime_fallback("mps", "mps")
         print(f"timing_utc={_ts()} drumsep_runtime_select_start", file=sys.stderr)
-        drumsep_python, runtime_kind, runtime_info = _select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir))
+        drumsep_python, runtime_kind, runtime_info = _refuse_quiet_cpu(
+            device_preference, *_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir)))
         print(f"timing_utc={_ts()} drumsep_runtime_select_end", file=sys.stderr)
         print(f"dks_extract_stage2_backend={runtime_kind}", file=sys.stderr)
         if drumsep_python is None:
@@ -7142,10 +7168,6 @@ def main():
         stage1_root.mkdir(parents=True, exist_ok=True)
         stage2_root.mkdir(parents=True, exist_ok=True)
         cuda_adapter = runtime_info.get("cuda_adapter")
-        stage1_fallback_reason = ""
-        if _is_unexpected_cpu_downgrade(stage1_requested, stage1_preview_device):
-            stage1_fallback_reason = "live_runtime_cpu_only"
-            print(f"dks_extract_stage1_fallback_reason={stage1_fallback_reason}", file=sys.stderr)
         try:
             emit_progress(0, "Stage 1/2 - Extracting drums: Loading model...")
             emit_phase("stage1_parent_start")
@@ -7284,7 +7306,8 @@ def main():
         print(f"backend_device_arg={device_preference}", file=sys.stderr)
         if str(device_preference or "").strip().lower() == "mps":
             _configure_mps_runtime_fallback("mps", "mps")
-        drumsep_python, runtime_kind, runtime_info = _select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir))
+        drumsep_python, runtime_kind, runtime_info = _refuse_quiet_cpu(
+            device_preference, *_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir)))
         print(f"timing_utc={_ts()} drumsep_runtime_select_end", file=sys.stderr)
         if drumsep_python is None:
             reason = _drumsep_runtime_unavailable_reason(runtime_kind, runtime_info, device_preference)

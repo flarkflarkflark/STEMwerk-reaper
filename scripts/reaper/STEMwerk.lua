@@ -1148,6 +1148,14 @@ function formatUserFacingProcessingDeviceLabel(...)
     local candidates = {}
     for i = 1, argCount do
         candidates[i] = tostring(rawArgs[i] or "")
+        -- The maker's name is no proof of a graphics card: "Intel(R) Core(TM) i7", "AMD Ryzen 7 w/ Radeon".
+        local name = candidates[i]:lower()
+        if name:find("ryzen", 1, true) or name:find("threadripper", 1, true) or name:find("epyc", 1, true)
+            or name:find("athlon", 1, true) or name:find("xeon", 1, true) or name:find("core(tm)", 1, true)
+            or name:match("^intel.*%f[%a]core%f[%A]") or name:match("^intel.*%f[%a]cpu%f[%A]")
+        then
+            candidates[i] = "cpu"
+        end
     end
     local sawCudaToken = false
     local sawNvidiaCuda = false
@@ -15614,6 +15622,8 @@ function parseRuntimeMetadataFromLogFile(logFile, maxLines)
             if (not info.runtimeSelected or info.runtimeSelected == "") and backend ~= "gpu" then
                 info.runtimeSelected = backend
             end
+            -- A run on a card announces its device; for the CPU this line is the announcement.
+            if backend == "cpu" and not info.previewRuntime then info.previewRuntime = "cpu" end
         end
         local effectiveDevice = line:match("effective_device=([%w_:%-]+)")
         if effectiveDevice then
@@ -16416,6 +16426,11 @@ function activeDrumsepCpuFallbackLabel()
         return trSafeValue("progress_drumsep_helper_cpu", "CPU")
     end
     if helperCpu or selectionPolicy == "fallback_cpu" or schedulerFallback == "yes" then
+        -- Auto on a computer without a usable card chooses the CPU; nothing falls back there.
+        if requested == "auto" and not (hasRuntimeSchedulerDeviceType("cuda") or hasRuntimeSchedulerDeviceType("rocm")
+            or hasRuntimeSchedulerDeviceType("directml") or hasRuntimeSchedulerDeviceType("mps")) then
+            return ""
+        end
         return trSafeValue("progress_drumsep_cpu_fallback", "CPU fallback")
     end
     return ""
@@ -21282,7 +21297,12 @@ _sep.runSingleTrackSeparation = function(trackList)
                 if not planEntry.isTimeSelection then
                     -- Restore original Case 2 naming: Track Name [1/2]
                     local selectedItems = (noTimeSelectionItemMap and noTimeSelectionItemMap[track]) or getSelectedAudibleItemsOnTrack(track, soloActive)
-                    displayTrackName = trackName .. " [" .. planEntry.original_selection_order .. "/" .. #selectedItems .. "]"
+                    -- original_selection_order counts over all tracks; this is the place on its own track.
+                    local place = 1
+                    for i, candidate in ipairs(selectedItems) do
+                        if candidate == item then place = i break end
+                    end
+                    displayTrackName = trackName .. " [" .. place .. "/" .. #selectedItems .. "]"
                 end
 
                 table.insert(trackJobs, {
@@ -26714,10 +26734,12 @@ function checkQuickPreset()
             selectQuickWorkflow(DEREVERB_WORKFLOW.WORKFLOW_DEREVERB, DEREVERB_WORKFLOW.SOURCE_NORMAL)
         elseif DEREVERB_WORKFLOW.plusSpec(preset) then
             -- No dialog has filled the device list yet: use the last known one, else ask now.
-            DEVICE_RUNTIME.applyLastKnownDevices()
-            if not DEREVERB_WORKFLOW.findPlusDevice(preset, DEREVERB_WORKFLOW.getDeviceSelection(preset), RUNTIME_PLUS_DEVICES) then
-                DEVICE_RUNTIME.refreshRuntimeDevices(true)
-            end
+            DEVICE_RUNTIME.keepChosenDevice(function()
+                DEVICE_RUNTIME.applyLastKnownDevices()
+                if not DEREVERB_WORKFLOW.findPlusDevice(preset, DEREVERB_WORKFLOW.getDeviceSelection(preset), RUNTIME_PLUS_DEVICES) then
+                    DEVICE_RUNTIME.refreshRuntimeDevices(true)
+                end
+            end)
             DEREVERB_WORKFLOW.selectPlusWorkflow(preset)
         end
 

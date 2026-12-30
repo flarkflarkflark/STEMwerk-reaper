@@ -1105,6 +1105,24 @@ end
 -- done when no recent check covers the chosen device. The worker checks the device itself as well
 -- and refuses to continue on the CPU when a chosen graphics card is gone.
 function DEVICE_RUNTIME.refreshRuntimeDevicesForRun(requestedDevice)
+    return DEVICE_RUNTIME.keepChosenDevice(function() return DEVICE_RUNTIME.checkDevicesForRun(requestedDevice) end)
+end
+
+-- Reading the list of devices replaces a chosen device that is not in it. The dialog shows that,
+-- but a toolbar button has no dialog: the first click was refused, and the second one then ran on
+-- the CPU without a word. So the choice stays until the user makes another one.
+function DEVICE_RUNTIME.keepChosenDevice(check)
+    local chosen = SETTINGS and SETTINGS.device
+    local result = check()
+    local id = string.lower(tostring(chosen or ""))
+    if id ~= "" and id ~= "auto" and id ~= "cpu" and SETTINGS.device ~= chosen then
+        SETTINGS.device = chosen
+        if saveSettings then saveSettings() end
+    end
+    return result
+end
+
+function DEVICE_RUNTIME.checkDevicesForRun(requestedDevice)
     local request = string.lower(tostring(requestedDevice or ""))
     if request == "cpu" then return false end
     if DEVICE_RUNTIME.applyFreshDeviceProbeCache({ skipQuickBench = true }) then
@@ -1511,10 +1529,9 @@ function DEVICE_RUNTIME.normalizeRequestedDeviceForRuntime(requestedDevice)
     end
 
     if req == "mps" then
-        if isAppleSiliconMpsPlatform() and hasId("mps") then
-            return "mps"
-        end
-        return "cpu"
+        -- Also when no list of devices was read yet: the worker checks MPS itself and refuses
+        -- when it is not there. Answering "cpu" here ran a chosen MPS on the CPU without a word.
+        return isAppleSiliconMpsPlatform() and "mps" or "cpu"
     end
     if req == "auto" or req == "cpu" then return req end
 

@@ -276,7 +276,7 @@ def test_lua_and_i18n_expose_user_facing_apple_mps_labels_without_experimental_c
     assert "filterExplicitMpsDevices" in devices
     assert 'SETTINGS.device == "mps" and not hasMpsDevice(RUNTIME_DEVICES)' in devices
     assert 'if req == "mps" then' in devices
-    assert 'return "cpu"' in devices
+    assert 'return isAppleSiliconMpsPlatform() and "mps" or "cpu"' in devices
     assert "ARCH = SYSTEM.getArch()" in main
     assert "ARCH = ARCH," in main
     assert 'C.ARCH == "arm64" or C.ARCH == "aarch64"' in settings
