@@ -93,7 +93,7 @@ Free disk space for a first installation:
 
 STEMwerk supports CPU processing on the platforms listed below. GPU acceleration depends on the operating system, driver, installed runtime and selected separation method. **This is a tested-hardware reference, not an exhaustive GPU certification list**; supported backend does not mean that every GPU model and every workflow has been validated.
 
-Vocals HQ and Vocals De-Reverb ask the most. They use the graphics card with NVIDIA from 6 GB and with a Radeon RX from 12 GB. Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes. The two have not been tried on RTX 50-series yet.
+Vocals HQ and Vocals De-Reverb ask the most. They can use an NVIDIA card with 6 GB or more (tested on a GeForce RTX 3060 Laptop) and a Radeon RX with 12 GB or more (tested on a Radeon RX 9070). Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes. The two have not been tried on RTX 50-series yet.
 
 | Platform | Backend | Named hardware with validation evidence | Scope / qualification |
 |---|---|---|---|
@@ -101,8 +101,8 @@ Vocals HQ and Vocals De-Reverb ask the most. They use the graphics card with NVI
 | Windows | AMD DirectML | Radeon RX 9070; Radeon 780M integrated graphics | Tested processing and scheduler cases; integrated GPUs may require lower concurrency |
 | Linux | NVIDIA CUDA | GeForce RTX 3060 Laptop GPU | Tested normal and drum workflows on NVIDIA Linux hardware |
 | Linux | AMD ROCm | Radeon RX 9070 | Tested ROCm processing; compatible ROCm/driver installation required |
-| macOS Apple Silicon | Apple MPS | Apple M1 (8 GB) | Tested GPU processing; memory-dependent concurrency limits apply |
-| macOS Intel | CPU | Intel Mac (CPU path) | Stem Split supported; Direct Kit / Kit Split unsupported by design |
+| macOS Apple Silicon | Apple MPS | Apple M1 (8 GB), macOS 26.7.3 | Tested GPU processing; memory-dependent concurrency limits apply |
+| macOS Intel | CPU | MacBook Pro 11,2 with macOS 15.7.9 (through OpenCore) | Stem Split supported; Direct Kit / Kit Split unsupported by design |
 
 **Additional compatibility case (not officially supported by AMD ROCm):** AMD Radeon RX 6700-series / Navi 22 (`gfx1031`) on Linux may use STEMwerk's narrowly scoped `HSA_OVERRIDE_GFX_VERSION=10.3.0` workaround. It has issue #123 validation evidence, but should **not** be described as officially ROCm-supported or guaranteed to work across drivers and models.
 
@@ -248,7 +248,9 @@ With REAPER 7.86 or newer you can drag `STEMwerk-2.4.0.0.ReaperPkg` onto the REA
 
 - Not sure which Mac you have? Open the Apple menu and choose About This Mac. "Chip: Apple" means Apple Silicon.
 - The small package also works on Apple Silicon, but Setup then downloads more. It stops when the bundled version is already installed; your installation stays as it was. Use the bundled package in that case.
-- Does macOS block the package? Open System Settings, Privacy & Security, and choose Open Anyway.
+- The small package needs a working FFmpeg on your Mac (`ffmpeg` and `ffprobe` in the same folder). The easiest way is Homebrew: `brew install ffmpeg`. An FFmpeg from another source is also accepted. Setup tells you when it is missing. The bundled package includes FFmpeg.
+- Tested with macOS 15.7.9 on an Intel MacBook Pro (through OpenCore) and macOS 26.7.3 on an Apple M1. Other versions have not been tested.
+- The packages are not signed or notarized by Apple, so macOS can block them. Compare the checksum with `SHA256SUMS-2.4.0.0.txt`, then open System Settings, Privacy & Security, and choose Open Anyway.
 - After every installation or update, also through ReaPack: open REAPER and run `STEMwerk: Setup` once.
 - Is STEMwerk not in the Action List yet? Choose `Actions -> Show action list -> ReaScript: Add...` and load `STEMwerk_Setup_Toolbar.lua` from `~/Library/Application Support/REAPER/Scripts/STEMwerk-reaper`. It adds the actions and the toolbar.
 

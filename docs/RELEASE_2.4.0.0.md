@@ -5,7 +5,7 @@
 - Four components, chosen in Setup: Stem Split, Kit Split (with Direct Kit), Vocals HQ and Vocals De-Reverb. Setup downloads the models from their original source.
 - Vocals HQ gives vocals and instrumental in the best quality. Vocals De-Reverb gives the dry vocal, its reverb and the instrumental.
 - A new Setup on Windows that shows what is happening, and that opens REAPER with the STEMwerk toolbar at the end.
-- Everything runs on the graphics card with NVIDIA (6 GB or more for Vocals HQ and De-Reverb). Other cards share the work with the processor.
+- All workflows can run on an NVIDIA card (tested on a GeForce RTX 3060 Laptop; Vocals HQ and De-Reverb need 6 GB or more). Other cards share the work with the processor.
 - New stems go to the project folder by default, so they stay with your project.
 - Windows user names with letters such as "ñ", "ä" and "ö" work.
 - New toolbar icons with a button for every workflow, and a Help window that is written again in English, Dutch and German.
@@ -22,13 +22,14 @@ STEMwerk supports more hardware than we can test ourselves. These combinations w
 | Windows 11 | Radeon RX 9070 | All workflows on the graphics card |
 | Windows 11 (virtual machine) | No graphics card | All components on the processor |
 | Linux | Radeon RX 9070; GeForce RTX 3060 Laptop | To be repeated with the final version |
-| macOS | Apple M1, 8 GB | To be repeated with the final version |
+| macOS 26.7.3 | Apple M1, 8 GB | To be repeated with the final version |
+| macOS 15.7.9 (through OpenCore) | Intel MacBook Pro 11,2, no graphics card used | Stem Split; to be repeated with the final version |
 
 GeForce RTX 50-series (Blackwell) support came in 2.3.1.2 and uses the same CUDA version. Vocals HQ and Vocals De-Reverb have not been tried on it yet.
 
 Good to know:
 
-- Vocals HQ and Vocals De-Reverb use the graphics card with NVIDIA from 6 GB and with a Radeon RX from 12 GB. Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes.
+- Vocals HQ and Vocals De-Reverb can use an NVIDIA card with 6 GB or more and a Radeon RX with 12 GB or more; the tested cards are in the table. Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes.
 - On an Intel Mac only Stem Split is available, on the processor.
 - With NVIDIA on Windows a first installation of everything needs about 19 GB of free disk space.
 
@@ -57,7 +58,9 @@ On Windows, always use the Setup, also for updates. ReaPack is meant for Linux a
 
 - Not sure which Mac you have? Open the Apple menu and choose About This Mac. "Chip: Apple" means Apple Silicon.
 - The small package also works on Apple Silicon, but Setup then downloads more. It stops when the bundled version is already installed; your installation stays as it was. Use the bundled package in that case.
-- Does macOS block the package? Open System Settings, Privacy & Security, and choose Open Anyway.
+- The small package needs a working FFmpeg on your Mac (`ffmpeg` and `ffprobe` in the same folder). The easiest way is Homebrew: `brew install ffmpeg`. An FFmpeg from another source is also accepted. Setup tells you when it is missing. The bundled package includes FFmpeg.
+- Tested with macOS 15.7.9 on an Intel MacBook Pro (through OpenCore) and macOS 26.7.3 on an Apple M1. Other versions have not been tested.
+- The packages are not signed or notarized by Apple, so macOS can block them. Compare the checksum with `SHA256SUMS-2.4.0.0.txt`, then open System Settings, Privacy & Security, and choose Open Anyway.
 - After every installation or update, also through ReaPack: open REAPER and run `STEMwerk: Setup` once.
 - Is STEMwerk not in the Action List yet? Choose `Actions -> Show action list -> ReaScript: Add...` and load `STEMwerk_Setup_Toolbar.lua` from `~/Library/Application Support/REAPER/Scripts/STEMwerk-reaper`. It adds the actions and the toolbar.
 

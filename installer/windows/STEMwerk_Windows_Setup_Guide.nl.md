@@ -66,10 +66,10 @@ Is de bron niet bereikbaar, of download je liever niet, zet de bestanden dan in 
 
 ### Grafische kaarten voor Vocals HQ en Vocals De-Reverb
 
-- Deze twee draaien op een AMD Radeon RX-kaart of op de CPU. Op andere grafische kaarten, ook NVIDIA en geintegreerde Radeon-graphics, gebruiken ze de CPU; dat is veel trager.
+- NVIDIA: een kaart met 6 GB videogeheugen of meer kan worden gebruikt, als de installer die voor deze onderdelen heeft geverifieerd. Getest op een GeForce RTX 3060 Laptop (6 GB); nog niet geprobeerd op een kaart uit de RTX 50-serie, en andere modellen zijn niet afzonderlijk getest. Een kaart met minder geheugen gebruikt de CPU.
+- AMD: een Radeon RX-kaart met 12 GB eigen videogeheugen of meer kan worden gebruikt, omdat deze modellen daar ongeveer 10 GB nodig hebben. Alleen getest op een Radeon RX 9070. STEMwerk vergelijkt het eerste blok met de CPU; verschilt dat, dan stopt het en wordt er niets geimporteerd. Kies dan `CPU`.
+- Elke andere grafische kaart gebruikt de CPU; dat is veel trager: tot een uur voor drie minuten muziek.
 - Op een Radeon 780M staan ze als niet beschikbaar, omdat DirectML bij deze modellen crasht. `Auto` gebruikt dan de CPU. De andere workflows kunnen de 780M wel gebruiken.
-- Een Radeon RX-kaart met minder dan 12 GB eigen videogeheugen wordt op dezelfde manier behandeld, omdat deze modellen ongeveer 10 GB nodig hebben.
-- Alleen de Radeon RX 9070 is getest. STEMwerk vergelijkt op elke kaart het eerste blok met de CPU. Verschilt dat, dan stopt het en wordt er niets geimporteerd; kies dan `CPU`.
 
 ## Setup en herstel
 
