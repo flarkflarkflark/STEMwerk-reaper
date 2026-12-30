@@ -243,6 +243,3 @@ def test_intel_macos_restrictions_preserved(tmp_path, monkeypatch, capsys):
     assert setup.supported_backends_for_host("Darwin", [{"vendor": "apple", "mps_available": True}], machine="x86_64") == ["cpu"]
     with pytest.raises(ValueError, match="backend_unverified"):
         setup.resolve_backend("mps", "Darwin", [{"vendor": "apple", "mps_available": True}], machine="x86_64")
-    with pytest.raises(ValueError, match="platform_provision_unavailable"):
-        setup.apply_selection(tmp_path, tmp_path / "m", setup.resolve(["normal_stems"], "Darwin", "x86_64"),
-                              "Darwin", "x86_64", "cpu", None, lambda ev: None)

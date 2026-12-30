@@ -342,6 +342,11 @@ def is_apple_silicon(system, machine=None):
     return system == "Darwin" and (machine or platform.machine()) in {"arm64", "aarch64"}
 
 
+def is_macos(system):
+    """Every Mac has one runtime, made by the macOS bootstrap. Only Apple Silicon runs more than Stem Split."""
+    return system == "Darwin"
+
+
 def supported(component, system, machine):
     return (component["required"] or system in ("Linux", "Windows")
             or is_apple_silicon(system, machine))
@@ -2016,11 +2021,17 @@ def windows_runtime_probes(base):
 def runtime_probes(base, system, machine=None):
     if system == "Windows":
         return windows_runtime_probes(base)
-    if is_apple_silicon(system, machine):
+    if is_macos(system):
         vendor_core = str(HERE.parent / "vendor/stemwerk-core/src")
         result = run_probe(venv_python(base / ".venv"), APPLE_MPS_PROBE, vendor_core)
         if not result or result.get("probe_timeout"):
             return result or {}
+        if not is_apple_silicon(system, machine):
+            # Stem Split on the CPU only, also when an Intel Mac has a graphics card that offers MPS.
+            result = {**result, "platform": "darwin-x86_64", "mps_built": False, "mps_available": False,
+                      "main": {"cpu": bool(result.get("main", {}).get("cpu"))}}
+            for name in ("viperx", "foxjoy", "drum_sources"):
+                result.pop(name, None)
         if not _ffmpeg_pair_ready(base):
             result.pop("main", None)
         return result
@@ -2896,6 +2907,8 @@ def setup_lock(base):
 def detected_hardware(system, machine, probes):
     if is_apple_silicon(system, machine):
         return detected_apple_mps(probes, system, machine)
+    if is_macos(system):
+        return []
     if is_windows(system):
         return detected_windows()
     return detected_amd() + detected_cuda()
@@ -2922,6 +2935,12 @@ def bootstrap_macos(base, backend, emit):
         text=True,
     )
     if result.returncode != 0:
+        # Two causes that only the user can solve get their own message.
+        outcome = read_attempt(base / "state/bootstrap.env")
+        if outcome.get("STATUS") == "missing_ffmpeg":
+            raise ValueError("ffmpeg_missing")
+        if outcome.get("STATUS_REASON") == "macos_version_unsupported":
+            raise ValueError("macos_version_unsupported")
         raise ValueError("runtime_provision_failed")
 
 
@@ -2930,7 +2949,7 @@ def planned_operations(base, plan, before, state, backend, probes, ready, *, ver
     operations = {"runtime": {}, "models": {}, "remove_components": [], "remove_assets": []}
     if verify_only:
         return operations
-    if is_apple_silicon(system, machine):
+    if is_macos(system):
         exists = venv_python(base / ".venv").is_file()
         needs_runtime = any(
             (not probes.get("drum_sources", {}).get(backend))
@@ -2980,9 +2999,9 @@ def plan_identity(base, cache, system, machine, components, requested, effective
 def apply_selection(base, cache, plan, system, machine, backend, source, emit, *,
                     verify_only=False, plan_only=False, plan_id=None, drum_runtime="saved"):
     verify_only = verify_only or plan_only
-    apple_silicon = is_apple_silicon(system, machine)
+    macos = is_macos(system)
     windows = is_windows(system)
-    if system != "Linux" and not windows and not apple_silicon:
+    if system != "Linux" and not windows and not macos:
         raise ValueError("platform_provision_unavailable")
     if provision.processing_downloads_disabled(os.environ):
         raise ValueError("blocked_processing_context")
@@ -2995,7 +3014,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         if any(is_link(path) for path in managed):
             raise ValueError("unsafe_setup_path")
         emit({"event": "stage", "stage": "hardware_detect"})
-        probes = runtime_probes(base, system, machine) if apple_silicon else None
+        probes = runtime_probes(base, system, machine) if macos else None
         hardware = detected_hardware(system, machine, probes)
         requested_backend = backend
         effective_backend = resolve_backend(backend, system, hardware, machine=machine)
@@ -3011,7 +3030,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         check_drum_runtime_request(drum_runtime, effective_backend)
         state = load_state(base, cache, system, machine)
         drum_preference = drum_runtime_preference(state, drum_runtime, system)
-        drum_backend = effective_backend if apple_silicon else drum_target(effective_backend, drum_preference)
+        drum_backend = effective_backend if macos else drum_target(effective_backend, drum_preference)
         emit({"event": "stage", "stage": "resolve"})
         before = make_plan(state["selected"], cache, system, machine)
         emit({"event": "stage", "stage": "model_check"})
@@ -3041,7 +3060,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
         (base / "state").mkdir(exist_ok=True)
         preverified_drum = None
         drum_precheck_error = None
-        if (not apple_silicon and plan_id is not None and not verify_only and "drum_separation" in plan["components"]
+        if (not macos and plan_id is not None and not verify_only and "drum_separation" in plan["components"]
                 and "drum_separation" not in operations["runtime"] and current["drum_separation"]["models_ready"]):
             # Resolve unplanned repair before any model publication or removal.
             target = drum_backend
@@ -3093,7 +3112,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                     state = {**state, "drum_verification": receipts}
                     save_state(base, state)
                 emit({"event": "stage", "stage": "model_check", "component": cid})
-                if apple_silicon and not verify_only:
+                if macos and not verify_only:
                     runtime_missing = (
                         not probes.get("drum_sources", {}).get(target_backend)
                         if cid == "drum_separation"
@@ -3118,7 +3137,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 else:
                     verify_models(plan, cache, cid, source, report_unless_cancelled, owned, operations["models"])
                 if cid == "drum_separation":
-                    if apple_silicon:
+                    if macos:
                         emit({"event": "stage", "stage": "verify", "component": cid, "backend": target_backend})
                         if not probes.get("drum_sources", {}).get(target_backend):
                             raise ValueError("runtime_unverified")
@@ -3131,7 +3150,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                         receipts.update(preverified_drum)
                         if drum_precheck_error:
                             raise drum_precheck_error
-                    if not apple_silicon and target_backend in CPU_AUXILIARY_SOURCES and "cpu" not in receipts:
+                    if not macos and target_backend in CPU_AUXILIARY_SOURCES and "cpu" not in receipts:
                         try:
                             ensure_drum_runtime(base, cache, "cpu", receipts, emit, verify_only=True)
                         except ValueError as exc:
@@ -3139,7 +3158,7 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                                 raise
                             emit({"event": "backend_unverified", "component": cid, "backend": "cpu", "reason": str(exc)})
                 else:
-                    if not verify_only and not apple_silicon:
+                    if not verify_only and not macos:
                         ensure_runtime(cid, base, cache, effective_backend, probes, emit, permit=permit_runtime,
                                        verify_backend=target_backend)
                     emit({"event": "stage", "stage": "verify", "component": cid, "backend": target_backend})
@@ -3532,7 +3551,7 @@ def main(argv=None):
             wc_summary["compatibility"] = wheel_cache.inspect_wheelcache_compatibility(
                 Path(wc_summary["root"]), system, machine, py_abi=wc_summary["py_abi"],
             )
-        managed_platform = system in ("Linux", "Windows") or apple_silicon
+        managed_platform = system in ("Linux", "Windows") or is_macos(system)
         verify_only = (managed_platform
                        and can_verify_drum_only(plan, state, readiness_map, effective_backend, drum_preference))
         operations = approved_id = None

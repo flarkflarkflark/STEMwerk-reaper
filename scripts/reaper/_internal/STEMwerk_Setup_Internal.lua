@@ -11560,7 +11560,7 @@ do
             backend_unverified = true, probe_timeout = true, apply_timeout = true,
             apply_interrupted = true, helper_failed = true, wheelcache_offline_miss = true, model_download_offline = true,
             model_asset_missing = true, model_source_unavailable = true, model_download_invalid = true,
-            model_certificate_invalid = true,
+            model_certificate_invalid = true, ffmpeg_missing = true, macos_version_unsupported = true,
         }
         local function reason(code)
             local raw = tostring(code or "")
@@ -11854,6 +11854,13 @@ do
             end
             return nil, summary, false
         end
+        -- Component Setup itself runs on Python. An Intel Mac may have none yet: /usr/bin/python3 only offers
+        -- Apple's developer tools then. The macOS installation script needs no Python and brings its own.
+        local macReady = OS == "macOS"
+        if macReady and isIntelMacDksUnsupported() then
+            local probe = setupPosixArgvCommand([=[[ -x "$1/python/bin/python3" ] && exit 0; p=$(command -v python3) || exit 1; [ "$p" != /usr/bin/python3 ] || xcode-select -p >/dev/null 2>&1]=], { runtime.base })
+            macReady = probe ~= nil and (setupPosixCapture(probe, 5000)) == 0
+        end
         M.open({
             registry = registry,
             version = SETUP_VERSION,
@@ -11913,7 +11920,8 @@ do
                 updateTheme()
                 saveSettings()
             end,
-            canApply = (OS == "Linux") or (OS == "macOS" and (MAC_ARCH == "arm64" or MAC_ARCH == "aarch64")), launch = launch, poll = poll,
+            canApply = (OS == "Linux") or macReady, launch = launch, poll = poll,
+            platformNote = OS == "macOS" and "components_mac_first_install" or nil,
             lastView = windowsHost and readLastView or nil,
             initialSource = (function()
                 local saved = trim(getExt and getExt("lastLocalModelSource") or "")
@@ -11956,7 +11964,7 @@ do
             end,
             openInstaller = windowsHost and openWindowsInstaller or nil,
             legacy = function()
-                if runtimeLooksPresent(runtime) then
+                if OS ~= "macOS" and runtimeLooksPresent(runtime) then
                     startExistingRuntimeSetupMenu(runtime, separatorScript)
                 else
                     startLinuxSetup(runtime, separatorScript, "repair")

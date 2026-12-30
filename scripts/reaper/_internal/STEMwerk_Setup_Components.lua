@@ -389,6 +389,7 @@ function M.open(ctx)
     -- Windows: REAPER only reads the installation; the external installer changes it.
     local external = not ctx.canApply and ctx.openInstaller ~= nil
     local inspects = ctx.canApply or external
+    local platformNote = ctx.platformNote or "components_platform_note"
     local details = ids[1] or "normal_stems"
     local viewMode = "plan" -- plan | component | diagnostics
     local backendMode = inspects and "auto" or "cpu"
@@ -784,7 +785,7 @@ function M.open(ctx)
 
     local function computeIdleMessage()
         if not inspects then
-            return tr("components_platform_note"), "info"
+            return tr(platformNote), "info"
         end
         if not view then
             return tr("components_stage_hardware_detect"), "info"
@@ -1520,7 +1521,7 @@ function M.open(ctx)
         local actions = plannedActions()
         doc[#doc + 1] = { text = tr("components_plan_actions"), font = FONT.body, bold = true, color = fg }
         if not planCurrent then
-            local key = not inspects and "components_platform_note"
+            local key = not inspects and platformNote
                 or (job and "components_status_checking" or "components_plan_unavailable")
             doc[#doc + 1] = { text = tr(key), color = muted }
             return doc
@@ -1688,7 +1689,8 @@ function M.open(ctx)
                     font = FONT.small, color = tone("caution") }
             end
         else
-            doc[#doc + 1] = { text = tr("components_status_checking"), color = muted, font = FONT.small }
+            -- Without a check of its own the screen says what will happen, not that it is still checking.
+            doc[#doc + 1] = { text = tr(inspects and "components_status_checking" or platformNote), color = muted, font = FONT.small }
         end
         return doc
     end
@@ -2103,6 +2105,9 @@ function M.open(ctx)
                 .. "\n" .. policy
             if external then toggleTip = tr("components_platform_note") end
             local verdict = model.componentVerdict(view, id, isSel, effectiveBackend())
+            if not inspects and ctx.platformNeedsInstall and ctx.platformNeedsInstall() then
+                verdict = { class = "not_installed" }
+            end
             local cls = model.CLASS[verdict.class] or model.CLASS.unknown
             local verdictText = tr(cls.key)
             local item = planCurrent and plannedAction(id, verdict)

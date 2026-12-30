@@ -352,6 +352,7 @@ componentModule.open({
     internalDir = internal,
     allowed = function() return true end,
     canApply = not platformFresh,
+    platformNote = platformFresh and "components_mac_first_install" or nil,
     platformNeedsInstall = function() return platformFresh end,
     legacy = function() platformStarts = platformStarts + 1 end,
     supportBundle = platformFresh and function() bundles = bundles + 1 end or nil,
@@ -449,6 +450,14 @@ componentModule.open({
 
 if platformFresh then
     assert(#dispatched == 0 and platformStarts == 0)
+    local function firstWords(key) return text(key):match("^%S+ %S+ %S+") end
+    assert(allText():find(text("components_st_not_installed"), 1, true), "nothing is installed yet")
+    assert(not allText():find(text("components_st_unknown"), 1, true))
+    assert(allText():find(firstWords("components_mac_first_install"), 1, true))
+    assert(not allText():find("Windows", 1, true), "a Mac shows no note about Windows")
+    clickLabel(text("components_details"))
+    assert(allText():find(firstWords("components_mac_first_install"), 1, true))
+    assert(not allText():find(text("components_status_checking"), 1, true), "nothing is being checked")
     clickLabel(text("save_support_bundle"))
     assert(bundles == 1 and platformStarts == 0)
     clickLabel(text("components_install_action"))
