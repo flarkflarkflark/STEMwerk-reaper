@@ -5920,16 +5920,25 @@ function linuxDrawFinal(finalLines, finalSuccess, state, logLines, pid)
         end
         actionButtons[#actionButtons + 1] = { label = "Set FFmpeg Path...", action = "set_ffmpeg_path" }
     else
-        actionButtons[#actionButtons + 1] = { label = "Open STEMwerk", action = "open_stemwerk", style = "primary" }
+        -- On Apple Silicon only Stem Split is there now; the other components are one click away.
+        local more = OS == "macOS" and (MAC_ARCH == "arm64" or MAC_ARCH == "aarch64")
+        if more then
+            actionButtons[#actionButtons + 1] = { label = T("notice_show_components"), action = "components", style = "primary" }
+        end
+        actionButtons[#actionButtons + 1] = { label = "Open STEMwerk", action = "open_stemwerk", style = not more and "primary" or nil }
     end
     actionButtons[#actionButtons + 1] = { label = "Open Log", action = "open_log" }
     actionButtons[#actionButtons + 1] = { label = "Open Capabilities", action = "open_cap" }
     actionButtons[#actionButtons + 1] = { label = "Save Support Bundle", action = "save_support_bundle" }
     actionButtons[#actionButtons + 1] = { label = "Open Action List", action = "open_action_list" }
-    actionButtons[#actionButtons + 1] = { label = "Open REAPER Help", action = "open_help" }
+    if OS ~= "macOS" then  -- two rows there, so that the last one stays clear of the help text
+        actionButtons[#actionButtons + 1] = { label = "Open REAPER Help", action = "open_help" }
+    end
     actionButtons[#actionButtons + 1] = { label = "Copy Summary", action = "copy_summary" }
     actionButtons[#actionButtons + 1] = { label = "Copy Log Path", action = "copy_log" }
-    actionButtons[#actionButtons + 1] = { label = "Copy Capabilities", action = "copy_cap" }
+    if OS ~= "macOS" then
+        actionButtons[#actionButtons + 1] = { label = "Copy Capabilities", action = "copy_cap" }
+    end
     local buttonAreaW = infoW - 28
     local buttonStartX = outerPad + 14
     local preferredCols = 4
@@ -6373,6 +6382,13 @@ function linuxSetupTick()
                         gfx.quit()
                         LINUX_SETUP = nil
                         startLinuxSetup(runtime, separatorScript, "rebuild-venv")
+                        return
+                    elseif b.action == "components" then
+                        local runtime = LINUX_SETUP.runtime
+                        local separatorScript = LINUX_SETUP.separatorScript or (SCRIPT_DIR .. "audio_separator_process.py")
+                        gfx.quit()
+                        LINUX_SETUP = nil
+                        reaper.defer(function() startModularComponentSetup(runtime, separatorScript) end)
                         return
                     elseif b.action == "open_stemwerk" then
                         gfx.quit()
@@ -11961,6 +11977,8 @@ do
             end,
             platformNeedsInstall = function()
                 if windowsHost then return windowsPython() == nil end
+                -- Models, settings or logs that stayed behind are not an installation.
+                if OS == "macOS" then return not fileExists(runtime.venvPython) end
                 return not runtimeLooksPresent(runtime)
             end,
             openInstaller = windowsHost and openWindowsInstaller or nil,

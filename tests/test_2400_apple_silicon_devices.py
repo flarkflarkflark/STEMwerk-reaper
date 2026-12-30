@@ -70,13 +70,14 @@ def test_an_intel_mac_without_a_runtime_is_not_offered_mps(tmp_path):
     assert REAL_PROBES(tmp_path, "Darwin", "x86_64") == {}
 
 
-@pytest.mark.parametrize("receipts, allowed", [
-    (["mps"], {"auto", "cpu", "mps"}),  # as earlier 2.4 test versions wrote it
-    (["cpu", "mps"], {"auto", "cpu", "mps"}),
-    (["cpu"], {"auto", "cpu"}),
-    ([], set()),
+@pytest.mark.parametrize("receipts, found, allowed", [
+    (["mps"], "mps", {"auto", "cpu", "mps"}),  # as earlier 2.4 test versions wrote it
+    (["cpu", "mps"], "mps", {"auto", "cpu", "mps"}),
+    (["cpu", "mps"], "", {"auto", "cpu"}),  # chosen, but no longer there: refused, never quietly the CPU
+    (["cpu"], "mps", {"auto", "cpu"}),
+    ([], "mps", set()),
 ])
-def test_kit_split_starts_on_every_verified_device(tmp_path, receipts, allowed):
+def test_kit_split_starts_on_every_verified_device(tmp_path, receipts, found, allowed):
     base, models = tmp_path / "rt", tmp_path / "models"
     _seed_fake_runtime_and_models(base, models)
     (base / "state").mkdir()
@@ -95,7 +96,10 @@ mod.configure({{ OS = "macOS", ARCH = "arm64", PATH_SEP = "/", script_path = "/n
   getExtStateValue = function(k) return k == "runtimeBase" and {json.dumps(str(base))} or "" end,
   isAbsolutePath = function(p) return tostring(p):sub(1, 1) == "/" end,
   getDefaultModelCacheDir = function() return {json.dumps(str(models))} end }})
-local isDrumKitWorkflow = true
+local isDrumKitWorkflow, OS = true, "macOS"
+local asked = {{}}
+local DEVICE_RUNTIME = {{ refreshRuntimeDevicesForRun = function(device) asked[device] = true end }}
+local function hasRuntimeSchedulerDeviceType(kind) return kind == "mps" and asked.mps and {json.dumps(found)} == "mps" end
 for _, device in ipairs({{"auto", "cpu", "mps"}}) do
   local SETTINGS, RUNTIME_DEVICES = {{device = device}}, {{}}
   local compReadiness = mod.getComponentReadiness("drum_separation")
@@ -106,3 +110,84 @@ end
     result = subprocess.run(["lua", "-e", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert set(result.stdout.split()) == allowed
+
+
+def _between(text, start, end):
+    begin = text.index(start)
+    return text[begin:text.index(end, begin)]
+
+
+@pytest.mark.parametrize("device, listed, expected", [
+    ("mps", True, "mps"), ("auto", True, "mps"), ("cpu", True, "cpu"), ("auto", False, "cpu"),
+])
+def test_the_direct_kit_action_asks_for_the_devices_and_uses_mps(device, listed, expected):
+    """The toolbar action opens no window, so its run is the first to ask which devices exist."""
+    guard = _between(MAIN, "    if isDrumKitWorkflow and compReadiness.backends then",
+                     '    if (component ~= "normal_stems" and intelMacDrumsepUnsupported()')
+    code = f"""
+OS, ARCH, PATH_SEP = "macOS", "arm64", "/"
+{_between(MAIN, "function hasRuntimeSchedulerDeviceType(kind)", "function schedulerSplitDeviceNameList")}
+function readBenchmarkDrumsepHelperDeviceRequest() return nil end
+function schedulerResolveRuntimePython() return "" end
+function schedulerRuntimePythonDefaultForKind() return "" end
+function schedulerRuntimeStateOk() return false end
+function schedulerRuntimeHasCudaCapability() return false end
+function schedulerRuntimeHasDirectmlCapability() return false end
+{_between(MAIN, "function predictDrumsepSchedulerRuntime(", chr(10) + "end" + chr(10))}
+end
+DEVICE_RUNTIME = {{ refreshRuntimeDevicesForRun = function(device)
+  if device ~= "cpu" and {str(listed).lower()} then RUNTIME_DEVICES = {{{{ id = "cpu", type = "cpu" }}, {{ id = "mps", type = "mps" }}}} end
+end }}
+SETTINGS = {{ device = "{device}" }}
+local isDrumKitWorkflow = true
+local compReadiness = {{ ready = true, backends = {{ cpu = true, mps = true }} }}
+{guard}
+assert(compReadiness.ready)
+print((predictDrumsepSchedulerRuntime(SETTINGS.device, "dks_direct", "MDX23C-DrumSep-aufr33-jarredou.ckpt")))
+"""
+    result = subprocess.run(["lua", "-e", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+def test_models_without_a_runtime_are_not_an_installation():
+    internal = (ROOT / "scripts/reaper/_internal/STEMwerk_Setup_Internal.lua").read_text(encoding="utf-8")
+    code = f"""
+OS = "macOS"
+local windowsHost, runtime = false, {{ venvPython = "/rt/.venv/bin/python" }}
+local there = {{}}
+local function fileExists(path) return there[path] == true end
+local function runtimeLooksPresent() return true end -- the models are there
+local M = {{ {_between(internal, "platformNeedsInstall = function()", "openInstaller =")} }}
+assert(M.platformNeedsInstall())
+there["/rt/.venv/bin/python"] = true
+assert(not M.platformNeedsInstall())
+"""
+    result = subprocess.run(["lua", "-e", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("system, folder", [("macOS-arm64", "Library/Application Support/STEMwerk"),
+                                            ("Other", ".local/share/STEMwerk")])
+def test_the_toolbar_action_opens_setup_when_nothing_is_installed(tmp_path, system, folder):
+    toolbar = (ROOT / "scripts/reaper/STEMwerk_Setup_Toolbar.lua").read_text(encoding="utf-8")
+    code = f"""
+local events = {{}}
+reaper = {{ GetOS = function() return "{system}" end, GetExtState = function() return "" end }}
+local function fileExists(path) local f = io.open(path, "rb") if f then f:close() end return f ~= nil end
+local function openComponents() events[#events + 1] = "setup" end
+local state
+{_between(toolbar, "local function runtimeInstalled(", "    job = quickCheck.start(")}
+end
+startCheck({{ close = function() events[#events + 1] = "close" end }})
+print(state, table.concat(events, ","))
+"""
+    def run():
+        result = subprocess.run(["lua", "-e", code], capture_output=True, text=True, env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"})
+        assert result.returncode == 0, result.stderr
+        return result.stdout.split()
+    assert run() == ["checking", "close,setup"]
+    python = tmp_path / folder / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"python")
+    assert run() == ["unchecked"]

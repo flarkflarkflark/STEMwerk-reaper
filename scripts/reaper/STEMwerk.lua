@@ -25795,9 +25795,12 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
     local compReadiness = SW_SETUP.getComponentReadiness and SW_SETUP.getComponentReadiness(component) or { ready = true }
     if isDrumKitWorkflow and compReadiness.backends then
         local device = tostring(SETTINGS.device or "auto"):lower()
+        -- Without the main window nothing has asked yet which devices exist, and Direct Kit
+        -- then ran on the CPU of an Apple Silicon Mac, also when Apple MPS was chosen.
+        if OS == "macOS" then DEVICE_RUNTIME.refreshRuntimeDevicesForRun(device) end
         local cudaRequested = device == "cuda" or device:match("^cuda:%d+$")
         local gpuReady = compReadiness.backends.rocm or (cudaRequested and compReadiness.backends.cuda)
-            or (device == "mps" and compReadiness.backends.mps)
+            or (device == "mps" and compReadiness.backends.mps and hasRuntimeSchedulerDeviceType("mps"))
         -- PyTorch names AMD ROCm adapters cuda:N too: only a named NVIDIA device gets the NVIDIA CUDA reason.
         local nvidiaRequested = false
         if cudaRequested then

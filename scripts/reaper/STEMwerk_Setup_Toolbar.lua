@@ -587,10 +587,29 @@ local function content()
         { id = "components", label = tr("notice_show_components") } } }
 end
 
+-- Linux and macOS: only whether Setup ever installed something. Setup itself checks the rest.
+local function runtimeInstalled(osName)
+    local home = os.getenv("HOME") or ""
+    local xdg = os.getenv("XDG_DATA_HOME") or ""
+    local base = tostring(reaper.GetExtState("STEMwerk", "runtimeBase") or "")
+    if base:sub(1, 1) ~= "/" then
+        local mac = osName:match("OSX") or osName:match("macOS")  -- REAPER calls Linux "Other"
+        base = mac and (home .. "/Library/Application Support/STEMwerk")
+            or ((xdg ~= "" and xdg or (home .. "/.local/share")) .. "/STEMwerk")
+    end
+    return fileExists(base .. "/.venv/bin/python")
+end
+
 local function startCheck(window)
     state = "checking"
-    if not tostring(reaper.GetOS and reaper.GetOS() or ""):match("^Win") then
-        state = "unchecked"
+    local osName = tostring(reaper.GetOS and reaper.GetOS() or "")
+    if not osName:match("^Win") then
+        if runtimeInstalled(osName) then
+            state = "unchecked"
+        else
+            window.close()
+            openComponents()
+        end
         return
     end
     job = quickCheck.start(internalDir)
