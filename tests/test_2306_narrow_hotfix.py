@@ -588,6 +588,6 @@ def test_catalog_adapter_returns_existing_managed_files_without_network(tmp_path
         "MDXC",
         "STEMwerk managed DrumSep 6stem",
         str(canonical),
-        yaml_path.name,
+        str(yaml_path.resolve()),
     )
     assert fallback_calls == []

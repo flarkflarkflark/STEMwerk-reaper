@@ -125,11 +125,11 @@ class TestOriginCaptureOnce:
         # originProjectContext parameter -- rather than re-deriving one from
         # whatever project happens to be active at that later moment.
         src = _read(STEMWERK_LUA)
-        assert "function runSeparationWorkflow(originProjectContext)" in src, (
+        assert "function runSeparationWorkflow(originProjectContext, confirmedSourceAction)" in src, (
             "runSeparationWorkflow must accept the pre-captured origin "
             "project as an explicit parameter"
         )
-        def_pos = src.find("function runSeparationWorkflow(originProjectContext)")
+        def_pos = src.find("function runSeparationWorkflow(originProjectContext, confirmedSourceAction)")
         assert def_pos != -1
         create_pos = src.find("progressState.runContext = {\n        schema = 1,", def_pos)
         assert create_pos != -1, "RunContext creation site in runSeparationWorkflow not found"
@@ -182,7 +182,7 @@ class TestOriginCaptureOnce:
         # Section 3/9: a retry/re-defer of the SAME processing action must
         # thread the same originProjectContext through, never recapture.
         src = _read(STEMWERK_LUA)
-        assert "reaper.defer(function() runSeparationWorkflow(originProjectContext) end)" in src, (
+        assert "reaper.defer(function() runSeparationWorkflow(originProjectContext, confirmedSourceAction) end)" in src, (
             "the retry/re-defer path (recovered selection from the "
             "Process-click snapshot) must re-invoke runSeparationWorkflow "
             "with the SAME originProjectContext upvalue, not a fresh capture"
