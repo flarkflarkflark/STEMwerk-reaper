@@ -15000,6 +15000,8 @@ local function renderTakeAccessorToWav(take, startTime, endTime, outputPath, exa
         if need ~= blockFrames then
             buf = reaper.new_array(need * ch)
         end
+        -- Past the end of the source REAPER can report audio and leave the buffer as it was.
+        if type(buf.clear) == "function" then buf.clear() end
         local ok = reaper.GetAudioAccessorSamples(acc, sr, ch, curTime, need, buf)
         if not ok or ok == 0 or (exactFloat and ok ~= 1 and ok ~= true) then
             break
