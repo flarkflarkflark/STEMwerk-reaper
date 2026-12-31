@@ -30,7 +30,7 @@ You choose in Setup which of these you want. Setup downloads the models from the
 | macOS | The `.pkg` from the [releases page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases): the bundled one for Apple Silicon, the small one for Intel ([which package?](#macos-which-package)); script updates also through ReaPack |
 | Linux | ReaPack, or the AppImage from the [releases page](https://github.com/flarkflarkflark/STEMwerk-reaper/releases) |
 
-Then run `STEMwerk: Setup` in REAPER if it asks for it, and start `STEMwerk: Main`. More detail is under [Installation](#installation).
+Then run `STEMwerk: Setup` in REAPER if it asks for it, and start `STEMwerk: Main`. On Linux and macOS, run Setup once after every update too. More detail is under [Installation](#installation).
 
 ## Release status
 This README describes STEMwerk `2.4.0.0`, the current release.

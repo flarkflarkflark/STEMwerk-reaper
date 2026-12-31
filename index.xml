@@ -2,7 +2,7 @@
 <index version="1" name="STEMwerk-reaper">
   <category name="STEMwerk-reaper">
     <reapack name="STEMwerk-reaper" type="script" desc="Local stem separation for REAPER with cross-platform setup, GPU/CPU backend detection, toolbar actions, and in-place stem workflows.">
-      <version name="2.4.0.0" author="flarkAUDIO" time="1791115200">
+      <version name="2.4.0.0" author="flarkAUDIO" time="2027-01-01T12:00:00Z">
         <changelog><![CDATA[
 STEMwerk 2.4.0.0 - Four components, a new Setup and new Help
 
