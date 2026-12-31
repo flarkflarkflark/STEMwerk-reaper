@@ -57,16 +57,19 @@ Happy with STEMwerk? It is free and stays free. [Treat flarkAUDIO to some vinyl 
 
 ## Platform screenshots
 ### Windows
-![STEMwerk 2.3 Windows Kit Split](docs/assets/stemwerk-2.3-windows-kit-split.png)
+![STEMwerk 2.4 on Windows, Kit Split on an NVIDIA card](docs/assets/stemwerk-2.4-windows-nvidia-kit-split.png)
 
 ### Linux (AMD ROCm)
-![STEMwerk 2.3 Linux AMD ROCm Kit Split](docs/assets/stemwerk-2.3-linux-amd-rx9070-kit-split.png)
+![STEMwerk 2.4 on Linux, main window with an AMD card](docs/assets/stemwerk-2.4-linux-amd-rx9070-main.png)
 
 ### Linux (NVIDIA CUDA)
-![STEMwerk 2.3 Linux NVIDIA CUDA Kit Split](docs/assets/stemwerk-2.3-linux-nvidia-rtx3060-kit-split.png)
+![STEMwerk 2.4 on Linux, Kit Split on an NVIDIA card](docs/assets/stemwerk-2.4-linux-nvidia-rtx3060-kit-split.png)
 
 ### macOS (Apple Silicon / MPS)
-![STEMwerk 2.3 macOS Kit Split](docs/assets/stemwerk-2.3-macos-kit-split.png)
+![STEMwerk 2.4 on macOS, Kit Split on an Apple M1](docs/assets/stemwerk-2.4-macos-kit-split.png)
+
+### flarkAUDIO Visual look
+![STEMwerk 2.4 in the flarkAUDIO Visual look](docs/assets/stemwerk-2.4-visual.png)
 
 ## Features
 - Works on selected items, selected tracks or a time selection
