@@ -94,6 +94,7 @@ DEPS = (
     "redactIdentity",
     "sanitizeTextContent",
     "copySupportTextFile",
+    "readTailText",
     "appendLine",
     "appendKey",
 )

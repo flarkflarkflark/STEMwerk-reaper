@@ -126,3 +126,41 @@ def test_bundle_of_setup(tmp_path, name):
     done = subprocess.run([PWSH, "-NoProfile", "-File", str(script)], env=environment, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     check(name, before, (tmp_path / "out.txt").read_text(encoding="utf-8").splitlines())
+
+
+@od13.pytestmark_lua
+@pytest.mark.parametrize("function", ["copySupportTextFile", "readTailText"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_the_end_of_a_long_log_does_not_start_inside_a_path(tmp_path, function, newline):
+    """RC5, 31 December 2026: "/Users" was cut off and "/flark/STEMwerk-QUAL/" stayed in the bundle."""
+    line = "/Users/flark/STEMwerk-QUAL/python source_item_name=\"Secret Title.flac\" [end]"
+    maximum = 4096
+    kept = maximum - int(maximum * 0.60) if function == "copySupportTextFile" else maximum
+    for cut in range(len(line)):
+        rest = newline + "x" * (kept - len(line) - 2 * len(newline) - 4 + cut) + newline + "last"
+        text = "first" + newline + ("y" * 70 + newline) * 200 + line + rest
+        assert len(line + rest) - kept == cut
+        source = tmp_path / "log.txt"
+        source.write_bytes(text.encode())
+        source_path, target = od13._literal(str(source)), od13._literal(str(tmp_path / "out.txt"))
+        call = (f"assert(copySupportTextFile({source_path}, {target}, {maximum})) io.write(readFile({target}, 'rb'))"
+                if function == "copySupportTextFile" else f"io.write(sanitizeTextContent(readTailText({source_path}, {maximum})))")
+        out = od13._run_lua(od13._preamble(SOURCE, "Linux") + call, tmp_path)
+        for word in ("flark", "lark/", "Secret", "Title", "ecret"):
+            assert word not in out, (cut, out[-120:])
+        assert "last" in out
+
+
+@pytest.mark.skipif(not PWSH, reason="PowerShell unavailable")
+def test_the_setup_bundle_drops_a_cut_first_line_too(tmp_path):
+    body = SETUP_BUNDLE[SETUP_BUNDLE.index("function Read-Tail"):]
+    body = body[:body.index("function Add-Section")]
+    log = tmp_path / "log.txt"
+    log.write_bytes(b"first\r\n" + b"C:\\Users\\flark\\STEMwerk-QUAL\\python\r\nsecond\r\nlast\r\n")
+    script = tmp_path / "tail.ps1"
+    for maximum in range(16, 48):  # the start of the excerpt walks through the path
+        script.write_text(f"$maximumBytes = {maximum}\n$utf8 = New-Object Text.UTF8Encoding($false)\n{body}\n"
+                          f"[Console]::Out.Write((Read-Tail '{log}'))", encoding="utf-8")
+        out = subprocess.run([PWSH, "-NoProfile", "-File", str(script)], capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0 and "last" in out.stdout, out.stderr
+        assert "lark" not in out.stdout and "QUAL" not in out.stdout, (maximum, out.stdout)

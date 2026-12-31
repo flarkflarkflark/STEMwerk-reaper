@@ -60,9 +60,13 @@ function Protect-Text([string]$Text) {
 function Read-Tail([string]$Path) {
     $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
     try {
-        if ($stream.Length -gt $maximumBytes) { [void]$stream.Seek(-$maximumBytes, [IO.SeekOrigin]::End) }
+        $cut = $stream.Length -gt $maximumBytes
+        if ($cut) { [void]$stream.Seek(-$maximumBytes, [IO.SeekOrigin]::End) }
         $reader = New-Object IO.StreamReader($stream, $utf8, $true)
-        return $reader.ReadToEnd()
+        $text = $reader.ReadToEnd()
+        # The first line is cut too, maybe inside a path, where a user name is not recognized.
+        if ($cut) { $text = $text -replace '\A[^\r\n]*', '' }
+        return $text
     } finally {
         $stream.Dispose()
     }

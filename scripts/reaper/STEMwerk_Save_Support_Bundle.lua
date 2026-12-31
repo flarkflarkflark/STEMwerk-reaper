@@ -1154,7 +1154,9 @@ local function copySupportTextFile(src, dst, maxBytes)
         local tail = ""
         if tailBytes > 0 and size > tailBytes then
             f:seek("end", -tailBytes)
-            tail = f:read("*a") or ""
+            -- It starts somewhere in a line, maybe inside a path or a title, where a name is not
+            -- recognized any more. So that first line is left out.
+            tail = (f:read("*a") or ""):gsub("^[^\r\n]*", "", 1)
         end
         data = table.concat({
             "[STEMwerk support bundle] File truncated to keep the bundle small.\n",
@@ -1987,7 +1989,7 @@ local function readTailText(path, maxBytes)
     local data = f:read("*a") or ""
     f:close()
     if size > cap then
-        data = "(tail excerpt; file truncated)\n" .. data
+        data = "(tail excerpt; file truncated)\n" .. data:gsub("^[^\r\n]*", "", 1) -- without the cut line
     end
     return data
 end
