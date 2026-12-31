@@ -3,9 +3,11 @@
 
 Packaging generates the file. It is never committed, because a commit cannot contain its own hash.
 If the package inputs are not exactly HEAD, the file names no revision.
+STEMWERK_BUILD_CHANNEL=release marks the package of a public release; that one must name its commit.
 """
 
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -53,15 +55,16 @@ def main() -> None:
     version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", version):
         parser.error("VERSION must contain four numeric components")
+    channel = "release" if os.environ.get("STEMWERK_BUILD_CHANNEL") == "release" else "development"
     lines = [
-        "# STEMwerk development build provenance (display only)",
+        "# STEMwerk build provenance (display only)",
         f"display_version={version}",
-        "channel=development",
+        f"channel={channel}",
     ]
     try:
         revision, tree = source_identity()
     except ValueError as exc:
-        if args.require_commit:
+        if args.require_commit or channel == "release":
             parser.error(str(exc))
         print(f"WARNING: BUILD_INFO names no revision: {exc}", file=sys.stderr)
     else:

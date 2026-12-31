@@ -49,6 +49,8 @@ concurrency:
 
 env:
   STEMWERK_VERSION_FILE: VERSION
+  # Without a label this is the build that gets published, so Help must not call it a development build.
+  STEMWERK_BUILD_CHANNEL: ${{ github.event.inputs.rc_label == '' && 'release' || 'development' }}
 
 jobs:
   resolve-mode:

@@ -37,6 +37,8 @@ to synchronize ReaPack metadata and script headers. The release checks fail whil
 
 Every package contains a generated `BUILD_INFO` with the commit and tree it was built from. Do not commit that file.
 A package built from a modified checkout, or without Git, gets a `BUILD_INFO` without a revision.
+Help calls a package a development build, unless `STEMWERK_BUILD_CHANNEL=release` is set while packaging. The release workflow
+sets it when `rc_label` is empty. Set it yourself for the final `tools/build_reaper_package.py`.
 
 ## CI builds (GitHub Actions)
 

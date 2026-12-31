@@ -1,4 +1,5 @@
 from collections import Counter
+import os
 from pathlib import Path
 import re
 import shutil
@@ -65,12 +66,12 @@ def git(repo, *args):
     return subprocess.run(["git", *identity, *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def generate_build_info(repo, *options):
+def generate_build_info(repo, *options, channel=""):
     output = repo.parent / "BUILD_INFO"
     output.unlink(missing_ok=True)
     result = subprocess.run(
         [sys.executable, "-B", repo / "tools/generate_build_info.py", "--output", output, *options],
-        cwd=repo.parent, capture_output=True, text=True,
+        cwd=repo.parent, capture_output=True, text=True, env={**os.environ, "STEMWERK_BUILD_CHANNEL": channel},
     )
     if not output.exists():
         return result, None
@@ -95,6 +96,8 @@ def test_build_info_names_exactly_the_packaged_commit(tmp_path):
         assert "BUILD_INFO names no revision" in result.stderr
         result, fields = generate_build_info(repo, "--require-commit")
         assert result.returncode != 0 and fields is None
+        result, fields = generate_build_info(repo, channel="release")
+        assert result.returncode != 0 and fields is None
 
     # A source archive, also when it is unpacked inside another checkout.
     git(tmp_path, "init", "-q")
@@ -115,6 +118,10 @@ def test_build_info_names_exactly_the_packaged_commit(tmp_path):
         "amd_parent": "407853cfad001c8024f2266038183d2572c09043",
         "nvidia_parent": "2c255975452dbb4ad1a9fd26bcc92642b2326bf9",
     }
+
+    result, released = generate_build_info(repo, channel="release")
+    assert result.returncode == 0, result.stderr
+    assert released == {**fields, "channel": "release"}
 
     source.write_text("-- edited\n", encoding="utf-8")
     assert_unnamed()
@@ -137,6 +144,8 @@ def test_every_package_build_generates_its_build_info():
     for script in ("linux/stage_payload.sh", "macos/build_pkg.sh", *compilers):
         assert generator in (installer / script).read_text(encoding="utf-8"), script
     workflow = (ROOT / ".github/workflows/release-installers.yml").read_text(encoding="utf-8")
+    channel = "STEMWERK_BUILD_CHANNEL: ${{ github.event.inputs.rc_label == '' && 'release' || 'development' }}"
+    assert channel in workflow[:workflow.index("\njobs:")]  # for the jobs of all three systems
     windows_job = workflow[workflow.index("  windows-exe:"):workflow.index("  macos-pkg:")]
     assert windows_job.index(f"{generator} --require-commit") < windows_job.index("& $iscc")
     for script in ("STEMwerk.iss", "STEMwerk_Offline_Patch.iss"):
