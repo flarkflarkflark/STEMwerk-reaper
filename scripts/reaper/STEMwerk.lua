@@ -26115,6 +26115,8 @@ function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
         isProcessingActive = false
         return
     end
+    -- Direct Kit skips the check above, which also looks up FFmpeg. The extraction below needs it.
+    if isDirectDKS and not trustedWindowsRuntime then canRunFfmpeg() end
 
     -- Capture time selection ONCE to avoid flicker/race conditions (some systems briefly report equal start/end).
     local ts0, ts1 = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
