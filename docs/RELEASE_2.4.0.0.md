@@ -22,8 +22,8 @@ STEMwerk supports more hardware than we can test ourselves. These combinations w
 |---|---|---|
 | Windows 11 | GeForce RTX 3060 Laptop, 6 GB | All workflows on the graphics card |
 | Windows 11 | Radeon RX 9070 | All workflows on the graphics card |
-| Windows 11 (virtual machine) | No graphics card | All components on the processor |
-| Linux | Radeon RX 9070 | Stem Split and Kit Split on the graphics card |
+| Windows 11 (virtual machine) | No graphics card | Stem Split and Kit Split on the processor |
+| Linux | Radeon RX 9070 | Stem Split, Kit Split and Vocals HQ on the graphics card |
 | Linux | GeForce RTX 3060 Laptop, 6 GB | Stem Split, Kit Split and Vocals De-Reverb on the graphics card; Kit Split and Vocals De-Reverb also on the processor |
 | macOS 26.7.3 | Apple M1, 8 GB | All workflows on the graphics chip; Stem Split also on the processor |
 | macOS 15.7.9 (through OpenCore) | Intel MacBook Pro 11,2, no graphics card used | Stem Split on the processor |

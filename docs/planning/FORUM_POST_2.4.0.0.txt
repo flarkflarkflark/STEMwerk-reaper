@@ -36,14 +36,17 @@ Also new: a completely new Setup on Windows, a toolbar button for every workflow
 [img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-windows-nvidia-kit-split.png[/img]
 STEMwerk 2.4 on Windows.
 
-[img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-macos-kit-split.png[/img]
+[img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-macos-stem-split.png[/img]
 STEMwerk 2.4 on macOS, Apple Silicon.
 
 [img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-linux-nvidia-rtx3060-kit-split.png[/img]
 STEMwerk 2.4 on Linux.
 
-[img]SCREENSHOT-WINDOWS-SETUP[/img]
+[img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-windows-setup.png[/img]
 The new Setup on Windows.
+
+[img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-macos-component-setup.png[/img]
+Choosing components inside REAPER, here on macOS.
 
 [img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-visual.png[/img]
 The same tool in the flarkAUDIO Visual look.

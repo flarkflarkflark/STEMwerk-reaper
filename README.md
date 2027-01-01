@@ -55,21 +55,35 @@ For full release notes, asset checksums, and current download details, use the p
 
 Happy with STEMwerk? It is free and stays free. [Treat flarkAUDIO to some vinyl on Ko-fi](https://ko-fi.com/flarkaudio).
 
-## Platform screenshots
-### Windows
-![STEMwerk 2.4 on Windows, Kit Split on an NVIDIA card](docs/assets/stemwerk-2.4-windows-nvidia-kit-split.png)
+## Screenshots
+### Main window
+![STEMwerk 2.4 main window in the flarkAUDIO Visual look, Vocals HQ on an AMD card](docs/assets/stemwerk-2.4-visual.png)
 
-### Linux (AMD ROCm)
-![STEMwerk 2.4 on Linux, main window with an AMD card](docs/assets/stemwerk-2.4-linux-amd-rx9070-main.png)
+The same window in the REAPER Native look:
+
+![STEMwerk 2.4 main window in the REAPER Native look, Kit Split on an AMD card](docs/assets/stemwerk-2.4-linux-amd-rx9070-main.png)
+
+### Setup: choose your components
+On Windows, in the installer:
+
+![STEMwerk Setup on Windows with Stem Split, Kit Split, Vocals HQ and Vocals De-Reverb](docs/assets/stemwerk-2.4-windows-setup.png)
+
+In REAPER, here on an Apple M1:
+
+![Component setup in REAPER on macOS, all four components ready](docs/assets/stemwerk-2.4-macos-component-setup.png)
+
+And on Linux with an AMD card, in the REAPER Native look:
+
+![Component setup in REAPER on Linux, all four components ready](docs/assets/stemwerk-2.4-linux-component-setup.png)
+
+### Windows (NVIDIA CUDA)
+![STEMwerk 2.4 on Windows, Kit Split on an NVIDIA card](docs/assets/stemwerk-2.4-windows-nvidia-kit-split.png)
 
 ### Linux (NVIDIA CUDA)
 ![STEMwerk 2.4 on Linux, Kit Split on an NVIDIA card](docs/assets/stemwerk-2.4-linux-nvidia-rtx3060-kit-split.png)
 
 ### macOS (Apple Silicon / MPS)
-![STEMwerk 2.4 on macOS, Kit Split on an Apple M1](docs/assets/stemwerk-2.4-macos-kit-split.png)
-
-### flarkAUDIO Visual look
-![STEMwerk 2.4 in the flarkAUDIO Visual look](docs/assets/stemwerk-2.4-visual.png)
+![STEMwerk 2.4 on macOS, Stem Split on an Apple M1](docs/assets/stemwerk-2.4-macos-stem-split.png)
 
 ## Features
 - Works on selected items, selected tracks or a time selection
