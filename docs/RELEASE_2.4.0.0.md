@@ -26,7 +26,7 @@ STEMwerk supports more hardware than we can test ourselves. These combinations w
 | Linux | Radeon RX 9070 | Stem Split and Kit Split on the graphics card |
 | Linux | GeForce RTX 3060 Laptop, 6 GB | Stem Split, Kit Split and Vocals De-Reverb on the graphics card; Kit Split and Vocals De-Reverb also on the processor |
 | macOS 26.7.3 | Apple M1, 8 GB | All workflows on the graphics chip; Stem Split also on the processor |
-| macOS 15.7.9 (through OpenCore) | Intel MacBook Pro 11,2, no graphics card used | Stem Split; to be repeated with the final version |
+| macOS 15.7.9 (through OpenCore) | Intel MacBook Pro 11,2, no graphics card used | Stem Split on the processor |
 
 GeForce RTX 50-series (Blackwell) support came in 2.3.1.2 and uses the same CUDA version. Vocals HQ and Vocals De-Reverb have not been tried on it yet.
 
