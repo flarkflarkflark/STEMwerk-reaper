@@ -175,7 +175,7 @@ def fake_cuda(monkeypatch, *, defect=None):
     torch.__version__ = versions['torch']
     torch.version = SimpleNamespace(cuda=None if defect == 'cpu' else '12.8', hip=None)
     torch.cuda = SimpleNamespace(is_available=lambda: defect != 'missing_gpu', device_count=lambda: 1,
-        get_device_name=lambda _: 'Other GPU' if defect == 'adapter' else 'NVIDIA GeForce RTX 3060 Laptop GPU',
+        get_device_name=lambda _: 'NVIDIA A100 MIG 1g.5gb' if defect == 'adapter' else 'NVIDIA GeForce RTX 3060 Laptop GPU',
         get_device_capability=lambda _: (8, 6))
     torch.cuda.init = lambda: None
     torch.cuda.get_arch_list = lambda: ['sm_86']
@@ -203,7 +203,7 @@ def test_cuda_identity_is_independent_of_missing_components(monkeypatch, defect)
 def test_incomplete_valid_cuda_does_not_request_rebuild(tmp_path):
     # Real extracted shell function, fake torch/profile modules, no runtime changes.
     fake = tmp_path / 'stemwerk_component_setup.py'
-    fake.write_text('def cuda_stack_available(**kwargs): return True\n')
+    fake.write_text('def cuda_stack_available(**kwargs): return True\ndef rocm7_stack_available(): return False\n')
     (tmp_path / 'torch.py').write_text('__version__="2.10.0+cu128"\nfrom types import SimpleNamespace\nversion=SimpleNamespace(hip=None)\n')
     script = f'''set -eu
 BACKEND=cuda
@@ -564,6 +564,7 @@ def test_strict_probe_reports_device_failure_without_false_version_error(tmp_pat
     monkeypatch.setitem(sys.modules, 'torch', torch)
     policy = ModuleType('stemwerk_component_setup')
     policy.cuda_stack_available = lambda *, require_device=True: not require_device
+    policy.rocm7_stack_available = lambda: False
     policy.cuda_runtime_available = lambda *, require_device=True: not require_device
     policy.evaluate_main_runtime_dependencies = lambda **kwargs: {
         'ok': True, 'errors': [], 'missing_imports': [],

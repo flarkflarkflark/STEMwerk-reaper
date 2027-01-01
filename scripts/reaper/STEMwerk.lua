@@ -3,7 +3,7 @@ function debugLog(msg) end
 function clearDebugLog() end
 -- @description STEMwerk - AI Stem Separation
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.4.0.0
+-- @version 2.4.0.1
 -- @changelog
 --   2026-04-24: Added quick-command path for toolbar explode actions that run without opening Main UI.
 --   2026-04-24: Fixed playback-state transfer for imported stem takes with source-length guard (prevents double-stretch/content mismatch).
@@ -21958,11 +21958,12 @@ _sep.runSingleTrackSeparation = function(trackList)
     _sep.showMultiTrackProgressWindow()
 end
 
--- Linux-only gfx1031 ROCm compatibility override (issue #123): some gfx1031
+-- Linux-only ROCm compatibility override for the RX 6700, 6600 and 6500 series
+-- (gfx1031, gfx1032 and gfx1034; issue #123): these
 -- cards run real GPU kernels under the current ROCm/PyTorch stack only when
 -- HSA_OVERRIDE_GFX_VERSION=10.3.0 is set before HIP initializes, because
--- gfx1031 isn't in that stack's officially supported gfx target list. This
--- must stay narrowly scoped to gfx1031 on the ROCm backend; every other
+-- they aren't in that stack's officially supported gfx target list. This
+-- must stay narrowly scoped to those cards on the ROCm backend; every other
 -- platform/backend/GPU (including RX 9070/gfx1201) keeps today's behavior
 -- untouched, and a value the user already set is never overridden. Result is
 -- cached on multiTrackQueue for the life of the REAPER session since the
@@ -22076,15 +22077,23 @@ function resolveGfx1031RocmOverrideEnv()
 
             -- HSA_OVERRIDE_GFX_VERSION retargets every ROCm device in the
             -- worker process, so it is only safe when every identified GPU
-            -- is gfx1031.
+            -- is RDNA 2, including the integrated one in a Ryzen processor.
+            -- Keep in step with RDNA2_AS_GFX1030 and RDNA2_ARCHES in
+            -- stemwerk_core.devices.
+            local needsOverride = { gfx1031 = true, gfx1032 = true, gfx1034 = true }
+            local rdna2 = { gfx1030 = true, gfx1031 = true, gfx1032 = true, gfx1033 = true,
+                gfx1034 = true, gfx1035 = true, gfx1036 = true, gfx1037 = true }
             local function classifyGpuArchs(archs)
                 if #archs == 0 then return "no_devices" end
-                local matches = 0
+                local matches, wanted, family = 0, 0, 0
                 for _, arch in ipairs(archs) do
                     if arch == "gfx1031" then matches = matches + 1 end
+                    if needsOverride[arch] then wanted = wanted + 1 end
+                    if rdna2[arch] then family = family + 1 end
                 end
                 if matches == #archs then return "all_gfx1031" end
-                if matches > 0 then return "mixed_archs" end
+                if wanted > 0 and family == #archs then return "all_rdna2" end
+                if wanted > 0 then return "mixed_archs" end
                 return "non_gfx1031"
             end
 
@@ -22152,7 +22161,7 @@ function resolveGfx1031RocmOverrideEnv()
             if rocmArchs then
                 local state = classifyGpuArchs(rocmArchs)
                 detail = "rocminfo=" .. state .. " archs=" .. table.concat(rocmArchs, ",")
-                if state == "all_gfx1031" then
+                if state == "all_gfx1031" or state == "all_rdna2" then
                     value = compatValue
                     source = "stemwerk_compatibility_rule"
                 elseif state == "mixed_archs" then
@@ -22172,7 +22181,7 @@ function resolveGfx1031RocmOverrideEnv()
                     local state = classifyGpuArchs(archs)
                     detail = detail .. " runtime_probe=" .. state .. " archs="
                         .. (#archs > 0 and table.concat(archs, ",") or "none")
-                    if state == "all_gfx1031" then
+                    if state == "all_gfx1031" or state == "all_rdna2" then
                         value = compatValue
                         source = "stemwerk_compatibility_rule_runtime_probe"
                     elseif state == "mixed_archs" then

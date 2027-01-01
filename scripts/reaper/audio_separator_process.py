@@ -5894,25 +5894,20 @@ def _plus_adapter_identity(props):
     pci = tuple(getattr(props, key, None) for key in ("pci_domain_id", "pci_bus_id", "pci_device_id"))
     if not uuid and None in pci:
         return ""
-    return hashlib.sha256(repr((str(uuid), pci, props.name, props.gcnArchName)).encode()).hexdigest()
+    arch = props.gcnArchName
+    _prefer_vendored_stemwerk_core()
+    from stemwerk_core.devices import RDNA2_AS_GFX1030
+
+    if str(arch).partition(":")[0] in RDNA2_AS_GFX1030:
+        arch = "gfx1030"  # the worker runs the card under this name, see rocm_effective_arches
+    return hashlib.sha256(repr((str(uuid), pci, props.name, arch)).encode()).hexdigest()
 
 
-# Each platform and workflow requires independent acceptance. Entries are
-# (adapter name, compute capability) on the pinned CUDA runtime. B-P1b Linux
-# qualified the RTX 3060 Laptop GPU (6 GiB) on native Linux: SHORT and full-track
-# runs of both workflows on PyTorch 2.10.0+cu128 with audio-separator 0.23.0.
-# Windows has no list: any NVIDIA card with enough memory runs them, see _plus_cuda_accepts.
-_PLUS_RTX_3060_LAPTOP = ("NVIDIA GeForce RTX 3060 Laptop GPU", "8.6")
-_PLUS_CUDA_QUALIFIED = {
-    "linux": {"vocals_hq": {_PLUS_RTX_3060_LAPTOP}, "vocal_dereverb": {_PLUS_RTX_3060_LAPTOP}},
-}
-
-
-def _plus_cuda_accepts(workflow, adapter):
-    if _plus_cuda_platform() == "win32":
-        return core_devices.cuda_plus_memory_ok(adapter["vram_bytes"])
-    qualified = _PLUS_CUDA_QUALIFIED.get(_plus_cuda_platform(), {})
-    return (adapter["name"], adapter["compute_capability"]) in qualified.get(workflow, ())
+# Any NVIDIA card that the pinned PyTorch supports and that has enough memory runs both workflows.
+# Tested on an RTX 3060 Laptop GPU (6 GiB) on Windows and on native Linux.
+def _plus_cuda_accepts(adapter):
+    return (_plus_cuda_platform() in {"win32", "linux"}
+            and core_devices.cuda_plus_memory_ok(adapter["vram_bytes"]))
 
 
 def _require_plus_cuda_package():
@@ -5943,7 +5938,7 @@ def _plus_cuda_device_records():
         return
     for workflow in _PLUS_MODEL_IDS:
         for adapter in adapters:
-            if _plus_cuda_accepts(workflow, adapter):
+            if _plus_cuda_accepts(adapter):
                 yield workflow, adapter["device"], adapter["name"], "cuda", adapter["identity"]
 
 
@@ -5966,8 +5961,6 @@ def _plus_device_records():
     if not sys.platform.startswith("linux"):
         return
     _require_core()
-    if core_devices.has_rocm_gfx_override():
-        return
     try:
         torch, adapters, arches = core_devices.discover_hip_devices()
     except ValueError:
@@ -5975,7 +5968,7 @@ def _plus_device_records():
     for workflow in _PLUS_MODEL_IDS:
         if _plus_rocm_qualified(workflow, torch):
             for index, props in enumerate(adapters):
-                if not core_devices.rx9070_capability_error(props, arches) and (identity := _plus_adapter_identity(props)):
+                if not core_devices.rocm_plus_capability_error(index, adapters, arches) and (identity := _plus_adapter_identity(props)):
                     yield workflow, f"cuda:{index}", props.name, "rocm", identity
 
 
@@ -6162,7 +6155,7 @@ def _resolve_plus_device(device, skip_devices, workflow, expected_adapter="", *,
     except RocmDeviceUnavailable as exc:
         raise ValueError(f"{workflow}_device_unavailable:{exc}") from exc
     except ValueError as exc:
-        raise ValueError(f"{error}:{exc}; select CPU or a visible RX 9070 via cuda:N") from exc
+        raise ValueError(f"{error}:{exc}; select CPU or a visible Radeon RX with 6 GB or more via cuda:N") from exc
     if expected_adapter:
         import torch
 

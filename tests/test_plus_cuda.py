@@ -105,35 +105,32 @@ def test_hip_and_cuda_binders_do_not_accept_the_other_backend(hip, monkeypatch):
     assert hip.events == []
 
 
-def test_cuda_candidate_diagnostic_and_released_gate(worker, cuda, monkeypatch, capsys):
+def test_cuda_candidate_diagnostic(worker, cuda, monkeypatch, capsys):
     module = worker.module
     monkeypatch.setattr(module, "_plus_package_version", lambda _: "0.23.0")
     monkeypatch.setattr(sys, "argv", ["worker", "--plus-cuda-probe"])
     assert module.main() == 0
     candidates = json.loads(capsys.readouterr().out)
     assert [row["device"] for row in candidates] == ["cuda:0", "cuda:1"]
-    assert all(row[3] == "cpu" for row in module._plus_device_records())
+    assert [row[1] for row in cuda_rows(module)] == ["cuda:0", "cuda:1"] * len(MODES)
     assert cuda.events == []
 
 
-def test_cuda_qualification_is_scoped_to_platform_workflow_and_gpu(worker, cuda, monkeypatch):
+def test_linux_offers_every_nvidia_card_with_enough_memory(worker, cuda, monkeypatch):
     module = worker.module
     module._require_core()
     monkeypatch.setattr(module, "_plus_package_version", lambda _: "0.23.0")
-    a, b = devices.discover_cuda_devices()
-    profile = (b["name"], b["compute_capability"])
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"))
-    for mode in MODES:
-        monkeypatch.setitem(module._PLUS_CUDA_QUALIFIED, "linux", {mode: {profile}})
-        assert [row for row in module._plus_device_records() if row[3] == "cuda"] == [
-            (mode, b["device"], b["name"], "cuda", b["identity"]),
-        ]
-        # A live refresh uses the same physical identity after ordinal remapping.
-        cuda.adapters.reverse()
-        assert [row for row in module._plus_device_records() if row[3] == "cuda"] == [
-            (mode, a["device"], b["name"], "cuda", b["identity"]),
-        ]
-        cuda.adapters.reverse()
+    monkeypatch.setattr(module.platform, "release", lambda: "7.2.11-arch1-1")
+    cuda.adapters[0].total_memory = 4 << 30
+    cuda.adapters[1].total_memory = 6143 << 20  # what a 6 GB card really reports
+    b = devices.discover_cuda_devices()[1]
+    assert cuda_rows(module) == [(mode, "cuda:1", b["name"], "cuda", b["identity"]) for mode in MODES]
+    # A live refresh uses the same physical identity after ordinal remapping.
+    cuda.adapters.reverse()
+    assert cuda_rows(module) == [(mode, "cuda:0", b["name"], "cuda", b["identity"]) for mode in MODES]
+    monkeypatch.setattr(module.platform, "release", lambda: "microsoft-standard-WSL2")
+    assert cuda_rows(module) == []
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -173,13 +170,6 @@ def use_rtx_3060_laptop(runtime, index=0):
 
 def cuda_rows(module):
     return [row for row in module._plus_device_records() if row[3] == "cuda"]
-
-
-def test_linux_release_gate_qualifies_exactly_the_accepted_profile(worker):
-    profile = ("NVIDIA GeForce RTX 3060 Laptop GPU", "8.6")
-    assert worker.module._PLUS_CUDA_QUALIFIED == {
-        "linux": {"vocals_hq": {profile}, "vocal_dereverb": {profile}},
-    }
 
 
 def use_windows(module, cuda, monkeypatch, release="10"):
@@ -228,19 +218,20 @@ def test_the_older_pytorch_on_windows_still_runs_foxjoy_in_full_precision(worker
 
 
 @pytest.mark.parametrize("problem", [
-    None, "desktop_rtx_3060", "other_sm86_laptop", "capability", "masked", "driver", "torch", "cuda_version",
+    None, "desktop_rtx_3060", "memory", "capability", "masked", "driver", "torch", "cuda_version",
     "hip_build", "package",
 ])
-def test_env_json_advertises_the_qualified_rtx_3060_laptop_for_both_workflows(worker, cuda, monkeypatch, capsys, problem):
+def test_env_json_advertises_a_card_with_enough_memory_for_both_workflows(worker, cuda, monkeypatch, capsys, problem):
     module = worker.module
+    cuda.adapters[0].total_memory = 4 << 30
     qualified = use_rtx_3060_laptop(cuda, 1)
     package = "0.23.0"
     if problem == "desktop_rtx_3060":
         qualified.name = "NVIDIA GeForce RTX 3060"
-    elif problem == "other_sm86_laptop":
-        qualified.name = "NVIDIA GeForce RTX 3070 Laptop GPU"
+    elif problem == "memory":
+        qualified.total_memory = 4 << 30
     elif problem == "capability":
-        qualified.minor = 9
+        qualified.major, qualified.minor = 6, 1
     elif problem == "masked":
         cuda.adapters.clear()
     elif problem == "driver":
@@ -278,10 +269,10 @@ def test_env_json_advertises_the_qualified_rtx_3060_laptop_for_both_workflows(wo
     expected = []
     if package == "0.23.0":
         expected.extend([mode, "cpu", "cpu", "cpu", "CPU"] for mode in MODES)
-    if problem is None:
-        (adapter,) = [row for row in devices.discover_cuda_devices() if row["name"] == RTX_3060_LAPTOP[0]]
+    if problem in (None, "desktop_rtx_3060"):
+        adapter = devices.discover_cuda_devices()[1]
         assert adapter["device"] == "cuda:1"
-        expected.extend([mode, "cuda:1", "cuda", adapter["identity"], RTX_3060_LAPTOP[0]] for mode in MODES)
+        expected.extend([mode, "cuda:1", "cuda", adapter["identity"], qualified.name] for mode in MODES)
     assert rows == expected
     assert cuda.events == []
 

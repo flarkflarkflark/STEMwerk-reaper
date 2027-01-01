@@ -1,6 +1,6 @@
 -- @description Stemwerk: Vocals De-Reverb
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.4.0.0
+-- @version 2.4.0.1
 -- @changelog
 --   Runs the Vocals De-Reverb workflow: dry vocal, its reverb and the instrumental.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk

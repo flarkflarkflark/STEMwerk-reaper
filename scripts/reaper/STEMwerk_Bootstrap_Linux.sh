@@ -67,6 +67,8 @@ DRUMSEP_CONSTRAINTS_SHA256=""
 DRUMSEP_CONSTRAINTS_MODE=""
 DRUMSEP_CONSTRAINTS_PROFILE=""
 DRUMSEP_ACTIVE_ROCM_STACK_POLICY=""
+ROCM_RUNTIME=""
+CUDA_PROFILE_NAME=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -77,6 +79,8 @@ while [ $# -gt 0 ]; do
     --component-backend) COMPONENT_BACKEND="$2"; shift 2 ;;
     --drumsep-source) DRUMSEP_VERIFY_SOURCE="$2"; shift 2 ;;
     --verify-drumsep-cpu) DRUMSEP_VERIFY_CPU="yes"; shift ;;
+    --rocm-runtime) ROCM_RUNTIME="$2"; shift 2 ;;
+    --cuda-profile) CUDA_PROFILE_NAME="$2"; shift 2 ;;
     --model) OPTIONAL_MODEL_ID="${2:-}"; if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
     --consent) OPTIONAL_MODEL_CONSENT="${2:-}"; if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
     *) shift ;;
@@ -85,6 +89,17 @@ done
 
 case "${COMPONENT_BACKEND}" in
   ""|cpu|rocm|cuda) ;;
+  *) exit 64 ;;
+esac
+# Component Setup names the runtime for every AMD card except the RX 9070: "rocm7" is the
+# PyTorch 2.10 runtime, "legacy" the PyTorch 2.5.1 runtime for the RX Vega and Radeon VII.
+case "${ROCM_RUNTIME}" in
+  ""|rocm7|legacy) ;;
+  *) exit 64 ;;
+esac
+# "cu126" is the CUDA PyTorch for the GTX 900 and 10 series.
+case "${CUDA_PROFILE_NAME}" in
+  ""|cu126) ;;
   *) exit 64 ;;
 esac
 if [ "${MODE}" = "component-main" ] && [ -z "${COMPONENT_BACKEND}" ]; then exit 64; fi
@@ -390,7 +405,7 @@ pip_install_with_scope() {
       _active="${STEMWERK_ACTIVE_DRUMSEP_TORCH_CACHE:-}"
       _profile="${STEMWERK_DRUMSEP_TORCH_PROFILE:-}"
       if [ "${COMPONENT_BACKEND}" = "cuda" ] && [ -z "${_dir}" ]; then
-        # PyPI resolution also needs plain dependencies cached with the cu128 stack.
+        # PyPI resolution also needs plain dependencies cached with the CUDA stack.
         _profile="${SELECTED_TORCH_INDEX##*/}"
         _active="$(stemwerk_wheelcache_dir)/cp312-linux_x86_64/${_profile}"
       fi
@@ -660,6 +675,7 @@ sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
 from stemwerk_component_setup import (
     cuda_runtime_available,
     cuda_stack_available,
+    rocm7_stack_available,
     evaluate_main_runtime_dependencies,
 )
 dep_report = evaluate_main_runtime_dependencies(
@@ -695,6 +711,7 @@ try:
         and cuda_count > 0
         and ("rx 9070" in dev_text or "gfx1201" in dev_text)
     )
+    allow_rocm7_gfx1201 = allow_rocm7_gfx1201 or (backend == "rocm" and rocm7_stack_available())
     allow_cuda = False
     if backend == "cuda":
         allow_cuda = cuda_stack_available(require_device=False)
@@ -1434,6 +1451,31 @@ set_drumsep_substep_progress() {
   write_state
 }
 
+check_gpu_math() (
+  # Prints "ok", or the problem. A GPU that hangs is stopped after five minutes.
+  if [ -n "${STEMWERK_ROCM_VERIFY_GFX:-}" ]; then
+    export HSA_OVERRIDE_GFX_VERSION="${STEMWERK_ROCM_VERIFY_GFX}"
+  fi
+  set -- "$1" -I -B - "${SCRIPT_DIR}/vendor/stemwerk-core/src/stemwerk_core/devices.py" "$2"
+  if command -v timeout >/dev/null 2>&1; then set -- timeout -k 10 300 "$@"; fi
+  "$@" <<'PYGPUCHECK' 2>>"${LOG_FILE}"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("_stemwerk_devices", sys.argv[1])
+devices = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(devices)
+try:
+    if sys.argv[2] == "cuda":
+        usable = [adapter["device"] for adapter in devices.discover_cuda_devices()]
+    else:
+        torch, adapters, arches = devices.discover_hip_devices()
+        usable = [f"cuda:{i}" for i in devices.rocm_usable_adapters(torch.__version__, adapters, arches)]
+    problem = devices.check_gpu_math(usable[0]) if usable else "no card that this PyTorch supports"
+except Exception as exc:
+    problem = f"{type(exc).__name__}: {exc}"
+print(" ".join(str(problem or "ok").split()), flush=True)
+PYGPUCHECK
+)
+
 select_drumsep_rocm_torch_stack() {
   DRUMSEP_ACTIVE_ROCM_TORCH_VERSION="${DRUMSEP_ROCM_TORCH_VERSION}"
   DRUMSEP_ACTIVE_ROCM_TORCHVISION_VERSION="${DRUMSEP_ROCM_TORCHVISION_VERSION}"
@@ -1467,6 +1509,9 @@ PY
     _cuda_available="$(printf "%s\n" "${_gpu_probe}" | awk -F= '/^cuda_available=/{print $2; exit}')"
     _device_count="$(printf "%s\n" "${_gpu_probe}" | awk -F= '/^device_count=/{print $2; exit}')"
     _device_names="$(printf "%s\n" "${_gpu_probe}" | awk -F= '/^device_names=/{print $2; exit}')"
+    if [ "${ROCM_RUNTIME}" = "rocm7" ]; then
+      _device_names="gfx1201"  # this card uses the same Kit Split runtime as the RX 9070
+    fi
     if [ -n "${_hip}" ] && [ "${_cuda_available}" = "yes" ] && [ "${_device_count:-0}" -gt 0 ] \
       && printf "%s\n" "${_device_names}" | grep -Eiq "rx 9070|gfx1201"; then
       DRUMSEP_ACTIVE_ROCM_TORCH_VERSION="${DRUMSEP_ROCM7_GFX1201_TORCH_VERSION}"
@@ -1647,6 +1692,9 @@ run_drumsep_runtime_check() (
   _model_dir="$(model_cache_dir)"
   if [ "${_backend}" = "cpu" ]; then
     export CUDA_VISIBLE_DEVICES="" NVIDIA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES=""
+  elif [ "${_backend}:${_source}" = "rocm:rocm" ] && [ -n "${ROCM_RUNTIME}" ] && [ -n "${STEMWERK_ROCM_VERIFY_GFX:-}" ]; then
+    # Check the card the way processing runs it (gfx1032 as gfx1030, or the user's own override).
+    export HSA_OVERRIDE_GFX_VERSION="${STEMWERK_ROCM_VERIFY_GFX}"
   elif [ "${_backend}:${_source}" = "cuda:cuda" ]; then
     # A preloaded dlopen wrapper (e.g. NX) can bypass cuDNN's $ORIGIN.
     # Mirror the worker's torch/NVIDIA search order in this subshell only.
@@ -1672,7 +1720,7 @@ run_drumsep_runtime_check() (
     "${DRUMSEP_ACTIVE_ROCM_STACK_POLICY:-}" \
     "${DRUMSEP_ROCM_TORCHVISION_VERSION}" "${DRUMSEP_ROCM_TORCHAUDIO_VERSION}" "${DRUMSEP_ROCM_TORCH_INDEX_URL}" \
     "${DRUMSEP_ROCM7_GFX1201_TORCHVISION_VERSION}" "${DRUMSEP_ROCM7_GFX1201_TORCHAUDIO_VERSION}" \
-    "${DRUMSEP_ROCM7_GFX1201_TORCH_INDEX_URL}" <<'PYVERIFY'
+    "${DRUMSEP_ROCM7_GFX1201_TORCH_INDEX_URL}" "${ROCM_RUNTIME}" <<'PYVERIFY'
 import importlib
 import importlib.metadata as metadata
 from pathlib import Path
@@ -1686,6 +1734,7 @@ shell_rocm = {
     "rocm6.4": [legacy_rocm_torch, *sys.argv[16:19]],
     "rocm7.0": [rx9070_torch, *sys.argv[19:22]],
 }
+other_card = len(sys.argv) > 22 and bool(sys.argv[22])
 label = "DRUMSEP_ROCM_VERIFY" if backend == "rocm" else "DRUMSEP_VERIFY"
 sys.path.insert(0, str(Path(scripts) / "_internal"))
 
@@ -1712,13 +1761,13 @@ try:
     rocm_profile = None
     if source == "rocm":
         # Profile order: the installer's active policy, the modular ROCm route
-        # (RX 9070 only), else the unique profile the installed stack satisfies.
+        # of the RX 9070, else the unique profile the installed stack satisfies.
         by_policy = {spec["policy"]: name for name, spec in DRUMSEP_ROCM_PROFILES.items()}
         if active_rocm_policy:
             rocm_profile = by_policy.get(active_rocm_policy)
             if rocm_profile is None:
                 raise RuntimeError("drumsep_rocm_policy_unknown")
-        elif modular and backend == "rocm":
+        elif modular and backend == "rocm" and not other_card:
             rocm_profile = "rocm7.0"
         else:
             import torchaudio
@@ -1756,17 +1805,26 @@ try:
         tensor = torch.ones((1, 1, 8, 8), device=device)
         torch.nn.functional.conv2d(tensor, tensor[:, :, :3, :3].contiguous())
         torch.cuda.synchronize(device)
+    elif modular and other_card:
+        sys.path.insert(0, str(Path(scripts) / "vendor/stemwerk-core/src"))
+        from stemwerk_core import devices
+
+        _, adapters, arches = devices.discover_hip_devices()
+        usable = devices.rocm_usable_adapters(version, adapters, arches)
+        if not usable:
+            raise ValueError("no AMD card with Kit Split kernels is visible to HIP")
+        device = torch.device(f"cuda:{usable[0]}")
     elif modular or DRUMSEP_ROCM_PROFILES[rocm_profile]["device_policy"] == "rx9070_qualified":
-        # The ROCm 7.0 profile is qualified for RX 9070 only, on every route.
+        # The ROCm 7.0 profile is for the RX 9070 series only, on every route.
         sys.path.insert(0, str(Path(scripts) / "vendor/stemwerk-core/src"))
         from stemwerk_core import devices
 
         if version != rx9070_torch or hip != "7.0.51831" or devices.has_rocm_gfx_override():
             raise ValueError(f"RX 9070 runtime requires {rx9070_torch}, HIP 7.0.51831 and no GFX override")
         _, adapters, arches = devices.discover_hip_devices()
-        index = next((i for i, adapter in enumerate(adapters) if not devices.rx9070_capability_error(adapter, arches)), None)
+        index = next(iter(devices.rocm_usable_adapters(version, adapters, arches)), None)
         if index is None:
-            raise ValueError("qualified RX 9070 is not visible to HIP")
+            raise ValueError("no RX 9070 series card is visible to HIP")
         device = torch.device(f"cuda:{index}")
     else:
         names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else []
@@ -2579,9 +2637,12 @@ log_nvidia_packages() {
 # Parse data as fields, never evaluate manifest text as shell commands.
 configure_component_cuda_profile() {
   [ "${COMPONENT_BACKEND}" = "cuda" ] || return 0
-  _cuda_settings="$("${PYTHON}" -I -B - "${SCRIPT_DIR}/_internal/stemwerk_components.json" <<'PYCUDACONFIG'
+  _cuda_settings="$("${PYTHON}" -I -B - "${SCRIPT_DIR}/_internal/stemwerk_components.json" "${CUDA_PROFILE_NAME:-}" <<'PYCUDACONFIG'
 import json, sys
-p = json.load(open(sys.argv[1]))["cuda_profile"]
+registry = json.load(open(sys.argv[1]))
+p = registry["cuda_profile"]
+if sys.argv[2]:
+    p = {**p, **registry["cuda_profile_" + sys.argv[2]]}
 keys = ("id", "torch", "torchvision", "torchaudio", "index_url", "numpy", "numba", "llvmlite")
 values = [p[key] for key in keys]
 if any(not isinstance(value, str) or not value or "|" in value or "\n" in value for value in values):
@@ -2778,7 +2839,7 @@ if core(torchaudio_ver) != core(expected_torchaudio):
     raise SystemExit(0)
 hip = getattr(getattr(torch, "version", None), "hip", None)
 cuda = getattr(getattr(torch, "version", None), "cuda", None)
-if component_backend == "cuda" and (torch_ver != expected_torch or torchvision_ver != expected_torchvision or torchaudio_ver != expected_torchaudio or cuda != "12.8" or hip):
+if component_backend == "cuda" and (torch_ver != expected_torch or torchvision_ver != expected_torchvision or torchaudio_ver != expected_torchaudio or cuda != ("12.6" if expected_torch.endswith("+cu126") else "12.8") or hip):
     print("bad|cuda_profile|" + torch_ver)
     raise SystemExit(0)
 if expected_backend == "cpu" and (hip or cuda):
@@ -2997,6 +3058,11 @@ if command -v rocminfo >/dev/null 2>&1; then
   fi
 fi
 
+case "${ROCM_RUNTIME}" in
+  rocm7) ROCM_GFX1201=1 ;;
+  legacy) ROCM_GFX1201=0 ;;
+esac
+
 if [ "${ROCM_MODE}" -eq 1 ] && [ "${GPU_MODE}" -eq 0 ]; then
   log_step "ROCm detected; enabling ROCm packages"
   CORE_EXTRA="[rocm]"
@@ -3028,7 +3094,7 @@ elif [ "${COMPONENT_BACKEND}" = "cuda" ]; then
   CORE_EXTRA=""
   ONNX_PACKAGE="onnxruntime==1.29.0"
 elif [ "${COMPONENT_BACKEND}" = "rocm" ]; then
-  if [ "${ROCM_GFX1201}" -ne 1 ]; then
+  if [ "${ROCM_GFX1201}" -ne 1 ] && [ "${ROCM_RUNTIME}" != "legacy" ]; then
     log_step "Selected ROCm profile requires a detected gfx1201 adapter"
     exit 1
   fi
@@ -3454,6 +3520,16 @@ else
       # The same holds for the CPU and ROCm stacks: without their bucket the
       # resolver takes the CUDA build of torch from PyPI.
       log_nvidia_packages "CUDA torch install"
+      if [ -n "${CUDA_PROFILE_NAME}" ]; then
+        # Not one of our own test cards: the GPU has to calculate the same as the CPU.
+        _gpu_check="$(check_gpu_math "${VENV_PY}" cuda)"
+        log_step "GPU check: ${_gpu_check:-no answer}"
+        if [ "${_gpu_check}" != "ok" ]; then
+          set_status "deps_failed" "gpu_check_failed"
+          write_state
+          exit 1
+        fi
+      fi
     fi
 
 if [ "${BACKEND}" = "rocm" ]; then
@@ -3531,7 +3607,13 @@ if [ "${BACKEND}" = "rocm" ]; then
         IDX_LIST="${IDX_LIST} https://download.pytorch.org/whl/rocm6.1 https://download.pytorch.org/whl/rocm6.0 https://download.pytorch.org/whl/rocm5.7 https://download.pytorch.org/whl/rocm5.6"
       fi
 
-      if [ "${COMPONENT_BACKEND}" = "rocm" ]; then
+      if [ "${COMPONENT_BACKEND}" = "rocm" ] && [ "${ROCM_RUNTIME}" = "legacy" ]; then
+        # The only ROCm builds of the pinned torch; the one that matches the system goes first.
+        IDX_LIST="https://download.pytorch.org/whl/rocm6.1 https://download.pytorch.org/whl/rocm6.2"
+        if [ "${ROCM_MM}" = "6.2" ]; then
+          IDX_LIST="https://download.pytorch.org/whl/rocm6.2 https://download.pytorch.org/whl/rocm6.1"
+        fi
+      elif [ "${COMPONENT_BACKEND}" = "rocm" ]; then
         IDX_LIST="https://download.pytorch.org/whl/rocm7.0"
       fi
 
@@ -3631,7 +3713,16 @@ EOF
           # ROCm build installed but runtime sees no device; stop trying older indexes.
           break
         fi
-        if [ "${ROCM_GFX1201}" -eq 1 ]; then
+        if [ -n "${ROCM_RUNTIME}" ]; then
+          # Not one of our own test cards: the GPU has to calculate the same as the CPU.
+          _gpu_check="$(check_gpu_math "${VENV_PY}" rocm)"
+          log_step "GPU check: ${_gpu_check:-no answer}"
+          if [ "${_gpu_check}" != "ok" ]; then
+            rocm_fail_reason="gpu_check_failed"
+            break
+          fi
+          ROCM_SELECTED_DEVICE="${ROCM_RUNTIME}"
+        elif [ "${ROCM_GFX1201}" -eq 1 ]; then
           if printf "%s %s\n" "${device_names}" "${device_props}" | grep -Eiq "rx 9070|gfx1201"; then
             ROCM_SELECTED_DEVICE="rx9070_gfx1201"
           else
@@ -4068,6 +4159,7 @@ sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
 from stemwerk_component_setup import (
     cuda_runtime_available,
     cuda_stack_available,
+    rocm7_stack_available,
     evaluate_main_runtime_dependencies,
 )
 try:
@@ -4112,6 +4204,7 @@ try:
         and cuda_count > 0
         and ("rx 9070" in dev_text or "gfx1201" in dev_text)
     )
+    allow_rocm7_gfx1201 = allow_rocm7_gfx1201 or (backend == "rocm" and rocm7_stack_available())
     allow_cuda = False
     if backend == "cuda":
         allow_cuda = cuda_stack_available(require_device=False)
@@ -4199,6 +4292,11 @@ try:
         and cuda_cnt > 0
         and ("rx 9070" in dev_text or "gfx1201" in dev_text)
     )
+    if backend == "rocm" and not allow_rocm7_gfx1201:
+        import sys
+        sys.path.insert(0, os.environ["STEMWERK_SETUP_INTERNAL"])
+        from stemwerk_component_setup import rocm7_stack_available
+        allow_rocm7_gfx1201 = rocm7_stack_available()
     allow_cuda = False
     if backend == "cuda":
         import sys

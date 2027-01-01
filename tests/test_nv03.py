@@ -31,8 +31,8 @@ def test_canonical_cuda_qualification_without_downstream_dependencies(monkeypatc
     if defect == 'wrong_major': arches = ['sm_75']
     if defect == 'newer_minor': arches = ['sm_89']
     if defect == 'ptx_only': arches = ['compute_86']
-    if defect == 'adapter': props.name = 'Other GPU'
-    if defect == 'capability': props.minor = 9
+    if defect == 'adapter': props.name = 'NVIDIA A100 MIG 1g.5gb'
+    if defect == 'capability': props.major, props.minor = 6, 1
     if defect == 'hip': torch.version.hip = '7.0'
     if defect == 'cuda': torch.version.cuda = '12.6'
     if defect == 'init_failure':

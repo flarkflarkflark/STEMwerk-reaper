@@ -49,7 +49,7 @@ The new Setup on Windows.
 Choosing components inside REAPER, here on macOS.
 
 [img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-visual.png[/img]
-The same tool in the flarkAUDIO Visual look.
+The main window, here with Vocals HQ on Linux.
 
 [b]Download[/b]
 

@@ -465,7 +465,7 @@ def test_hip_identity_matching_is_exact_series_or_exact_build(profile, hip, ok):
                                        allow_any_hip=True) is ok
 
 
-def _pyverify(profile, hip, policy, *, modular="", image="AMD Radeon", supported=False, backend="rocm"):
+def _pyverify(profile, hip, policy, *, modular="", image="AMD Radeon", supported=False, backend="rocm", runtime=""):
     source = ROOT / "scripts/reaper"
     body = re.search(r"<<'PYVERIFY'\n(.*?)\nPYVERIFY", BOOT.read_text(), re.S).group(1).partition(
         "\ntry:\n    if not Path(models).is_dir():")[0]
@@ -480,7 +480,7 @@ def _pyverify(profile, hip, policy, *, modular="", image="AMD Radeon", supported
     ta = types.SimpleNamespace(__version__=spec["torchaudio"])
     devices = types.SimpleNamespace(has_rocm_gfx_override=lambda: False,
                                     discover_hip_devices=lambda: (None, [object()], ["gfx1201"]),
-                                    rx9070_capability_error=lambda *_: None if supported else "unqualified")
+                                    rocm_usable_adapters=lambda *_: [0] if supported else [])
     versions = {**setup.DRUMSEP_MDXC_PINS, "torch": spec["torch"], "torchvision": spec["torchvision"],
                 "torchaudio": spec["torchaudio"]}
     legacy, rx = setup.DRUMSEP_ROCM_PROFILES["rocm6.4"], setup.DRUMSEP_ROCM_PROFILES["rocm7.0"]
@@ -488,7 +488,7 @@ def _pyverify(profile, hip, policy, *, modular="", image="AMD Radeon", supported
             *(versions[k] for k in ("audio-separator", "numpy", "onnxruntime", "onnx", "onnx2torch", "numba")),
             "2.12.0", legacy["torch"], rx["torch"], policy,
             legacy["torchvision"], legacy["torchaudio"], legacy["index_url"],
-            rx["torchvision"], rx["torchaudio"], rx["index_url"]]
+            rx["torchvision"], rx["torchaudio"], rx["index_url"], runtime]
     with (
         patch.dict(sys.modules, {n: types.ModuleType(n) for n in ("numpy", "onnxruntime", "onnx", "onnx2torch")}),
         patch.dict(sys.modules, {"torch": torch, "torchvision": tv, "torchaudio": ta,
@@ -522,6 +522,10 @@ def _pyverify(profile, hip, policy, *, modular="", image="AMD Radeon", supported
     ("rocm7.0", "7.0.51831", "", {"supported": True}, 0),
     ("rocm7.0", "7.0.0", "", {"supported": True}, 1),
     ("rocm6.4", "6.4.43484", "", {"modular": "rocm"}, 1),
+    # Setup's runtime for AMD cards outside the RX 9070 series.
+    ("rocm6.4", "6.4.43484", "", {"modular": "rocm", "runtime": "rocm7", "supported": True}, 0),
+    ("rocm6.4", "6.4.43484", "", {"modular": "rocm", "runtime": "rocm7"}, 1),
+    ("rocm7.0", "7.0.51831", "", {"modular": "rocm", "runtime": "rocm7", "supported": True}, 0),
     ("rocm7.0", "7.0.0", "", {"backend": "cpu"}, 1),
     ("rocm6.4", "6.4.43484", "", {"backend": "cpu"}, 0),
 ])

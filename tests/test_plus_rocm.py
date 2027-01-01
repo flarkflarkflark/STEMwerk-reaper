@@ -143,7 +143,7 @@ def test_index_is_runtime_visible_and_must_match_rx_9070(hip, monkeypatch):
     assert hip.events[-1] == ("bind", 0)
 
 
-@pytest.mark.parametrize("problem", ["unindexed", "cuda_build", "hidden", "arch", "bind", "override"])
+@pytest.mark.parametrize("problem", ["unindexed", "cuda_build", "hidden", "arch", "bind", "override", "memory"])
 def test_invalid_device_requests_never_bind_another_adapter(hip, monkeypatch, problem):
     from stemwerk_core.devices import bind_rocm_device
 
@@ -160,7 +160,9 @@ def test_invalid_device_requests_never_bind_another_adapter(hip, monkeypatch, pr
     elif problem == "bind":
         hip.torch.cuda.set_device = lambda index: None
     elif problem == "override":
-        monkeypatch.setenv("HSA_OVERRIDE_GFX_VERSION_1", "12.0.1")
+        monkeypatch.setenv("HSA_OVERRIDE_GFX_VERSION_1", "10.3.0")  # another generation
+    elif problem == "memory":
+        hip.adapters[1].total_memory = 4 << 30
     with pytest.raises(ValueError):
         bind_rocm_device(selector)
     assert hip.events == []
@@ -172,14 +174,18 @@ def qualified_hip(hip, monkeypatch):
     return hip
 
 
-@pytest.mark.parametrize("problem", [None, "amd", "gfx", "nvidia", "torch", "hip", "package", "override", "no_identity"])
+@pytest.mark.parametrize("problem", [None, "other_radeon", "memory", "gfx", "nvidia", "torch", "hip", "package", "override",
+                                     "no_identity"])
 def test_env_json_advertises_only_qualified_plus_adapters(worker, qualified_hip, monkeypatch, capsys, problem):
     hip = qualified_hip
     module = worker.module
     rx = hip.adapters[1]
     package = "0.23.0"
-    if problem == "amd":
-        rx.name = "AMD Radeon RX 9070 XT"
+    if problem == "other_radeon":
+        rx.name, rx.gcnArchName = "AMD Radeon RX 7800 XT", "gfx1101"
+        hip.torch.cuda.get_arch_list = lambda: ["gfx1101"]
+    elif problem == "memory":
+        rx.total_memory = 4 << 30
     elif problem == "gfx":
         rx.gcnArchName = "gfx1103"
     elif problem == "nvidia":
@@ -192,7 +198,7 @@ def test_env_json_advertises_only_qualified_plus_adapters(worker, qualified_hip,
     elif problem == "package":
         package = "0.24.0"
     elif problem == "override":
-        monkeypatch.setenv("HSA_OVERRIDE_GFX_VERSION_1", "12.0.1")
+        monkeypatch.setenv("HSA_OVERRIDE_GFX_VERSION_1", "10.3.0")
     elif problem == "no_identity":
         rx.uuid = None
 
@@ -218,7 +224,7 @@ def test_env_json_advertises_only_qualified_plus_adapters(worker, qualified_hip,
     modes = ("vocals_hq", "vocal_dereverb")
     if package == "0.23.0":
         expected.extend([mode, "cpu", "cpu", "cpu", "CPU"] for mode in modes)
-    if problem is None:
+    if problem in (None, "other_radeon"):
         identity = module._plus_adapter_identity(rx)
         assert len(identity) == 64
         expected.extend([mode, "cuda:1", "rocm", identity, rx.name] for mode in modes)

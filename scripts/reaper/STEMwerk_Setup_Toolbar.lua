@@ -1,6 +1,6 @@
 -- @description STEMwerk - Setup Toolbar Actions
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.4.0.0
+-- @version 2.4.0.1
 -- @changelog
 --   Adds/refreshes STEMwerk scripts in the Action List and offers the STEMwerk toolbar.
 --   One question in a STEMwerk window, then a component check in the background.

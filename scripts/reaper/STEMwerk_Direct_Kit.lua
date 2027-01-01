@@ -1,6 +1,6 @@
 -- @description Stemwerk: Direct Kit
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.4.0.0
+-- @version 2.4.0.1
 -- @changelog
 --   Splits the selected drum track into six parts.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk

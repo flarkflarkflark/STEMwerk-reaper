@@ -303,6 +303,11 @@ local function deviceDisplayName(device)
     return hardwareDisplayLabel("AMD " .. tostring(device.device or ""))
 end
 
+-- The card that Setup's ROCm runtime uses: the qualified RX 9070, or another AMD card with a working runtime.
+local function usesRocm(device)
+    return device.rocm_supported == true or (device.rocm_qualified == true and not device.gfx_override)
+end
+
 local function deviceTooltip(device, tr)
     if device.vendor == "apple" then
         return tostring(device.name or "Apple Silicon MPS") .. " (Metal / MPS)"
@@ -329,7 +334,9 @@ local function deviceTooltip(device, tr)
         pciLine = pciLine .. " · " .. tostring(device.arch)
     end
     lines[#lines + 1] = pciLine
-    if device.gfx_override then
+    if device.rocm_supported == true and device.rocm_qualified ~= true then
+        lines[#lines + 1] = tr("components_rocm_supported_note")
+    elseif device.gfx_override then
         lines[#lines + 1] = tr("components_gfx_override_note")
     elseif device.rocm_qualified == true then
         lines[#lines + 1] = tr("components_rocm_qualified_note")
@@ -469,7 +476,7 @@ function M.open(ctx)
         end
         local hasQualifiedRocm = false
         for _, dev in ipairs(view and view.hardware or {}) do
-            if dev.rocm_qualified == true and not dev.gfx_override then
+            if usesRocm(dev) then
                 hasQualifiedRocm = true
                 break
             end
@@ -499,7 +506,7 @@ function M.open(ctx)
 
     local function qualifiedGpuLabel()
         for _, dev in ipairs(view and view.hardware or {}) do
-            if dev.rocm_qualified == true and not dev.gfx_override then
+            if usesRocm(dev) then
                 return deviceDisplayName(dev)
             end
         end
@@ -2045,7 +2052,7 @@ function M.open(ctx)
         drawHwChip("CPU", false, tr("components_hardware_cpu"))
         for _, dev in ipairs(view and view.hardware or {}) do
             -- Windows names the backend per card, and only one of them is used.
-            local isQual = (dev.rocm_qualified == true and not dev.gfx_override) or dev.cuda_qualified == true
+            local isQual = usesRocm(dev) or dev.cuda_qualified == true
                 or ((dev.backend == "directml" or dev.backend == "cuda") and dev.backend == view.recommended_backend)
             drawHwChip(deviceDisplayName(dev), isQual, deviceTooltip(dev, tr))
         end
@@ -2081,7 +2088,7 @@ function M.open(ctx)
                     optLabel = tr("components_runtime_rocm")
                     optTip = tr("components_tooltip_runtime_rocm")
                     for _, dev in ipairs(view and view.hardware or {}) do
-                        if dev.rocm_qualified == true and not dev.gfx_override then
+                        if usesRocm(dev) then
                             optTip = optTip .. "\n\n" .. deviceTooltip(dev, tr)
                             break
                         end

@@ -1287,6 +1287,76 @@ _RUNTIME_LOCKS = {
     },
 }
 
+# cu126 lock, for the GTX 900 and 10 series: PyTorch 2.10 for CUDA 12.8 has no kernels for them.
+# The closure is that of cu128 with these files in place of their CUDA 12.8 versions; each digest is
+# the one the named origin published on 2027-01-01.
+_CU126_FILES = {
+    "nvidia_cublas_cu12-12.6.4.1-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+        "08ed2686e9875d01b58e3cb379c6896df8e76c75e0d4a7f7dace3d7b6d9ef8eb",
+        "https://files.pythonhosted.org/packages/af/eb/ff4b8c503fa1f1796679dce648854d58751982426e4e4b37d6fce49d259c/nvidia_cublas_cu12-12.6.4.1-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    ),
+    "nvidia_cuda_cupti_cu12-12.6.80-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+        "6768bad6cab4f19e8292125e5f1ac8aa7d1718704012a0e3272a6f61c4bce132",
+        "https://files.pythonhosted.org/packages/49/60/7b6497946d74bcf1de852a21824d63baad12cd417db4195fc1bfe59db953/nvidia_cuda_cupti_cu12-12.6.80-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    ),
+    "nvidia_cuda_nvrtc_cu12-12.6.77-py3-none-manylinux2014_x86_64.whl": (
+        "35b0cc6ee3a9636d5409133e79273ce1f3fd087abb0532d2d2e8fff1fe9efc53",
+        "https://files.pythonhosted.org/packages/75/2e/46030320b5a80661e88039f59060d1790298b4718944a65a7f2aeda3d9e9/nvidia_cuda_nvrtc_cu12-12.6.77-py3-none-manylinux2014_x86_64.whl",
+    ),
+    "nvidia_cuda_runtime_cu12-12.6.77-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+        "ba3b56a4f896141e25e19ab287cd71e52a6a0f4b29d0d31609f60e3b4d5219b7",
+        "https://files.pythonhosted.org/packages/e1/23/e717c5ac26d26cf39a27fbc076240fad2e3b817e5889d671b67f4f9f49c5/nvidia_cuda_runtime_cu12-12.6.77-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    ),
+    "nvidia_cufft_cu12-11.3.0.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+        "ccba62eb9cef5559abd5e0d54ceed2d9934030f51163df018532142a8ec533e5",
+        "https://files.pythonhosted.org/packages/8f/16/73727675941ab8e6ffd86ca3a4b7b47065edcca7a997920b831f8147c99d/nvidia_cufft_cu12-11.3.0.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    ),
+    "nvidia_cufile_cu12-1.11.1.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+        "cc23469d1c7e52ce6c1d55253273d32c565dd22068647f3aa59b3c6b005bf159",
+        "https://files.pythonhosted.org/packages/b2/66/cc9876340ac68ae71b15c743ddb13f8b30d5244af344ec8322b449e35426/nvidia_cufile_cu12-1.11.1.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    ),
+    "nvidia_curand_cu12-10.3.7.77-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+        "a42cd1344297f70b9e39a1e4f467a4e1c10f1da54ff7a85c12197f6c652c8bdf",
+        "https://files.pythonhosted.org/packages/73/1b/44a01c4e70933637c93e6e1a8063d1e998b50213a6b65ac5a9169c47e98e/nvidia_curand_cu12-10.3.7.77-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    ),
+    "nvidia_cusolver_cu12-11.7.1.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+        "e9e49843a7707e42022babb9bcfa33c29857a93b88020c4e4434656a655b698c",
+        "https://files.pythonhosted.org/packages/f0/6e/c2cf12c9ff8b872e92b4a5740701e51ff17689c4d726fca91875b07f655d/nvidia_cusolver_cu12-11.7.1.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    ),
+    "nvidia_cusparse_cu12-12.5.4.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+        "7556d9eca156e18184b94947ade0fba5bb47d69cec46bf8660fd2c71a4b48b73",
+        "https://files.pythonhosted.org/packages/06/1e/b8b7c2f4099a37b96af5c9bb158632ea9e5d9d27d7391d7eb8fc45236674/nvidia_cusparse_cu12-12.5.4.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    ),
+    "nvidia_nvjitlink_cu12-12.6.85-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl": (
+        "eedc36df9e88b682efe4309aa16b5b4e78c2407eac59e8c10a6a47535164369a",
+        "https://files.pythonhosted.org/packages/9d/d7/c5383e47c7e9bf1c99d5bd2a8c935af2b6d705ad831a7ec5c97db4d82f4f/nvidia_nvjitlink_cu12-12.6.85-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+    ),
+    "nvidia_nvtx_cu12-12.6.77-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": (
+        "b90bed3df379fa79afbd21be8e04a0314336b8ae16768b58f2d34cb1d04cd7d2",
+        "https://files.pythonhosted.org/packages/56/9a/fff8376f8e3d084cd1530e1ef7b879bb7d6d265620c95c1b322725c694f4/nvidia_nvtx_cu12-12.6.77-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    ),
+    "torch-2.10.0+cu126-cp312-cp312-manylinux_2_28_x86_64.whl": (
+        "2a7a569206f07965eff69b28e147676540bb0ba6e1a39410802b6e4708cb8356",
+        "https://download-r2.pytorch.org/whl/cu126/torch-2.10.0%2Bcu126-cp312-cp312-manylinux_2_28_x86_64.whl",
+    ),
+    "torchaudio-2.10.0+cu126-cp312-cp312-manylinux_2_28_x86_64.whl": (
+        "2e376d2daece155023279b5baa625c74caf5b013f098e0970284c1f31c5d7651",
+        "https://download-r2.pytorch.org/whl/cu126/torchaudio-2.10.0%2Bcu126-cp312-cp312-manylinux_2_28_x86_64.whl",
+    ),
+    "torchvision-0.25.0+cu126-cp312-cp312-manylinux_2_28_x86_64.whl": (
+        "5831326b6710366b44c0124ce197b416b7b896efa27340c235081cc7f52870e5",
+        "https://download-r2.pytorch.org/whl/cu126/torchvision-0.25.0%2Bcu126-cp312-cp312-manylinux_2_28_x86_64.whl",
+    ),
+}
+_RUNTIME_LOCKS["cu126"] = {
+    **_RUNTIME_LOCKS["cu128"],
+    "files": {
+        **{name: entry for name, entry in _RUNTIME_LOCKS["cu128"]["files"].items()
+           if name.split("-")[0] not in {other.split("-")[0] for other in _CU126_FILES}},
+        **_CU126_FILES,
+    },
+}
+
 
 def _runtime_lock_governs(name: str) -> bool:
     """Torch-family and accelerator distributions may only ever come from the lock."""
@@ -3045,7 +3115,7 @@ def inspect_wheelcache_summary(
     py_abi: str = "cp312",
 ) -> dict:
     plat = normalize_platform(system, machine)
-    index_slugs = ["pypi", "rocm7.0"] if backend == "rocm" else (["pypi", "cu128", "cpu"] if backend == "cuda" else ["pypi", "cpu"])
+    index_slugs = ["pypi", "rocm7.0", "rocm6.4", "rocm6.2", "rocm6.1"] if backend == "rocm" else (["pypi", "cu128", "cu126", "cpu"] if backend == "cuda" else ["pypi", "cpu"])
     cached_bytes = 0
     torch_cached_bytes = 0
     unverified_entries = 0

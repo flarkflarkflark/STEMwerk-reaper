@@ -22,7 +22,7 @@ def package(tmp_path_factory):
 
 def test_manifest_and_information(package):
     manifest = package["reaper-package-info.txt"].decode()
-    assert 'NAME "STEMwerk"' in manifest and 'VERSION "2.4.0.0 RC1"' in manifest
+    assert 'NAME "STEMwerk"' in manifest and 'VERSION "2.4.0.1 RC1"' in manifest
     # REAPER shows at most about 16 KB.
     assert len(package["STEMwerk-info.txt"]) < 16000
     supported = ("Scripts/", "os_mac/Scripts/", "os_linux/Scripts/")

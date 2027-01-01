@@ -1,6 +1,6 @@
 -- @description Stemwerk: Save Support Bundle
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.4.0.0
+-- @version 2.4.0.1
 -- @changelog
 --   Collects a read-only STEMwerk support bundle with runtime diagnostics, logs, and temp-folder inventory.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
@@ -1881,7 +1881,7 @@ local function runPythonProbe(bundleDir, pythonPath)
         "",
         "try:",
         "    sys.path.insert(0, sys.argv[1])",
-        "    from stemwerk_component_setup import cuda_stack_available",
+        "    from stemwerk_component_setup import cuda_stack_available, rocm7_stack_available",
         "    emit('cuda_stack_qualified', cuda_stack_available())",
         "    emit('cuda_stack_identity', cuda_stack_available(require_device=False))",
         "except Exception:",
@@ -1893,7 +1893,7 @@ local function runPythonProbe(bundleDir, pythonPath)
         "    hip = getattr(getattr(torch, 'version', None), 'hip', None)",
         "    live = bool(torch.cuda.is_available())",
         "    names = '|'.join(str(torch.cuda.get_device_name(i)) for i in range(torch.cuda.device_count()) if live).lower()",
-        "    emit('rocm_gfx1201_compatible', version == (2, 10) and bool(hip) and live and ('rx 9070' in names or 'gfx1201' in names))",
+        "    emit('rocm_gfx1201_compatible', version == (2, 10) and bool(hip) and live and ('rx 9070' in names or 'gfx1201' in names or rocm7_stack_available()))",
         "except Exception:",
         "    emit('rocm_gfx1201_compatible', 'unknown')",
         "",

@@ -2166,7 +2166,7 @@ def test_linux_torch_stack_verify_helper_checks_backend_and_all_three_packages()
     assert "import torchvision" in script
     assert "import torchaudio" in script
     assert 'if core(torchvision_ver) != core(expected_torchvision):' in script
-    assert 'torchvision_ver != expected_torchvision or torchaudio_ver != expected_torchaudio or cuda != "12.8" or hip' in script
+    assert 'torchvision_ver != expected_torchvision or torchaudio_ver != expected_torchaudio or cuda != ("12.6" if expected_torch.endswith("+cu126") else "12.8") or hip' in script
     assert 'if expected_backend == "rocm" and (hip is None or str(hip) == ""):' in script
     assert 'if expected_backend == "cuda" and (cuda is None or str(cuda) == ""):' in script
     assert 'log_step "torch_stack_verify_after_install=ok context=${_label} detail=${_probe}"' in script
@@ -5404,7 +5404,7 @@ def test_shipped_readme_identifies_current_public_2311_release_and_assets():
     from tools.version_contract import read_versions
 
     target_version = read_versions(Path.cwd())[1]
-    assert target_version == "2.4.0.0"
+    assert target_version == "2.4.0.1"
 
     readme = Path("README.md").read_text(encoding="utf-8")
     _assert_readme_release_contract(readme, target_version)
@@ -5422,7 +5422,7 @@ def test_shipped_readme_release_contract_rejects_stale_mutations():
     from tools.version_contract import read_versions
 
     target_version = read_versions(Path.cwd())[1]
-    assert target_version == "2.4.0.0"
+    assert target_version == "2.4.0.1"
     real_readme = Path("README.md").read_text(encoding="utf-8")
 
     def mutate(anchor, inserted_line):

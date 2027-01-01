@@ -1,6 +1,6 @@
 # STEMwerk Windows Setup-handleiding
 
-Deze handleiding hoort bij de Windows-installer van STEMwerk 2.4.0.0.
+Deze handleiding hoort bij de Windows-installer van STEMwerk 2.4.0.1.
 
 ## Wat de installer probeert te doen
 

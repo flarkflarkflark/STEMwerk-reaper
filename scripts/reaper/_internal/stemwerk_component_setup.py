@@ -36,6 +36,8 @@ MODELS = {
 # Models the user may also supply from a folder of their own instead of downloading them.
 IMPORTABLE = frozenset(CATALOG.MODEL_CATALOG)
 CUDA_PROFILE = REGISTRY["cuda_profile"]
+# The same PyTorch for CUDA 12.6: the only build with kernels for the GTX 900 and 10 series.
+CUDA_PROFILE_CU126 = {**CUDA_PROFILE, **REGISTRY["cuda_profile_cu126"]}
 CUDA_PROFILE_NON_TORCH_PINS = (
     "audio-separator", "numpy", "onnx", "onnxruntime", "onnx2torch",
     "numba", "llvmlite", "librosa", "scipy", "soundfile", "ml-collections",
@@ -141,6 +143,8 @@ DRUM_FAILURES = {
     "wheelcache_sdist_unsupported", "wheelcache_offline_miss",
     "rocm_profile_contract_mismatch",
 }
+# A GPU that calculates wrongly during Setup; see check_gpu_math in stemwerk_core.devices.
+GPU_CHECK_FAILED = "gpu_check_failed"
 DRUMSEP_CPU_TORCH_PINS = {
     "torch": "2.12.0+cpu",
     "torchvision": "0.27.0+cpu",
@@ -240,12 +244,30 @@ DRUMSEP_MDXC_PINS = {
     "six": "1.17.0",
     "tqdm": "4.67.3",
 }
+def installed_cuda_profile():
+    """The CUDA profile whose PyTorch is installed here; the cu128 one when neither is."""
+    import importlib.metadata as md
+    try:
+        return CUDA_PROFILE_CU126 if md.version("torch") == CUDA_PROFILE_CU126["torch"] else CUDA_PROFILE
+    except md.PackageNotFoundError:
+        return CUDA_PROFILE
+
+
+def cuda_profile_for_host(hardware):
+    """The CUDA profile that Setup installs for the NVIDIA cards in this PC."""
+    majors = {str(row.get("compute_capability")).partition(".")[0]
+              for row in (hardware or []) if is_cuda_qualified_adapter(row)}
+    old_only = majors and majors <= {str(major) for major in CUDA_PROFILE_CU126["compute_majors"]}
+    return CUDA_PROFILE_CU126 if old_only else CUDA_PROFILE
+
+
 def drumsep_torch_pins(source, rocm_profile=None):
     """Exact torch-family pins for one DrumSep runtime profile."""
     if source == "cpu":
         return dict(DRUMSEP_CPU_TORCH_PINS)
     if source == "cuda":
-        return {name: CUDA_PROFILE[name] for name in ("torch", "torchvision", "torchaudio")}
+        profile = installed_cuda_profile()
+        return {name: profile[name] for name in ("torch", "torchvision", "torchaudio")}
     if source == "rocm" and rocm_profile in DRUMSEP_ROCM_PROFILES:
         profile = DRUMSEP_ROCM_PROFILES[rocm_profile]
         return {name: profile[name] for name in ("torch", "torchvision", "torchaudio")}
@@ -449,10 +471,70 @@ def is_rocm_qualified_adapter(record, environ=None):
     return simd_count == 112
 
 
+def _rocm_host_arches(hardware, environ):
+    """The architecture ROCm runs every detected card as; None for a card it cannot use."""
+    policy = device_policy()
+    rows = [row for row in (hardware or []) if row.get("arch")]
+    effective = policy.rocm_effective_arches([row["arch"] for row in rows], environ)
+    return {id(row): arch for row, arch in zip(rows, effective)
+            if arch and str(row["arch"]).partition(":")[0] not in policy.ROCM_INTEGRATED_ARCHES}
+
+
+def rocm_runtime_for_host(hardware, environ=None):
+    """Return the ROCm runtime this PC can use: "rocm7", "legacy" or None.
+
+    "rocm7" is the PyTorch 2.10 runtime. "legacy" is the runtime of 2.3 (PyTorch 2.5.1) for the
+    Radeon RX Vega and Radeon VII; there is no Kit Split build for those, so that runs on the CPU.
+    """
+    environ = os.environ if environ is None else environ
+    if (any(is_cuda_qualified_adapter(row) for row in (hardware or []))
+            and not any(is_rocm_qualified_adapter(row, environ) for row in hardware)):
+        return None  # A PC with an NVIDIA card keeps using that card.
+    arches = set(_rocm_host_arches(hardware, environ).values())
+    builds = device_policy().ROCM_TORCH_ARCHES
+    if builds["2.10.0"] & arches:
+        return "rocm7"
+    return "legacy" if builds["2.5.1"] & arches else None
+
+
+def rocm_supported_cards(hardware, environ=None):
+    """Return the detected cards that the ROCm runtime of this PC uses."""
+    environ = os.environ if environ is None else environ
+    runtime = rocm_runtime_for_host(hardware, environ)
+    if runtime is None:
+        return []
+    build = device_policy().ROCM_TORCH_ARCHES["2.10.0" if runtime == "rocm7" else "2.5.1"]
+    arches = _rocm_host_arches(hardware, environ)
+    return [row for row in hardware if arches.get(id(row)) in build]
+
+
+def rocm_plus_card(hardware, environ=None):
+    """Whether an AMD card in this PC runs the Plus models."""
+    if any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
+        return True
+    return rocm_runtime_for_host(hardware, environ) == "rocm7" and any(
+        device_policy().rocm_plus_memory_ok(row.get("vram_bytes")) for row in rocm_supported_cards(hardware, environ))
+
+
+def cuda_plus_card(hardware):
+    """Whether an NVIDIA card in this PC has the memory for the Plus models; unknown is left to the final check."""
+    return any(is_cuda_qualified_adapter(row) and row.get("plus_qualified") is not False for row in (hardware or []))
+
+
+def rocm_verification_override(hardware, environ=None):
+    """The HSA_OVERRIDE_GFX_VERSION that processing will use on this PC, else empty."""
+    environ = os.environ if environ is None else environ
+    if environ.get("HSA_OVERRIDE_GFX_VERSION"):
+        return environ["HSA_OVERRIDE_GFX_VERSION"]
+    arches = [str(row["arch"]).partition(":")[0] for row in (hardware or []) if row.get("arch")]
+    return "10.3.0" if device_policy().rocm_effective_arches(arches, {}) != arches else ""
+
+
 def is_cuda_qualified_adapter(record):
-    # Mirror the existing native-Linux Plus allowlist; never infer qualification
-    # from a driver version, CUDA namespace or an AMD integrated adapter.
-    return [record.get("name"), record.get("compute_capability")] in CUDA_PROFILE["qualified_adapters"]
+    """Whether one of the two CUDA PyTorch builds has kernels for this NVIDIA card (GTX 900 and newer)."""
+    major, dot, minor = str(record.get("compute_capability") or "").partition(".")
+    return (dot == "." and major.isdigit() and minor.isdigit() and int(major) in CUDA_PROFILE["compute_majors"] + CUDA_PROFILE_CU126["compute_majors"]
+            and "MIG" not in str(record.get("name", "")).upper())
 
 
 @functools.lru_cache(maxsize=None)
@@ -499,15 +581,19 @@ def detected_cuda():
     if platform.system() != "Linux" or "microsoft" in platform.release().lower():
         return []
     try:
-        result = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap", "--format=csv,noheader"],
+        result = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,memory.total", "--format=csv,noheader,nounits"],
                                 capture_output=True, text=True, timeout=5, check=True)
         records = []
         for line in result.stdout.splitlines():
-            name, sep, capability = line.partition(",")
+            name, sep, rest = line.partition(",")
+            capability, _, memory = rest.partition(",")
             if sep:
                 record = {"name": name.strip(), "marketing_name": name.strip(), "label": name.strip(),
                           "compute_capability": capability.strip(), "backend": "cuda"}
                 record["cuda_qualified"] = is_cuda_qualified_adapter(record)
+                if memory.strip().isdigit():
+                    record["vram_bytes"] = int(memory) * 1024 ** 2
+                    record["plus_qualified"] = device_policy().cuda_plus_memory_ok(record["vram_bytes"])
                 records.append(record)
         return records
     except (OSError, subprocess.SubprocessError):
@@ -522,12 +608,13 @@ def cuda_stack_available(*, require_device=True):
         import torch
         if platform.system() != "Linux" or "microsoft" in platform.release().lower():
             return False
+        profile = installed_cuda_profile()
         for name in ("torch", "torchaudio", "torchvision"):
-            if md.version(name) != CUDA_PROFILE[name]:
+            if md.version(name) != profile[name]:
                 return False
-            if importlib.import_module(name).__version__ != CUDA_PROFILE[name]:
+            if importlib.import_module(name).__version__ != profile[name]:
                 return False
-        if torch.__version__ != CUDA_PROFILE["torch"] or torch.version.cuda != CUDA_PROFILE["cuda"] or torch.version.hip:
+        if torch.__version__ != profile["torch"] or torch.version.cuda != profile["cuda"] or torch.version.hip:
             return False
         if not require_device:
             return True
@@ -543,6 +630,19 @@ def cuda_stack_available(*, require_device=True):
         spec.loader.exec_module(devices)
         return any(is_cuda_qualified_adapter(adapter)
                    for adapter in devices.discover_cuda_devices())
+    except (Exception, SystemExit):
+        return False
+
+
+def rocm7_stack_available():
+    """Whether the PyTorch 2.10 ROCm runtime is installed and sees an AMD card it can use."""
+    try:
+        import torch
+        if not str(torch.__version__).startswith("2.10.") or not torch.version.hip:
+            return False
+        devices = device_policy()
+        _, adapters, arches = devices.discover_hip_devices()
+        return bool(devices.rocm_usable_adapters(torch.__version__, adapters, arches))
     except (Exception, SystemExit):
         return False
 
@@ -601,6 +701,10 @@ def evaluate_distribution_consistency(
 
     for dist in raw_dists:
         raw_path = getattr(dist, "_path", None)
+        if raw_path is not None and Path(raw_path).parts[-3:-1] == ("setuptools", "_vendor"):
+            # Importing setuptools puts its private copies on sys.path; they are not installed packages.
+            # The triton of the older ROCm PyTorch imports it.
+            continue
         if raw_path is not None:
             try:
                 resolved = str(Path(raw_path).resolve())
@@ -883,7 +987,7 @@ def repair_targets_for_main_dependencies(report, *, profile=None, pins=None):
     if pins is None:
         selected_profile = profile
         if selected_profile is None:
-            selected_profile = "cuda" if report.get("installed_versions", {}).get("torch") == CUDA_PROFILE["torch"] else "cpu"
+            selected_profile = "cuda" if report.get("installed_versions", {}).get("torch") in {CUDA_PROFILE["torch"], CUDA_PROFILE_CU126["torch"]} else "cpu"
         trusted = dict(MAIN_REPAIR_PINS)
         if selected_profile == "cuda":
             trusted.update({name: CUDA_PROFILE[name] for name in CUDA_PROFILE_NON_TORCH_PINS})
@@ -988,7 +1092,7 @@ def evaluate_drumsep_runtime_dependencies(
         elif source == "cuda":
             if not cuda_stack_available(require_device=False):
                 errors.append("torch_backend_mismatch:expected_cuda")
-            lock = wheel_cache.load_runtime_lock("cu128", "cp312", "linux_x86_64")
+            lock = wheel_cache.load_runtime_lock(installed_cuda_profile()["index_url"].rpartition("/")[2], "cp312", "linux_x86_64")
             for line in wheel_cache.runtime_lock_constraints(lock).splitlines():
                 name, _, expected = line.partition("==")
                 try:
@@ -1129,7 +1233,7 @@ def supported_backends_for_host(system, hardware, environ=None, machine=None):
         return ["auto", "cpu"] + ([gpu] if gpu != "cpu" else [])
     if system != "Linux":
         return ["cpu"]
-    if any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
+    if rocm_runtime_for_host(hardware, environ):
         return ["auto", "cpu", "rocm"]
     if any(is_cuda_qualified_adapter(row) for row in (hardware or [])):
         return ["auto", "cpu", "cuda"]
@@ -1141,7 +1245,7 @@ def recommended_backend_for_host(system, hardware, environ=None, machine=None):
         return "mps"
     if system == "Windows":
         return windows_backend(hardware)
-    if system == "Linux" and any(is_rocm_qualified_adapter(row, environ) for row in (hardware or [])):
+    if system == "Linux" and rocm_runtime_for_host(hardware, environ):
         return "rocm"
     if system == "Linux" and any(is_cuda_qualified_adapter(row) for row in (hardware or [])):
         return "cuda"
@@ -1167,13 +1271,16 @@ def resolve_backend(requested, system, hardware, environ=None, machine=None):
 DRUM_RUNTIME_REQUESTS = ("saved", "cpu", "cuda")
 
 
-def drum_runtime_preference(state, requested="saved", system="Linux"):
+def drum_runtime_preference(state, requested="saved", system="Linux", hardware=None):
     """The DrumSep runtime the user chose for an NVIDIA CUDA main runtime.
 
     CUDA DrumSep is an optional heavy runtime. Only an explicit request, or the
     choice recorded by an earlier successful Apply of such a request, selects it.
     On Windows Setup always gives Kit Split the card.
+    "cpu-only" is not a choice: no Kit Split build runs on this AMD card.
     """
+    if system == "Linux" and rocm_runtime_for_host(hardware) == "legacy":
+        return "cpu-only"
     if requested in ("cpu", "cuda"):
         return requested
     if is_windows(system):
@@ -1185,6 +1292,8 @@ def drum_target(backend, preference):
     """The DrumSep runtime source a plan provisions and verifies for a main backend."""
     if backend == "cuda":
         return "cuda" if preference == "cuda" else "cpu"
+    if backend == "rocm" and preference == "cpu-only":
+        return "cpu"
     return backend
 
 
@@ -1380,7 +1489,8 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
     main_present = base is not None and venv_python(base / ".venv").is_file()
     drum_present = {source: base is not None and drum_python(base, source).is_file()
                     for source in DRUM_VENVS}
-    rocm_hw = any(is_rocm_qualified_adapter(row) for row in (hardware or []))
+    rocm_hw = rocm_runtime_for_host(hardware) is not None
+    plus_rocm_hw = rocm_plus_card(hardware)
     cuda_hw = any(is_cuda_qualified_adapter(row) for row in (hardware or []))
     apple_mps_probe = probes.get("platform") == "darwin-arm64"
     mps_hw = any(is_apple_mps_qualified_adapter(row) for row in (hardware or [])) or (
@@ -1421,6 +1531,15 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
             if apple_mps_probe
             else {"cuda": drum_target("cuda", drum_runtime) if cid == "drum_separation" else "cuda"}
         )
+        if rocm_hw and not windows_probe and not apple_mps_probe:
+            # A card without the memory for the Plus models leaves them to the CPU.
+            if cid in DIRECTML_PLUS_COMPONENTS and not plus_rocm_hw:
+                row["backend_map"]["rocm"] = "cpu"
+            elif cid == "drum_separation" and drum_target("rocm", drum_runtime) != "rocm":
+                row["backend_map"]["rocm"] = "cpu"
+        if (cuda_hw and not windows_probe and not apple_mps_probe and cid in DIRECTML_PLUS_COMPONENTS
+                and not cuda_plus_card(hardware)):
+            row["backend_map"]["cuda"] = "cpu"
         if windows_probe and cid in DIRECTML_PLUS_COMPONENTS:
             # No GPU on this PC can run the Plus models: set them up and verify them on the CPU.
             if directml_hw and not plus_directml_hw:
@@ -1428,7 +1547,9 @@ def readiness(plan, probes, base=None, hardware=None, *, cache=None, state=None,
             if cuda_hw and not plus_cuda_hw:
                 row["backend_map"]["cuda"] = "cpu"
         for backend in backends:
-            if backend == "rocm" and windows_probe:
+            if (backend == "rocm" and (windows_probe or row["backend_map"].get("rocm") == "cpu")
+                    or backend == "cuda" and not windows_probe and cid in DIRECTML_PLUS_COMPONENTS
+                    and row["backend_map"].get("cuda") == "cpu"):
                 row[backend] = "unsupported"
                 continue
             if backend == "cuda" and not cuda_hw:
@@ -1645,14 +1766,20 @@ devices = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(devices)
 hip = torch.version.hip
 cuda_stack = cuda_stack_available(require_device=False)
-cuda_device = False
+cuda_device = plus_cuda_device = False
 if cuda_stack:
     try:
-        cuda_device = any(is_cuda_qualified_adapter(adapter)
-                          for adapter in devices.discover_cuda_devices())
+        cuda_adapters = [row for row in devices.discover_cuda_devices() if is_cuda_qualified_adapter(row)]
+        cuda_device = bool(cuda_adapters)
+        plus_cuda_device = any(devices.cuda_plus_memory_ok(row["vram_bytes"]) for row in cuda_adapters)
     except (Exception, SystemExit):
-        cuda_device = False
-rocm_stack = torch.__version__ == "2.10.0+rocm7.0" and hip == "7.0.51831"
+        cuda_device = plus_cuda_device = False
+rocm7_stack = torch.__version__ == "2.10.0+rocm7.0" and hip == "7.0.51831"
+# The runtime of 2.3 for AMD cards other than the RX 9070 series. It keeps working for Stem Split.
+rocm_stack = rocm7_stack or (
+    torch.__version__ in ("2.5.1+rocm6.1", "2.5.1+rocm6.2")
+    and str(hip or "").startswith(torch.__version__.partition("+rocm")[2] + ".")
+)
 cpu_stack = cuda_stack or rocm_stack or (
     torch.__version__ in ("2.5.1", "2.5.1+cpu") and not hip and not torch.version.cuda
 )
@@ -1675,11 +1802,13 @@ if cuda_stack:
 else:
     dep_errors = base_deps["errors"]
     cuda_deps_ok = base_deps["ok"]
-rocm_device = False
-if rocm_stack and not devices.has_rocm_gfx_override():
+rocm_device = plus_rocm_device = False
+if rocm_stack:
     try:
         _, adapters, arches = devices.discover_hip_devices()
-        rocm_device = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
+        rocm_device = bool(devices.rocm_usable_adapters(torch.__version__, adapters, arches))
+        plus_rocm_device = rocm7_stack and any(
+            not devices.rocm_plus_capability_error(i, adapters, arches) for i in range(len(adapters)))
     except ValueError:
         pass
 groups = base_deps["component_dependencies"]
@@ -1688,7 +1817,9 @@ viperx = groups["roformer"]["ok"]
 foxjoy = groups["foxjoy"]["ok"]
 cpu = cpu_stack and base_deps["ok"] and demucs
 gpu = rocm_stack and rocm_device and base_deps["ok"] and demucs
+plus_gpu = gpu and plus_rocm_device
 cuda = cuda_stack and cuda_device and cuda_deps_ok and demucs
+plus_cuda = cuda and plus_cuda_device
 print(json.dumps({
     "python_abi": f"cp{sys.version_info.major}{sys.version_info.minor}",
     "torch_stack": {"cpu": cpu_stack, "rocm": rocm_stack, "cuda": cuda_stack},
@@ -1699,8 +1830,8 @@ print(json.dumps({
     },
     "component_dependency_consistency": groups,
     "main": {"cpu": cpu, "rocm": gpu, "cuda": cuda},
-    "viperx": {"cpu": cpu and viperx, "rocm": gpu and viperx, "cuda": cuda and viperx},
-    "foxjoy": {"cpu": cpu and foxjoy, "rocm": gpu and foxjoy, "cuda": cuda and foxjoy},
+    "viperx": {"cpu": cpu and viperx, "rocm": plus_gpu and viperx, "cuda": plus_cuda and viperx},
+    "foxjoy": {"cpu": cpu and foxjoy, "rocm": plus_gpu and foxjoy, "cuda": plus_cuda and foxjoy},
 }))
 """
 DRUM_PROBE = """
@@ -1709,7 +1840,9 @@ import torch
 source = sys.argv[2]
 setup_dir = sys.argv[3] if len(sys.argv) > 3 else str(pathlib.Path(sys.argv[1]).parents[2] / "_internal")
 sys.path.insert(0, setup_dir)
-from stemwerk_component_setup import evaluate_drumsep_runtime_dependencies, is_cuda_qualified_adapter
+from stemwerk_component_setup import (
+    DRUMSEP_ROCM_PROFILES, evaluate_drumsep_runtime_dependencies, is_cuda_qualified_adapter,
+)
 spec = importlib.util.spec_from_file_location(
     "_stemwerk_setup_devices",
     str(pathlib.Path(sys.argv[1]) / "stemwerk_core/devices.py"),
@@ -1730,13 +1863,15 @@ if source == "cuda" and dep_report["ok"]:
     except (ValueError, RuntimeError):
         pass
 if source == "rocm" and dep_report["ok"]:
+    rocm_profile = next((name for name, spec in DRUMSEP_ROCM_PROFILES.items()
+                         if spec["torch"] == versions["torch"]), "rocm7.0")
     rocm_dep_report = evaluate_drumsep_runtime_dependencies(
-        source="rocm", backend="rocm", rocm_profile="rocm7.0", check_torch=True
+        source="rocm", backend="rocm", rocm_profile=rocm_profile, check_torch=True
     )
-    if rocm_dep_report["ok"] and not devices.has_rocm_gfx_override():
+    if rocm_dep_report["ok"]:
         try:
             _, adapters, arches = devices.discover_hip_devices()
-            gpu = any(not devices.rx9070_capability_error(a, arches) for a in adapters)
+            gpu = bool(devices.rocm_usable_adapters(versions["torch"], adapters, arches))
             names = [adapter.name for adapter in adapters]
         except ValueError:
             pass
@@ -2256,7 +2391,14 @@ def detected_amd():
         if marketing_name:
             record["marketing_name"] = marketing_name
         record["rocm_qualified"] = is_rocm_qualified_adapter(record)
+        try:
+            record["vram_bytes"] = int((device / "mem_info_vram_total").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
         devices.append(record)
+    for record in rocm_supported_cards(devices):
+        record["rocm_supported"] = True
+        record["plus_qualified"] = rocm_plus_card([record])
     return devices
 
 
@@ -2599,6 +2741,14 @@ def _bootstrap_process(base, cache, mode, backend, *, drum_source=None, verify_c
         args.extend(("--drumsep-source", drum_source))
     if verify_cpu:
         args.append("--verify-drumsep-cpu")
+    if backend == "rocm" or drum_source == "rocm":
+        hardware = detected_amd()
+        runtime = rocm_runtime_for_host(hardware)
+        if runtime and not any(is_rocm_qualified_adapter(row) for row in hardware):
+            args.extend(("--rocm-runtime", runtime))
+            env["STEMWERK_ROCM_VERIFY_GFX"] = rocm_verification_override(hardware)
+    if backend == "cuda" and cuda_profile_for_host(detected_cuda()) is CUDA_PROFILE_CU126:
+        args.extend(("--cuda-profile", "cu126"))
     with log.open("a", encoding="utf-8") as f:
         result = subprocess.run(args, env=env, stdout=subprocess.PIPE if drum_source else f,
                                 stderr=f, text=True, timeout=120 if drum_source else None)
@@ -2609,8 +2759,10 @@ def _bootstrap_process(base, cache, mode, backend, *, drum_source=None, verify_c
         elif mode in DRUM_INSTALL_MODES.values():
             reason = drum_marker(base, backend).get("STATUS_REASON")
         else:
-            reason = None
-        if reason in DRUM_FAILURES:
+            reason = read_attempt(base / "state/bootstrap.env").get("STATUS_REASON")
+            if reason != GPU_CHECK_FAILED:
+                reason = None
+        if reason in DRUM_FAILURES or reason == GPU_CHECK_FAILED:
             raise ValueError(reason)
         failure = ValueError("runtime_provision_failed")
         failure.returncode = result.returncode
@@ -3050,14 +3202,14 @@ def apply_selection(base, cache, plan, system, machine, backend, source, emit, *
                 and not any(is_cuda_qualified_adapter(row) for row in hardware))
                 or (windows and effective_backend in ("cuda", "directml")
                     and windows_backend(hardware) != effective_backend)
-                or (effective_backend == "rocm" and not any(is_rocm_qualified_adapter(row) for row in hardware))
+                or (effective_backend == "rocm" and rocm_runtime_for_host(hardware) is None)
                 or (effective_backend == "mps" and not any(is_apple_mps_qualified_adapter(row) for row in hardware))):
             if plan_id is not None:
                 raise ReplanRequired("backend_changed")
             raise ValueError("backend_unverified")
         check_drum_runtime_request(drum_runtime, effective_backend)
         state = load_state(base, cache, system, machine)
-        drum_preference = drum_runtime_preference(state, drum_runtime, system)
+        drum_preference = drum_runtime_preference(state, drum_runtime, system, hardware)
         drum_backend = effective_backend if macos else drum_target(effective_backend, drum_preference)
         emit({"event": "stage", "stage": "resolve"})
         before = make_plan(state["selected"], cache, system, machine)
@@ -3574,7 +3726,7 @@ def main(argv=None):
         effective_backend = resolve_backend(requested_mode, system, hardware, machine=machine)
         drum_request = args.drum_runtime if args.action == "plan" else "saved"
         check_drum_runtime_request(drum_request, effective_backend)
-        drum_preference = drum_runtime_preference(state, drum_request, system)
+        drum_preference = drum_runtime_preference(state, drum_request, system, hardware)
         before_plan = make_plan(state["selected"], args.models, system, machine, status_cache=asset_cache)
         retired = removable(before_plan, plan, set(state.get("owned", [])))
         readiness_map = readiness(inventory, probes, args.base, hardware, cache=args.models, state=state,

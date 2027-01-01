@@ -33,22 +33,32 @@ You choose in Setup which of these you want. Setup downloads the models from the
 Then run `STEMwerk: Setup` in REAPER if it asks for it, and start `STEMwerk: Main`. On Linux and macOS, run Setup once after every update too. More detail is under [Installation](#installation).
 
 ## Release status
-This README describes STEMwerk `2.4.0.0`, the current release.
+This README describes STEMwerk `2.4.0.1`, the current release.
 
-- Downloads: <https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.4.0.0>. Windows has a standard installer and a bundled one that includes Python and FFmpeg; macOS has a package for every Mac and a bundled one for Apple Silicon; Linux has an AppImage.
+- Downloads: <https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.4.0.1>. Windows has a standard installer and a bundled one that includes Python and FFmpeg; macOS has a package for every Mac and a bundled one for Apple Silicon; Linux has an AppImage.
 - Models are not part of the installers. Setup downloads the ones you choose from their original source.
 - `2.3.0.0` is the original historical 2.3 full-release baseline.
-- Notes for this version: [docs/RELEASE_2.4.0.0.md](docs/RELEASE_2.4.0.0.md)
+- Notes for this version: [docs/RELEASE_2.4.0.1.md](docs/RELEASE_2.4.0.1.md)
 - ReaPack index: <https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/main/index.xml>
 
 For full release notes, asset checksums, and current download details, use the published GitHub Release pages.
+
+## What's new in 2.4.0.1
+
+- **Linux: STEMwerk uses your graphics card again.** Setup in 2.4.0.0 only accepted the two cards we test with, a GeForce RTX 3060 Laptop and a Radeon RX 9070. Every other card got the processor only. That was our mistake, and we are sorry.
+- NVIDIA on Linux: GeForce GTX 900, 10 and 16, and RTX 20, 30, 40 and 50 series.
+- AMD on Linux: Radeon RX 9070, 9060, 7900, 7800, 7700, 7600, 6900, 6800, 6700, 6600 and 6500 series, and Stem Split on the RX Vega and Radeon VII.
+- Vocals HQ and Vocals De-Reverb need 6 GB of video memory on Linux, also on a Radeon.
+- On AMD cards and older NVIDIA cards that we could not test, Setup first checks that the card calculates correctly.
+
+On Windows and macOS nothing changes. Did you use 2.4.0.0 on Linux? Update, run `STEMwerk: Setup`, choose Auto and install. Setup then replaces the processor version with the one for your card.
 
 ## What's new in 2.4.0.0
 
 - Four components, chosen in Setup: Stem Split, Kit Split (with Direct Kit), Vocals HQ and Vocals De-Reverb. Setup downloads the models from their original source.
 - Vocals HQ gives vocals and instrumental in the best quality. Vocals De-Reverb gives the dry vocal, its reverb and the instrumental.
 - A new Setup on Windows that shows what is happening, and that opens REAPER with the STEMwerk toolbar at the end.
-- Everything runs on the graphics card with NVIDIA (6 GB or more for Vocals HQ and De-Reverb). Other cards share the work with the processor.
+- All workflows can run on the graphics card; Vocals HQ and De-Reverb need the most memory. [Which cards?](#gpu-compatibility-and-tested-hardware)
 - New stems go to the project folder by default, so they stay with your project.
 - Windows user names with letters such as "ñ", "ä" and "ö" work.
 - New toolbar icons with a button for every workflow, and a Help window that is written again in English, Dutch and German.
@@ -110,7 +120,7 @@ Free disk space for a first installation:
 
 STEMwerk supports CPU processing on the platforms listed below. GPU acceleration depends on the operating system, driver, installed runtime and selected separation method. **This is a tested-hardware reference, not an exhaustive GPU certification list**; supported backend does not mean that every GPU model and every workflow has been validated.
 
-Vocals HQ and Vocals De-Reverb ask the most. They can use an NVIDIA card with 6 GB or more (tested on a GeForce RTX 3060 Laptop) and a Radeon RX with 12 GB or more (tested on a Radeon RX 9070). Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes. The two have not been tried on RTX 50-series yet.
+Vocals HQ and Vocals De-Reverb ask the most. They can use an NVIDIA card with 6 GB or more (tested on a GeForce RTX 3060 Laptop) and a Radeon RX (tested on a Radeon RX 9070) with 12 GB or more on Windows, or 6 GB or more on Linux. Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes. The two have not been tried on RTX 50-series yet.
 
 | Platform | Backend | Named hardware with validation evidence | Scope / qualification |
 |---|---|---|---|
@@ -121,7 +131,24 @@ Vocals HQ and Vocals De-Reverb ask the most. They can use an NVIDIA card with 6 
 | macOS Apple Silicon | Apple MPS | Apple M1 (8 GB), macOS 26.7.3 | Tested GPU processing; memory-dependent concurrency limits apply |
 | macOS Intel | CPU | MacBook Pro 11,2 with macOS 15.7.9 (through OpenCore) | Stem Split supported; Direct Kit / Kit Split unsupported by design |
 
-**Additional compatibility case (not officially supported by AMD ROCm):** AMD Radeon RX 6700-series / Navi 22 (`gfx1031`) on Linux may use STEMwerk's narrowly scoped `HSA_OVERRIDE_GFX_VERSION=10.3.0` workaround. It has issue #123 validation evidence, but should **not** be described as officially ROCm-supported or guaranteed to work across drivers and models.
+**Graphics cards on Linux.** We tested the RTX 3060 Laptop and the RX 9070 ourselves. STEMwerk uses these other cards as well:
+
+| Card | On the card | On the processor |
+|---|---|---|
+| NVIDIA GTX 900, 10 and 16, RTX 20, 30, 40 and 50 series, 6 GB or more | Everything | |
+| The same NVIDIA cards with less than 6 GB | Stem Split, Kit Split | Vocals HQ, Vocals De-Reverb |
+| Radeon RX 9070, 9060, 7900, 7800, 7700, 7600, 6900, 6800, 6700 and 6600 series, 6 GB or more | Everything | |
+| Radeon RX 6500 series, and cards with less than 6 GB | Stem Split, Kit Split | Vocals HQ, Vocals De-Reverb |
+| Radeon RX Vega and Radeon VII | Stem Split | Everything else |
+| Older NVIDIA cards, Radeon RX 5000 series and older, integrated graphics | | Everything |
+
+On NVIDIA, Kit Split uses the card when you choose the CUDA runtime for it in Setup.
+
+On the GTX 900 and 10 series, and on every AMD card other than the RX 9070, Setup first checks that the card gives the same results as the processor. A card that does not pass is not used, and Setup tells you so. Did you set `HSA_OVERRIDE_GFX_VERSION` yourself? Setup respects it when the value fits the generation of your card.
+
+**RX 6700, 6600 and 6500 series (not officially supported by AMD ROCm):** AMD Radeon RX 6700-series / Navi 22 (`gfx1031`) and its smaller relatives (`gfx1032`, `gfx1034`) on Linux use STEMwerk's narrowly scoped `HSA_OVERRIDE_GFX_VERSION=10.3.0` workaround. The RX 6700 series has issue #123 validation evidence, but should **not** be described as officially ROCm-supported or guaranteed to work across drivers and models.
+
+**We try to support as much hardware as possible, and thanks to your feedback and issue reports that keeps getting better!** Does your card not work, or does it work while it is not listed here? [Tell us on GitHub](https://github.com/flarkflarkflark/STEMwerk-reaper/issues) and add a Support Bundle.
 
 Other compatible hardware may work, but absence from this table means **not individually certified by these release notes**, not automatically incompatible. CPU fallback is available where the selected workflow supports it.
 
@@ -153,25 +180,25 @@ Other compatible hardware may work, but absence from this table means **not indi
 ### Recommended install path
 - Windows users: use the current Windows installer for both first-time installs and updates. ReaPack is not the recommended Windows install/update route.
 - macOS users: use the `.pkg` installer, or ReaPack for existing installs (ReaPack remains the preferred update path for scripts and actions).
-- Linux users: use ReaPack (preferred update path for scripts and actions) or the `STEMwerk-2.4.0.0-x86_64.AppImage` release asset.
+- Linux users: use ReaPack (preferred update path for scripts and actions) or the `STEMwerk-2.4.0.1-x86_64.AppImage` release asset.
 
 After install or update, use `STEMwerk: Setup` (`STEMwerk-SETUP.lua`) when runtime verification or repair is needed, then launch `STEMwerk: Main` (`STEMwerk.lua`).
 
 Windows installer note: the installer copies the REAPER script payload to `%APPDATA%\REAPER\Scripts\STEMwerk-reaper`, but REAPER action entries may still need to be registered from inside REAPER. If `STEMwerk:` actions are missing, open `Actions -> Show action list -> ReaScript: Add...`, load `STEMwerk_Setup_Toolbar.lua`, and cancel the toolbar prompt if you only need action registration.
 
-### GitHub release assets for 2.4.0.0
-`2.4.0.0` is published at the [current GitHub Release](https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.4.0.0) with these five platform assets and the checksum manifest:
+### GitHub release assets for 2.4.0.1
+`2.4.0.1` is published at the [current GitHub Release](https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.4.0.1) with these five platform assets and the checksum manifest:
 
 | File | Description |
 |---|---|
-| `STEMwerk-Setup-2.4.0.0.exe` | Windows standard installer |
-| `STEMwerk-Setup-2.4.0.0-bundled.exe` | Windows bundled installer |
-| `STEMwerk-2.4.0.0.pkg` | macOS installer |
-| `STEMwerk-2.4.0.0-bundled-apple-silicon.pkg` | macOS Apple Silicon bundled recovery installer |
-| `STEMwerk-2.4.0.0-x86_64.AppImage` | Linux AppImage |
-| `SHA256SUMS-2.4.0.0.txt` | SHA256 manifest |
+| `STEMwerk-Setup-2.4.0.1.exe` | Windows standard installer |
+| `STEMwerk-Setup-2.4.0.1-bundled.exe` | Windows bundled installer |
+| `STEMwerk-2.4.0.1.pkg` | macOS installer |
+| `STEMwerk-2.4.0.1-bundled-apple-silicon.pkg` | macOS Apple Silicon bundled recovery installer |
+| `STEMwerk-2.4.0.1-x86_64.AppImage` | Linux AppImage |
+| `SHA256SUMS-2.4.0.1.txt` | SHA256 manifest |
 
-Linux `.deb`, `.rpm` and Arch packages are not part of the published `2.4.0.0` asset set; the AppImage is the Linux release asset.
+Linux `.deb`, `.rpm` and Arch packages are not part of the published `2.4.0.1` asset set; the AppImage is the Linux release asset.
 
 ### Large offline allmodels installers (separate / optional)
 These large offline/full installers deliberately remain on the `2.3.0.0` line and are not rebuilt for hotfix releases. They remain available separately for users who specifically want the larger offline allmodels installers with bundled runtime/model payloads. They are not part of the current `2.3.1.3` main-artifact matrix; the current bundled Apple Silicon package is runtime-only and contains no models.
@@ -216,7 +243,7 @@ STEMwerk processes audio locally. It only connects to network services when requ
 ### Recommended
 1. Windows: use the current Windows installer release asset.
 2. macOS: use the current `.pkg` installer or install through ReaPack.
-3. Linux: use ReaPack or the current `STEMwerk-2.4.0.0-x86_64.AppImage` release asset.
+3. Linux: use ReaPack or the current `STEMwerk-2.4.0.1-x86_64.AppImage` release asset.
 4. In REAPER, run `STEMwerk: Setup` (`STEMwerk-SETUP.lua`) when prompted or when runtime verification or repair is needed.
 5. Start the main UI with `STEMwerk: Main` (`STEMwerk.lua`).
 
@@ -252,7 +279,7 @@ After installing or updating via ReaPack, run `STEMwerk: Setup` once.
 > **Windows note**: ReaPack is not the recommended Windows install or update route. Use the current Windows installer for both first-time installs and updates. ReaPack only updates the scripts, while the installer also updates Python, the libraries and the models.
 
 ### REAPER package (Linux and macOS only)
-With REAPER 7.86 or newer you can drag `STEMwerk-2.4.0.0.ReaperPkg` onto the REAPER window. Then run `STEMwerk_Setup_Toolbar` and `STEMwerk-SETUP` from the Action List.
+With REAPER 7.86 or newer you can drag `STEMwerk-2.4.0.1.ReaperPkg` onto the REAPER window. Then run `STEMwerk_Setup_Toolbar` and `STEMwerk-SETUP` from the Action List.
 
 > **Windows note**: do not use the REAPER package on Windows. Use the Windows installer.
 
@@ -260,22 +287,22 @@ With REAPER 7.86 or newer you can drag `STEMwerk-2.4.0.0.ReaperPkg` onto the REA
 
 | Your Mac | First installation | Update |
 |---|---|---|
-| Apple Silicon (M1 or newer) | `STEMwerk-2.4.0.0-bundled-apple-silicon.pkg` | The same kind of package as before |
-| Intel | `STEMwerk-2.4.0.0.pkg` | `STEMwerk-2.4.0.0.pkg` |
+| Apple Silicon (M1 or newer) | `STEMwerk-2.4.0.1-bundled-apple-silicon.pkg` | The same kind of package as before |
+| Intel | `STEMwerk-2.4.0.1.pkg` | `STEMwerk-2.4.0.1.pkg` |
 
 - Not sure which Mac you have? Open the Apple menu and choose About This Mac. "Chip: Apple" means Apple Silicon.
 - The small package also works on Apple Silicon, but Setup then downloads more. It stops when the bundled version is already installed; your installation stays as it was. Use the bundled package in that case.
 - The small package needs a working FFmpeg on your Mac (`ffmpeg` and `ffprobe` in the same folder). The easiest way is Homebrew: `brew install ffmpeg`. An FFmpeg from another source is also accepted. Setup tells you when it is missing. The bundled package includes FFmpeg.
 - Tested with macOS 15.7.9 on an Intel MacBook Pro (through OpenCore) and macOS 26.7.3 on an Apple M1. Other versions have not been tested.
-- The packages are not signed or notarized by Apple, so macOS can block them. Compare the checksum with `SHA256SUMS-2.4.0.0.txt`, then open System Settings, Privacy & Security, and choose Open Anyway.
+- The packages are not signed or notarized by Apple, so macOS can block them. Compare the checksum with `SHA256SUMS-2.4.0.1.txt`, then open System Settings, Privacy & Security, and choose Open Anyway.
 - After every installation or update, also through ReaPack: open REAPER and run `STEMwerk: Setup` once.
 - Is STEMwerk not in the Action List yet? Choose `Actions -> Show action list -> ReaScript: Add...` and load `STEMwerk_Setup_Toolbar.lua` from `~/Library/Application Support/REAPER/Scripts/STEMwerk-reaper`. It adds the actions and the toolbar.
 
 ## Windows Notes
-- The current stable Windows target is `2.4.0.0`.
+- The current stable Windows target is `2.4.0.1`.
 - The small Windows patch-only path is retired.
-- Existing Windows users should uninstall older STEMwerk versions first, then install the full online or bundled `2.4.0.0` installer.
-- NVIDIA users on an existing Windows install: running the `2.4.0.0` installer (Repair) automatically detects and migrates a CUDA runtime from the previous `2.3.1.1` release; no manual steps are required.
+- Existing Windows users should uninstall older STEMwerk versions first, then install the full online or bundled `2.4.0.1` installer.
+- NVIDIA users on an existing Windows install: running the `2.4.0.1` installer (Repair) automatically detects and migrates a CUDA runtime from the previous `2.3.1.1` release; no manual steps are required.
 - After install, run `STEMwerk-SETUP.lua` once to verify paths and runtime state.
 - If setup still reports missing runtime or bootstrap pieces, rerun the installer first, then rerun `STEMwerk-SETUP.lua`.
 

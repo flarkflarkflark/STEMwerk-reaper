@@ -28,21 +28,16 @@ def shell_function(name):
     return text[start:text.index("\n}\n", start) + 3]
 
 
-def test_profile_matches_unchanged_qualified_adapter_and_torch_guard():
-    tree = ast.parse((ROOT / "scripts/reaper/audio_separator_process.py").read_text())
-    node = next(n for n in tree.body if isinstance(n, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == "_PLUS_RTX_3060_LAPTOP" for t in n.targets))
-    assert setup.CUDA_PROFILE["qualified_adapters"] == [list(ast.literal_eval(node.value))]
-    from stemwerk_core.devices import PLUS_CUDA_RUNTIMES
-    assert PLUS_CUDA_RUNTIMES["linux"] == (setup.CUDA_PROFILE["torch"], setup.CUDA_PROFILE["audio-separator"])
-    devices = (ROOT / "scripts/reaper/vendor/stemwerk-core/src/stemwerk_core/devices.py").read_text()
-    assert f'torch.version.cuda != "{setup.CUDA_PROFILE["cuda"]}"' in devices
+def test_profile_matches_the_torch_guard():
+    assert setup.device_policy().PLUS_CUDA_RUNTIMES["linux"] == (setup.CUDA_PROFILE["torch"], setup.CUDA_PROFILE["audio-separator"])
+    assert setup.device_policy().LINUX_CUDA_BUILDS[setup.CUDA_PROFILE["torch"]] == setup.CUDA_PROFILE["cuda"]
 
 
 @pytest.mark.parametrize("hardware,expected", [([], "cpu"), ([GPU], "cuda"), ([AMD], "rocm"),
-    ([AMD, GPU], "rocm"), ([{**GPU, "name": "NVIDIA GeForce RTX 3060"}], "cpu"),
-    ([{**GPU, "compute_capability": "8.9"}], "cpu")])
-def test_recommendation_preserves_amd_and_exact_nvidia_scope(hardware, expected):
+    ([AMD, GPU], "rocm"), ([{**GPU, "name": "NVIDIA GeForce RTX 3060"}], "cuda"),
+    ([{**GPU, "compute_capability": "6.1"}], "cuda"),
+    ([{**GPU, "compute_capability": "3.5"}], "cpu")])
+def test_recommendation_preserves_amd_and_supported_nvidia_cards(hardware, expected):
     assert setup.recommended_backend_for_host("Linux", hardware) == expected
     assert setup.resolve_backend("auto", "Linux", hardware) == expected
     assert ("cuda" in setup.supported_backends_for_host("Linux", hardware)) == (expected == "cuda")
@@ -59,7 +54,7 @@ def test_clean_hardware_detection_and_wsl_do_not_need_a_runtime(monkeypatch):
         return SimpleNamespace(stdout="NVIDIA GeForce RTX 3060 Laptop GPU, 8.6\n")
     monkeypatch.setattr(setup.subprocess, "run", run)
     assert setup.is_cuda_qualified_adapter(setup.detected_cuda()[0])
-    assert "--query-gpu=name,compute_cap" in calls[0]
+    assert "--query-gpu=name,compute_cap,memory.total" in calls[0]
     monkeypatch.setattr(setup.platform, "release", lambda: "microsoft-standard-WSL2")
     assert setup.detected_cuda() == []
     assert len(calls) == 1
@@ -74,7 +69,7 @@ def test_runtime_recognition_is_strict_and_cpu_survives_mask(monkeypatch, defect
     torch.__version__ = versions["torch"]
     torch.version = SimpleNamespace(cuda="13.0" if defect == "cuda" else "12.8", hip="7.0" if defect == "hip" else None)
     torch.cuda = SimpleNamespace(is_available=lambda: defect != "missing_gpu", device_count=lambda: 0 if defect == "missing_gpu" else 1,
-        get_device_name=lambda _: "Other GPU" if defect == "hardware" else GPU["name"],
+        get_device_name=lambda _: GPU["name"] + " MIG 1g.5gb" if defect == "hardware" else GPU["name"],
         get_device_capability=lambda _: (8, 6))
     torch.cuda.init = lambda: None
     torch.cuda.get_arch_list = lambda: ['sm_86']
@@ -82,7 +77,7 @@ def test_runtime_recognition_is_strict_and_cpu_survives_mask(monkeypatch, defect
         name=torch.cuda.get_device_name(0), major=8, minor=6,
         uuid='GPU-12345678-1234-1234-1234-123456789abc', total_memory=6 * 1024**3)
     monkeypatch.setitem(sys.modules, "torch", torch)
-    records = [] if defect == "missing_gpu" else [{**GPU, "name": "Other GPU"} if defect == "hardware" else GPU]
+    records = [] if defect == "missing_gpu" else [{**GPU, "compute_capability": "3.5"} if defect == "hardware" else GPU]
     core = ModuleType("stemwerk_core")
     core.devices = SimpleNamespace(discover_cuda_devices=lambda: records)
     monkeypatch.setitem(sys.modules, "stemwerk_core", core)

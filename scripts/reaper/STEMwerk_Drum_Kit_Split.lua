@@ -1,6 +1,6 @@
 -- @description Stemwerk: Kit Split
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.4.0.0
+-- @version 2.4.0.1
 -- @changelog
 --   Takes the drums out of a mix and splits them into six parts.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk

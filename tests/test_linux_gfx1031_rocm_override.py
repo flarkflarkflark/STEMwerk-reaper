@@ -657,7 +657,7 @@ def test_runtime_probe_uses_managed_python_and_clean_env_without_model_load():
 
 @pytest.mark.parametrize(
     "archs",
-    [("gfx1100",), ("gfx1101",), ("gfx1201",), ("gfx1200",), ("gfx1030",), ("gfx1032",), ("gfx1201", "gfx1103")],
+    [("gfx1100",), ("gfx1101",), ("gfx1201",), ("gfx1200",), ("gfx1030",), ("gfx1030", "gfx1036"), ("gfx1201", "gfx1103")],
 )
 def test_d_runtime_probe_non_gfx1031_devices_get_no_override(archs):
     result = _run_case(
@@ -671,7 +671,17 @@ def test_d_runtime_probe_non_gfx1031_devices_get_no_override(archs):
     assert result["DETAIL"] == "rocminfo=no_output runtime_probe=non_gfx1031 archs=" + ",".join(archs)
 
 
-@pytest.mark.parametrize("archs", [("gfx1031", "gfx1036"), ("gfx1031", "gfx1103"), ("gfx1103", "gfx1031", "gfx1031")])
+@pytest.mark.parametrize("archs", [("gfx1032",), ("gfx1034",), ("gfx1031", "gfx1036"), ("gfx1036", "gfx1032"),
+                                   ("gfx1030", "gfx1032")])
+def test_rdna2_relatives_get_the_override_also_beside_ryzen_graphics(archs):
+    """RX 6600 and RX 6500 need it as well, and a Ryzen 7000 has RDNA 2 graphics of its own (gfx1036)."""
+    result = _run_case(os_name="Linux", backend="rocm", runtime_probe_output=_probe_output(*archs),
+                       python_path=__file__)
+    assert result["VALUE"] == "10.3.0"
+    assert result["DETAIL"] == "rocminfo=no_output runtime_probe=all_rdna2 archs=" + ",".join(archs)
+
+
+@pytest.mark.parametrize("archs", [("gfx1032", "gfx90c"), ("gfx1031", "gfx1103"), ("gfx1103", "gfx1031", "gfx1031")])
 def test_10_runtime_probe_mixed_archs_get_no_override(archs):
     result = _run_case(
         os_name="Linux",
@@ -1123,7 +1133,7 @@ def test_2_rocminfo_repeated_gfx1031_overrides():
     assert result["DETAIL"] == "rocminfo=all_gfx1031 archs=gfx1031,gfx1031"
 
 
-@pytest.mark.parametrize("archs", [("gfx1031", "gfx1103"), ("gfx1031", "gfx1036"), ("gfx1036", "gfx1031")])
+@pytest.mark.parametrize("archs", [("gfx1031", "gfx1103"), ("gfx1032", "gfx90c"), ("gfx1103", "gfx1034")])
 def test_3_4_rocminfo_mixed_archs_get_no_override_and_no_fallback(archs):
     result = _rocminfo_case(_rocminfo(*archs), probe=GFX1031_PROBE)
     assert result["VALUE"] == "nil"

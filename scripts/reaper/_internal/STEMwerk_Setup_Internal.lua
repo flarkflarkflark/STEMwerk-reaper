@@ -1,6 +1,6 @@
 -- @description STEMwerk: Setup (internal)
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.4.0.0
+-- @version 2.4.0.1
 -- @changelog
 --   2026-03-15: Added live Linux setup status window and stricter post-bootstrap verification.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
@@ -1474,7 +1474,7 @@ function checkPinnedTorchRuntime(path)
         result.driftReason = "python_missing"
         return result
     end
-    local script = [=[exec('\nimport sys\n\ndef core(ver):\n    return str(ver).split("+", 1)[0]\n\ndef parse_major_minor(ver):\n    try:\n        parts = core(ver).split(".")\n        return int(parts[0]), int(parts[1])\n    except Exception:\n        return 999, 999\n\ntry:\n    import torch\n    torch_ver = core(getattr(torch, "__version__", ""))\nexcept Exception as exc:\n    print("TORCH_VERSION=")\n    print("TORCHAUDIO_VERSION=")\n    print("TORCH_SUPPORTED=no")\n    print("TORCHAUDIO_PRESENT=no")\n    print("RUNTIME_DRIFT_DETECTED=yes")\n    print("RUNTIME_DRIFT_REASON=torch_import_failed")\n    sys.exit(1)\n\ntry:\n    import torchaudio\n    torchaudio_ver = core(getattr(torchaudio, "__version__", ""))\n    torchaudio_present = "yes"\nexcept Exception:\n    torchaudio_ver = "missing"\n    torchaudio_present = "no"\n\ntry:\n    import numpy, numba\n    @numba.njit\n    def _stemwerk_numba_probe(x):\n        return x + 1\n    numpy_numba_ok = _stemwerk_numba_probe(1) == 2\nexcept Exception:\n    numpy_numba_ok = False\n\nmajor, minor = parse_major_minor(torch_ver)\ntorch_supported = (major, minor) < (2, 6)\nallow_rocm7_gfx1201 = False\nif not torch_supported:\n    try:\n        hip = getattr(getattr(torch, "version", None), "hip", None)\n        cuda_available = bool(torch.cuda.is_available())\n        cuda_count = int(torch.cuda.device_count()) if cuda_available else 0\n        names = []\n        if cuda_available:\n            for i in range(cuda_count):\n                try:\n                    names.append(str(torch.cuda.get_device_name(i)))\n                except Exception:\n                    pass\n        dev_text = "|".join(names).lower()\n        allow_rocm7_gfx1201 = (\n            (major, minor) == (2, 10)\n            and hip is not None\n            and cuda_available\n            and cuda_count > 0\n            and ("rx 9070" in dev_text or "gfx1201" in dev_text)\n        )\n    except Exception:\n        allow_rocm7_gfx1201 = False\nallow_cuda = False\ntry:\n    sys.path.insert(0, sys.argv[1])\n    from stemwerk_component_setup import cuda_stack_available\n    allow_cuda = cuda_stack_available(require_device=False)\nexcept Exception:\n    pass\nif allow_rocm7_gfx1201 or allow_cuda:\n    torch_supported = True\nreason = ""\nif not torch_supported:\n    reason = "torch_too_new_for_demucs"\nelif torchaudio_present != "yes":\n    reason = "torchaudio_missing_for_demucs"\nelif torchaudio_ver != torch_ver:\n    reason = "torchaudio_version_mismatch"\nelif not numpy_numba_ok:\n    reason = "numpy_numba_runtime_probe_failed"\n\nprint("TORCH_VERSION=" + str(torch_ver))\nprint("TORCHAUDIO_VERSION=" + str(torchaudio_ver))\nprint("TORCH_SUPPORTED=" + ("yes" if torch_supported else "no"))\nprint("TORCHAUDIO_PRESENT=" + torchaudio_present)\nprint("RUNTIME_DRIFT_DETECTED=" + ("yes" if reason else "no"))\nprint("RUNTIME_DRIFT_REASON=" + reason)\nsys.exit(0 if not reason else 1)\n')]=]
+    local script = [=[exec('\nimport sys\n\ndef core(ver):\n    return str(ver).split("+", 1)[0]\n\ndef parse_major_minor(ver):\n    try:\n        parts = core(ver).split(".")\n        return int(parts[0]), int(parts[1])\n    except Exception:\n        return 999, 999\n\ntry:\n    import torch\n    torch_ver = core(getattr(torch, "__version__", ""))\nexcept Exception as exc:\n    print("TORCH_VERSION=")\n    print("TORCHAUDIO_VERSION=")\n    print("TORCH_SUPPORTED=no")\n    print("TORCHAUDIO_PRESENT=no")\n    print("RUNTIME_DRIFT_DETECTED=yes")\n    print("RUNTIME_DRIFT_REASON=torch_import_failed")\n    sys.exit(1)\n\ntry:\n    import torchaudio\n    torchaudio_ver = core(getattr(torchaudio, "__version__", ""))\n    torchaudio_present = "yes"\nexcept Exception:\n    torchaudio_ver = "missing"\n    torchaudio_present = "no"\n\ntry:\n    import numpy, numba\n    @numba.njit\n    def _stemwerk_numba_probe(x):\n        return x + 1\n    numpy_numba_ok = _stemwerk_numba_probe(1) == 2\nexcept Exception:\n    numpy_numba_ok = False\n\nmajor, minor = parse_major_minor(torch_ver)\ntorch_supported = (major, minor) < (2, 6)\nallow_rocm7_gfx1201 = False\nif not torch_supported:\n    try:\n        hip = getattr(getattr(torch, "version", None), "hip", None)\n        cuda_available = bool(torch.cuda.is_available())\n        cuda_count = int(torch.cuda.device_count()) if cuda_available else 0\n        names = []\n        if cuda_available:\n            for i in range(cuda_count):\n                try:\n                    names.append(str(torch.cuda.get_device_name(i)))\n                except Exception:\n                    pass\n        dev_text = "|".join(names).lower()\n        allow_rocm7_gfx1201 = (\n            (major, minor) == (2, 10)\n            and hip is not None\n            and cuda_available\n            and cuda_count > 0\n            and ("rx 9070" in dev_text or "gfx1201" in dev_text)\n        )\n    except Exception:\n        allow_rocm7_gfx1201 = False\nallow_cuda = False\ntry:\n    sys.path.insert(0, sys.argv[1])\n    from stemwerk_component_setup import cuda_stack_available, rocm7_stack_available\n    allow_cuda = cuda_stack_available(require_device=False)\n    allow_rocm7_gfx1201 = allow_rocm7_gfx1201 or rocm7_stack_available()\nexcept Exception:\n    pass\nif allow_rocm7_gfx1201 or allow_cuda:\n    torch_supported = True\nreason = ""\nif not torch_supported:\n    reason = "torch_too_new_for_demucs"\nelif torchaudio_present != "yes":\n    reason = "torchaudio_missing_for_demucs"\nelif torchaudio_ver != torch_ver:\n    reason = "torchaudio_version_mismatch"\nelif not numpy_numba_ok:\n    reason = "numpy_numba_runtime_probe_failed"\n\nprint("TORCH_VERSION=" + str(torch_ver))\nprint("TORCHAUDIO_VERSION=" + str(torchaudio_ver))\nprint("TORCH_SUPPORTED=" + ("yes" if torch_supported else "no"))\nprint("TORCHAUDIO_PRESENT=" + torchaudio_present)\nprint("RUNTIME_DRIFT_DETECTED=" + ("yes" if reason else "no"))\nprint("RUNTIME_DRIFT_REASON=" + reason)\nsys.exit(0 if not reason else 1)\n')]=]
     local quotedPath = quoteArg(path)
     local quotedScript = quoteArg(script)
     if not (quotedPath and quotedScript) then
@@ -8547,7 +8547,8 @@ function reconcileCheckVerification(state, capState, readyState, verification, e
     local envCudaAvail = firstNonEmpty(envJsonValue(envJson, "cuda_available"))
     local envCudaCount = tonumber(firstNonEmpty(envJsonValue(envJson, "cuda_count"))) or 0
     local rocmPolicy = firstNonEmpty(state.TORCH_RUNTIME_POLICY)
-    local rx9070Seen = tostring(deviceNames or ""):lower():find("rx 9070", 1, true) ~= nil
+    -- The installer writes this policy only after it has checked that the card works.
+    local gpuSeen = tostring(deviceNames or "") ~= ""
     local canAcceptRocm7Torch210 = (
         backend == "rocm"
         and rocmPolicy == "rocm_gfx1201_allow_2_10_rocm7"
@@ -8556,7 +8557,7 @@ function reconcileCheckVerification(state, capState, readyState, verification, e
         and envTorchHip ~= "" and envTorchHip ~= "null"
         and envCudaAvail == "true"
         and envCudaCount > 0
-        and rx9070Seen
+        and gpuSeen
     )
     if canAcceptRocm7Torch210 then
         removeError("torch_too_new_for_demucs")
@@ -11577,6 +11578,7 @@ do
             apply_interrupted = true, helper_failed = true, wheelcache_offline_miss = true, model_download_offline = true,
             model_asset_missing = true, model_source_unavailable = true, model_download_invalid = true,
             model_certificate_invalid = true, ffmpeg_missing = true, macos_version_unsupported = true,
+            gpu_check_failed = true,
         }
         local function reason(code)
             local raw = tostring(code or "")

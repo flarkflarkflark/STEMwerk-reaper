@@ -103,6 +103,29 @@ def _rocblas_has_tensile_for_arch(arch: Optional[str]) -> bool:
         return True
 
 
+def _torch_has_kernels_for_arch(torch, arch: Optional[str]) -> bool:
+    """The ROCm PyTorch brings its own rocBLAS; a system copy can know fewer cards."""
+    arch = str(arch or "").split(":", 1)[0]
+    try:
+        library = Path(torch.__file__).parent / "lib/rocblas/library"
+        return arch.startswith("gfx") and any(library.glob(f"*{arch}*"))
+    except (OSError, TypeError):
+        return False
+
+
+def _rocm_integrated_beside_card(torch, index: int) -> bool:
+    """An override makes the integrated GPU look usable; keep it out when there is a real card."""
+    try:
+        arches = _get_cached_rocm_arches()
+        if not has_rocm_gfx_override() and rocm_effective_arches(arches) == arches:
+            return False
+        integrated = [bool(getattr(torch.cuda.get_device_properties(i), "is_integrated", False))
+                      for i in range(torch.cuda.device_count())]
+        return integrated[index] and not all(integrated)
+    except Exception:
+        return False
+
+
 def _windows_gpu_names() -> List[str]:
     if platform.system() != "Windows":
         return []
@@ -178,7 +201,7 @@ def get_available_devices() -> List[Dict[str, str]]:
         try:
             arches = _get_cached_rocm_arches()
             if idx < len(arches):
-                return arches[idx]
+                return rocm_effective_arches(arches)[idx] or arches[idx]
         except Exception:
             pass
         try:
@@ -192,7 +215,10 @@ def get_available_devices() -> List[Dict[str, str]]:
             name = torch.cuda.get_device_name(i)
             if is_rocm:
                 arch = _device_rocm_arch(i)
-                if not _rocblas_has_tensile_for_arch(arch):
+                if _rocm_integrated_beside_card(torch, i):
+                    _DEVICE_SKIPS.append({"id": f"cuda:{i}", "name": name, "reason": "integrated GPU beside a graphics card"})
+                    continue
+                if not (_rocblas_has_tensile_for_arch(arch) or _torch_has_kernels_for_arch(torch, arch)):
                     _DEVICE_SKIPS.append(
                         {
                             "id": f"cuda:{i}",
@@ -375,13 +401,124 @@ def discover_hip_devices():
     return torch, adapters, supported_arches
 
 
-def rx9070_capability_error(adapter, supported_arches):
-    """Describe the Linux B-G1 engine's hardware requirements."""
-    arch = str(getattr(adapter, "gcnArchName", "")).partition(":")[0]
-    if arch != "gfx1201" or adapter.name.strip().casefold() != "amd radeon rx 9070":
-        return f"is {adapter.name} ({arch or 'unknown architecture'}), expected RX 9070 (gfx1201)"
-    if not adapter.total_memory or arch not in supported_arches:
-        return f"lacks reported VRAM or PyTorch support for {arch}"
+# GPU architectures that each PyTorch build from Setup can run.
+# The lists follow the rocBLAS kernels inside the wheels; PyTorch itself sees more cards than it can use.
+ROCM_TORCH_ARCHES = {
+    "2.10.0": frozenset({"gfx908", "gfx90a", "gfx942", "gfx950", "gfx1030", "gfx1100", "gfx1101", "gfx1102",
+                         "gfx1200", "gfx1201"}),
+    # Kit Split runtimes of 2.3 for cards other than the RX 9070 series.
+    "2.9.1": frozenset({"gfx908", "gfx90a", "gfx942", "gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1200"}),
+    # The main runtime of 2.3 for those cards, and the only build for the Radeon RX Vega and Radeon VII.
+    "2.5.1": frozenset({"gfx900", "gfx906", "gfx908", "gfx90a", "gfx942", "gfx1030", "gfx1100"}),
+}
+ROCM_INTEGRATED_ARCHES = frozenset({
+    "gfx902", "gfx909", "gfx90c", "gfx1033", "gfx1035", "gfx1036", "gfx1037", "gfx1103",
+    "gfx1150", "gfx1151", "gfx1152", "gfx1153",
+})
+# The RX 6700, 6600 and 6500 series run the kernels of the RX 6800 (gfx1030). ROCm wants
+# HSA_OVERRIDE_GFX_VERSION=10.3.0 for that, and that setting reaches every card in the PC.
+RDNA2_AS_GFX1030 = frozenset({"gfx1031", "gfx1032", "gfx1034"})
+RDNA2_ARCHES = RDNA2_AS_GFX1030 | {"gfx1030", "gfx1033", "gfx1035", "gfx1036", "gfx1037"}
+
+
+def rocm_effective_arches(arches, environ=None):
+    """Return the architecture that ROCm runs every card as, or None where the override cannot apply.
+
+    HSA_OVERRIDE_GFX_VERSION is the user's own choice. Without it, STEMwerk sets 10.3.0 when a
+    card needs it and every GPU is RDNA 2, see resolveGfx1031RocmOverrideEnv in STEMwerk.lua.
+    """
+    environ = os.environ if environ is None else environ
+    arches = [str(arch or "").partition(":")[0] for arch in arches]
+    wanted = {value for key, value in environ.items() if value and key.startswith("HSA_OVERRIDE_GFX_VERSION")}
+    if wanted:
+        parts = wanted.pop().split(".")
+        if wanted or len(parts) != 3 or not all(part.isascii() and part.isdigit() for part in parts):
+            return [None] * len(arches)
+        major, minor, step = map(int, parts)
+        family, target = f"gfx{major}", f"gfx{major}{minor}{step:x}"
+        # gfx90a, gfx1030: everything before the last two characters is the generation.
+        return [target if arch[:-2] == family else None for arch in arches]
+    if RDNA2_AS_GFX1030.intersection(arches) and RDNA2_ARCHES.issuperset(arches):
+        return ["gfx1030"] * len(arches)
+    return arches
+
+
+def rocm_usable_adapters(torch_version, adapters, supported_arches):
+    """Return the indexes of the discrete AMD cards this PyTorch runs Stem Split and Kit Split on."""
+    build = ROCM_TORCH_ARCHES.get(str(torch_version).partition("+")[0], frozenset())
+    arches = [str(getattr(adapter, "gcnArchName", "")).partition(":")[0] for adapter in adapters]
+    return [
+        index for index, (adapter, arch) in enumerate(zip(adapters, rocm_effective_arches(arches)))
+        if arch in build and arch in supported_arches and adapter.total_memory
+        and not getattr(adapter, "is_integrated", False) and arches[index] not in ROCM_INTEGRATED_ARCHES
+    ]
+
+
+def rocm_plus_memory_ok(memory):
+    """Whether a Radeon card on Linux has the memory for the Plus models; an unknown size counts as too little.
+
+    Measured on an RX 9070 on 1 January 2027 with four minutes of audio: Vocals HQ took 2.7 GiB and
+    De-Reverb 3.6 GiB of the card. So the limit is the one for NVIDIA; DirectML on Windows needs far more.
+    """
+    return bool(memory) and memory >= PLUS_CUDA_MIN_DEDICATED_BYTES
+
+
+def rocm_plus_capability_error(index, adapters, supported_arches):
+    """Say why the card cannot run the Plus models on the PyTorch 2.10 ROCm runtime, else None."""
+    adapter = adapters[index]
+    if index not in rocm_usable_adapters("2.10.0", adapters, supported_arches):
+        arch = str(getattr(adapter, "gcnArchName", "")).partition(":")[0]
+        return f"is {adapter.name} ({arch or 'unknown architecture'}), which this PyTorch cannot use"
+    if not rocm_plus_memory_ok(adapter.total_memory):
+        return f"is {adapter.name} with {adapter.total_memory / 1024 ** 3:.1f} GB of video memory; 6 GB is needed"
+    return None
+
+
+def check_gpu_math(device):
+    """Run the kinds of layers the models use on the GPU and on the CPU, and compare the results.
+
+    Setup calls this once for cards we could not test ourselves. A GPU that gives other
+    numbers is refused, so it never makes damaged stems. Returns a problem, or None.
+    """
+    import torch
+
+    generator = torch.Generator().manual_seed(2401)
+    wave = torch.randn(2, 4, 16384, generator=generator)
+    tokens = torch.randn(2, 256, 384, generator=generator)
+    torch.manual_seed(2401)
+    layers = {
+        "conv1d": (torch.nn.Sequential(torch.nn.Conv1d(4, 48, 8, 4, 2), torch.nn.GroupNorm(4, 48), torch.nn.GELU(),
+                                       torch.nn.Conv1d(48, 96, 1), torch.nn.GLU(1)), wave),
+        "conv2d": (torch.nn.Sequential(torch.nn.Conv2d(4, 48, (8, 1), (4, 1), (2, 0)), torch.nn.GELU(),
+                                       torch.nn.Conv2d(48, 48, 3, 1, 1)), wave.reshape(2, 4, 128, 128)),
+        "transposed convolution": (torch.nn.ConvTranspose1d(4, 16, 8, 4), wave),
+        "attention": (torch.nn.TransformerEncoderLayer(384, 8, 1536, 0.0, batch_first=True, norm_first=True), tokens),
+        "lstm": (torch.nn.LSTM(384, 192, 2, bidirectional=True, batch_first=True), tokens),
+    }
+
+    def run(layer, data):
+        result = layer(data)
+        return (result[0] if isinstance(result, tuple) else result).float().cpu()
+
+    def spectrum(data):
+        window = torch.hann_window(4096, device=data.device)
+        flat = data.reshape(8, -1)
+        spec = torch.stft(flat, 4096, 1024, window=window, return_complex=True)
+        return torch.istft(spec, 4096, 1024, window=window, length=flat.shape[-1]).float().cpu()
+
+    with torch.inference_mode():
+        pairs = []
+        for name, (layer, data) in layers.items():
+            layer.eval()
+            expected = run(layer, data)
+            pairs.append((name, expected, run(layer.to(device), data.to(device))))
+        pairs.append(("spectrum", spectrum(wave), spectrum(wave.to(device))))
+    for name, expected, actual in pairs:
+        if not torch.isfinite(actual).all():
+            return f"{name}: the GPU result is not a number"
+        difference = float((actual - expected).norm() / expected.norm())
+        if difference > 1e-3:
+            return f"{name}: the GPU result differs from the CPU ({difference:.2g})"
     return None
 
 
@@ -514,21 +651,18 @@ def bind_directml_plus_device(selector):
 
 
 def bind_rocm_device(selector):
-    """Bind an RX 9070 using the index in the process-visible HIP device list."""
+    """Bind an AMD card using the index in the process-visible HIP device list."""
     match = re.fullmatch(r"cuda:(0|[1-9][0-9]*)", str(selector))
     if not match:
         raise ValueError("expected an indexed ROCm device such as cuda:1")
     if not sys.platform.startswith("linux"):
         raise ValueError("the Plus ROCm route requires Linux")
-    if has_rocm_gfx_override():
-        raise ValueError("unset HSA_OVERRIDE_GFX_VERSION and its per-device variants to verify the adapter")
 
     torch, adapters, supported_arches = discover_hip_devices()
     index = int(match[1])
     if index >= len(adapters):
         raise RocmDeviceUnavailable(f"{selector} is not visible to HIP ({len(adapters)} visible devices)")
-    adapter = adapters[index]
-    if reason := rx9070_capability_error(adapter, supported_arches):
+    if reason := rocm_plus_capability_error(index, adapters, supported_arches):
         raise ValueError(f"{selector} {reason}")
 
     try:
@@ -555,7 +689,10 @@ def is_nvidia_cuda_build():
 
 # PyTorch and audio-separator of the NVIDIA runtime that STEMwerk installs on each platform.
 PLUS_CUDA_RUNTIMES = {"linux": ("2.10.0+cu128", "0.23.0"), "win32": ("2.7.1+cu128", "0.24.4")}
-# On Windows a 6 GB NVIDIA card is enough; it reports a little less than it is sold with.
+# Linux has a second build of the same PyTorch for the GTX 900 and 10 series, see cuda_profile_cu126
+# in stemwerk_components.json.
+LINUX_CUDA_BUILDS = {"2.10.0+cu128": "12.8", "2.10.0+cu126": "12.6"}
+# A 6 GB NVIDIA card is enough; it reports a little less than it is sold with.
 PLUS_CUDA_MIN_DEDICATED_BYTES = 11 * 1024 ** 3 // 2
 
 
@@ -568,7 +705,7 @@ def plus_cuda_runtime():
 
 
 def cuda_plus_memory_ok(memory):
-    """Whether a card on Windows has the memory for the Plus models; an unknown size counts as too little."""
+    """Whether an NVIDIA card has the memory for the Plus models; an unknown size counts as too little."""
     return memory is not None and memory >= PLUS_CUDA_MIN_DEDICATED_BYTES
 
 
@@ -584,8 +721,9 @@ def discover_cuda_devices():
 
     import torch
 
-    if torch.__version__ != required_torch or torch.version.cuda != "12.8":
-        raise ValueError(f"the Plus CUDA route requires PyTorch {required_torch} and CUDA 12.8")
+    builds = LINUX_CUDA_BUILDS if required_torch in LINUX_CUDA_BUILDS else {required_torch: "12.8"}
+    if torch.version.cuda != builds.get(torch.__version__, ""):
+        raise ValueError(f"the Plus CUDA route requires PyTorch {required_torch} and CUDA {builds[required_torch]}")
     try:
         if not torch.cuda.is_available():
             return []

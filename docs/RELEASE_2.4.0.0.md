@@ -32,7 +32,7 @@ GeForce RTX 50-series (Blackwell) support came in 2.3.1.2 and uses the same CUDA
 
 Good to know:
 
-- Vocals HQ and Vocals De-Reverb can use an NVIDIA card with 6 GB or more and a Radeon RX with 12 GB or more; the tested cards are in the table. Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes.
+- Vocals HQ and Vocals De-Reverb can use an NVIDIA card with 6 GB or more and a Radeon RX with 12 GB or more (on Linux, 2.4.0.0 only uses the RTX 3060 Laptop and the RX 9070); the tested cards are in the table. Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes.
 - On an Intel Mac only Stem Split is available, on the processor.
 - With NVIDIA on Windows a first installation of everything needs about 19 GB of free disk space.
 

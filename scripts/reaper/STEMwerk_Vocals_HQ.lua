@@ -1,6 +1,6 @@
 -- @description Stemwerk: Vocals HQ
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.4.0.0
+-- @version 2.4.0.1
 -- @changelog
 --   Vocals and instrumental in the best quality.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk

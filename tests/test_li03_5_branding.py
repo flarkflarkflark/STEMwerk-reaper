@@ -88,7 +88,7 @@ def test_build_info_names_exactly_the_packaged_commit(tmp_path):
     shutil.copyfile(ROOT / "tools/generate_build_info.py", repo / "tools/generate_build_info.py")
     shutil.copyfile(ROOT / "VERSION", repo / "VERSION")
     source.write_text("-- packaged\n", encoding="utf-8")
-    unnamed = {"display_version": "2.4.0.0", "channel": "development"}
+    unnamed = {"display_version": "2.4.0.1", "channel": "development"}
 
     def assert_unnamed():
         result, fields = generate_build_info(repo)
@@ -160,7 +160,7 @@ def test_build_info_and_version_from_install_root(tmp_path, interpreter):
         pytest.skip(f"{interpreter} is unavailable")
     shutil.copyfile(ROOT / "VERSION", tmp_path / "VERSION")
     (tmp_path / "BUILD_INFO").write_text(
-        "# provenance\ndisplay_version=2.4.0.0\nchannel=development\n"
+        "# provenance\ndisplay_version=2.4.0.1\nchannel=development\n"
         + "".join(f"{key}={'a' * 40}\n" for key in ("source_revision", "candidate_tree", "amd_parent", "nvidia_parent")),
         encoding="utf-8",
     )
@@ -171,13 +171,13 @@ def test_build_info_and_version_from_install_root(tmp_path, interpreter):
 local root = arg[2]
 local info = paths.readBuildInfo(root .. "/_internal")
 assert(info.channel == "development")
-assert(info.display_version == "2.4.0.0")
+assert(info.display_version == "2.4.0.1")
 assert(#info.source_revision == 40 and #info.candidate_tree == 40)
 assert(#info.amd_parent == 40 and #info.nvidia_parent == 40)
-assert(paths.resolveVersion(root) == "2.4.0.0")
+assert(paths.resolveVersion(root) == "2.4.0.1")
 assert(os.remove(root .. "/BUILD_INFO"))
 assert(next(paths.readBuildInfo(root)) == nil)
-assert(paths.resolveVersion(root) == "2.4.0.0")
+assert(paths.resolveVersion(root) == "2.4.0.1")
 assert(os.remove(root .. "/VERSION"))
 assert(paths.resolveVersion(root) == "2.3.2")
 """,

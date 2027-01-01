@@ -69,8 +69,7 @@ def _apply(tmp_path, backend, venvs, verdicts, *, verify_only, cpu_aux=None, rep
 
     replacements = {
         "detected_cuda": [],
-        "detected_amd": [{"name": "simulated AMD adapter"}] if backend == "rocm" else [],
-        "is_rocm_qualified_adapter": backend == "rocm",
+        "detected_amd": [{"device": "0x7550", "arch": "gfx1201", "simd_count": 112}] if backend == "rocm" else [],
         "asset_status": "ok",
         "drum_identity": "9" * 64,
         "runtime_probes": {"main": {"cpu": True, "rocm": True},

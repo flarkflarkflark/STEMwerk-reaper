@@ -67,7 +67,8 @@ def test_plus_auto_selects_qualified_rocm_over_cpu(monkeypatch, capsys):
     devices_mod = SimpleNamespace(
         has_rocm_gfx_override=lambda: False,
         discover_hip_devices=lambda: (torch, [igpu, rx], ["gfx1103", "gfx1201"]),
-        rx9070_capability_error=lambda props, arches: None if props.gcnArchName == "gfx1201" else "unsupported",
+        rocm_plus_capability_error=lambda index, adapters, arches: None if index == 1 else "unsupported",
+        RDNA2_AS_GFX1030=frozenset(),
         bind_rocm_device=lambda sel: (sel, [igpu, rx]),
         bind_cuda_device=lambda sel, exp: (sel, {}),
         is_nvidia_cuda_build=lambda: False,
