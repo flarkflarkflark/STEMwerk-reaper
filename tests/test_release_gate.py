@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -117,6 +118,68 @@ def test_valid_fixture_passes(tmp_path: Path) -> None:
 
     assert fail_count == 0
     assert all(s.status in {"PASS", "WARN"} for s in sections)
+
+
+def test_published_audit_checks_its_own_version_header_and_refs(tmp_path: Path) -> None:
+    _write(tmp_path / "VERSION", "2.4.0.0\n")
+    _write(tmp_path / "PUBLISHED_VERSION", "2.3.1.3\n")
+    _seed_required_top_level(tmp_path, "2.3.1.3")
+    index = tmp_path / "index.xml"
+    original = _mk_index("2.3.1.3", ["STEMwerk.lua"])
+    _write(index, original)
+
+    published, _ = release_gate.run_check(tmp_path, published=True)
+    strict, _ = release_gate.run_check(tmp_path)
+    assert published[0].status == "PASS"
+    assert strict[0].status == "FAIL"
+    assert any("differs from PUBLISHED_VERSION" in line for line in strict[0].messages)
+
+    # Keep the published version elsewhere in the XML to catch substring checks.
+    _write(index, original.replace('name="2.3.1.3"', 'name="2.4.0.0"', 1))
+    wrong_index, _ = release_gate.run_check(tmp_path, published=True)
+    assert wrong_index[0].status == "FAIL"
+
+    _write(index, original.replace("/v2.3.1.3/", "/v2.4.0.0/"))
+    wrong_ref, _ = release_gate.run_check(tmp_path, published=True)
+    assert next(section for section in wrong_ref if section.name.startswith("G.")).status == "FAIL"
+
+    _write(index, original)
+    main = tmp_path / "scripts/reaper/STEMwerk.lua"
+    _write(main, main.read_text().replace("-- @version 2.3.1.3", "-- @version 2.4.0.0"))
+    wrong_header, _ = release_gate.run_check(tmp_path, published=True)
+    assert wrong_header[0].status == "FAIL"
+
+
+def test_only_the_published_audit_defers_development_modules(tmp_path: Path) -> None:
+    module = "scripts/reaper/_internal/STEMwerk_Unreleased.lua"
+    _write(tmp_path / "VERSION", "2.3.1.3\n")
+    _seed_required_top_level(tmp_path, "2.3.1.3")
+    _write(tmp_path / "index.xml", _mk_index("2.3.1.3", ["STEMwerk.lua", "_internal/STEMwerk_Timing.lua"]))
+    _write(tmp_path / "scripts/reaper/_internal/STEMwerk_Timing.lua", "-- timing\n")
+    _write(tmp_path / module, "return {}\n")
+    _write(tmp_path / "tools/build_modular_setup_resources.py", 'DEVELOPMENT_PAYLOAD = ("STEMwerk_Unreleased.lua",)\n')
+    main = tmp_path / "scripts/reaper/STEMwerk.lua"
+    _write(main, main.read_text() + '\ndofile(script_path .. "_internal/STEMwerk_Unreleased.lua")\n')
+
+    def runtime_section(**options):
+        sections, _ = release_gate.run_check(tmp_path, **options)
+        return next(section for section in sections if section.name.startswith("C."))
+
+    assert runtime_section(published=True).status != "FAIL"
+    # Equal runtime and published versions must not carry the exception into a release check.
+    strict = runtime_section()
+    assert strict.status == "FAIL"
+    assert module in "\n".join(strict.messages)
+
+
+def test_alternate_index_version_mismatch_is_a_warning(tmp_path: Path) -> None:
+    _write(tmp_path / "VERSION", "2.4.0.0\n")
+    _seed_required_top_level(tmp_path, "2.4.0.0")
+    alternate = tmp_path / "alternate.xml"
+    for version, status in (("2.3.1.3", "WARN"), ("2.4.0.0", "PASS")):
+        _write(alternate, _mk_index(version, ["STEMwerk.lua"]))
+        sections, _ = release_gate.run_check(tmp_path, index_path=alternate)
+        assert sections[0].status == status, sections[0].messages
 
 
 def test_samplerate_guard_referenced_by_bootstrap_must_be_in_payload(tmp_path: Path) -> None:
@@ -583,7 +646,85 @@ def test_contract_windows_drive_path_does_not_silently_become_valid(tmp_path: Pa
 # --- the real contract file must still parse cleanly -----------------------
 
 
-def test_real_production_payload_contract_still_parses(tmp_path: Path) -> None:
+def test_real_production_payload_contract_still_parses() -> None:
     contract = release_gate.parse_production_payload_contract(release_gate.PRODUCTION_PAYLOAD_CONTRACT)
     required = release_gate.required_files_for_platform(contract, "reapack")
-    assert len(required) == 85
+    assert len(required) == 126
+    assert {
+        "scripts/reaper/_internal/STEMwerk_Notice.lua",
+        "scripts/reaper/_internal/STEMwerk_Quick_Check.lua",
+        "scripts/reaper/_internal/STEMwerk_Windows_Names.lua",
+        "scripts/reaper/STEMwerk_De-Reverb.lua",
+        "scripts/reaper/_internal/STEMwerk_Dereverb_Import.lua",
+        "scripts/reaper/_internal/STEMwerk_Dereverb_Workflow.lua",
+        "scripts/reaper/_internal/STEMwerk_Source_State.lua",
+        "scripts/reaper/_internal/STEMwerk_Setup_Model.lua",
+        "scripts/reaper/_internal/stemwerk_model_catalog.py",
+        "scripts/reaper/_internal/stemwerk_model_provision.py",
+        "scripts/reaper/_internal/stemwerk_wav_validation.py",
+        "scripts/reaper/_internal/stemwerk_drumsep_launcher.py",
+        "scripts/reaper/_internal/stemwerk_drum_identity.py",
+    } <= required
+
+
+def test_dev_snapshot_index_strictly_validates_source_state_and_no_deferral(tmp_path: Path) -> None:
+    import importlib.util
+
+    builder_path = release_gate.ROOT / "tools" / "build_modular_setup_resources.py"
+    spec = importlib.util.spec_from_file_location("_test_mod_builder", builder_path)
+    assert spec is not None and spec.loader is not None
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+
+    dev_index = tmp_path / "dev-index.xml"
+    xml_text = builder.reapack_snapshot(
+        "https://raw.githubusercontent.com/stemwerk/STEMwerk-reaper/0123456789abcdef0123456789abcdef01234567"
+    )
+    dev_index.write_text(xml_text, encoding="utf-8")
+
+    sections, fail_count = release_gate.run_check(release_gate.ROOT, index_path=dev_index)
+    assert fail_count == 0
+    by_name = {s.name: s for s in sections}
+    assert by_name["C. Runtime dependency completeness"].status == "PASS"
+    assert by_name["F. Production payload contract completeness"].status == "PASS"
+    assert "deferred to next release index" not in "\n".join(by_name["C. Runtime dependency completeness"].messages)
+    assert "deferred to next release index" not in "\n".join(by_name["F. Production payload contract completeness"].messages)
+
+    # Removing STEMwerk_Source_State.lua from the snapshot index must fail C and F strictly.
+    stripped = dev_index.read_text(encoding="utf-8").replace("STEMwerk_Source_State.lua", "MISSING_DEV_FILE.lua")
+    dev_index.write_text(stripped, encoding="utf-8")
+    sections_stripped, fail_stripped = release_gate.run_check(release_gate.ROOT, index_path=dev_index)
+    assert fail_stripped >= 2
+    by_name_stripped = {s.name: s for s in sections_stripped}
+    assert by_name_stripped["C. Runtime dependency completeness"].status == "FAIL"
+    assert by_name_stripped["F. Production payload contract completeness"].status == "FAIL"
+
+
+def test_release_gate_refuses_committed_and_payload_crlf(tmp_path):
+    scripts = tmp_path / "scripts/reaper"
+    scripts.mkdir(parents=True)
+    script = scripts / "STEMwerk_Bootstrap_Linux.sh"
+    script.write_bytes(b"#!/bin/sh\r\n")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "core.autocrlf=false",
+                    "add", str(script)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=Test",
+                    "-c", "user.email=test@example.invalid", "commit", "-qm", "CRLF fixture"], check=True)
+    section = release_gate.check_shell_payload(tmp_path)
+    assert section.status == "FAIL"
+    assert any("committed" in msg and script.name in msg for msg in section.messages)
+    assert any("payload" in msg and script.name in msg for msg in section.messages)
+
+
+def test_packaging_refuses_crlf_export_of_lf_source(tmp_path):
+    scripts = tmp_path / "source/scripts/reaper"
+    scripts.mkdir(parents=True)
+    package = tmp_path / "package"
+    package.mkdir()
+    name = "STEMwerk_Bootstrap_Linux.sh"
+    (scripts / name).write_bytes(b"#!/bin/sh\n")
+    (package / name).write_bytes(b"#!/bin/sh\r\n")
+
+    assert release_gate.check_shell_payload(tmp_path / "source", package).status == "FAIL"
+    (package / name).write_bytes((scripts / name).read_bytes())
+    assert release_gate.check_shell_payload(tmp_path / "source", package).status == "PASS"

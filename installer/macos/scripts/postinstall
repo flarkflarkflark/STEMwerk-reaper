@@ -38,6 +38,78 @@ fi
 REAPER_SCRIPTS_DIR="$HOME_DIR/Library/Application Support/REAPER/Scripts"
 TARGET="$REAPER_SCRIPTS_DIR/STEMwerk-reaper"
 
+RELEASES_PAGE="https://github.com/flarkflarkflark/STEMwerk-reaper/releases/latest"
+
+# --- messages (EN, NL, DE) ---
+MESSAGE_LANGUAGE="en"
+
+# The first language of the user, as chosen in System Settings.
+choose_language() {
+  local first
+  first="$(sudo -u "$CONSOLE_USER" defaults read -g AppleLanguages 2>/dev/null | grep -Eo '[a-z]{2}' | head -1 || true)"
+  case "$first" in nl|de) MESSAGE_LANGUAGE="$first" ;; *) MESSAGE_LANGUAGE="en" ;; esac
+}
+
+message() {
+  case "$MESSAGE_LANGUAGE:$1" in
+    en:installed) printf '%s' 'STEMwerk is installed.
+
+"Open REAPER" adds the STEMwerk toolbar. Setup then shows what still has to be downloaded.' ;;
+    nl:installed) printf '%s' 'STEMwerk is geïnstalleerd.
+
+"Open REAPER" voegt de STEMwerk-werkbalk toe. Setup laat daarna zien wat er nog gedownload moet worden.' ;;
+    de:installed) printf '%s' 'STEMwerk ist installiert.
+
+"REAPER öffnen" fügt die STEMwerk-Werkzeugleiste hinzu. Setup zeigt danach, was noch heruntergeladen werden muss.' ;;
+    en:reaper_is_open) printf '%s' 'REAPER is open now. Save your project and quit REAPER before you click.' ;;
+    nl:reaper_is_open) printf '%s' 'REAPER staat nu open. Sla je project op en sluit REAPER voordat je klikt.' ;;
+    de:reaper_is_open) printf '%s' 'REAPER ist gerade geöffnet. Speichere dein Projekt und beende REAPER, bevor du klickst.' ;;
+    en:no_reaper) printf '%s' 'STEMwerk is installed, but REAPER was not found in Applications.
+
+In REAPER, open the Action List, choose New action > Load ReaScript, and pick STEMwerk_Setup_Toolbar.lua in the folder that opens now.' ;;
+    nl:no_reaper) printf '%s' 'STEMwerk is geïnstalleerd, maar REAPER staat niet bij de programma’s.
+
+Open in REAPER de Action List, kies New action > Load ReaScript en neem STEMwerk_Setup_Toolbar.lua in de map die nu opengaat.' ;;
+    de:no_reaper) printf '%s' 'STEMwerk ist installiert, aber REAPER wurde nicht unter Programme gefunden.
+
+Öffne in REAPER die Action List, wähle New action > Load ReaScript und nimm STEMwerk_Setup_Toolbar.lua in dem Ordner, der jetzt geöffnet wird.' ;;
+    en:wrong_package) printf '%s' 'This is the small package, but your STEMwerk came from the complete one. Nothing was changed.
+
+Please take the package with "bundled-apple-silicon" in its name. The installer now says that it failed; that is right.' ;;
+    nl:wrong_package) printf '%s' 'Dit is het kleine pakket, maar jouw STEMwerk komt uit het complete. Er is niets veranderd.
+
+Neem het pakket met "bundled-apple-silicon" in de naam. De installer zegt nu dat het mislukt is; dat klopt.' ;;
+    de:wrong_package) printf '%s' 'Dies ist das kleine Paket, dein STEMwerk stammt aber aus dem vollständigen. Es wurde nichts geändert.
+
+Nimm bitte das Paket mit "bundled-apple-silicon" im Namen. Das Installationsprogramm meldet jetzt einen Fehler; das ist richtig so.' ;;
+    en:open_reaper) printf '%s' 'Open REAPER' ;;
+    nl:open_reaper) printf '%s' 'Open REAPER' ;;
+    de:open_reaper) printf '%s' 'REAPER öffnen' ;;
+    en:later) printf '%s' 'Later' ;;
+    nl:later) printf '%s' 'Later' ;;
+    de:later) printf '%s' 'Später' ;;
+    en:download_page) printf '%s' 'Download page' ;;
+    nl:download_page) printf '%s' 'Downloadpagina' ;;
+    de:download_page) printf '%s' 'Download-Seite' ;;
+    en:close) printf '%s' 'Close' ;;
+    nl:close) printf '%s' 'Sluiten' ;;
+    de:close) printf '%s' 'Schließen' ;;
+  esac
+}
+
+# ask TEXT DEFAULT_BUTTON [OTHER_BUTTON]: prints the button that was clicked.
+ask() {
+  sudo -u "$CONSOLE_USER" env LC_ALL=en_US.UTF-8 osascript - "$@" 2>/dev/null <<'APPLESCRIPT' || true
+on run argv
+  set theButtons to {item 2 of argv}
+  if (count of argv) > 2 then set theButtons to {item 3 of argv, item 2 of argv}
+  set theAnswer to display dialog (item 1 of argv) with title "STEMwerk" buttons theButtons default button (count of theButtons)
+  return button returned of theAnswer
+end run
+APPLESCRIPT
+}
+# --- end of messages ---
+
 mkdir -p "$REAPER_SCRIPTS_DIR"
 
 # D4: refuse to wipe an existing full (bundled) installation. This online/thin package
@@ -52,7 +124,10 @@ if [[ -f "$TARGET/_bundled/macos/apple-silicon/manifest.json" ]] && \
   echo "or remove the bundled payload first if you want to switch to the online variant:"
   echo "  rm -rf \"$TARGET/_bundled\""
   if [[ "$TEST_MODE" != "yes" ]] && command -v osascript >/dev/null 2>&1; then
-    sudo -u "$CONSOLE_USER" osascript -e 'display dialog "An existing full (bundled) STEMwerk installation was found. This online installer would remove its runtime payload, so the install has been stopped.\n\nInstall the full macOS Apple Silicon installer instead, or remove the existing _bundled folder first if you want to switch to the online variant." with title "STEMwerk Installer" buttons {"OK"}' >/dev/null 2>&1 || true
+    choose_language
+    if [[ "$(ask "$(message wrong_package)" "$(message download_page)" "$(message close)")" == "$(message download_page)" ]]; then
+      sudo -u "$CONSOLE_USER" open "$RELEASES_PAGE" >/dev/null 2>&1 || true
+    fi
   fi
   exit 1
 fi
@@ -70,12 +145,24 @@ if [[ "$TEST_MODE" == "yes" ]]; then
   exit 0
 fi
 
-# Best-effort: reveal folder in Finder for convenience (won't fail CI if no GUI).
-if command -v open >/dev/null 2>&1; then
+command -v osascript >/dev/null 2>&1 || exit 0
+choose_language
+REAPER_APP=""
+for app in "/Applications/REAPER.app" "$HOME_DIR/Applications/REAPER.app"; do
+  if [[ -z "$REAPER_APP" && -d "$app" ]]; then REAPER_APP="$app"; fi
+done
+
+if [[ -z "$REAPER_APP" ]]; then
+  # A portable REAPER, or none yet: show the folder, because the message names a file in it.
+  ask "$(message no_reaper)" "$(message close)" >/dev/null
   sudo -u "$CONSOLE_USER" open "$TARGET" >/dev/null 2>&1 || true
+  exit 0
 fi
 
-if command -v osascript >/dev/null 2>&1; then
-  sudo -u "$CONSOLE_USER" osascript -e 'display dialog "STEMwerk is installed. Open REAPER and run STEMwerk-SETUP.lua before using STEMwerk.lua." with title "STEMwerk Installer" buttons {"OK"}' >/dev/null 2>&1 || true
+# A REAPER that is already open does not run the script it is given.
+text="$(message installed)"
+if pgrep -x REAPER >/dev/null 2>&1; then text="$text"$'\n\n'"$(message reaper_is_open)"; fi
+if [[ "$(ask "$text" "$(message open_reaper)" "$(message later)")" == "$(message open_reaper)" ]]; then
+  sudo -u "$CONSOLE_USER" open -a "$REAPER_APP" --args "$TARGET/STEMwerk_Setup_Toolbar.lua" >/dev/null 2>&1 || true
 fi
-
+exit 0

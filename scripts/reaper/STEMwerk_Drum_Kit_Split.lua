@@ -1,8 +1,8 @@
--- @description Stemwerk: Drum Kit Split
+-- @description Stemwerk: Kit Split
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.3.1.3
+-- @version 2.4.0.0
 -- @changelog
---   Quick preset: direct drum kit split.
+--   Takes the drums out of a mix and splits them into six parts.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
 
 local EXT_SECTION = "STEMwerk"

@@ -21,6 +21,17 @@
   #error STEMWERK_VERSION is not set and VERSION could not be read.
 #endif
 
+; Test versions for others carry a visible label, for example /DReleaseLabel=RC1.
+; The numeric version stays the same, so the final release installs over them.
+#ifndef ReleaseLabel
+  #define ReleaseLabel GetEnv('STEMWERK_RELEASE_LABEL')
+#endif
+#if ReleaseLabel == ""
+  #define MyDisplayVersion MyAppVersion
+#else
+  #define MyDisplayVersion MyAppVersion + " " + ReleaseLabel
+#endif
+
 ; The installer build timestamp is authoritative when no release date is supplied.
 #define MyBuildDate GetEnv('STEMWERK_BUILD_DATE')
 #if MyBuildDate == ""
@@ -34,6 +45,15 @@
 #define WheelPayloadSubdir GetEnv('STEMWERK_WHEEL_PAYLOAD_SUBDIR')
 #define DrumsepWheelPayloadSubdir GetEnv('STEMWERK_DRUMSEP_WHEEL_PAYLOAD_SUBDIR')
 #define DrumsepModelPayloadSubdir GetEnv('STEMWERK_DRUMSEP_MODEL_PAYLOAD_SUBDIR')
+#include "STEMwerk_Bundled_Model_Files.iss"
+
+; A build that only plays the pages, for checking how they look. Off unless
+; ISCC is given /DStemwerkPreview, and never part of a release build.
+#ifdef StemwerkPreview
+  #if BundleRuntime == "1"
+    #error The preview define cannot be used in a bundled release build.
+  #endif
+#endif
 
 ; Both build flavors run the same post-copy bootstrap (venv creation, pip
 ; installs, DrumSep runtime setup) after file copy; ExtraDiskSpaceRequired
@@ -53,10 +73,16 @@
 #endif
 
 [Setup]
+#ifdef StemwerkPreview
+AppId={{5E0B7C11-3C2F-4C55-9B1E-0F6A2D9C7E10}
+Uninstallable=no
+CreateUninstallRegKey=no
+#else
 AppId={{9A6BDA0D-6A2A-4B36-9C3B-1D4C77E5D0A3}
+#endif
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-AppVerName={#MyAppName} v{#MyAppVersion}
+AppVerName={#MyAppName} v{#MyDisplayVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
@@ -85,14 +111,24 @@ WizardSmallImageFileDynamicDark=..\assets\stemwerk.png
 DefaultDirName={userappdata}\REAPER\Scripts\STEMwerk-reaper
 DefaultGroupName=STEMwerk
 DisableProgramGroupPage=yes
+; The target follows the REAPER resource folder page (see STEMwerk_Wizard_Components.iss).
+DisableDirPage=yes
 OutputDir=dist
+#ifdef StemwerkPreview
+OutputBaseFilename=STEMwerk-Setup-PREVIEW
+#else
 OutputBaseFilename=STEMwerk-Setup-{#MyAppVersion}{#OutputSuffix}
+#endif
 Compression=lzma
 SolidCompression=yes
 ; modern dynamic: Inno's own native look, light or dark following the Windows
 ; app theme (read once at Setup startup). No custom skin: [Code] only colours
 ; the brand letters and step bars, theme-aware via IsDarkInstallMode.
+#ifdef PreviewStyle
+WizardStyle=modern {#PreviewStyle}
+#else
 WizardStyle=modern dynamic
+#endif
 ; Keep Inno's standard 120% size in both directions. The Finished page uses
 ; compact status rows and single-line path fields, so it does not need the
 ; earlier 150% width; long resolved paths remain selectable in their fields.
@@ -106,12 +142,23 @@ PrivilegesRequired=lowest
 ; else.
 UsePreviousTasks=no
 RestartIfNeededByRun=no
+SetupLogging=yes
 DisableWelcomePage=no
 LicenseFile=STEMwerk_License_Agreement.txt
 ShowLanguageDialog=auto
 LanguageDetectionMethod=uilanguage
 UsePreviousLanguage=yes
 ExtraDiskSpaceRequired={#ExtraDiskSpaceRequiredBytes}
+; Up to 2.3.1.3 the uninstaller removed all of {localappdata}\STEMwerk, models
+; included. Appending to the old uninstall log (the default) would keep that
+; entry alive after an upgrade, so the log is replaced instead.
+UninstallLogMode=overwrite
+
+; The preview imitates a larger display scaling with a larger dialog font.
+#ifdef PreviewFontSize
+[LangOptions]
+DialogFontSize={#PreviewFontSize}
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -135,15 +182,45 @@ german.RunOpenLog=Setup-Log öffnen
 Name: "cleanup_runtime"; Description: "{cm:TaskCleanupRuntime}"; Flags: unchecked
 
 [InstallDelete]
-; {app} is the fully STEMwerk-owned REAPER Scripts\STEMwerk-reaper root.
-; Replace its contents before staging so upgrades cannot retain files that are
-; absent from the current Windows payload manifest. Runtime/models live under
-; {localappdata}\STEMwerk and are deliberately outside this cleanup boundary.
-Type: filesandordirs; Name: "{app}\*"
+#ifndef StemwerkPreview
+; Replace STEMwerk-owned items only, so upgrades cannot retain files that are
+; absent from the current payload, while unrelated files in a folder chosen
+; with /DIR= are never touched. Runtime and models live outside {app}.
+Type: filesandordirs; Name: "{app}\_internal"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\_bundled"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\__pycache__"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\assets"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\constraints"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\i18n"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\vendor"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.lua"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.ps1"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.sh"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.py"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.md"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\STEMwerk*.txt"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\audio_separator_process.py"; Check: IsOwnedAppDir
+Type: files; Name: "{app}\BUILD_INFO"; Check: IsOwnedAppDir
+
+#endif
 
 [Files]
+; Keep these first: with solid compression Setup unpacks everything in front of a file
+; before it can use that file.
+; Run by Setup before anything is installed; not part of the installation.
+Source: "STEMwerk_Detect_Gpu.ps1"; Flags: dontcopy
+Source: "STEMwerk_Setup_Support.ps1"; Flags: dontcopy
+; Also unpacked before the installation, for the Visual C++ check.
+Source: "..\..\scripts\reaper\STEMwerk_Bootstrap_Windows.ps1"; Flags: dontcopy
+
+#ifndef StemwerkPreview
 ; Platform-aware allowlist for the normal Windows payload.
 #include "STEMwerk_Windows_Payload.iss"
+#if FileExists('payload\BUILD_INFO')
+Source: "payload\BUILD_INFO"; DestDir: "{app}"; Flags: ignoreversion
+#else
+#pragma warning "payload\BUILD_INFO is missing. Run tools/generate_build_info.py first."
+#endif
 
 #if BundleRuntime == "1"
   #if FileExists('payload\python\python-3.11.8-amd64.exe')
@@ -166,9 +243,17 @@ Source: "payload\{#DrumsepWheelPayloadSubdir}\*"; DestDir: "{app}\_bundled\drums
 Source: "payload\{#DrumsepModelPayloadSubdir}\*"; DestDir: "{app}\_bundled\drumsep-models"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
 #endif
 #if ModelPayloadSubdir != ""
-Source: "payload\{#ModelPayloadSubdir}\*"; DestDir: "{localappdata}\STEMwerk\models"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
+Source: "payload\{#ModelPayloadSubdir}\*"; DestDir: "{app}\_bundled\models"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
 #endif
 #endif
+
+#endif
+#ifdef StemwerkPreview
+Source: "preview\STEMwerk_Preview_Player.ps1"; Flags: dontcopy
+Source: "preview\installer_progress_sequence.txt"; Flags: dontcopy
+#endif
+
+#ifndef StemwerkPreview
 
 ; Helpful docs
 Source: "STEMwerk_Windows_Setup_Guide.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -178,23 +263,60 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "STEMwerk_License_Agreement.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "STEMwerk_Installer_Windows.ps1"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{localappdata}\STEMwerk"
-Type: filesandordirs; Name: "{userappdata}\REAPER\Scripts\STEMwerk-reaper"
+; Only folders STEMwerk creates. Models are removed in [Code] on request and a
+; custom model folder is never touched.
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv-gpu"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv-drumsep"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv-drumsep-cuda"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv-drumsep-directml"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\.venv-drumsep-rocm"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\python"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\bin"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\ffmpeg"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\wheelcache"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\cache"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\tmp"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\temp"
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\logs"
+; Not the whole state folder: model_dir.txt records the user's model folder.
+Type: filesandordirs; Name: "{localappdata}\STEMwerk\state\provisioning_attempts"
+Type: files; Name: "{localappdata}\STEMwerk\state\*.env"
+Type: files; Name: "{localappdata}\STEMwerk\state\*.json"
+Type: files; Name: "{localappdata}\STEMwerk\state\bootstrap.guard"
+Type: files; Name: "{localappdata}\STEMwerk\state\device_probe_cache.txt"
+Type: files; Name: "{localappdata}\STEMwerk\state\main_runtime_ready_probe.txt"
+Type: files; Name: "{localappdata}\STEMwerk\state\torch_audio_probe.txt"
+Type: dirifempty; Name: "{localappdata}\STEMwerk\state"
+Type: files; Name: "{localappdata}\STEMwerk\installer\STEMwerk-Setup.exe"
+Type: dirifempty; Name: "{localappdata}\STEMwerk\installer"
+Type: dirifempty; Name: "{localappdata}\STEMwerk"
+Type: filesandordirs; Name: "{app}\_internal"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\_bundled"; Check: IsOwnedAppDir
+Type: filesandordirs; Name: "{app}\vendor"; Check: IsOwnedAppDir
+Type: dirifempty; Name: "{app}"
 Type: files; Name: "{userappdata}\REAPER\Scripts\STEMwerk.lua"
 Type: files; Name: "{userappdata}\REAPER\Scripts\STEMwerk_Drum_Kit_Split.lua"
 Type: files; Name: "{userappdata}\REAPER\Scripts\STEMwerk_Save_Support_Bundle.lua"
 
 [Icons]
+#ifndef StemwerkPreview
 Name: "{userprograms}\STEMwerk\Open install folder"; Filename: "{app}"
 Name: "{userprograms}\STEMwerk\{cm:RunOpenGuide}"; Filename: "{code:GetLocalizedGuidePath}"
 Name: "{userprograms}\STEMwerk\License agreement"; Filename: "{app}\STEMwerk_License_Agreement.txt"
 
+#endif
+
 [Run]
-Filename: "{code:GetLocalizedGuidePath}"; Description: "{cm:RunOpenGuide}"; Flags: postinstall shellexec skipifsilent; Check: IsBootstrapSucceeded
-Filename: "{sys}\notepad.exe"; Parameters: """{localappdata}\STEMwerk\logs\bootstrap.log"""; Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent unchecked
+Filename: "{sys}\notepad.exe"; Parameters: """{localappdata}\STEMwerk\logs\bootstrap.log"""; Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent unchecked nowait
+#ifdef StemwerkPreview
+Filename: "{sysnative}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\STEMwerk_Preview_Player.ps1"" -Frames ""{tmp}\installer_progress_sequence.txt"" -RuntimeBase ""{param:PREVIEWBASE}"" -Hold ""{param:PREVIEWHOLD|none}"" -Outcome {param:PREVIEWOUTCOME|ok}"; Flags: runhidden waituntilterminated
+#else
 Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -NoProfile -File ""{app}\STEMwerk_Installer_Windows.ps1""{code:GetInstallerScriptArgs}"; StatusMsg: "Preparing STEMwerk runtime..."; Flags: runhidden waituntilterminated
+#endif
 
 [Code]
 var
@@ -204,12 +326,6 @@ var
   TasksWelcomeLabel: TNewStaticText;
   TasksWelcomeSubLabel: TNewStaticText;
   LogMemo: TNewMemo;
-  StatusPrefixLabel: TNewStaticText;
-  StatusStemS: TNewStaticText;
-  StatusStemT: TNewStaticText;
-  StatusStemE: TNewStaticText;
-  StatusStemM: TNewStaticText;
-  StatusSuffixLabel: TNewStaticText;
   FinishedOutcomeLabel: TNewStaticText;
   FinishedComponentsHeading: TNewStaticText;
   FinishedSystemHeading: TNewStaticText;
@@ -224,28 +340,14 @@ var
   FinishedOpenButtons: array[0..3] of TNewButton;
   FinishedContentTop: Integer;
   FinishedContentLeft: Integer;
-  StatusDetailLabel: TNewStaticText;
-  ProgressOverlayLabel: TNewStaticText;
-  StepLabelS: TNewStaticText;
-  StepLabelT: TNewStaticText;
-  StepLabelE: TNewStaticText;
-  StepLabelM: TNewStaticText;
-  StepLabelW: TNewStaticText;
-  StepTrackS: TPanel;
-  StepTrackT: TPanel;
-  StepTrackE: TPanel;
-  StepTrackM: TPanel;
-  StepTrackW: TPanel;
-  StepFillS: TPanel;
-  StepFillT: TPanel;
-  StepFillE: TPanel;
-  StepFillM: TPanel;
-  StepFillW: TPanel;
   LogTimerId: LongInt;
   LogTimerProc: LongWord;
   LastLogText: string;
   LastProgress: Integer;
-  LastStep: Integer;
+  ProgressValues: string;
+  CancelRequested: Boolean;
+  CancelHooked: Boolean;
+  CancelAsking: Boolean;
   UninstallCleanupRuntime: Boolean;
   UninstallCleanupModels: Boolean;
   BootstrapSucceeded: Boolean;
@@ -255,6 +357,7 @@ const
   SB_BOTTOM = 7;
   EM_GETLINECOUNT = $00BA;
   EM_GETFIRSTVISIBLELINE = $00CE;
+  EM_LINESCROLL = $00B6;
 
 function SendMessage(hWnd: LongInt; Msg: LongInt; wParam: LongInt; lParam: LongInt): LongInt;
   external 'SendMessageW@user32.dll stdcall';
@@ -263,6 +366,9 @@ function SetTimer(hWnd: LongInt; nIDEvent, uElapse: LongInt; lpTimerFunc: LongWo
   external 'SetTimer@user32.dll stdcall';
 function KillTimer(hWnd, nIDEvent: LongInt): LongInt;
   external 'KillTimer@user32.dll stdcall';
+
+function EnableWindow(hWnd: HWND; bEnable: BOOL): BOOL;
+  external 'EnableWindow@user32.dll stdcall';
 
 function RGBColor(R, G, B: Byte): Integer;
 begin
@@ -281,6 +387,7 @@ begin
   if DarkPaletteColor = RGBColor(255, 100, 100) then Result := RGBColor(200, 50, 50)
   else if DarkPaletteColor = RGBColor(100, 200, 255) then Result := RGBColor(0, 115, 180)
   else if DarkPaletteColor = RGBColor(150, 100, 255) then Result := RGBColor(120, 70, 220)
+  else if DarkPaletteColor = RGBColor(168, 132, 255) then Result := RGBColor(120, 70, 220)
   else if DarkPaletteColor = RGBColor(100, 255, 150) then Result := RGBColor(20, 130, 60)
   else if DarkPaletteColor = RGBColor(255, 180, 90) then Result := RGBColor(170, 95, 0);
 end;
@@ -322,6 +429,9 @@ end;
 function GetLogPath: string;
 begin
   Result := ExpandConstant('{localappdata}\STEMwerk\logs\bootstrap.log');
+#ifdef StemwerkPreview
+  Result := ExpandConstant('{param:PREVIEWBASE}\logs\bootstrap.log');
+#endif
 end;
 
 function GetLocalizedGuidePath(Param: string): string;
@@ -346,11 +456,24 @@ end;
 function GetRuntimeBasePath: string;
 begin
   Result := ExpandConstant('{localappdata}\STEMwerk');
+#ifdef StemwerkPreview
+  Result := RemoveBackslashUnlessRoot(ExpandConstant('{param:PREVIEWBASE}'));
+#endif
 end;
 
 function GetBootstrapStatePath: string;
 begin
   Result := GetRuntimeBasePath + '\state\bootstrap.env';
+end;
+
+// The scripts write these files as UTF-8; anything that is not valid UTF-8 is read as it is.
+function DecodeText(const Raw: AnsiString): string;
+begin
+  Result := Utf8Decode(Raw);
+  if (Result = '') and (Raw <> '') then
+    Result := String(Raw);
+  if (Length(Result) > 0) and (Ord(Result[1]) = $FEFF) then
+    Delete(Result, 1, 1);
 end;
 
 function ReadBootstrapStatus: string;
@@ -365,7 +488,7 @@ begin
   Result := '';
   if not LoadStringFromFile(GetBootstrapStatePath, RawContent) then
     Exit;
-  Text := String(RawContent);
+  Text := DecodeText(RawContent);
   Marker := 'STATUS=';
   P := Pos(Marker, Text);
   if P = 0 then
@@ -377,11 +500,6 @@ begin
   if EolPos > 0 then
     Tail := Copy(Tail, 1, EolPos - 1);
   Result := Trim(Tail);
-end;
-
-function ResolveBootstrapSucceeded: Boolean;
-begin
-  Result := ReadBootstrapStatus = 'ok';
 end;
 
 // Generic reader for bootstrap.env, separate from ReadBootstrapStatus above
@@ -400,7 +518,7 @@ begin
     Exit;
   Lines := TStringList.Create;
   try
-    Lines.Text := String(RawContent);
+    Lines.Text := DecodeText(RawContent);
     Prefix := Key + '=';
     for i := 0 to Lines.Count - 1 do
     begin
@@ -421,8 +539,6 @@ var
 begin
   RuntimeBase := GetRuntimeBasePath;
 
-  if DirExists(RuntimeBase + '\state') then
-    DelTree(RuntimeBase + '\state', True, True, True);
   if DirExists(RuntimeBase + '\logs') then
     DelTree(RuntimeBase + '\logs', True, True, True);
   if DirExists(RuntimeBase + '\.venv') then
@@ -444,21 +560,6 @@ begin
 
   if RemoveModels and DirExists(RuntimeBase + '\models') then
     DelTree(RuntimeBase + '\models', True, True, True);
-end;
-
-function GetInstallerScriptArgs(Param: string): string;
-begin
-  Result := '';
-  if WizardIsTaskSelected('cleanup_runtime') then
-    Result := Result + ' -CleanRuntime';
-  #if BundleRuntime == "1"
-  Result := Result + ' -BundledRuntime';
-  #if DrumsepWheelPayloadSubdir != ""
-  #if DrumsepModelPayloadSubdir != ""
-  Result := Result + ' -OfflineBundledAllmodels';
-  #endif
-  #endif
-  #endif
 end;
 
 function LText(const EnText, NlText, DeText: string): string;
@@ -552,7 +653,43 @@ end;
 
 function VersionTag: string;
 begin
-  Result := 'v{#MyAppVersion}';
+  Result := 'v{#MyDisplayVersion}';
+end;
+
+#include "STEMwerk_Components_Generated.iss"
+#include "STEMwerk_Wizard_Components.iss"
+
+// {app} may be user-chosen with /DIR=; only clear a folder STEMwerk owns.
+function IsOwnedAppDir: Boolean;
+var
+  App: string;
+begin
+  App := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  Result := (CompareText(ExtractFileName(App), 'STEMwerk-reaper') = 0) or
+    (FileExists(App + '\STEMwerk.lua') and FileExists(App + '\_internal\STEMwerk_System.lua'));
+end;
+
+function ResolveBootstrapSucceeded: Boolean;
+begin
+  // Written by the installer script after Component Setup verified every
+  // selected component; removed before each run.
+  Result := ReadInstallerResult('STATUS') = 'ok';
+end;
+
+function GetInstallerScriptArgs(Param: string): string;
+begin
+  Result := '';
+  if WizardIsTaskSelected('cleanup_runtime') then
+    Result := Result + ' -CleanRuntime';
+  #if BundleRuntime == "1"
+  Result := Result + ' -BundledRuntime';
+  #if DrumsepWheelPayloadSubdir != ""
+  #if DrumsepModelPayloadSubdir != ""
+  Result := Result + ' -OfflineBundledAllmodels';
+  #endif
+  #endif
+  #endif
+  Result := Result + ComponentScriptArgs;
 end;
 
 procedure ApplyUnifiedWizardBranding;
@@ -585,7 +722,7 @@ begin
   begin
     if Copy(WizardForm.LicenseMemo.Lines[i], 1, Length(Prefix)) = Prefix then
     begin
-      WizardForm.LicenseMemo.Lines[i] := Prefix + '{#MyAppVersion}';
+      WizardForm.LicenseMemo.Lines[i] := Prefix + '{#MyDisplayVersion}';
       Break;
     end;
   end;
@@ -597,7 +734,7 @@ end;
 // scans the multi-GB runtime tree.
 function FinishedModelsDir: string;
 begin
-  Result := GetRuntimeBasePath + '\models';
+  Result := ChosenModelDir;
 end;
 
 function FinishedScriptsStatusText: string;
@@ -625,7 +762,7 @@ begin
   else if Source = 'existing' then
     Result := LText('Reused', 'Hergebruikt', 'Wiederverwendet')
   else if Source <> '' then
-    Result := LText('Not confirmed', 'Niet bevestigd', 'Nicht bestaetigt')
+    Result := LText('Not confirmed', 'Niet bevestigd', 'Nicht bestätigt')
   else
     Result := LText('Unknown', 'Onbekend', 'Unbekannt');
 end;
@@ -657,20 +794,35 @@ begin
   Result :=
     LText('STEMwerk setup completed.', 'STEMwerk setup voltooid.', 'STEMwerk Setup abgeschlossen.') +
     ' (' + VersionTag + ')' + #13#10 +
-    LText('- Use STEMwerk: Setup to check the runtime (Check only). If it reports a problem, re-run this STEMwerk installer to repair it.', '- Gebruik STEMwerk: Setup om de runtime te controleren (Check only). Meldt dat een probleem, voer deze STEMwerk-installer opnieuw uit om te herstellen.', '- Nutze STEMwerk: Setup, um die Runtime zu pruefen (Check only). Meldet das ein Problem, fuehre diesen STEMwerk-Installer erneut aus, um sie zu reparieren.');
+    LText('- Use STEMwerk: Setup to check the runtime (Check only). If it reports a problem, re-run this STEMwerk installer to repair it.', '- Gebruik STEMwerk: Setup om de runtime te controleren (Check only). Meldt dat een probleem, voer deze STEMwerk-installer opnieuw uit om te herstellen.', '- Nutze STEMwerk: Setup, um die Runtime zu prüfen (Check only). Meldet das ein Problem, führe diesen STEMwerk-Installer erneut aus, um sie zu reparieren.');
+end;
+
+function FailedComponentsLine: string;
+begin
+  Result := FailedComponentsText;
+  if Result <> '' then
+    Result := LText('Not ready: ', 'Niet gereed: ', 'Nicht bereit: ') + Result + #13#10 + #13#10;
 end;
 
 function BuildFinishedFailureSummaryText: string;
 begin
+  if FailureCode = 'cancelled' then
+  begin
+    Result := LText('STEMwerk setup was stopped at your request.', 'STEMwerk setup is op jouw verzoek gestopt.', 'STEMwerk Setup wurde auf deinen Wunsch abgebrochen.') +
+      ' (' + VersionTag + ')' + #13#10 + #13#10 +
+      LText('Components that were already installed are unchanged.', 'Onderdelen die al geïnstalleerd waren zijn niet veranderd.', 'Bereits installierte Komponenten wurden nicht verändert.') + #13#10 +
+      FailedComponentsLine +
+      LText('Run this STEMwerk installer again to continue.', 'Start deze STEMwerk-installer opnieuw om verder te gaan.', 'Führe diesen STEMwerk-Installer erneut aus, um fortzufahren.');
+    Exit;
+  end;
   Result :=
     LText('STEMwerk setup did not complete successfully.', 'STEMwerk setup is niet succesvol voltooid.', 'STEMwerk Setup wurde nicht erfolgreich abgeschlossen.') +
     ' (' + VersionTag + ')' + #13#10 + #13#10 +
-    LText('The STEMwerk runtime, required audio tools, and any offline model/runtime payload were not confirmed installed. Do not assume any of them are ready to use.', 'De STEMwerk-runtime, vereiste audiotools en eventuele offline model-/runtime-payload zijn niet bevestigd geinstalleerd. Ga er niet van uit dat een van deze klaar is voor gebruik.', 'Die STEMwerk-Runtime, erforderliche Audiotools und eine eventuelle Offline-Modell-/Runtime-Payload wurden nicht als installiert bestaetigt. Gehe nicht davon aus, dass eines davon einsatzbereit ist.') + #13#10 + #13#10 +
-    LText('What you can do:', 'Wat je kunt doen:', 'Was du tun kannst:') + #13#10 +
-    LText('- Check the setup log for the specific failure reason.', '- Controleer het setup-log voor de exacte foutreden.', '- Pruefe das Setup-Log auf den genauen Fehlergrund.') + #13#10 +
-    LText('- Re-run this STEMwerk installer to try again.', '- Voer deze STEMwerk-installer opnieuw uit om het nogmaals te proberen.', '- Fuehre diesen STEMwerk-Installer erneut aus, um es erneut zu versuchen.') + #13#10 + #13#10 +
-    LText('Setup log:', 'Setup-log:', 'Setup-Log:') + #13#10 +
-    '  ' + GetLogPath;
+    FailureCauseText + #13#10 + #13#10 +
+    FailedComponentsLine +
+    LText('Run this STEMwerk installer again to try again. The setup log has the details.',
+      'Voer deze STEMwerk-installer opnieuw uit om het nogmaals te proberen. Het setup-log heeft de details.',
+      'Führe diesen STEMwerk-Installer erneut aus. Das Setup-Log enthält die Details.');
 end;
 
 function BuildFinishedSummaryText: string;
@@ -696,201 +848,6 @@ begin
       Exit;
     end;
   end;
-end;
-
-function DefaultStatusDetailText: string;
-begin
-  Result := LText(
-    'First-time setup can take several minutes.',
-    'De eerste setup kan enkele minuten duren.',
-    'Die erste Einrichtung kann mehrere Minuten dauern.') + #13#10 +
-    LText(
-      'STEMwerk prepares the runtime, creates the Python environment, checks FFmpeg, and installs the core packages.',
-      'STEMwerk bereidt de runtime voor, maakt de Python-omgeving aan, controleert FFmpeg, installeert kernpakketten en rondt Drum Kit offline-assets af.',
-      'STEMwerk bereitet die Runtime vor, erstellt die Python-Umgebung, prueft FFmpeg, installiert Kernpakete und richtet Drum-Kit-Offline-Assets ein.');
-end;
-
-function ExtractingStatusDetailText: string;
-begin
-  Result := LText(
-    'Extracting installer components.',
-    'Installercomponenten worden uitgepakt.',
-    'Installer-Komponenten werden entpackt.') + #13#10 +
-    LText(
-      'This can take a few minutes on slower disks.',
-      'Dit kan enkele minuten duren op tragere schijven.',
-      'Dies kann auf langsameren Laufwerken einige Minuten dauern.');
-end;
-
-function ExtractStatusDetail(const Text: string): string;
-var
-  Marker: string;
-  P: Integer;
-  Tail: string;
-  EolPos: Integer;
-begin
-  Result := '';
-  Marker := 'STEMWERK_STATUS detail=';
-  P := FindLastPos(Marker, Text);
-  if P = 0 then
-    Exit;
-  Tail := Copy(Text, P + Length(Marker), Length(Text));
-  EolPos := Pos(#13, Tail);
-  if EolPos = 0 then
-    EolPos := Pos(#10, Tail);
-  if EolPos > 0 then
-    Tail := Copy(Tail, 1, EolPos - 1);
-  Result := Trim(Tail);
-end;
-
-function LocalizeStatusDetail(const Detail: string): string;
-var
-  Prefix, Suffix, PolicyValue: string;
-begin
-  Result := Detail;
-  if Detail = '' then
-    Exit;
-
-  if Detail = 'Applying requested pre-setup cleanup.' then
-    Result := LText(
-      'Applying requested pre-setup cleanup.',
-      'Gevraagde opschoning voor de setup wordt toegepast.',
-      'Angeforderte Vorab-Bereinigung wird angewendet.')
-  else if Detail = 'Removed previous runtime state/logs/venv/cache folders.' then
-    Result := LText(
-      'Removed previous runtime state/logs/venv/cache folders.',
-      'Vorige runtime state/logs/venv/cache-mappen verwijderd.',
-      'Vorherige Runtime-Status/Logs/venv/Cache-Ordner entfernt.')
-  else if Detail = 'Keeping existing runtime cache and model folders.' then
-    Result := LText(
-      'Keeping existing runtime cache and model folders.',
-      'Bestaande runtime-cache en modelmappen blijven behouden.',
-      'Bestehender Runtime-Cache und Modellordner werden beibehalten.')
-  else if Detail = 'Installing audio-separator into the venv. This can take several minutes on slower systems or VMs.' then
-    Result := LText(
-      'Installing audio-separator into the venv. This can take several minutes on slower systems or VMs.',
-      'Audio-separator wordt in de venv geinstalleerd. Dit kan enkele minuten duren op tragere systemen of VM''s.',
-      'Audio-separator wird in die venv installiert. Das kann auf langsameren Systemen oder VMs einige Minuten dauern.')
-  else if Detail = 'Installing audio-separator into the venv. Pip may still be resolving dependencies or unpacking wheels.' then
-    Result := LText(
-      'Installing audio-separator into the venv. Pip may still be resolving dependencies or unpacking wheels.',
-      'Audio-separator wordt in de venv geinstalleerd. Pip kan nog afhankelijkheden oplossen of wheels uitpakken.',
-      'Audio-separator wird in die venv installiert. Pip loest moeglicherweise noch Abhaengigkeiten auf oder entpackt Wheels.')
-  else if Detail = 'Installing DirectML runtime packages (torch-directml and onnxruntime-directml).' then
-    Result := LText(
-      'Installing DirectML runtime packages (torch-directml and onnxruntime-directml).',
-      'DirectML-runtimepakketten worden geinstalleerd (torch-directml en onnxruntime-directml).',
-      'DirectML-Runtimepakete werden installiert (torch-directml und onnxruntime-directml).')
-  else if Detail = 'Installing CUDA-enabled PyTorch packages into the venv.' then
-    Result := LText(
-      'Installing CUDA-enabled PyTorch packages into the venv.',
-      'CUDA-geschikte PyTorch-pakketten worden in de venv geinstalleerd.',
-      'CUDA-faehige PyTorch-Pakete werden in die venv installiert.')
-  else if Detail = 'Installing the ONNX Runtime package required by the separator backend.' then
-    Result := LText(
-      'Installing the ONNX Runtime package required by the separator backend.',
-      'Het ONNX Runtime-pakket dat nodig is voor de separator-backend wordt geinstalleerd.',
-      'Das fuer das Separator-Backend benoetigte ONNX-Runtime-Paket wird installiert.')
-  else if Detail = 'Installing the bundled stemwerk-core package into the Python environment.' then
-    Result := LText(
-      'Installing the bundled stemwerk-core package into the Python environment.',
-      'Het meegeleverde stemwerk-core-pakket wordt in de Python-omgeving geinstalleerd.',
-      'Das gebuendelte stemwerk-core-Paket wird in die Python-Umgebung installiert.')
-  else if Detail = 'Creating the Python virtual environment used by STEMwerk.' then
-    Result := LText(
-      'Creating the Python virtual environment used by STEMwerk.',
-      'De door STEMwerk gebruikte Python-virtualenv wordt aangemaakt.',
-      'Die von STEMwerk verwendete Python-virtuelle Umgebung wird erstellt.')
-  else if Detail = 'Installing Python for the STEMwerk runtime.' then
-    Result := LText(
-      'Installing Python for the STEMwerk runtime.',
-      'Python voor de STEMwerk-runtime wordt geinstalleerd.',
-      'Python fuer die STEMwerk-Runtime wird installiert.')
-  else if Detail = 'Installing bundled FFmpeg...' then
-    Result := LText(
-      'Installing bundled FFmpeg...',
-      'Meegeleverde FFmpeg wordt geinstalleerd...',
-      'Gebuendeltes FFmpeg wird installiert...')
-  else if Detail = 'Extracting bundled FFmpeg...' then
-    Result := LText(
-      'Extracting bundled FFmpeg...',
-      'Meegeleverde FFmpeg wordt uitgepakt...',
-      'Gebuendeltes FFmpeg wird entpackt...')
-  else if Detail = 'Downloading FFmpeg...' then
-    Result := LText(
-      'Downloading FFmpeg...',
-      'FFmpeg wordt gedownload...',
-      'FFmpeg wird heruntergeladen...')
-  else if Detail = 'Extracting FFmpeg...' then
-    Result := LText(
-      'Extracting FFmpeg...',
-      'FFmpeg wordt uitgepakt...',
-      'FFmpeg wird entpackt...')
-  else if Detail = 'FFmpeg already installed' then
-    Result := LText(
-      'FFmpeg already installed',
-      'FFmpeg is al geinstalleerd',
-      'FFmpeg ist bereits installiert')
-  else if Detail = 'Preparing Drum Kit separation runtime and offline models. This can take several minutes...' then
-    Result := LText(
-      'Preparing Drum Kit separation runtime and offline models. This can take several minutes...',
-      'Drum Kit-separatieruntime en offline modellen worden voorbereid. Dit kan enkele minuten duren...',
-      'Drum-Kit-Separator-Runtime und Offline-Modelle werden vorbereitet. Das kann mehrere Minuten dauern...')
-  else if Detail = 'Calculating installed size...' then
-    Result := LText(
-      'Calculating installed size...',
-      'Installatiegrootte wordt berekend...',
-      'Installierte Groesse wird berechnet...')
-  else if Detail = 'Installing separator runtime packages.' then
-    Result := LText(
-      'Installing separator runtime packages.',
-      'Separator-runtimepakketten worden geinstalleerd.',
-      'Separator-Runtimepakete werden installiert.')
-  else if Detail = 'samplerate dependency is missing. Attempting automatic repair.' then
-    Result := LText(
-      'samplerate dependency is missing. Attempting automatic repair.',
-      'De samplerate-afhankelijkheid ontbreekt. Automatisch herstel wordt geprobeerd.',
-      'Die samplerate-Abhaengigkeit fehlt. Automatische Reparatur wird versucht.')
-  else if Detail = 'samplerate is still missing. Separation may fail for some models; check bootstrap.log for details.' then
-    Result := LText(
-      'samplerate is still missing. Separation may fail for some models; check bootstrap.log for details.',
-      'samplerate ontbreekt nog steeds. Separatie kan voor sommige modellen mislukken; zie bootstrap.log voor details.',
-      'samplerate fehlt weiterhin. Die Separation kann bei einigen Modellen fehlschlagen; siehe bootstrap.log fuer Details.')
-  else
-  begin
-    Prefix := 'PowerShell policy is restrictive (';
-    Suffix := '). Manual script runs may need CurrentUser RemoteSigned.';
-    if (Pos(Prefix, Detail) = 1) and
-       (Length(Detail) > Length(Prefix) + Length(Suffix)) and
-       (Copy(Detail, Length(Detail) - Length(Suffix) + 1, Length(Suffix)) = Suffix) then
-    begin
-      PolicyValue := Copy(Detail, Length(Prefix) + 1,
-        Length(Detail) - Length(Prefix) - Length(Suffix));
-      Result := LText(
-        'PowerShell policy is restrictive (' + PolicyValue + '). Manual script runs may need CurrentUser RemoteSigned.',
-        'PowerShell-beleid is restrictief (' + PolicyValue + '). Voor handmatige script-runs is mogelijk CurrentUser RemoteSigned nodig.',
-        'PowerShell-Richtlinie ist restriktiv (' + PolicyValue + '). Fuer manuelle Skriptstarts kann CurrentUser RemoteSigned noetig sein.');
-    end;
-  end;
-end;
-
-function SanitizeStatusUiText(const S: string): string;
-var
-  i: Integer;
-  Ch: Char;
-begin
-  Result := '';
-  for i := 1 to Length(S) do
-  begin
-    Ch := S[i];
-    if (Ch = #9) or (Ch = #10) or (Ch = #13) then
-      Result := Result + Ch
-    else if (Ord(Ch) >= 32) and (Ord(Ch) <> 127) then
-      Result := Result + Ch;
-  end;
-  Result := Trim(Result);
-  if (Result = '?') or (Result = '??') then
-    Result := '';
 end;
 
 function FilterVisibleLogText(const Text: string): string;
@@ -936,105 +893,51 @@ begin
   end;
 end;
 
-function ExtractBootstrapProgress(const Text: string): Integer;
+// STEMwerk_Installer_Windows.ps1 writes one KEY=value file for this page. The
+// bars, the text and the log lines all come from the same moment there.
+function ProgressValue(const Key: string): string;
 var
-  UpperText: string;
+  P: Integer;
+  Tail: string;
 begin
-  Result := -1;
-  UpperText := Uppercase(Text);
-  if FindLastPos('BOOTSTRAP COMPLETE', UpperText) > 0 then Result := 100
-  else if (FindLastPos('[5/5]', Text) > 0) or (FindLastPos('STEP 5/5', UpperText) > 0) then Result := 88
-  else if (FindLastPos('[4/5]', Text) > 0) or (FindLastPos('STEP 4/5', UpperText) > 0) then Result := 70
-  else if (FindLastPos('[3/5]', Text) > 0) or (FindLastPos('STEP 3/5', UpperText) > 0) then Result := 52
-  else if (FindLastPos('[2/5]', Text) > 0) or (FindLastPos('STEP 2/5', UpperText) > 0) then Result := 34
-  else if (FindLastPos('[1/5]', Text) > 0) or (FindLastPos('STEP 1/5', UpperText) > 0) then Result := 18;
+  Result := '';
+  P := Pos(#10 + Key + '=', ProgressValues);
+  if P = 0 then
+    Exit;
+  Tail := Copy(ProgressValues, P + Length(Key) + 2, MaxInt);
+  P := Pos(#10, Tail);
+  if P > 0 then
+    Tail := Copy(Tail, 1, P - 1);
+  Result := Trim(Tail);
 end;
 
-function ExtractBootstrapStep(const Text: string): Integer;
-begin
-  Result := 0;
-  if (FindLastPos('[5/5]', Text) > 0) or (FindLastPos('STEP 5/5', Uppercase(Text)) > 0) then Result := 5
-  else if (FindLastPos('[4/5]', Text) > 0) or (FindLastPos('STEP 4/5', Uppercase(Text)) > 0) then Result := 4
-  else if (FindLastPos('[3/5]', Text) > 0) or (FindLastPos('STEP 3/5', Uppercase(Text)) > 0) then Result := 3
-  else if (FindLastPos('[2/5]', Text) > 0) or (FindLastPos('STEP 2/5', Uppercase(Text)) > 0) then Result := 2
-  else if (FindLastPos('[1/5]', Text) > 0) or (FindLastPos('STEP 1/5', Uppercase(Text)) > 0) then Result := 1;
-end;
-
-procedure SetStepLabelState(L: TNewStaticText; Active: Boolean; BaseColor: Integer);
-begin
-  if L = nil then Exit;
-  if Active then
-  begin
-    L.Font.Style := [fsBold];
-    ApplyBrandTextColor(L, BaseColor);
-  end
-  else
-  begin
-    L.Font.Style := [];
-    // Deliberately dimmed "not yet / done" state, so it needs a colour that
-    // reads on both styles (>= 4.7:1), not the style's full text colour.
-    if not HighContrastActive then
-    begin
-      L.StyleElements := L.StyleElements - [seFont];
-      if IsDarkInstallMode then
-        L.Font.Color := RGBColor(150, 150, 150)
-      else
-        L.Font.Color := RGBColor(110, 110, 110);
-    end;
-  end;
-end;
-
-procedure SetStepBarState(TrackPanel, FillPanel: TPanel; Step, ActiveStep, FillColor: Integer);
+procedure ReadProgressFile;
 var
-  TargetWidth: Integer;
+  Raw: AnsiString;
+  Text: string;
 begin
-  if (TrackPanel = nil) or (FillPanel = nil) then Exit;
-  // Painted bars, not text: seClient is dropped so the dark style keeps the
-  // colours; the empty track follows the style's lightness, and every fill
-  // stays >= 3.4:1 against its track on both styles.
-  TrackPanel.StyleElements := TrackPanel.StyleElements - [seClient];
-  FillPanel.StyleElements := FillPanel.StyleElements - [seClient];
-  if IsDarkInstallMode then
-    TrackPanel.Color := RGBColor(48, 48, 48)
-  else
-    TrackPanel.Color := RGBColor(232, 232, 232);
-  FillPanel.Color := BrandTextColor(FillColor);
-  if (ActiveStep > 0) and (Step < ActiveStep) then
-    TargetWidth := TrackPanel.Width
-  else if Step = ActiveStep then
-    TargetWidth := (TrackPanel.Width * 55) div 100
-  else
-    TargetWidth := 0;
-  FillPanel.Width := TargetWidth;
-  FillPanel.Visible := TargetWidth > 0;
+  if not LoadStringFromFile(GetRuntimeBasePath + '\logs\installer_progress.env', Raw) then
+    Exit;
+  Text := DecodeText(Raw);
+  StringChangeEx(Text, #13, '', True);
+  if Text <> '' then
+    ProgressValues := #10 + Text;
 end;
 
-procedure UpdateStepLegend(const Text: string);
-var
-  Step: Integer;
+function ProgressStage: Integer;
 begin
-  Step := ExtractBootstrapStep(Text);
-  if Step > 0 then
-    LastStep := Step
-  else
-    Step := LastStep;
-  SetStepLabelState(StepLabelS, Step = 1, RGBColor(255, 100, 100));
-  SetStepLabelState(StepLabelT, Step = 2, RGBColor(100, 200, 255));
-  SetStepLabelState(StepLabelE, Step = 3, RGBColor(150, 100, 255));
-  SetStepLabelState(StepLabelM, Step = 4, RGBColor(100, 255, 150));
-  SetStepLabelState(StepLabelW, Step = 5, RGBColor(255, 180, 90));
-  SetStepBarState(StepTrackS, StepFillS, 1, Step, RGBColor(255, 100, 100));
-  SetStepBarState(StepTrackT, StepFillT, 2, Step, RGBColor(100, 200, 255));
-  SetStepBarState(StepTrackE, StepFillE, 3, Step, RGBColor(150, 100, 255));
-  SetStepBarState(StepTrackM, StepFillM, 4, Step, RGBColor(100, 255, 150));
-  SetStepBarState(StepTrackW, StepFillW, 5, Step, RGBColor(255, 180, 90));
+  Result := StrToIntDef(ProgressValue('STAGE'), 0);
 end;
+
+#include "STEMwerk_Setup_Page.iss"
 
 procedure UpdateProgressGauge(const Text: string);
 var
   P: Integer;
 begin
-  P := ExtractBootstrapProgress(Text);
+  P := StrToIntDef(ProgressValue('PERCENT'), -1);
+  if FindLastPos('BOOTSTRAP COMPLETE', Uppercase(Text)) > 0 then
+    P := 100;
   if P < 0 then Exit;
   if P <> LastProgress then
   begin
@@ -1044,31 +947,57 @@ begin
   end;
 end;
 
-procedure UpdateProgressOverlay(WaitingForBootstrap: Boolean);
-var
-  CaptionText: string;
+// The last step only measures, except for the graphics card check, which may be skipped.
+function CanCancelNow: Boolean;
 begin
-  if ProgressOverlayLabel = nil then Exit;
-  if WaitingForBootstrap then
-    CaptionText := LText(
-      'Extracting installer components...',
-      'Installercomponenten worden uitgepakt...',
-      'Installer-Komponenten werden entpackt...')
-  else
-    CaptionText := '';
+  Result := (ProgressStage < 4) or (ProgressValue('ACTIVITY') = 'gpu_check');
+end;
 
-  if CaptionText = '' then
-  begin
-    ProgressOverlayLabel.Visible := False;
+procedure InstallCancelClick(Sender: TObject);
+var
+  Answer: Integer;
+  Question: string;
+begin
+  if CancelAsking or CancelRequested or not CanCancelNow then
     Exit;
-  end;
+  // The page keeps updating behind the question. This stops a second click.
+  CancelAsking := True;
+  if ProgressStage >= 4 then
+    Question := LText(
+       'Skip the graphics card check?' + #13#10 + #13#10 + 'STEMwerk is installed. The first processing in REAPER then does this check.',
+       'De videokaartcontrole overslaan?' + #13#10 + #13#10 + 'STEMwerk is geïnstalleerd. De eerste verwerking in REAPER doet de controle dan.',
+       'Die Prüfung der Grafikkarte überspringen?' + #13#10 + #13#10 + 'STEMwerk ist installiert. Die erste Verarbeitung in REAPER führt die Prüfung dann aus.')
+  else
+    Question := LText(
+       'Stop the installation?' + #13#10 + #13#10 + 'Components that are already installed stay as they are. Unfinished downloads are removed. A software installation that is running is finished first. Run Setup again to continue.',
+       'De installatie stoppen?' + #13#10 + #13#10 + 'Onderdelen die al geïnstalleerd zijn blijven zoals ze zijn. Onvolledige downloads worden verwijderd. Een lopende software-installatie wordt eerst afgemaakt. Start Setup opnieuw om verder te gaan.',
+       'Die Installation abbrechen?' + #13#10 + #13#10 + 'Bereits installierte Komponenten bleiben unverändert. Unvollständige Downloads werden entfernt. Eine laufende Software-Installation wird zuerst abgeschlossen. Starte Setup erneut, um fortzufahren.');
+  Answer := SuppressibleMsgBox(Question, mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO);
+  CancelAsking := False;
+  if (Answer <> IDYES) or not CanCancelNow then
+    Exit;
+  CancelRequested := True;
+  SaveStringToFile(GetRuntimeBasePath + '\state\installer_cancel.flag', 'cancel', False);
+  WizardForm.CancelButton.Enabled := False;
+  SpRender;
+end;
 
-  ProgressOverlayLabel.Caption := CaptionText;
-  ProgressOverlayLabel.Left := WizardForm.ProgressGauge.Left +
-    (WizardForm.ProgressGauge.Width - ProgressOverlayLabel.Width) div 2;
-  ProgressOverlayLabel.Top := WizardForm.ProgressGauge.Top + ScaleY(3);
-  ProgressOverlayLabel.Visible := True;
-  ProgressOverlayLabel.BringToFront;
+// Setup disables Cancel, and the whole window, while its script runs. The
+// script can stop safely, so both are offered again once it reports where it is.
+procedure OfferCancel;
+begin
+  if WizardSilent or CancelAsking or (ProgressStage = 0) then
+    Exit;
+  if not CancelHooked then
+  begin
+    CancelHooked := True;
+    WizardForm.CancelButton.OnClick := @InstallCancelClick;
+  end;
+  WizardForm.CancelButton.Visible := True;
+  WizardForm.CancelButton.Enabled := (not CancelRequested) and CanCancelNow;
+  // An enabled button in a disabled window still ignores the mouse.
+  if WizardForm.CancelButton.Enabled then
+    EnableWindow(WizardForm.Handle, True);
 end;
 
 function ReadLogTail(const FileName: string; MaxChars: Integer): string;
@@ -1079,7 +1008,7 @@ begin
   Result := '';
   if LoadStringFromFile(FileName, S) then
   begin
-    T := String(S);
+    T := DecodeText(S);
     if (MaxChars > 0) and (Length(T) > MaxChars) then
       Result := Copy(T, Length(T) - MaxChars + 1, MaxChars)
     else
@@ -1087,22 +1016,83 @@ begin
   end;
 end;
 
+// The log file stays English for support. The page shows the same step and
+// component names as the bars and the text above it.
+function LocalizedSetupLog(const Text: string): string;
+var
+  I, N: Integer;
+  Name, Id, State: string;
+begin
+  Result := Text;
+  if ActiveLanguage = 'english' then
+    Exit;
+  StringChangeEx(Result, '[1/4] Preparing', '[1/4] ' + LText('Preparing', 'Voorbereiden', 'Vorbereiten'), True);
+  StringChangeEx(Result, '[2/4] Python and FFmpeg', '[2/4] ' + LText('Python and FFmpeg', 'Python en FFmpeg', 'Python und FFmpeg'), True);
+  StringChangeEx(Result, '[3/4] Components', '[3/4] ' + LText('Components', 'Onderdelen', 'Komponenten'), True);
+  StringChangeEx(Result, '[4/4] Finishing up', '[4/4] ' + LText('Finishing up', 'Afronden', 'Abschließen'), True);
+  // The lines for the parts of a step: "[n/4] <part>: <state>".
+  for I := 0 to 8 do
+  begin
+    case I of
+      0: begin Id := 'python'; Name := 'Python'; end;
+      1: begin Id := 'ffmpeg'; Name := 'FFmpeg'; end;
+      2: begin Id := 'engine'; Name := 'Audio engine'; end;
+      3: begin Id := 'install'; Name := 'Installation'; end;
+      4: begin Id := 'gpu'; Name := 'Graphics card'; end;
+      5: begin Id := 'normal_stems'; Name := 'Stem Split'; end;
+      6: begin Id := 'drum_separation'; Name := 'Kit Split'; end;
+      7: begin Id := 'vocals_hq'; Name := 'Vocals HQ'; end;
+    else
+      begin Id := 'vocal_dereverb'; Name := 'Vocals De-Reverb'; end;
+    end;
+    for N := 0 to 4 do
+    begin
+      case N of
+        0: State := 'checking';
+        1: State := 'installing';
+        2: State := 'testing';
+        3: State := 'ready';
+      else
+        State := 'failed';
+      end;
+      StringChangeEx(Result, '] ' + Name + ': ' + State, '] ' + SpPartLabel(Id) + ': ' + Lowercase(SpStateText(State)), True);
+    end;
+  end;
+  for I := 0 to 3 do
+  begin
+    case ComponentId(I) of
+      'normal_stems': Name := 'Stem Split';
+      'drum_separation': Name := 'Kit Split';
+      'vocals_hq': Name := 'Vocals HQ';
+      'vocal_dereverb': Name := 'Vocals De-Reverb';
+    else
+      Continue;
+    end;
+    StringChangeEx(Result, '  ' + Name + ' (', '  ' + ComponentCopy(ComponentId(I)) + ' (', True);
+  end;
+  for N := 1 to 4 do
+    for I := 1 to N do
+      StringChangeEx(Result, '(' + IntToStr(I) + ' of ' + IntToStr(N) + '): ',
+        '(' + IntToStr(I) + LText(' of ', ' van ', ' von ') + IntToStr(N) + '): ', True);
+  StringChangeEx(Result, '): checking', '): ' + LText('checking', 'controleren', 'wird geprüft'), True);
+  StringChangeEx(Result, '): verifying', '): ' + LText('verifying', 'controleren of het werkt', 'Funktion wird geprüft'), True);
+  StringChangeEx(Result, '): downloading model files', '): ' + LText('downloading model files', 'modelbestanden downloaden', 'Modelldateien werden geladen'), True);
+  StringChangeEx(Result, '): copying model files from your folder', '): ' + LText('copying model files from your folder', 'modelbestanden uit jouw map kopiëren', 'Modelldateien werden aus deinem Ordner kopiert'), True);
+  StringChangeEx(Result, '): installing the software', '): ' + LText('installing the software', 'software installeren', 'Software wird installiert'), True);
+  StringChangeEx(Result, '): ready', '): ' + LText('ready', 'gereed', 'bereit'), True);
+end;
+
 procedure UpdateLogMemo;
 var
-  Path, Text, VisibleText, Detail, DetailText: string;
-  WaitingForBootstrap: Boolean;
+  Path, Text, VisibleText: string;
   WasAtBottom: Boolean;
+  Keep: Boolean;
+  FirstLine, SelectionStart, SelectionLength: Integer;
 begin
-  if (LogMemo <> nil) and LogMemo.Focused then
-  begin
-    UpdateProgressGauge(LastLogText);
-    UpdateStepLegend(LastLogText);
-    Exit;
-  end;
   WasAtBottom := MemoIsAtBottom(LogMemo);
   Path := GetLogPath;
-  Text := ReadLogTail(Path, 12000);
-  WaitingForBootstrap := Text = '';
+  // The whole log: with only its end, the lines somebody is reading would move.
+  Text := ReadLogTail(Path, 0);
   if Text = '' then
     Text := LText(
               'Extracting installer components...',
@@ -1116,41 +1106,30 @@ begin
               'Installer will update this view automatically... after extraction.',
               'Installer werkt dit venster automatisch bij... na het uitpakken.',
               'Der Installer aktualisiert diese Ansicht automatisch... nach dem Entpacken.');
-  VisibleText := FilterVisibleLogText(Text);
+  VisibleText := LocalizedSetupLog(FilterVisibleLogText(Text));
   if VisibleText <> LastLogText then
   begin
     LastLogText := VisibleText;
-    if WasAtBottom or (LogMemo.Lines.Count = 0) then
+    // Somebody who scrolled up or selected text keeps that place.
+    Keep := (LogMemo.Lines.Count > 0) and ((not WasAtBottom) or (LogMemo.SelLength > 0));
+    FirstLine := SendMessage(LogMemo.Handle, EM_GETFIRSTVISIBLELINE, 0, 0);
+    SelectionStart := LogMemo.SelStart;
+    SelectionLength := LogMemo.SelLength;
+    LogMemo.Lines.Text := VisibleText;
+    if Keep then
     begin
-      LogMemo.Lines.Text := VisibleText;
-      if LogMemo.Handle <> 0 then
-        SendMessage(LogMemo.Handle, WM_VSCROLL, SB_BOTTOM, 0);
-    end;
-  end;
-  Detail := ExtractStatusDetail(Text);
-  if StatusDetailLabel <> nil then
-  begin
-    if WaitingForBootstrap then
-      StatusDetailLabel.Caption := ExtractingStatusDetailText
-    else if Detail <> '' then
-    begin
-      DetailText := SanitizeStatusUiText(LocalizeStatusDetail(Detail));
-      if DetailText <> '' then
-        StatusDetailLabel.Caption := LText('Current task:', 'Huidige taak:', 'Aktuelle Aufgabe:') + #13#10 +
-          DetailText + #13#10 +
-          LText(
-            'Package installation can take several minutes...',
-            'Pakketinstallatie kan enkele minuten duren...',
-            'Die Paketinstallation kann mehrere Minuten dauern...')
-      else
-        StatusDetailLabel.Caption := DefaultStatusDetailText;
+      LogMemo.SelStart := SelectionStart;
+      LogMemo.SelLength := SelectionLength;
+      SendMessage(LogMemo.Handle, EM_LINESCROLL, 0,
+        FirstLine - SendMessage(LogMemo.Handle, EM_GETFIRSTVISIBLELINE, 0, 0));
     end
     else
-      StatusDetailLabel.Caption := DefaultStatusDetailText;
+      SendMessage(LogMemo.Handle, WM_VSCROLL, SB_BOTTOM, 0);
   end;
-  UpdateProgressOverlay(WaitingForBootstrap);
+  ReadProgressFile;
   UpdateProgressGauge(Text);
-  UpdateStepLegend(Text);
+  SpRender;
+  OfferCancel;
 end;
 
 procedure LogTimerTick(Sender: TObject);
@@ -1259,6 +1238,8 @@ begin
   WelcomeTitleY := ScaleY(16);
   WizardForm.Caption := '{#MyAppName} Setup ' + VersionTag;
   ApplyUnifiedWizardBranding;
+  PlaceLogo(WizardForm.MainPanel.ClientWidth, ScaleX(48), ScaleY(48));
+  CreateComponentPages;
   FixLicenseVersionDisplay;
 
   if WizardForm.WelcomeLabel1 <> nil then
@@ -1297,11 +1278,11 @@ begin
     LText(
       'This installer will guide you through installing or repairing STEMwerk.',
       'Deze installer begeleidt je bij het installeren of herstellen van STEMwerk.',
-      'Dieser Installer fuehrt dich durch die Installation oder Reparatur von STEMwerk.') + #13#10 + #13#10 +
+      'Dieser Installer führt dich durch die Installation oder Reparatur von STEMwerk.') + #13#10 + #13#10 +
     LText(
       'In the next steps it will:',
       'In de volgende stappen zal het:',
-      'In den naechsten Schritten wird:') + #13#10 +
+      'In den nächsten Schritten wird:') + #13#10 +
     LText(
       '- Install or update the REAPER STEMwerk scripts.',
       '- De REAPER STEMwerk scripts installeren of bijwerken.',
@@ -1317,7 +1298,7 @@ begin
     LText(
       'Tip: after setup, use "Open setup log" to review exactly what was done.',
       'Tip: gebruik na setup "Open setup-log" om precies te zien wat is gedaan.',
-      'Tipp: Nach dem Setup "Setup-Log oeffnen" nutzen, um genau zu sehen, was gemacht wurde.');
+      'Tipp: Nach dem Setup "Setup-Log öffnen" nutzen, um genau zu sehen, was gemacht wurde.');
 
   if WizardForm.SelectTasksLabel <> nil then
   begin
@@ -1436,289 +1417,10 @@ begin
   y := WizardForm.StatusLabel.Top - ScaleY(18);
   PageW := WizardForm.InstallingPage.ClientWidth;
   ColumnGap := ScaleX(10);
-  ColumnW := (PageW - (ColumnGap * 4)) div 5;
-
-  StatusPrefixLabel := TNewStaticText.Create(WizardForm);
-  StatusPrefixLabel.Parent := WizardForm.InstallingPage;
-  StatusPrefixLabel.AutoSize := True;
-  StatusPrefixLabel.Font.Size := 12;
-  StatusPrefixLabel.Font.Style := [fsBold];
-  StatusPrefixLabel.Caption := 'Preparing ';
-  StatusPrefixLabel.Left := WizardForm.StatusLabel.Left;
-  StatusPrefixLabel.Top := y;
-  x := StatusPrefixLabel.Left + StatusPrefixLabel.Width;
-
-  StatusStemS := TNewStaticText.Create(WizardForm);
-  StatusStemS.Parent := WizardForm.InstallingPage;
-  StatusStemS.AutoSize := True;
-  StatusStemS.Font.Size := 12;
-  StatusStemS.Font.Style := [fsBold];
-  ApplyBrandTextColor(StatusStemS, RGBColor(255, 100, 100));
-  StatusStemS.Caption := 'S';
-  StatusStemS.Left := x;
-  StatusStemS.Top := y;
-  x := StatusStemS.Left + StatusStemS.Width;
-
-  StatusStemT := TNewStaticText.Create(WizardForm);
-  StatusStemT.Parent := WizardForm.InstallingPage;
-  StatusStemT.AutoSize := True;
-  StatusStemT.Font.Size := 12;
-  StatusStemT.Font.Style := [fsBold];
-  ApplyBrandTextColor(StatusStemT, RGBColor(100, 200, 255));
-  StatusStemT.Caption := 'T';
-  StatusStemT.Left := x;
-  StatusStemT.Top := y;
-  x := StatusStemT.Left + StatusStemT.Width;
-
-  StatusStemE := TNewStaticText.Create(WizardForm);
-  StatusStemE.Parent := WizardForm.InstallingPage;
-  StatusStemE.AutoSize := True;
-  StatusStemE.Font.Size := 12;
-  StatusStemE.Font.Style := [fsBold];
-  ApplyBrandTextColor(StatusStemE, RGBColor(150, 100, 255));
-  StatusStemE.Caption := 'E';
-  StatusStemE.Left := x;
-  StatusStemE.Top := y;
-  x := StatusStemE.Left + StatusStemE.Width;
-
-  StatusStemM := TNewStaticText.Create(WizardForm);
-  StatusStemM.Parent := WizardForm.InstallingPage;
-  StatusStemM.AutoSize := True;
-  StatusStemM.Font.Size := 12;
-  StatusStemM.Font.Style := [fsBold];
-  ApplyBrandTextColor(StatusStemM, RGBColor(100, 255, 150));
-  StatusStemM.Caption := 'M';
-  StatusStemM.Left := x;
-  StatusStemM.Top := y;
-  x := StatusStemM.Left + StatusStemM.Width;
-
-  StatusSuffixLabel := TNewStaticText.Create(WizardForm);
-  StatusSuffixLabel.Parent := WizardForm.InstallingPage;
-  StatusSuffixLabel.AutoSize := True;
-  StatusSuffixLabel.Font.Style := [fsBold];
-  StatusSuffixLabel.Font.Size := 12;
-  StatusSuffixLabel.Caption := 'werk runtime ' + VersionTag;
-  StatusSuffixLabel.Left := x;
-  StatusSuffixLabel.Top := y;
-
-  StatusDetailLabel := TNewStaticText.Create(WizardForm);
-  StatusDetailLabel.Parent := WizardForm.InstallingPage;
-  StatusDetailLabel.AutoSize := False;
-  StatusDetailLabel.WordWrap := True;
-  StatusDetailLabel.Font.Size := 9;
-  StatusDetailLabel.Caption := DefaultStatusDetailText;
-  StatusDetailLabel.Left := WizardForm.StatusLabel.Left;
-  StatusDetailLabel.Top := y + ScaleY(18);
-  StatusDetailLabel.Width := PageW - StatusDetailLabel.Left - ScaleX(8);
-  if StatusDetailLabel.Width < ScaleX(280) then
-    StatusDetailLabel.Width := ScaleX(280);
-  StatusDetailLabel.Height := ScaleY(72);
-
-  StepTop := StatusDetailLabel.Top + StatusDetailLabel.Height + ScaleY(8);
-  BarTop := StepTop + ScaleY(18);
-
-  StepLabelS := TNewStaticText.Create(WizardForm);
-  StepLabelS.Parent := WizardForm.InstallingPage;
-  StepLabelS.AutoSize := False;
-  StepLabelS.Width := ColumnW;
-  StepLabelS.Height := ScaleY(16);
-  StepLabelS.Font.Size := 9;
-  StepLabelS.Caption := '1. Runtime';
-  StepLabelS.Left := 0;
-  StepLabelS.Top := StepTop;
-
-  StepTrackS := TPanel.Create(WizardForm);
-  StepTrackS.Parent := WizardForm.InstallingPage;
-  StepTrackS.Left := 0;
-  StepTrackS.Top := BarTop;
-  StepTrackS.Width := ColumnW;
-  StepTrackS.Height := ScaleY(12);
-  StepTrackS.Caption := '';
-  StepTrackS.ParentBackground := False;
-  StepTrackS.BevelInner := bvNone;
-  StepTrackS.BevelOuter := bvNone;
-
-  StepFillS := TPanel.Create(WizardForm);
-  StepFillS.Parent := StepTrackS;
-  StepFillS.Left := 0;
-  StepFillS.Top := 0;
-  StepFillS.Width := 0;
-  StepFillS.Height := StepTrackS.Height;
-  StepFillS.Caption := '';
-  StepFillS.ParentBackground := False;
-  StepFillS.BevelInner := bvNone;
-  StepFillS.BevelOuter := bvNone;
-  StepFillS.Color := RGBColor(255, 100, 100);
-
-  StepLabelT := TNewStaticText.Create(WizardForm);
-  StepLabelT.Parent := WizardForm.InstallingPage;
-  StepLabelT.AutoSize := False;
-  StepLabelT.Width := ColumnW;
-  StepLabelT.Height := ScaleY(16);
-  StepLabelT.Font.Size := 9;
-  StepLabelT.Caption := '2. Python + venv';
-  StepLabelT.Left := ColumnW + ColumnGap;
-  StepLabelT.Top := StepTop;
-
-  StepTrackT := TPanel.Create(WizardForm);
-  StepTrackT.Parent := WizardForm.InstallingPage;
-  StepTrackT.Left := ColumnW + ColumnGap;
-  StepTrackT.Top := BarTop;
-  StepTrackT.Width := ColumnW;
-  StepTrackT.Height := ScaleY(12);
-  StepTrackT.Caption := '';
-  StepTrackT.ParentBackground := False;
-  StepTrackT.BevelInner := bvNone;
-  StepTrackT.BevelOuter := bvNone;
-
-  StepFillT := TPanel.Create(WizardForm);
-  StepFillT.Parent := StepTrackT;
-  StepFillT.Left := 0;
-  StepFillT.Top := 0;
-  StepFillT.Width := 0;
-  StepFillT.Height := StepTrackT.Height;
-  StepFillT.Caption := '';
-  StepFillT.ParentBackground := False;
-  StepFillT.BevelInner := bvNone;
-  StepFillT.BevelOuter := bvNone;
-  StepFillT.Color := RGBColor(100, 200, 255);
-
-  StepLabelE := TNewStaticText.Create(WizardForm);
-  StepLabelE.Parent := WizardForm.InstallingPage;
-  StepLabelE.AutoSize := False;
-  StepLabelE.Width := ColumnW;
-  StepLabelE.Height := ScaleY(16);
-  StepLabelE.Font.Size := 9;
-  StepLabelE.Caption := '3. FFmpeg';
-  StepLabelE.Left := (ColumnW + ColumnGap) * 2;
-  StepLabelE.Top := StepTop;
-
-  StepTrackE := TPanel.Create(WizardForm);
-  StepTrackE.Parent := WizardForm.InstallingPage;
-  StepTrackE.Left := (ColumnW + ColumnGap) * 2;
-  StepTrackE.Top := BarTop;
-  StepTrackE.Width := ColumnW;
-  StepTrackE.Height := ScaleY(12);
-  StepTrackE.Caption := '';
-  StepTrackE.ParentBackground := False;
-  StepTrackE.BevelInner := bvNone;
-  StepTrackE.BevelOuter := bvNone;
-
-  StepFillE := TPanel.Create(WizardForm);
-  StepFillE.Parent := StepTrackE;
-  StepFillE.Left := 0;
-  StepFillE.Top := 0;
-  StepFillE.Width := 0;
-  StepFillE.Height := StepTrackE.Height;
-  StepFillE.Caption := '';
-  StepFillE.ParentBackground := False;
-  StepFillE.BevelInner := bvNone;
-  StepFillE.BevelOuter := bvNone;
-  StepFillE.Color := RGBColor(150, 100, 255);
-
-  StepLabelM := TNewStaticText.Create(WizardForm);
-  StepLabelM.Parent := WizardForm.InstallingPage;
-  StepLabelM.AutoSize := False;
-  StepLabelM.Width := ColumnW;
-  StepLabelM.Height := ScaleY(16);
-  StepLabelM.Font.Size := 9;
-  StepLabelM.Caption := '4. Core packages';
-  StepLabelM.Left := (ColumnW + ColumnGap) * 3;
-  StepLabelM.Top := StepTop;
-
-  StepTrackM := TPanel.Create(WizardForm);
-  StepTrackM.Parent := WizardForm.InstallingPage;
-  StepTrackM.Left := (ColumnW + ColumnGap) * 3;
-  StepTrackM.Top := BarTop;
-  StepTrackM.Width := ColumnW;
-  StepTrackM.Height := ScaleY(12);
-  StepTrackM.Caption := '';
-  StepTrackM.ParentBackground := False;
-  StepTrackM.BevelInner := bvNone;
-  StepTrackM.BevelOuter := bvNone;
-
-  StepFillM := TPanel.Create(WizardForm);
-  StepFillM.Parent := StepTrackM;
-  StepFillM.Left := 0;
-  StepFillM.Top := 0;
-  StepFillM.Width := 0;
-  StepFillM.Height := StepTrackM.Height;
-  StepFillM.Caption := '';
-  StepFillM.ParentBackground := False;
-  StepFillM.BevelInner := bvNone;
-  StepFillM.BevelOuter := bvNone;
-  StepFillM.Color := RGBColor(100, 255, 150);
-
-  StepLabelW := TNewStaticText.Create(WizardForm);
-  StepLabelW.Parent := WizardForm.InstallingPage;
-  StepLabelW.AutoSize := False;
-  StepLabelW.Width := ColumnW;
-  StepLabelW.Height := ScaleY(16);
-  StepLabelW.Font.Size := 9;
-  StepLabelW.Caption := '5. Drum Kit';
-  StepLabelW.Left := (ColumnW + ColumnGap) * 4;
-  StepLabelW.Top := StepTop;
-
-  StepTrackW := TPanel.Create(WizardForm);
-  StepTrackW.Parent := WizardForm.InstallingPage;
-  StepTrackW.Left := (ColumnW + ColumnGap) * 4;
-  StepTrackW.Top := BarTop;
-  StepTrackW.Width := ColumnW;
-  StepTrackW.Height := ScaleY(12);
-  StepTrackW.Caption := '';
-  StepTrackW.ParentBackground := False;
-  StepTrackW.BevelInner := bvNone;
-  StepTrackW.BevelOuter := bvNone;
-
-  StepFillW := TPanel.Create(WizardForm);
-  StepFillW.Parent := StepTrackW;
-  StepFillW.Left := 0;
-  StepFillW.Top := 0;
-  StepFillW.Width := 0;
-  StepFillW.Height := StepTrackW.Height;
-  StepFillW.Caption := '';
-  StepFillW.ParentBackground := False;
-  StepFillW.BevelInner := bvNone;
-  StepFillW.BevelOuter := bvNone;
-  StepFillW.Color := RGBColor(255, 180, 90);
-
-  StepTrackS.BringToFront;
-  StepTrackT.BringToFront;
-  StepTrackE.BringToFront;
-  StepTrackM.BringToFront;
-  StepTrackW.BringToFront;
-  StepLabelS.BringToFront;
-  StepLabelT.BringToFront;
-  StepLabelE.BringToFront;
-  StepLabelM.BringToFront;
-  StepLabelW.BringToFront;
-
-  WizardForm.ProgressGauge.Left := 0;
-  WizardForm.ProgressGauge.Width := PageW;
-  WizardForm.ProgressGauge.Top := BarTop + ScaleY(24);
-
-  ProgressOverlayLabel := TNewStaticText.Create(WizardForm);
-  ProgressOverlayLabel.Parent := WizardForm.InstallingPage;
-  ProgressOverlayLabel.AutoSize := True;
-  ProgressOverlayLabel.Font.Size := 9;
-  ProgressOverlayLabel.Font.Style := [fsBold];
-  ProgressOverlayLabel.Caption := LText(
-    'Extracting installer components...',
-    'Installercomponenten worden uitgepakt...',
-    'Installer-Komponenten werden entpackt...');
-  ProgressOverlayLabel.Left := WizardForm.ProgressGauge.Left +
-    (WizardForm.ProgressGauge.Width - ProgressOverlayLabel.Width) div 2;
-  ProgressOverlayLabel.Top := WizardForm.ProgressGauge.Top + ScaleY(3);
-  ProgressOverlayLabel.Visible := False;
-
-  UpdateStepLegend('');
+  ColumnW := (PageW - (ColumnGap * 3)) div 4;
 
   LogMemo := TNewMemo.Create(WizardForm);
   LogMemo.Parent := WizardForm.InstallingPage;
-  LogMemo.Left := 0;
-  LogMemo.Top := WizardForm.ProgressGauge.Top + WizardForm.ProgressGauge.Height + ScaleY(18);
-  LogMemo.Width := WizardForm.InstallingPage.ClientWidth;
-  LogMemo.Height := WizardForm.InstallingPage.ClientHeight - LogMemo.Top;
   LogMemo.ScrollBars := ssNone;
   LogMemo.ReadOnly := True;
   LogMemo.WordWrap := True;
@@ -1731,19 +1433,16 @@ begin
     'Installercomponenten worden uitgepakt...',
     'Installer-Komponenten werden entpackt...');
 
+  CreateSetupPage;
+
   LogTimerId := 0;
   LogTimerProc := 0;
   LastProgress := -1;
-  LastStep := 0;
 
-  // The summary's own first line ("setup completed"/failure text, with the
-  // version) carries the outcome, so the heading is just the product
-  // identity -- it can no longer imply success on a failed bootstrap.
-  FinishedContentTop := WizardForm.FinishedLabel.Top;
   // Finished only: the large bitmap is hidden and its column handed to the
-  // summary, since the wordmark + tagline already carry the branding and the
-  // summary's long paths need the width. Content moves to the same inset
-  // Inno uses for inner-page content. The Welcome bitmap stays.
+  // summary, whose long paths need the width. Content moves to the same inset
+  // Inno uses for inner-page content. The Welcome bitmap stays. The heading
+  // is written by ShowResultPage, which knows the outcome.
   FinishedContentLeft := WizardForm.FinishedLabel.Left;
   if WizardForm.WizardBitmapImage2 <> nil then
   begin
@@ -1751,18 +1450,7 @@ begin
     FinishedContentLeft := WizardForm.InnerNotebook.Left;
   end;
   if WizardForm.FinishedHeadingLabel <> nil then
-  begin
     WizardForm.FinishedHeadingLabel.Visible := False;
-    TitleBottom := CreateBrandWordmark(WizardForm.FinishedPage,
-      FinishedContentLeft, WizardForm.FinishedHeadingLabel.Top, 15);
-    Tagline := CreateTaglineLabel(WizardForm.FinishedPage,
-      FinishedContentLeft, TitleBottom + ScaleY(2));
-    // Inno reserves heading space above FinishedLabel for its own default
-    // heading; never let the summary start inside our (possibly taller)
-    // wordmark + tagline stack.
-    if Tagline.Top + Tagline.Height + ScaleY(12) > FinishedContentTop then
-      FinishedContentTop := Tagline.Top + Tagline.Height + ScaleY(12);
-  end;
 
   // Structured Finished page (outcome text, a two-column status block and one
   // single-line read-only field per path) instead of one long summary text:
@@ -1810,15 +1498,47 @@ begin
 
     FinishedOpenButtons[i] := TNewButton.Create(WizardForm);
     FinishedOpenButtons[i].Parent := WizardForm.FinishedPage;
-    FinishedOpenButtons[i].Caption := LText('Open', 'Open', 'Oeffnen');
+    FinishedOpenButtons[i].Caption := LText('Open', 'Open', 'Öffnen');
     FinishedOpenButtons[i].OnClick := @FinishedOpenClick;
   end;
 end;
 
+// REAPER's component screen reopens this copy to add, repair or remove components.
+procedure KeepInstallerCopy;
+var
+  Target: string;
+begin
+  Target := GetRuntimeBasePath + '\installer\STEMwerk-Setup.exe';
+  if CompareText(ExpandConstant('{srcexe}'), Target) = 0 then
+    exit;
+  if not ForceDirectories(ExtractFileDir(Target)) or
+     not FileCopy(ExpandConstant('{srcexe}'), Target, False) then
+    Log('Could not keep an installer copy at ' + Target);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then
+  begin
+#ifdef StemwerkPreview
+    ExtractTemporaryFile('STEMwerk_Preview_Player.ps1');
+    ExtractTemporaryFile('installer_progress_sequence.txt');
+#endif
+    DeleteFile(GetRuntimeBasePath + '\state\installer_result.env');
+    DeleteFile(GetRuntimeBasePath + '\state\installer_cancel.flag');
+    // REAPER asks again which graphics cards the new installation can use.
+    DeleteFile(GetRuntimeBasePath + '\state\device_probe_cache.txt');
+    DeleteFile(GetRuntimeBasePath + '\logs\installer_progress.env');
+    ProgressValues := '';
+    CancelRequested := False;
+  end;
   if CurStep = ssPostInstall then
+  begin
+    KeepInstallerCopy;
+    // The first STEMwerk window in REAPER starts in this language (STEMwerk_Notice.lua).
+    SaveStringToFile(GetRuntimeBasePath + '\state\setup_language.txt', LText('en', 'nl', 'de'), False);
     BootstrapSucceeded := ResolveBootstrapSucceeded;
+  end;
 end;
 
 function IsBootstrapSucceeded: Boolean;
@@ -1874,6 +1594,8 @@ var
   ComponentW, SystemW, NameW, StatusW, SystemNameW: Integer;
   RowH, Gap, FieldH, BtnW, LabelW, EditX, EditW: Integer;
   RunListTop: Integer;
+  Room: Integer;
+  Shown: Boolean;
 begin
   WizardForm.FinishedLabel.Visible := False;
   WizardForm.FinishedLabel.Caption := '';
@@ -1890,11 +1612,20 @@ begin
   // TNewStaticText.AdjustHeight is present in RTTI (and therefore compiles)
   // but raises "Could not call proc" in the live Inno 6.7.1 wizard. Reserve
   // the compact wrapped-line height explicitly instead: three lines for the
-  // normal EN/NL/DE success outcome, four for the longer failure outcome.
+  // normal EN/NL/DE success outcome. The longer failure outcome gets all the
+  // room that the path rows and the RunList below it leave free.
   if BootstrapSucceeded then
     FinishedOutcomeLabel.Height := ScaleY(54)
   else
+  begin
+    Room := WizardForm.FinishedPage.ClientHeight - y - FinishedPathsHeading.Height -
+      (FinishedPathEdits[0].Height + ScaleY(1)) - ScaleY(16);
+    if (WizardForm.RunList <> nil) and (WizardForm.RunList.Items.Count > 0) then
+      Room := Room - (RunListRowHeight(WizardForm.RunList) * WizardForm.RunList.Items.Count) - ScaleY(14);
     FinishedOutcomeLabel.Height := ScaleY(84);
+    if Room > FinishedOutcomeLabel.Height then
+      FinishedOutcomeLabel.Height := Room;
+  end;
   y := FinishedOutcomeLabel.Top + FinishedOutcomeLabel.Height + ScaleY(2);
 
   // Component/system status is only truthful after a successful bootstrap;
@@ -1916,8 +1647,8 @@ begin
   begin
     ComponentW := (CW * 55) div 100;
     SystemW := CW - ComponentW;
-    NameW := (ComponentW * 39) div 100;
-    StatusW := (ComponentW * 26) div 100;
+    NameW := (ComponentW * 38) div 100;
+    StatusW := (ComponentW * 30) div 100;
     SystemNameW := (SystemW * 44) div 100;
     FinishedComponentsHeading.Left := L;
     FinishedComponentsHeading.Top := y;
@@ -1962,10 +1693,18 @@ begin
   EditW := CW - LabelW - Gap - BtnW - Gap;
   for i := 0 to 3 do
   begin
-    FinishedPathLabels[i].SetBounds(L, y + ScaleY(3), LabelW, RowH);
-    FinishedPathEdits[i].SetBounds(EditX, y, EditW, FieldH);
-    FinishedOpenButtons[i].SetBounds(EditX + EditW + Gap, y, BtnW, FieldH);
-    y := y + FieldH + ScaleY(1);
+    // After a failure only the setup log helps; the other folders make room.
+    Shown := BootstrapSucceeded or (i = 3);
+    FinishedPathLabels[i].Visible := Shown;
+    FinishedPathEdits[i].Visible := Shown;
+    FinishedOpenButtons[i].Visible := Shown;
+    if Shown then
+    begin
+      FinishedPathLabels[i].SetBounds(L, y + ScaleY(3), LabelW, RowH);
+      FinishedPathEdits[i].SetBounds(EditX, y, EditW, FieldH);
+      FinishedOpenButtons[i].SetBounds(EditX + EditW + Gap, y, BtnW, FieldH);
+      y := y + FieldH + ScaleY(1);
+    end;
   end;
 
   if (WizardForm.RunList <> nil) and (WizardForm.RunList.Items.Count > 0) then
@@ -1985,14 +1724,53 @@ begin
     WizardForm.RunList.Visible := False;
 end;
 
+#include "STEMwerk_Setup_Result.iss"
+#ifdef StemwerkPreview
+  #include "preview\STEMwerk_Preview.iss"
+#endif
+
+procedure NameTheReadyButton;
+var
+  ButtonText: string;
+begin
+  ButtonText := WizardForm.NextButton.Caption;
+  StringChangeEx(ButtonText, '&', '', True);
+  WizardForm.ReadyLabel.Caption := Format(LText(
+    'Click "%s" to continue, or click Back to change your choices.',
+    'Klik op "%s" om door te gaan, of op Vorige om je keuzes te wijzigen.',
+    'Klicke auf "%s", um fortzufahren, oder auf Zurück, um die Auswahl zu ändern.'), [ButtonText]);
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
   ApplyUnifiedWizardBranding;
+#ifdef StemwerkPreview
+  PreviewPageChanged(CurPageID);
+#endif
+  if (CurPageID = wpReady) and NothingToChange then
+  begin
+    // One primary button, focused so that Enter closes.
+    WizardForm.PageNameLabel.Caption := LText('Nothing to change', 'Niets te wijzigen', 'Nichts zu ändern');
+    WizardForm.PageDescriptionLabel.Caption := LText('STEMwerk is ready.', 'STEMwerk is klaar voor gebruik.', 'STEMwerk ist bereit.');
+    WizardForm.ReadyLabel.Visible := False;
+    WizardForm.NextButton.Caption := LText('Close', 'Sluiten', 'Schließen');
+    WizardForm.ActiveControl := WizardForm.NextButton;
+  end
+  else if CurPageID = wpReady then
+  begin
+    WizardForm.ReadyLabel.Visible := True;
+    if (InstalledComponents <> '') and SelectionChanged then
+      // One word: the standard button cuts off anything longer.
+      WizardForm.NextButton.Caption := LText('Apply', 'Toepassen', 'Anwenden')
+    else if InstalledComponents <> '' then
+      WizardForm.NextButton.Caption := LText('Repair', 'Herstellen', 'Reparieren');
+    NameTheReadyButton;
+  end;
+  ShowSetupPage(CurPageID = wpInstalling);
   if CurPageID = wpInstalling then
   begin
     LastLogText := '';
     LastProgress := 0;
-    LastStep := 0;
     WizardForm.ProgressGauge.Max := 100;
     WizardForm.ProgressGauge.Position := 0;
     UpdateLogMemo;
@@ -2010,12 +1788,15 @@ begin
       KillTimer(0, LogTimerId);
       LogTimerId := 0;
     end;
+    ComponentPageShown(CurPageID);
     if CurPageID = wpFinished then
     begin
       if (WizardForm.FinishedLabel <> nil) and (FinishedOutcomeLabel <> nil) then
       begin
+        ShowResultPage;
         FillFinishedPage;
         LayoutFinishedPage;
+        ApplyResultDetails;
       end;
     end;
   end;
@@ -2036,10 +1817,26 @@ end;
 // user-profile volume but are not guaranteed to be, since {app} is
 // user-choosable; the two checks are intentionally independent for that
 // reason, not merged into one figure.
+function NearestExistingFolder(const Path: string): string;
+var
+  Parent: string;
+begin
+  Result := Path;
+  while not DirExists(Result) do
+  begin
+    Parent := ExtractFileDir(Result);
+    if (Parent = '') or (Parent = Result) then
+      Exit;
+    Result := Parent;
+  end;
+end;
+
 function GetRuntimeDiskSpaceStatus(var RequiredMB: Cardinal; var FreeMB: Cardinal; var TotalMB: Cardinal): Boolean;
 begin
   RequiredMB := {#MinimumFreeSpaceMB};
-  Result := GetSpaceOnDisk(GetRuntimeBasePath, True, FreeMB, TotalMB);
+  RequiredMB := RequiredMB + AddedComponentsMB;
+  // A first installation asks about a folder that does not exist yet.
+  Result := GetSpaceOnDisk(NearestExistingFolder(GetRuntimeBasePath), True, FreeMB, TotalMB);
 end;
 
 // The Ready page previously showed no disk-space information at all. An
@@ -2057,11 +1854,21 @@ var
   DiskLine: string;
   StatusText: string;
 begin
+  if NothingToChange then
+  begin
+    Result := LText('All selected components are installed and verified.',
+        'Alle gekozen onderdelen zijn geïnstalleerd en gecontroleerd.',
+        'Alle ausgewählten Komponenten sind installiert und geprüft.') + NewLine + NewLine +
+      ComponentReadyMemo(NewLine);
+    Exit;
+  end;
   Result := MemoDirInfo;
   if MemoGroupInfo <> '' then
     Result := Result + NewLine + NewLine + MemoGroupInfo;
   if MemoTasksInfo <> '' then
     Result := Result + NewLine + NewLine + MemoTasksInfo;
+  // The folder page is hidden, so the sections above are usually all empty.
+  Result := Trim(Result);
 
   if GetRuntimeDiskSpaceStatus(RequiredMB, FreeMB, TotalMB) then
   begin
@@ -2072,7 +1879,7 @@ begin
     DiskLine :=
       LText('Disk space (STEMwerk runtime): ', 'Schijfruimte (STEMwerk-runtime): ', 'Speicherplatz (STEMwerk-Runtime): ') +
       FormatGB(RequiredMB) + ' ' + LText('required', 'vereist', 'erforderlich') +
-      ' / ' + FormatGB(FreeMB) + ' ' + LText('available', 'beschikbaar', 'verfuegbar') +
+      ' / ' + FormatGB(FreeMB) + ' ' + LText('available', 'beschikbaar', 'verfügbar') +
       ' - ' + StatusText;
   end
   else
@@ -2081,7 +1888,9 @@ begin
       'Schijfruimte (STEMwerk-runtime): kan niet worden bepaald.',
       'Speicherplatz (STEMwerk-Runtime): kann nicht ermittelt werden.');
 
-  Result := Result + NewLine + NewLine + DiskLine;
+  if Result <> '' then
+    Result := Result + NewLine + NewLine;
+  Result := Result + ComponentReadyMemo(NewLine) + NewLine + NewLine + DiskLine;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -2093,6 +1902,9 @@ var
   PromptText: string;
 begin
   Result := '';
+#ifdef StemwerkPreview
+  Exit;
+#endif
   RuntimePath := GetRuntimeBasePath;
 
   if GetRuntimeDiskSpaceStatus(RequiredMB, FreeMB, TotalMB) then
@@ -2138,18 +1950,18 @@ function InitializeUninstall: Boolean;
 begin
   Result := True;
 
-  MsgBox(
-    LText(
-      'Uninstall removes STEMwerk-owned runtime data under %LOCALAPPDATA%\\STEMwerk and the STEMwerk REAPER scripts folder.' + #13#10 + #13#10 +
-      'Generic REAPER configuration and unrelated user files are left intact.',
-      'De-installatie verwijdert STEMwerk-eigen runtimedata onder %LOCALAPPDATA%\\STEMwerk en de STEMwerk REAPER Scripts-map.' + #13#10 + #13#10 +
-      'Algemene REAPER-configuratie en niet-gerelateerde gebruikersbestanden blijven intact.',
-      'Die Deinstallation entfernt STEMwerk-eigene Runtime-Daten unter %LOCALAPPDATA%\\STEMwerk und den STEMwerk-REAPER-Scripts-Ordner.' + #13#10 + #13#10 +
-      'Allgemeine REAPER-Konfiguration und nicht zugehoerige Benutzerdaten bleiben erhalten.'),
-    mbInformation, MB_OK);
-
-  UninstallCleanupRuntime := False;
+  // Only the default model folder is offered; a custom folder may be shared.
   UninstallCleanupModels := False;
+  UninstallCleanupModels := SuppressibleMsgBox(
+    LText(
+      'Uninstall removes the STEMwerk scripts and runtime. Your projects, REAPER settings and a custom model folder are kept.' + #13#10 + #13#10 +
+      'Also delete the models in %LOCALAPPDATA%\STEMwerk\models? Choose No to keep them for a later installation.',
+      'De-installatie verwijdert de STEMwerk-scripts en runtime. Je projecten, REAPER-instellingen en een eigen modelmap blijven behouden.' + #13#10 + #13#10 +
+      'Ook de modellen in %LOCALAPPDATA%\STEMwerk\models verwijderen? Kies Nee om ze voor een latere installatie te bewaren.',
+      'Die Deinstallation entfernt die STEMwerk-Skripte und die Runtime. Projekte, REAPER-Einstellungen und ein eigener Modellordner bleiben erhalten.' + #13#10 + #13#10 +
+      'Auch die Modelle in %LOCALAPPDATA%\STEMwerk\models löschen? Mit Nein bleiben sie für eine spätere Installation erhalten.'),
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+  UninstallCleanupRuntime := UninstallCleanupModels;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

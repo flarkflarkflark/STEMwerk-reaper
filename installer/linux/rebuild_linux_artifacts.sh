@@ -21,7 +21,12 @@ Examples:
   bash installer/linux/rebuild_linux_artifacts.sh all
   bash installer/linux/rebuild_linux_artifacts.sh --variant offline-bundled-rocm-allmodels deb rpm
   bash installer/linux/rebuild_linux_artifacts.sh --matrix appimage
+  bash installer/linux/rebuild_linux_artifacts.sh --variant offline-bundled-rocm7-allmodels rpm
   STEMWERK_VERSION=2.2.1 bash installer/linux/rebuild_linux_artifacts.sh appimage rpm
+
+AMD GPUs have two offline variants. The rocm7 variant is for GPUs that Setup
+gives the ROCm 7.0 profile (Radeon RX 9070). The other one is for all other
+AMD GPUs. Setup refuses the variant that does not fit the GPU.
 EOF
 }
 
@@ -83,6 +88,7 @@ variant_suffix() {
     bundled) printf '%s' "-bundled" ;;
     offline-bundled-cuda-allmodels) printf '%s' "-offline-bundled-nvidia-gpu-allmodels" ;;
     offline-bundled-rocm-allmodels) printf '%s' "-offline-bundled-amd-gpu-allmodels" ;;
+    offline-bundled-rocm7-allmodels) printf '%s' "-offline-bundled-amd-gpu-rocm7-allmodels" ;;
     offline-bundled-cpu-allmodels) printf '%s' "-offline-bundled-cpu-allmodels" ;;
     *)
       echo "ERROR: unknown Linux artifact variant: $1" >&2
@@ -96,9 +102,15 @@ build_variant() {
   local suffix
   local payload_dir=""
   local variant_targets=("${targets[@]}")
+  local skip_deb=0
   suffix="$(variant_suffix "$variant")"
 
   if [[ "$variant" == "offline-bundled-rocm-allmodels" ]]; then
+    skip_deb=1
+  elif [[ "$variant" == "offline-bundled-rocm7-allmodels" ]]; then
+    skip_deb=1
+  fi
+  if [[ "$skip_deb" -eq 1 ]]; then
     local filtered_targets=()
     local target=""
     for target in "${variant_targets[@]}"; do
@@ -147,7 +159,7 @@ build_variant() {
     esac
   done
 
-  if [[ "$variant" == "offline-bundled-rocm-allmodels" && -n "${selected[deb]:-}" ]]; then
+  if [[ "$skip_deb" -eq 1 && -n "${selected[deb]:-}" ]]; then
     echo "Skipping Debian package for $variant: dpkg-deb cannot emit the >10GB ROCm offline allmodels artifact."
   fi
 
@@ -163,6 +175,7 @@ if [[ "$MATRIX_MODE" -eq 1 ]]; then
     bundled
     offline-bundled-cuda-allmodels
     offline-bundled-rocm-allmodels
+    offline-bundled-rocm7-allmodels
     offline-bundled-cpu-allmodels
   )
 fi

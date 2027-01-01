@@ -1,0 +1,321 @@
+# Recorded installation for the preview build (see STEMwerk_Preview.iss).
+=== prepare
+log: [1/4] Preparing
+STAGE=1
+PERCENT=1
+ACTIVITY=
+PARTS=normal_stems,drum_separation,vocals_hq,vocal_dereverb
+PART_python=waiting
+PART_ffmpeg=waiting
+PART_engine=waiting
+PART_normal_stems=waiting
+PART_drum_separation=waiting
+PART_vocals_hq=waiting
+PART_vocal_dereverb=waiting
+PART_install=waiting
+PART_gpu=waiting
+CURRENT_FILE=
+FILE_BYTES=0
+FILE_TOTAL=0
+PART_BYTES=0
+=== python-check
+log: [2/4] Python and FFmpeg
+log: [2/4] Python: checking
+STAGE=2
+PERCENT=3
+PART_python=checking
+=== python-download-1
+log: [2/4] Python: installing
+PERCENT=4
+PART_python=installing
+CURRENT_FILE=python-3.11.9-amd64.exe
+FILE_BYTES=5242880
+FILE_TOTAL=27262976
+=== python-download-2
+PERCENT=5
+PART_python=installing
+CURRENT_FILE=python-3.11.9-amd64.exe
+FILE_BYTES=10485760
+FILE_TOTAL=27262976
+=== python-download-3
+PERCENT=6
+PART_python=installing
+CURRENT_FILE=python-3.11.9-amd64.exe
+FILE_BYTES=15728640
+FILE_TOTAL=27262976
+=== python-download-4
+PERCENT=7
+PART_python=installing
+CURRENT_FILE=python-3.11.9-amd64.exe
+FILE_BYTES=20971520
+FILE_TOTAL=27262976
+=== python-download-5
+PERCENT=8
+PART_python=installing
+CURRENT_FILE=python-3.11.9-amd64.exe
+FILE_BYTES=26214400
+FILE_TOTAL=27262976
+=== python-ready
+log: [2/4] Python: ready
+PERCENT=9
+PART_python=ready
+CURRENT_FILE=
+FILE_BYTES=0
+FILE_TOTAL=0
+=== ffmpeg-1
+log: [2/4] FFmpeg: installing
+PERCENT=9
+PART_ffmpeg=installing
+CURRENT_FILE=ffmpeg.zip
+FILE_BYTES=3145728
+FILE_TOTAL=105906176
+=== ffmpeg-2
+PERCENT=10
+PART_ffmpeg=installing
+CURRENT_FILE=ffmpeg.zip
+FILE_BYTES=2894069
+FILE_TOTAL=105906176
+=== ffmpeg-3
+PERCENT=10
+PART_ffmpeg=installing
+CURRENT_FILE=ffmpeg.zip
+FILE_BYTES=9751756
+FILE_TOTAL=105906176
+=== ffmpeg-4
+PERCENT=11
+PART_ffmpeg=installing
+CURRENT_FILE=ffmpeg.zip
+FILE_BYTES=16609443
+FILE_TOTAL=105906176
+=== ffmpeg-5
+PERCENT=11
+PART_ffmpeg=installing
+CURRENT_FILE=ffmpeg.zip
+FILE_BYTES=23467130
+FILE_TOTAL=105906176
+=== ffmpeg-6
+PERCENT=12
+PART_ffmpeg=installing
+CURRENT_FILE=ffmpeg.zip
+FILE_BYTES=30324817
+FILE_TOTAL=105906176
+=== ffmpeg-7
+PERCENT=12
+PART_ffmpeg=installing
+CURRENT_FILE=ffmpeg.zip
+FILE_BYTES=37182504
+FILE_TOTAL=105906176
+=== ffmpeg-8
+PERCENT=13
+PART_ffmpeg=installing
+CURRENT_FILE=ffmpeg.zip
+FILE_BYTES=44040192
+FILE_TOTAL=105906176
+=== ffmpeg-9
+PERCENT=13
+FILE_BYTES=51799654
+=== ffmpeg-10
+PERCENT=13
+FILE_BYTES=59559116
+=== ffmpeg-11
+PERCENT=13
+FILE_BYTES=67318579
+=== ffmpeg-12
+PERCENT=13
+FILE_BYTES=75078041
+=== ffmpeg-13
+PERCENT=14
+FILE_BYTES=82837504
+=== ffmpeg-14
+PERCENT=14
+FILE_BYTES=90596966
+=== ffmpeg-15
+PERCENT=14
+FILE_BYTES=98356428
+=== ffmpeg-16
+PERCENT=14
+FILE_BYTES=105906176
+=== tools-ready
+log: [2/4] FFmpeg: ready
+PERCENT=15
+PART_ffmpeg=ready
+CURRENT_FILE=
+FILE_BYTES=0
+FILE_TOTAL=0
+=== engine
+log: [3/4] Components
+log: [3/4] Audio engine: installing
+STAGE=3
+PERCENT=24
+ACTIVITY=runtime
+PART_engine=installing
+COMPONENT=normal_stems
+INDEX=1
+COUNT=4
+DETAIL=Installing runtime packages
+=== engine-1
+PERCENT=27
+=== engine-2
+PERCENT=30
+=== engine-3
+PERCENT=33
+=== normal-model
+log: [3/4] Audio engine: ready
+log:   Stem Split (1 of 4): downloading model files
+PERCENT=36
+ACTIVITY=download
+PART_engine=ready
+PART_normal_stems=installing
+CURRENT_FILE=955717e8-8726e21a.th
+FILE_BYTES=41943040
+FILE_TOTAL=83886080
+PART_BYTES=262144000
+=== normal-ready
+log: [3/4] Stem Split: ready
+PERCENT=45
+PART_normal_stems=ready
+CURRENT_FILE=
+FILE_BYTES=0
+FILE_TOTAL=0
+PART_BYTES=0
+ACTIVITY=ready
+=== kit
+log: [3/4] Kit Split: installing
+PERCENT=50
+COMPONENT=drum_separation
+INDEX=2
+ACTIVITY=runtime
+PART_drum_separation=installing
+=== kit-ready
+log: [3/4] Kit Split: ready
+PERCENT=60
+PART_drum_separation=ready
+ACTIVITY=ready
+=== vocals-1
+log: [3/4] Vocals HQ: installing
+log:   Vocals HQ (3 of 4): downloading model files
+PERCENT=62
+COMPONENT=vocals_hq
+INDEX=3
+ACTIVITY=download
+PART_vocals_hq=installing
+CURRENT_FILE=model_bs_roformer_ep_317_sdr_12.9755.ckpt
+FILE_BYTES=217055232
+FILE_TOTAL=639631360
+PART_BYTES=217055232
+=== vocals-2
+PERCENT=64
+COMPONENT=vocals_hq
+INDEX=3
+ACTIVITY=download
+PART_vocals_hq=installing
+CURRENT_FILE=model_bs_roformer_ep_317_sdr_12.9755.ckpt
+FILE_BYTES=224395264
+FILE_TOTAL=639631360
+PART_BYTES=224395264
+=== vocals-3
+PERCENT=66
+COMPONENT=vocals_hq
+INDEX=3
+ACTIVITY=download
+PART_vocals_hq=installing
+CURRENT_FILE=model_bs_roformer_ep_317_sdr_12.9755.ckpt
+FILE_BYTES=231735296
+FILE_TOTAL=639631360
+PART_BYTES=231735296
+=== vocals-4
+PERCENT=68
+COMPONENT=vocals_hq
+INDEX=3
+ACTIVITY=download
+PART_vocals_hq=installing
+CURRENT_FILE=model_bs_roformer_ep_317_sdr_12.9755.ckpt
+FILE_BYTES=239075328
+FILE_TOTAL=639631360
+PART_BYTES=239075328
+=== vocals-5
+PERCENT=70
+COMPONENT=vocals_hq
+INDEX=3
+ACTIVITY=download
+PART_vocals_hq=installing
+CURRENT_FILE=model_bs_roformer_ep_317_sdr_12.9755.ckpt
+FILE_BYTES=246415360
+FILE_TOTAL=639631360
+PART_BYTES=246415360
+=== vocals-6
+PERCENT=72
+COMPONENT=vocals_hq
+INDEX=3
+ACTIVITY=download
+PART_vocals_hq=installing
+CURRENT_FILE=model_bs_roformer_ep_317_sdr_12.9755.ckpt
+FILE_BYTES=253755392
+FILE_TOTAL=639631360
+PART_BYTES=253755392
+=== vocals-7
+PERCENT=74
+COMPONENT=vocals_hq
+INDEX=3
+ACTIVITY=download
+PART_vocals_hq=installing
+CURRENT_FILE=model_bs_roformer_ep_317_sdr_12.9755.ckpt
+FILE_BYTES=261095424
+FILE_TOTAL=639631360
+PART_BYTES=261095424
+=== vocals-8
+PERCENT=76
+COMPONENT=vocals_hq
+INDEX=3
+ACTIVITY=download
+PART_vocals_hq=installing
+CURRENT_FILE=model_bs_roformer_ep_317_sdr_12.9755.ckpt
+FILE_BYTES=268435456
+FILE_TOTAL=639631360
+PART_BYTES=268435456
+=== vocals-ready
+log: [3/4] Vocals HQ: ready
+PERCENT=80
+PART_vocals_hq=ready
+CURRENT_FILE=
+FILE_BYTES=0
+FILE_TOTAL=0
+PART_BYTES=0
+ACTIVITY=ready
+=== dereverb-test
+log: [3/4] Vocals De-Reverb: testing
+PERCENT=86
+COMPONENT=vocal_dereverb
+INDEX=4
+ACTIVITY=verify
+PART_vocal_dereverb=testing
+=== dereverb-ready
+log: [3/4] Vocals De-Reverb: ready
+PERCENT=92
+PART_vocal_dereverb=ready
+ACTIVITY=ready
+=== check
+log: [4/4] Finishing up
+log: [4/4] Installation: checking
+STAGE=4
+PERCENT=92
+COMPONENT=
+ACTIVITY=
+PART_install=checking
+=== graphics
+log: [4/4] Installation: ready
+log: [4/4] Graphics card: testing
+log: Graphics card check, Vocals HQ: checked now.
+PERCENT=95
+PART_install=ready
+PART_gpu=testing
+ACTIVITY=gpu_check
+COMPONENT=vocals_hq
+INDEX=1
+COUNT=2
+=== done
+log: [4/4] Graphics card: ready
+log: Graphics card check passed.
+PERCENT=100
+PART_gpu=ready
+ACTIVITY=ready

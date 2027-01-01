@@ -119,7 +119,7 @@ function LogProgress([string]$Message) {{ }}
 function LogLine([string]$Message) {{ }}
 function TestFfmpegArchive([string]$Path) {{ return $false }}
 function Start-Sleep {{ param([int]$Seconds) }}
-function Invoke-WebRequest {{
+function Invoke-StemwerkDownload {{
     $script:Attempts++
     throw [System.Net.WebException]::new('timeout fixture', [System.Net.WebExceptionStatus]::Timeout)
 }}
@@ -191,11 +191,11 @@ def test_online_download_has_bounded_diagnostic_retry_contract() -> None:
     assert "$maxAttempts = 3" in function
     assert "FFMPEG_DOWNLOAD_ATTEMPT=" in function
     assert "FFMPEG_DOWNLOAD_FAILURE_CLASS=" in function
-    assert "Remove-Item -Path $partialPath" in function
+    assert "Remove-Item -LiteralPath $partialPath" in function
     assert "-TimeoutSec 120" in function
     assert "-MaximumRedirection 5" in function
     assert "TestFfmpegArchive" in function
-    assert "Move-Item -Path $partialPath -Destination $TargetPath" in function
+    assert "Move-Item -LiteralPath $partialPath -Destination $TargetPath" in function
 
 
 def test_online_mode_cannot_consume_stale_bundled_archive() -> None:
@@ -203,7 +203,7 @@ def test_online_mode_cannot_consume_stale_bundled_archive() -> None:
     installer = INSTALLER.read_text(encoding="utf-8-sig")
     iss = ISS.read_text(encoding="utf-8")
     assert '$bundledRuntimeMode = ($env:STEMWERK_BUNDLED_RUNTIME -eq "1")' in bootstrap
-    assert "if ($bundledRuntimeMode -and (Test-Path $bundledFfmpegZip))" in bootstrap
+    assert "if ($bundledRuntimeMode -and (Test-Path -LiteralPath $bundledFfmpegZip))" in bootstrap
     assert "[switch]$BundledRuntime" in installer
     assert '$env:STEMWERK_BUNDLED_RUNTIME = "1"' in installer
     assert "Result := Result + ' -BundledRuntime';" in iss

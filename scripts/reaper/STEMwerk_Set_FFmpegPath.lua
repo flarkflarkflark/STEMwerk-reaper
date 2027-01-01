@@ -1,6 +1,7 @@
 -- STEMwerk: Set FFmpeg Path (cross-platform)
 -- Automatically finds FFmpeg or guides the user through setup.
 
+pcall(dofile, (debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "") .. "_internal/STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
 local section = "STEMwerk"
 
 local function getOS()

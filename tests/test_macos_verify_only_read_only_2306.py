@@ -112,6 +112,6 @@ def test_intel_and_apple_silicon_policy_is_unchanged():
 
 def test_setup_open_does_not_write_runtime_paths_before_user_selects_mode():
     source = SETUP.read_text(encoding="utf-8")
-    entry = source[source.rindex("    local runtime = getRuntimePaths()") :]
+    entry = source[source.rindex('    local runtime = getRuntimePaths(OS == "Linux" or OS == "macOS")') :]
     assert 'if OS ~= "macOS" then\n        setExt("runtimeBase", runtime.base)' in entry
     assert 'if OS ~= "macOS" and fileExists(separatorScript) then' in entry

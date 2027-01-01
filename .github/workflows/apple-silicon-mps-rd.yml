@@ -31,7 +31,7 @@ on:
 
 jobs:
   mps-rd:
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - uses: actions/checkout@v4
@@ -97,7 +97,7 @@ jobs:
 
       - name: Install FFmpeg via Homebrew
         run: |
-          # macos-14 ships Homebrew at /opt/homebrew (arm64). Make sure that
+          # macos-15 ships Homebrew at /opt/homebrew (arm64). Make sure that
           # prefix is on PATH for this step and for every subsequent step
           # (the Python subprocess in `Run MPS test matrix` needs ffmpeg on
           # PATH; without it audio_separator_process.py emits

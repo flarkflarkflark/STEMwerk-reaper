@@ -1,6 +1,8 @@
 ; Explicit Windows installer payload contract for normal online and bundled builds.
 ; Keep every source file explicit so new cross-platform files cannot enter by recursion.
 
+Source: "..\..\VERSION"; DestDir: "{app}"; Flags: ignoreversion
+
 ; Public REAPER actions shared by Windows.
 Source: "..\..\scripts\reaper\STEMwerk-SETUP.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk.lua"; DestDir: "{app}"; Flags: ignoreversion
@@ -9,6 +11,9 @@ Source: "..\..\scripts\reaper\STEMwerk_All_Stems.lua"; DestDir: "{app}"; Flags: 
 Source: "..\..\scripts\reaper\STEMwerk_Bass_Only.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk_Benchmark_Flashy_Idle.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk_Benchmark_REAPER_Native_Idle.lua"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\STEMwerk_De-Reverb.lua"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\STEMwerk_Direct_Kit.lua"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\STEMwerk_Vocals_HQ.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk_Dev_Prepare_Benchmark_State.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk_Dev_Project_State_Snapshot.lua"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\STEMwerk_Drum_Kit_Split.lua"; DestDir: "{app}"; Flags: ignoreversion
@@ -26,7 +31,12 @@ Source: "..\..\scripts\reaper\STEMwerk_Bootstrap_Windows.ps1"; DestDir: "{app}";
 Source: "..\..\scripts\reaper\audio_separator_process.py"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Shared REAPER internals used on Windows.
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Dereverb_Import.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Dereverb_Workflow.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Devices.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Notice.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Windows_Names.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Quick_Check.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_DKS_Import.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_DrumKit_Workflow.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_ExtState.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
@@ -39,9 +49,11 @@ Source: "..\..\scripts\reaper\_internal\STEMwerk_Messages.lua"; DestDir: "{app}\
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Path_Helper.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Platform.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Project_Context.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Main_Context.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Progress_Render.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Runtime_Setup.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Settings.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Source_State.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Setup_Internal.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_System.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Timing.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
@@ -49,14 +61,24 @@ Source: "..\..\scripts\reaper\_internal\STEMwerk_UI.lua"; DestDir: "{app}\_inter
 Source: "..\..\scripts\reaper\_internal\STEMwerk_UI_Backgrounds.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_UI_Controls.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_UI_Draw.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
-Source: "..\..\scripts\reaper\_internal\STEMwerk_UI_HelpLayout.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_UI_Help.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_UI_PathInput.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_UI_Tokens.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_UI_Window.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Window.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\STEMwerk_Workflow.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\stemwerk_drumsep_launcher.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\stemwerk_drumsep_process.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\_internal\stemwerk_samplerate_guard.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Setup_Components.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\STEMwerk_Setup_Model.lua"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\stemwerk_components.json"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\stemwerk_component_setup.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\stemwerk_core_models.json"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\stemwerk_model_catalog.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\stemwerk_model_provision.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\stemwerk_wav_validation.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\_internal\stemwerk_wheel_cache.py"; DestDir: "{app}\_internal"; Flags: ignoreversion
 
 ; Windows dependency constraints.
 Source: "..\..\scripts\reaper\constraints\base.txt"; DestDir: "{app}\constraints"; Flags: ignoreversion
@@ -125,6 +147,26 @@ Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_only_3
 Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_only_36.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_only_48.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_only_64.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_direct_kit_24.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_direct_kit_30.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_direct_kit_36.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_direct_kit_48.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_direct_kit_64.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_kit_split_24.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_kit_split_30.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_kit_split_36.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_kit_split_48.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_kit_split_64.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_dereverb_24.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_dereverb_30.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_dereverb_36.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_dereverb_48.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_dereverb_64.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_hq_24.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_hq_30.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_hq_36.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_hq_48.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\single\stemwerk_vocals_hq_64.png"; DestDir: "{app}\assets\toolbar_icons\single"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_all_stems_90x30.png"; DestDir: "{app}\assets\toolbar_icons\strips_90x30"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_bass_only_90x30.png"; DestDir: "{app}\assets\toolbar_icons\strips_90x30"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_drums_only_90x30.png"; DestDir: "{app}\assets\toolbar_icons\strips_90x30"; Flags: ignoreversion
@@ -133,6 +175,22 @@ Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_karaoke
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_main_90x30.png"; DestDir: "{app}\assets\toolbar_icons\strips_90x30"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_setup_90x30.png"; DestDir: "{app}\assets\toolbar_icons\strips_90x30"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_vocals_only_90x30.png"; DestDir: "{app}\assets\toolbar_icons\strips_90x30"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_direct_kit_90x30.png"; DestDir: "{app}\assets\toolbar_icons\strips_90x30"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_kit_split_90x30.png"; DestDir: "{app}\assets\toolbar_icons\strips_90x30"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_vocals_dereverb_90x30.png"; DestDir: "{app}\assets\toolbar_icons\strips_90x30"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_90x30\stemwerk_vocals_hq_90x30.png"; DestDir: "{app}\assets\toolbar_icons\strips_90x30"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_vocals_only_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_vocals_hq_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_vocals_dereverb_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_setup_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_main_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_kit_split_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_karaoke_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_explode_takes_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_drums_only_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_direct_kit_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_bass_only_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_135x45\stemwerk_all_stems_135x45.png"; DestDir: "{app}\assets\toolbar_icons\strips_135x45"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_all_stems_180x60.png"; DestDir: "{app}\assets\toolbar_icons\strips_180x60"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_bass_only_180x60.png"; DestDir: "{app}\assets\toolbar_icons\strips_180x60"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_drums_only_180x60.png"; DestDir: "{app}\assets\toolbar_icons\strips_180x60"; Flags: ignoreversion
@@ -141,3 +199,7 @@ Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_karaok
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_main_180x60.png"; DestDir: "{app}\assets\toolbar_icons\strips_180x60"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_setup_180x60.png"; DestDir: "{app}\assets\toolbar_icons\strips_180x60"; Flags: ignoreversion
 Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_vocals_only_180x60.png"; DestDir: "{app}\assets\toolbar_icons\strips_180x60"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_direct_kit_180x60.png"; DestDir: "{app}\assets\toolbar_icons\strips_180x60"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_kit_split_180x60.png"; DestDir: "{app}\assets\toolbar_icons\strips_180x60"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_vocals_dereverb_180x60.png"; DestDir: "{app}\assets\toolbar_icons\strips_180x60"; Flags: ignoreversion
+Source: "..\..\scripts\reaper\assets\toolbar_icons\strips_180x60\stemwerk_vocals_hq_180x60.png"; DestDir: "{app}\assets\toolbar_icons\strips_180x60"; Flags: ignoreversion

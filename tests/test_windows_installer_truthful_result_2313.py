@@ -82,7 +82,10 @@ def test_bootstrap_result_is_resolved_from_the_authoritative_state_file():
     assert "LoadStringFromFile(GetBootstrapStatePath, RawContent)" in text
     assert "Marker := 'STATUS=';" in text
     assert "function ResolveBootstrapSucceeded: Boolean;" in text
-    assert "Result := ReadBootstrapStatus = 'ok';" in text
+    # Component Setup may verify without rewriting bootstrap.env, so success is
+    # the per-run installer result, which is removed before the run starts.
+    assert "Result := ReadInstallerResult('STATUS') = 'ok';" in text
+    assert "DeleteFile(GetRuntimeBasePath + '\\state\\installer_result.env');" in text
 
 
 def test_bootstrap_succeeded_is_a_single_resolved_result():
@@ -124,7 +127,11 @@ def test_success_finished_text_reports_success():
 def test_failure_finished_text_reports_failure_and_points_to_the_log():
     body = _function_body(_text(), "BuildFinishedFailureSummaryText")
     assert "did not complete successfully" in body
-    assert "GetLogPath" in body
+    # The text names the setup log; its path and Open button sit in the path row
+    # below, which is the only row left on screen after a failure.
+    assert "setup log" in body
+    assert "FinishedPathEdits[3].Text := GetLogPath;" in _text()
+    assert "Shown := BootstrapSucceeded or (i = 3);" in _text()
 
 
 def test_failure_finished_text_makes_no_unconditional_installed_claims():
@@ -161,35 +168,24 @@ def test_each_language_path_is_wired_in_both_finished_texts():
 
 
 def test_guide_action_is_gated_on_bootstrap_success():
-    text = _text()
-    guide_line = next(
-        line for line in text.splitlines()
+    # The guide is a link on the last page, not an action that runs by itself,
+    # and it is not offered as a normal next step after a failed installation.
+    assert not [
+        line for line in _text().splitlines()
         if "GetLocalizedGuidePath" in line and line.strip().startswith("Filename:")
-    )
-    # Inno's Check: parameter must name a function/procedure, not a plain
-    # variable -- IsBootstrapSucceeded wraps the BootstrapSucceeded global
-    # for exactly this reason (a bare `Check: BootstrapSucceeded` fails to
-    # compile: "Required function or procedure 'BootstrapSucceeded' not
-    # found", caught by actually compiling this file with ISCC).
-    assert "Check: IsBootstrapSucceeded" in guide_line, (
-        "the post-install guide [Run] entry must be gated on IsBootstrapSucceeded "
-        "so it is not offered as a normal next step after a failed install"
-    )
-    assert "function IsBootstrapSucceeded: Boolean;" in text
-    assert "Result := BootstrapSucceeded;" in text
+    ]
+    result = ISS.with_name("STEMwerk_Setup_Result.iss").read_text(encoding="utf-8")
+    assert "RsGuideLink.Visible := BootstrapSucceeded;" in result
 
 
 def test_setup_log_action_remains_unconditionally_available():
     text = _text()
-    log_line = next(
+    (entry,) = [
         line for line in text.splitlines()
         if "bootstrap.log" in line and line.strip().startswith("Filename:")
-    )
-    assert "Check:" not in log_line, (
-        "the 'Open setup log' action must remain available regardless of "
-        "bootstrap outcome -- it is particularly useful after a failure"
-    )
-    assert "unchecked" in log_line, "the log action's existing unchecked default must be preserved"
+    ]
+    # Offered after either outcome, and never opened without being asked for.
+    assert "Check:" not in entry and "unchecked" in entry
 
 
 def test_bootstrap_installer_run_entry_is_unmodified():

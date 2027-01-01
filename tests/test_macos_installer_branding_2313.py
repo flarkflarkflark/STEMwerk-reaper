@@ -16,7 +16,7 @@ DISTRIBUTION = ROOT / "installer/macos/Distribution.xml"
 CANONICAL_LOGO = ROOT / "installer/assets/stemwerk.png"
 LOGO_RENDERER = ROOT / "installer/macos/render_installer_logo.py"
 EXPECTED_CANONICAL_LOGO_SHA256 = (
-    "7254f171d6b9809131f1b89c532463741f14c91e16ac256d45b93fdc558c7cb8"
+    "96256408881564cfc524d3e57944250ced86acbe47b214501e8486350df2dba9"
 )
 MASK_RADIUS = 18
 MASK_SAMPLES_PER_AXIS = 16

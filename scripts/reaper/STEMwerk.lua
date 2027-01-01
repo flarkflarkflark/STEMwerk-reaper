@@ -3,7 +3,7 @@ function debugLog(msg) end
 function clearDebugLog() end
 -- @description STEMwerk - AI Stem Separation
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.3.1.3
+-- @version 2.4.0.0
 -- @changelog
 --   2026-04-24: Added quick-command path for toolbar explode actions that run without opening Main UI.
 --   2026-04-24: Fixed playback-state transfer for imported stem takes with source-length guard (prevents double-stretch/content mismatch).
@@ -53,13 +53,6 @@ function clearDebugLog() end
 --   ## License
 --   MIT License - https://opensource.org/licenses/MIT
 
--- Keep in sync with repo VERSION via tools/version_sync.py.
-local APP_VERSION = "2.3.1.3"
-SCRIPT_NAME = "STEMwerk (v" .. APP_VERSION .. ")"
-WINDOW_ART_GALLERY = "STEMwerk Art Gallery (v" .. APP_VERSION .. ")"
-WINDOW_PROCESSING = "STEMwerk - Processing.. (v" .. APP_VERSION .. ")"
-WINDOW_COMPLETE = "STEMwerk - Complete (v" .. APP_VERSION .. ")"
-WINDOW_MULTI_TRACK = "STEMwerk - Multi-Track Progress (v" .. APP_VERSION .. ")"
 local EXT_SECTION = "STEMwerk"  -- For ExtState persistence (keep old name for compatibility)
 _G.EXT_SECTION = EXT_SECTION
 local DEBUG = { enabled = false, logPath = nil }
@@ -72,6 +65,7 @@ UI = UI or {}
  local info = debug.getinfo(1, "S")
 local script_path = info.source:match("@?(.*[/\\])")
 if not script_path then script_path = "" end
+pcall(dofile, script_path .. "_internal/STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
 local repo_root = script_path:match("(.*/)") or ""
 
 local PATH_STATE = { helper = nil, installCache = nil }
@@ -81,6 +75,13 @@ do
         PATH_STATE.helper = helper
     end
 end
+
+local APP_VERSION = PATH_STATE.helper.resolveVersion(script_path)
+SCRIPT_NAME = PATH_STATE.helper.versionedTitle("STEMwerk", APP_VERSION)
+WINDOW_ART_GALLERY = PATH_STATE.helper.versionedTitle("STEMwerk Art Gallery", APP_VERSION)
+WINDOW_PROCESSING = PATH_STATE.helper.versionedTitle("STEMwerk - Processing", APP_VERSION)
+WINDOW_COMPLETE = PATH_STATE.helper.versionedTitle("STEMwerk - Complete", APP_VERSION)
+WINDOW_MULTI_TRACK = PATH_STATE.helper.versionedTitle("STEMwerk - Multi-Track Progress", APP_VERSION)
 
 -- Lua module search paths uitbreiden
 package.path =
@@ -107,6 +108,18 @@ end
 
 local SW_SETUP = dofile(script_path .. "_internal/STEMwerk_Runtime_Setup.lua")
 local DKS_WORKFLOW = dofile(script_path .. "_internal/STEMwerk_DrumKit_Workflow.lua")
+DEREVERB_WORKFLOW = (function()
+    local ok, mod = pcall(dofile, script_path .. "_internal/STEMwerk_Dereverb_Workflow.lua")
+    if ok and type(mod) == "table" then return mod end
+    return {
+        WORKFLOW_DEREVERB = "dereverb", SOURCE_NORMAL = "normal",
+        isDereverbMode = function(m) return tostring(m or "") == "dereverb" end,
+        isDereverbSource = function(s) return tostring(s or "") == "normal" end,
+        buildDereverbRunOptions = function() return { workflowMode = "dereverb", workflowSource = "normal" } end,
+        dereverbAssets = function() return {} end,
+        plusModes = {}, plusSpec = function() return nil end,
+    }
+end)()
 local SYSTEM = dofile(script_path .. "_internal/STEMwerk_System.lua")
 local getOS = SYSTEM.getOS
 local isAbsolutePath = SYSTEM.isAbsolutePath
@@ -376,7 +389,7 @@ WINDOWS_GPU_NAMES = nil
 WINDOWS_GPU_NAME_STATUS = nil
 
 local function canRunPython(pythonCmd)
-    if not pythonCmd or pythonCmd == "" then return false end
+    if not pythonCmd or pythonCmd == "" or not quoteArg(pythonCmd) then return false end
     local runnable = false
 
     -- If the user provided an absolute path, check if file exists
@@ -404,31 +417,7 @@ local function canRunPython(pythonCmd)
         local cmd = quoteArg(pythonCmd) .. " --version"
         local rc, out = execProcess(cmd, 12000)
         debugLog("canRunPython: cmd=" .. tostring(cmd) .. " rc=" .. tostring(rc) .. " out=" .. tostring(out))
-        if rc == 0 then
-            -- Some ExecProcess implementations return a successful rc but no captured output.
-            -- Try a popen fallback to capture stdout/stderr; if that isn't available, treat rc==0 as success.
-            if out and out:find("Python") then
-                runnable = true
-            elseif OS == "Windows" then
-                local captureCmd = SW_LOG.isWindows() and SW_LOG.wrapCmdForWindows(cmd) or (cmd .. " 2>&1")
-                local h = io.popen(captureCmd)
-                if h then
-                    local content = h:read("*a") or ""
-                    local ok, _, code = h:close()
-                    debugLog("canRunPython popen rc=" .. tostring(code) .. " outLen=" .. tostring(#content))
-                    if content and content:find("Python") then
-                        runnable = true
-                    end
-                end
-                if not runnable then
-                    -- No output but exit code 0 -> treat as runnable
-                    runnable = true
-                end
-            else
-                -- On Unix, use exit code as primary indicator
-                runnable = true
-            end
-        end
+        if rc == 0 then runnable = true end
     end
 
     -- Final fallback for Unix shells if ExecProcess is problematic
@@ -498,7 +487,9 @@ function canRunFfmpeg(path)
     local function tryPath(p)
         if not p or p == "" then return false end
         if isAbsolutePath(p) and not fileExists(p) then return false end
-        local cmd = quoteArg(p) .. " -version"
+        local quotedPath = quoteArg(p)
+        if not quotedPath then return false end
+        local cmd = quotedPath .. " -version"
         local rc, out = execProcess(cmd, 8000)
         if rc == 0 then
             local store = p
@@ -640,24 +631,18 @@ function canRunFfmpeg(path)
     end
 
     local function listDirs(pattern)
-        local baseTemp = (SW_LOG and SW_LOG.getTempBase and SW_LOG.getTempBase()) or os.getenv("TEMP") or os.getenv("TMP") or "C:\\Windows\\Temp"
-        local outPath = baseTemp .. "\\STEMwerk_dir_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)) .. ".txt"
-        local cmd = 'cmd.exe /S /C dir /b /ad ' .. quoteArg(pattern) .. ' > ' .. quoteArg(outPath)
-        if DEBUG.enabled then
-            debugLog("canRunFfmpeg: dir cmd=" .. tostring(cmd))
-        end
-        execHidden(cmd)
-        local f = io.open(outPath, "r")
-        if not f then return nil end
-        local out = f:read("*a") or ""
-        f:close()
-        os.remove(outPath)
-        if out == "" then return nil end
+        if not (reaper and reaper.EnumerateSubdirectories) then return nil end
+        local base, mask = tostring(pattern):match("^(.*)[/\\]([^/\\]+)$")
+        if not base or base == "" or base:find("%z") or base:find("[\r\n]") then return nil end
+        local prefix = mask:match("^(.-)%*$")
+        if not prefix then return nil end
         local dirs = {}
-        for line in out:gmatch("[^\r\n]+") do
-            if line and line ~= "" and not line:match("[Ff]ile Not Found") then
-                dirs[#dirs + 1] = line
-            end
+        local index = 0
+        while true do
+            local name = reaper.EnumerateSubdirectories(base, index)
+            if not name then break end
+            if name:sub(1, #prefix) == prefix then dirs[#dirs + 1] = name end
+            index = index + 1
         end
         if #dirs == 0 then return nil end
         return dirs
@@ -701,7 +686,10 @@ function checkNumpyCompat(pythonPath)
     local sep = PATH_SEP or (OS == "Windows" and "\\" or "/")
     local outPath = tempBase .. sep .. "STEMwerk_numpy_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)) .. ".txt"
     local py = "import numpy,sys; f=open('" .. escapePythonString(outPath) .. "','w'); f.write(numpy.__version__); f.close()"
-    local cmd = quoteArg(pythonPath) .. " -c " .. quoteArg(py)
+    local quotedPython = quoteArg(pythonPath)
+    local quotedPy = quoteArg(py)
+    if not (quotedPython and quotedPy) then return false, "Unable to detect NumPy version: invalid process path." end
+    local cmd = quotedPython .. " -c " .. quotedPy
     local rc, out = execProcess(cmd, 12000)
     out = out or ""
     local ver = nil
@@ -766,8 +754,9 @@ local function findPython()
             f:write("python override: " .. tostring(resolved) .. "\n")
             f:write("fileExists: " .. tostring(fileExists(resolved)) .. "\n")
             -- Attempt to run via reaper.ExecProcess if available
-            if reaper and reaper.ExecProcess then
-                local raw = reaper.ExecProcess(quoteArg(resolved) .. " --version", 8000)
+            local quotedResolved = quoteArg(resolved)
+            if reaper and reaper.ExecProcess and quotedResolved then
+                local raw = reaper.ExecProcess(quotedResolved .. " --version", 8000)
                 local rc, out = nil, ""
                 if type(raw) == "string" then
                     local firstLine, rest = raw:match("^([^\r\n]*)\r?\n?(.*)$")
@@ -776,17 +765,22 @@ local function findPython()
                 end
                 f:write("ExecProcess rc=" .. tostring(rc) .. " outLen=" .. tostring(out and #out or 0) .. "\n")
                 f:write("ExecProcess out:\n" .. tostring(out) .. "\n")
+            elseif not quotedResolved then
+                f:write("ExecProcess skipped: invalid process path\n")
             end
-            -- Try io.popen (may be blocked in some environments)
-            local okOut = nil
-            local h = io.popen('"' .. tostring(resolved) .. '" --version 2>&1')
-            if h then
-                okOut = h:read("*a") or ""
-                local ok, _, code = h:close()
-                f:write("io.popen rc=" .. tostring(code) .. " outLen=" .. tostring(#okOut) .. "\n")
-                f:write("io.popen out:\n" .. tostring(okOut) .. "\n")
+            if OS == "Windows" then
+                f:write("io.popen skipped on Windows; ExecProcess is the direct-process diagnostic boundary\n")
             else
-                f:write("io.popen not available\n")
+                local okOut = nil
+                local h = io.popen('"' .. tostring(resolved) .. '" --version 2>&1')
+                if h then
+                    okOut = h:read("*a") or ""
+                    local ok, _, code = h:close()
+                    f:write("io.popen rc=" .. tostring(code) .. " outLen=" .. tostring(#okOut) .. "\n")
+                    f:write("io.popen out:\n" .. tostring(okOut) .. "\n")
+                else
+                    f:write("io.popen not available\n")
+                end
             end
             f:close()
         end
@@ -1010,6 +1004,7 @@ end
 
 SW_SETUP.configure({
     OS = OS,
+    ARCH = ARCH,
     PATH_SEP = PATH_SEP,
     script_path = script_path,
     debugLog = debugLog,
@@ -1049,6 +1044,9 @@ SW_SETUP.configure({
             return reaper.ShowMessageBox(tostring(text), tostring(title), type or 0)
         end
         return 0
+    end,
+    T = function(key)
+        return T and T(key) or nil
     end,
     SW_LOG = SW_LOG,
 })
@@ -1111,6 +1109,17 @@ local function sanitizeFriendlyName(name)
     return lbl
 end
 
+-- Stage K-R3.01: STEMwerk's single entry point for a compact hardware display
+-- name. The formatter itself lives in DEVICE_RUNTIME (shared with the device
+-- probe), so every display site resolves the same way; the guarded lookup keeps a
+-- display path usable when a function is exercised on its own without the module.
+function hardwareDisplayLabel(name)
+    if type(DEVICE_RUNTIME) == "table" and type(DEVICE_RUNTIME.formatHardwareDisplayName) == "function" then
+        return DEVICE_RUNTIME.formatHardwareDisplayName(name)
+    end
+    return tostring(name or "")
+end
+
 function normalizeUserFacingDeviceLabel(name)
     local raw = tostring(name or "")
     raw = raw:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
@@ -1118,6 +1127,11 @@ function normalizeUserFacingDeviceLabel(name)
     local friendly = sanitizeFriendlyName(raw)
     friendly = tostring(friendly or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
     if friendly ~= "" then
+        -- Guarded inline because harnesses run this resolver on its own.
+        local sharedFormatter = type(DEVICE_RUNTIME) == "table" and DEVICE_RUNTIME.formatHardwareDisplayName
+        if type(sharedFormatter) == "function" then
+            return sharedFormatter(friendly)
+        end
         return friendly
     end
     return raw
@@ -1134,6 +1148,14 @@ function formatUserFacingProcessingDeviceLabel(...)
     local candidates = {}
     for i = 1, argCount do
         candidates[i] = tostring(rawArgs[i] or "")
+        -- The maker's name is no proof of a graphics card: "Intel(R) Core(TM) i7", "AMD Ryzen 7 w/ Radeon".
+        local name = candidates[i]:lower()
+        if name:find("ryzen", 1, true) or name:find("threadripper", 1, true) or name:find("epyc", 1, true)
+            or name:find("athlon", 1, true) or name:find("xeon", 1, true) or name:find("core(tm)", 1, true)
+            or name:match("^intel.*%f[%a]core%f[%A]") or name:match("^intel.*%f[%a]cpu%f[%A]")
+        then
+            candidates[i] = "cpu"
+        end
     end
     local sawCudaToken = false
     local sawNvidiaCuda = false
@@ -1208,8 +1230,27 @@ end
 -- First 4 are always shown, Guitar/Piano only for 6-stem model
 -- DKS import helpers (pure module, loaded before first delegation use).
 DKS_IMPORT = dofile(script_path .. "_internal/STEMwerk_DKS_Import.lua")
+DEREVERB_IMPORT = (function()
+    local ok, mod = pcall(dofile, script_path .. "_internal/STEMwerk_Dereverb_Import.lua")
+    if ok and type(mod) == "table" then return mod end
+    return {
+        gateDereverbImport = function() return false, "dereverb_module_unavailable" end,
+        startPlusValidation = function() return nil, "dereverb_module_unavailable" end,
+        cancelPlusValidation = function() end,
+        assertNewTracksOnly = function() return false, "dereverb_module_unavailable" end,
+        importDereverbStems = function() return false, "dereverb_module_unavailable", 0 end,
+        expectedTracksForItems = function(n) return 0 end,
+        validateImportResult = function() return false, "dereverb_module_unavailable" end,
+        configure = function() end,
+    }
+end)()
 -- Origin-project capture/validation for import targeting (issue #91).
 PROJECT_CONTEXT = dofile(script_path .. "_internal/STEMwerk_Project_Context.lua")
+-- Stage H2b: shared WYHIWYG source-state ownership (pure module).
+SOURCE_STATE = dofile(script_path .. "_internal/STEMwerk_Source_State.lua")
+-- Stage J1: Main dialog workflow context, Simple/Advanced presentation and
+-- effective-option normalization (pure module, shared by GUI and dispatch).
+MAIN_CONTEXT = dofile(script_path .. "_internal/STEMwerk_Main_Context.lua")
 STEMS = {
     { name = "Vocals", color = {255, 100, 100}, file = "vocals.wav", selected = true, key = "1", sixStemOnly = false },
     { name = "Drums",  color = {100, 200, 255}, file = "drums.wav", selected = true, key = "2", sixStemOnly = false },
@@ -1227,6 +1268,11 @@ local DRUMKIT_STEMS = {
     { name = "Hi-Hat", color = {90, 190, 230},  file = "hi-hat.wav", selected = true, key = "4", sixStemOnly = false },
     { name = "Ride",   color = {150, 130, 240}, file = "ride.wav",   selected = true, key = "5", sixStemOnly = false },
     { name = "Crash",  color = {240, 120, 180}, file = "crash.wav",  selected = true, key = "6", sixStemOnly = false },
+}
+
+DEREVERB_STEMS = {
+    { name = "Dry",    color = {255, 205, 90},  file = "dry.wav",    selected = true, key = "1", sixStemOnly = false },
+    { name = "Reverb", color = {120, 170, 255}, file = "reverb.wav", selected = true, key = "2", sixStemOnly = false },
 }
 
 local function activateWorkflowStemSet(isDirectDKS)
@@ -1268,6 +1314,15 @@ function stemPathMapLooksLikeDrumKit(stemPaths)
         and normalized["hi-hat"] and normalized["ride"] and normalized["crash"]
 end
 
+function stemPathMapLooksLikeDereverb(stemPaths)
+    local normalized = normalizeStemPathMap(stemPaths)
+    local count = 0
+    for _ in pairs(normalized) do count = count + 1 end
+    if count ~= 2 then return false end
+    if not normalized["dry"] or not normalized["reverb"] then return false end
+    return normalized["dry"] ~= normalized["reverb"]
+end
+
 local function safeDrumKitWorkflowActive()
     local drumkitMode = (DKS_WORKFLOW and DKS_WORKFLOW.WORKFLOW_DRUMKIT) or "drumkit"
     local directSource = (DKS_WORKFLOW and DKS_WORKFLOW.SOURCE_DIRECT) or "dks_direct"
@@ -1304,6 +1359,9 @@ local function safeDrumKitWorkflowActive()
 end
 
 function resolveStemSetForPaths(stemPaths)
+    if stemPathMapLooksLikeDereverb(stemPaths) then
+        return DEREVERB_STEMS, true
+    end
     if stemPathMapLooksLikeDrumKit(stemPaths) then
         return DRUMKIT_STEMS, true
     end
@@ -1326,6 +1384,7 @@ DEVICES = {
 }
 
 RUNTIME_DEVICES = nil
+RUNTIME_PLUS_DEVICES = nil
 RUNTIME_DEVICE_LAST_PROBE = 0
 RUNTIME_DIRECTML_POSSIBLE = nil
 RUNTIME_CUDA_COUNT = nil
@@ -1454,7 +1513,7 @@ SETTINGS = {
     outputGrouping = "per_item", -- "per_item" (default) or "source_track" (New Tracks grouping)
     applyTrackColors = true,
     colorMode = "both", -- "both", "no_track", "no_media", "off"
-    stemFileDestination = "temp", -- "temp", "project_media", "custom"
+    stemFileDestination = "project_media", -- "temp", "project_media", "custom"
     customStemDir = "",
     -- Post-processing for in-place output (treat the resulting multi-take item)
     -- Values: "none", "explode_new_tracks", "explode_in_place", "explode_in_order"
@@ -1475,6 +1534,7 @@ SETTINGS = {
     device = "auto",           -- Device selection: "auto", "cpu", "cuda:0", "cuda:1", "directml"
     workflowMode = "",
     workflowSource = "",
+    uiMode = "simple",         -- Main presentation: "simple" or "advanced" (resolved on load)
 }
 
 local function normalizeOutputGrouping(value)
@@ -1501,17 +1561,17 @@ local getAvailableLanguages = I18N.getAvailableLanguages
 
 local function getProcessingWindowTitle()
     local label = (type(T) == "function" and T("window_title_processing")) or "Processing.."
-    return "STEMwerk - " .. tostring(label) .. " (v" .. APP_VERSION .. ")"
+    return PATH_STATE.helper.versionedTitle("STEMwerk - " .. tostring(label), APP_VERSION)
 end
 
 local function getCompleteWindowTitle()
     local label = (type(T) == "function" and T("window_title_complete")) or "Complete"
-    return "STEMwerk - " .. tostring(label) .. " (v" .. APP_VERSION .. ")"
+    return PATH_STATE.helper.versionedTitle("STEMwerk - " .. tostring(label), APP_VERSION)
 end
 
 local function getMultiTrackWindowTitle()
     local label = (type(T) == "function" and T("window_title_multi_track")) or "Multi-Track Progress"
-    return "STEMwerk - " .. tostring(label) .. " (v" .. APP_VERSION .. ")"
+    return PATH_STATE.helper.versionedTitle("STEMwerk - " .. tostring(label), APP_VERSION)
 end
 
 -- Forward declare GUI so early helpers (e.g. handleArtAdvance) can reference it safely.
@@ -1520,7 +1580,7 @@ local UI_Window = dofile(script_path .. "_internal/STEMwerk_UI_Window.lua")
 local UI_TOKENS = dofile(script_path .. "_internal/STEMwerk_UI_Tokens.lua")
 local UI_CONTROLS = dofile(script_path .. "_internal/STEMwerk_UI_Controls.lua")
 local UI_BACKGROUNDS = dofile(script_path .. "_internal/STEMwerk_UI_Backgrounds.lua")
-local UI_HELP_LAYOUT    = dofile(script_path .. "_internal/STEMwerk_UI_HelpLayout.lua")
+local UI_HELP           = dofile(script_path .. "_internal/STEMwerk_UI_Help.lua")
 local UI_PROGRESS       = dofile(script_path .. "_internal/STEMwerk_Progress_Render.lua")
 local UI_PATH_INPUT     = dofile(script_path .. "_internal/STEMwerk_UI_PathInput.lua")
 
@@ -1567,8 +1627,8 @@ GUI = {
     -- Scaling
     baseW = 340,
     baseH = 346,
-    minW = 340,
-    minH = 346,
+    minW = 700,
+    minH = 470,
     maxW = 1360,  -- Up to 4x scale
     maxH = 1384,
     scale = 1.0,
@@ -1671,13 +1731,22 @@ function dksSeparationFailureTitle(lowerLog, isDirectDksCmd)
     if text:find("workflow_source=dks_direct", 1, true) or isDirectDksCmd then
         return "Direct Kit separation failed."
     end
-    return "Drum Kit separation failed."
+    return "Kit Split separation failed."
 end
 
 local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine, logPath, debugLogPath, stdoutSnippet)
     local lowerLog = string.lower(tostring(logSnippet or ""))
     local lowerCmd = string.lower(tostring(cmdLine or ""))
     local isDirectDksCmd = lowerCmd:find("workflow%-source", 1, false) and lowerCmd:find("dks_direct", 1, true)
+    if lowerLog:find("stemwerk_error_class=worker_never_started", 1, true) then
+        return T("worker_never_started") .. "\n\nLog: " .. tostring(logPath or "unknown")
+    end
+    if lowerLog:find("stemwerk_error_class=chosen_device_missing", 1, true)
+        or lowerLog:find("runtime device fallback blocked", 1, true) then
+        DEVICE_RUNTIME.forgetDeviceList()
+        return string.format(T("chosen_device_missing"), DEVICE_RUNTIME.chosenDeviceName())
+            .. "\n\nLog: " .. tostring(logPath or "unknown")
+    end
     local hasFallbackModelMissing = lowerLog:find("not found in supported model files", 1, true)
         and lowerLog:find("model file", 1, true)
     if lowerLog:find("error_reason=drumsep_backend_runtime_limited", 1, true)
@@ -1686,7 +1755,7 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         local expected = tostring(logSnippet or ""):match("expected_stems=([^\r\n]+)") or "kick,snare,toms,hihat,ride,crash"
         local found = tostring(logSnippet or ""):match("found_stems=([^\r\n]+)") or "kick,snare"
         local modelId = tostring(logSnippet or ""):match("model_id=([^\r\n]+)") or DKS_WORKFLOW.DIRECT_DKS_MODEL
-        local title = trSafeValue("drumsep_backend_limited_title", "Drum Kit backend not yet supported.")
+        local title = trSafeValue("drumsep_backend_limited_title", "Kit Split backend not yet supported.")
         local body = trSafeValue("drumsep_backend_limited_body", "This DrumSep backend currently returned only Kick and Snare; 6 drum parts are required for Direct Kit / Kit Split.")
         local msg = title .. "\n"
             .. body
@@ -1712,13 +1781,13 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         local reason = tostring(logSnippet or ""):match("error_reason=([^\r\n]+)") or "drumsep_model_missing"
         local requested = tostring(logSnippet or ""):match("requested_model=([^\r\n]+)") or DKS_WORKFLOW.DIRECT_DKS_MODEL
         local resolved = tostring(logSnippet or ""):match("resolved_model=([^\r\n]+)") or ""
-        local guidance = "The current audio-separator model catalog/runtime cannot resolve this Drum Kit model.\n"
+        local guidance = "The current audio-separator model catalog/runtime cannot resolve this Kit Split model.\n"
             .. "Update/repair the STEMwerk runtime model catalog, then retry."
         if reason == "drumsep_model_integrity_failed" then
-            guidance = "A downloaded Drum Kit model file did not match its expected checksum and was discarded.\n"
+            guidance = "A downloaded Kit Split model file did not match its expected checksum and was discarded.\n"
                 .. "This is not a network/VPN/firewall problem by itself. Run Setup/Repair to download it again."
         end
-        local msg = "Direct Drum Kit Split preflight failed.\n"
+        local msg = "Direct Kit preflight failed.\n"
             .. "Reason: " .. tostring(reason) .. "\n"
             .. "Requested model: " .. tostring(requested)
             .. (resolved ~= "" and ("\nResolved model: " .. tostring(resolved)) or "")
@@ -1736,6 +1805,41 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         return msg
     end
 
+    if lowerLog:find("error_reason=processing_download_blocked", 1, true) then
+        -- The worker or the DrumSep helper refused a processing-time acquisition. Keep the machine-readable
+        -- reason, localize the headline and platform recovery sentence via I18N.platformKey + trSafeValue,
+        -- and resolve the English fallback from OS without referencing a later-initialized B0 global.
+        local headline = trSafeValue(
+            "processing_download_blocked_headline",
+            "A required model is not installed and processing is not allowed to download it."
+        )
+        local recoveryKey = (type(I18N) == "table" and type(I18N.platformKey) == "function")
+            and I18N.platformKey("processing_download_blocked_recovery", OS)
+            or ((OS == "Windows") and "processing_download_blocked_recovery_windows" or "processing_download_blocked_recovery")
+        local fallbackGuidance = (OS == "Windows")
+            and "The required model for this workflow is not installed. Re-run the STEMwerk installer to install the required models before processing."
+            or "The required model for this workflow is not installed. Open STEMwerk Setup and run Repair to install the required models before processing."
+        local guidance = trSafeValue(recoveryKey, fallbackGuidance)
+        local msg = headline .. "\n"
+            .. guidance
+            .. "\nerror_reason=processing_download_blocked"
+            .. "\n\nExit code: " .. tostring(exitCode or "unknown")
+            .. "\nCommand: " .. tostring(cmdLine or "unknown")
+            .. "\nPython log (" .. tostring(logPath or "unknown") .. "):\n"
+            .. tostring(logSnippet or "(no log output found)")
+            .. "\n\nDebug log: " .. tostring(SW_LOG.getLogPath())
+        if stdoutSnippet and stdoutSnippet ~= "" then
+            msg = msg .. "\n\nStdout (first 1200 chars):\n" .. stdoutSnippet
+        end
+        return msg
+    end
+
+    if lowerLog:find("error_reason=drumsep_cuda_unavailable", 1, true) then
+        local detail = tostring(logSnippet or ""):match("detail=([^\r\n]+)") or ""
+        return "The requested NVIDIA CUDA device is unavailable for DrumSep. Select Auto or CPU, or verify NVIDIA CUDA Kit Split in Setup."
+            .. (detail ~= "" and ("\n" .. detail) or "")
+    end
+
     if lowerLog:find("error_stage=stage2_runtime", 1, true)
         and (lowerLog:find("error_reason=drumsep_runtime_missing", 1, true)
             or lowerLog:find("error_reason=drumsep_runtime_broken", 1, true)
@@ -1743,19 +1847,19 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         local reason = tostring(logSnippet or ""):match("error_reason=([^\r\n]+)") or "drumsep_runtime_missing"
         local detail = tostring(logSnippet or ""):match("detail=([^\r\n]+)") or ""
         local headline = reason == "drumsep_runtime_broken"
-            and "Drum Kit Split runtime is broken."
-            or "Drum Kit Split runtime is not installed."
-        local runtimeGuidance = "Run Setup/Repair Drum Kit Split runtime.\n"
+            and "Kit Split runtime is broken."
+            or "Kit Split runtime is not installed."
+        local runtimeGuidance = "Run Setup/Repair Kit Split runtime.\n"
         if OS == "macOS" then
-            runtimeGuidance = "Run Setup/Repair to install the Apple MPS Drum Kit Split runtime.\n"
+            runtimeGuidance = "Run Setup/Repair to install the Apple MPS Kit Split runtime.\n"
         elseif OS == "Linux" then
-            runtimeGuidance = runtimeGuidance .. "Optional GPU path: Setup/Repair Drum Kit Split ROCm runtime.\n"
+            runtimeGuidance = runtimeGuidance .. "Optional GPU path: Setup/Repair Kit Split ROCm runtime.\n"
         elseif OS == "Windows" then
-            runtimeGuidance = "Re-run the STEMwerk installer to repair the Drum Kit Split runtime.\n"
+            runtimeGuidance = "Re-run the STEMwerk installer to repair the Kit Split runtime.\n"
         end
         if reason == "drumsep_runtime_verify_timeout" then
             -- A slow cold start is not evidence of a broken runtime.
-            headline = "Drum Kit Split runtime check timed out."
+            headline = "Kit Split runtime check timed out."
             runtimeGuidance = "The runtime did not finish its start-up check in time (common on a slow or busy first start).\n"
                 .. "Run the job again. Use Setup/Repair only if this keeps happening.\n"
         end
@@ -1776,6 +1880,13 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         return msg
     end
 
+    if lowerLog:find("error_reason=drumsep_python_optimized", 1, true) then
+        return trSafeValue("drumsep_python_optimized", "Kit Split cannot start with Python optimization enabled. Run Setup/Repair and disable PYTHONOPTIMIZE or the -O option.")
+            .. "\nerror_stage=stage2_runtime\nerror_reason=drumsep_python_optimized"
+            .. "\n\nPython log (" .. tostring(logPath or "unknown") .. "):\n"
+            .. tostring(logSnippet or "(no log output found)")
+    end
+
     if lowerLog:find("error_reason=drumsep_helper_failed", 1, true)
         or lowerLog:find("error_reason=drumsep_model_load_failed", 1, true)
         or lowerLog:find("error_reason=drumsep_separate_failed", 1, true)
@@ -1788,7 +1899,7 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
             local expected = tostring(logSnippet or ""):match("expected_stems=([^\r\n]+)") or "kick,snare,toms,hihat,ride,crash"
             local found = tostring(logSnippet or ""):match("found_stems=([^\r\n]+)") or "kick,snare"
             local modelId = tostring(logSnippet or ""):match("model_id=([^\r\n]+)") or DKS_WORKFLOW.DIRECT_DKS_MODEL
-            local title = trSafeValue("drumsep_backend_limited_title", "Drum Kit backend not yet supported.")
+            local title = trSafeValue("drumsep_backend_limited_title", "Kit Split backend not yet supported.")
             local body = trSafeValue("drumsep_backend_limited_body", "This DrumSep backend currently returned only Kick and Snare; 6 drum parts are required for Direct Kit / Kit Split.")
             local msg = title .. "\n"
                 .. body
@@ -1826,13 +1937,13 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         and lowerLog:find("error_reason=drumsep_model_runtime_unsupported", 1, true) then
         local requested = tostring(logSnippet or ""):match("requested_model=([^\r\n]+)") or DKS_WORKFLOW.DIRECT_DKS_MODEL
         local resolved = tostring(logSnippet or ""):match("resolved_model=([^\r\n]+)") or ""
-        local msg = "Direct Drum Kit Split model load failed.\n"
+        local msg = "Direct Kit model load failed.\n"
             .. "Reason: drumsep_model_runtime_unsupported\n"
             .. "Requested model: " .. tostring(requested)
             .. (resolved ~= "" and ("\nResolved model: " .. tostring(resolved)) or "")
             .. "\nerror_stage=stage2_model_load\n"
             .. "error_reason=drumsep_model_runtime_unsupported"
-            .. "\n\nThis Drum Kit model is not compatible with the current audio-separator runtime.\n"
+            .. "\n\nThis Kit Split model is not compatible with the current audio-separator runtime.\n"
             .. "Use a runtime/model combination that supports this MDXC config."
             .. "\n\nExit code: " .. tostring(exitCode or "unknown")
             .. "\nCommand: " .. tostring(cmdLine or "unknown")
@@ -1849,12 +1960,12 @@ local function buildKnownSeparationFailureMessage(logSnippet, exitCode, cmdLine,
         local requested = tostring(logSnippet or ""):match("requested_model=([^\r\n]+)")
             or tostring(cmdLine or ""):match("%-%-requested%-stage2%-model%s+['\"]?([^%s'\"]+)")
             or DKS_WORKFLOW.DIRECT_DKS_MODEL
-        local msg = "Direct Drum Kit Split preflight failed.\n"
+        local msg = "Direct Kit preflight failed.\n"
             .. "Reason: drumsep_model_missing\n"
             .. "Requested model: " .. tostring(requested)
             .. "\nerror_stage=stage2_preflight\n"
             .. "error_reason=drumsep_model_missing"
-            .. "\n\nThe current audio-separator model catalog/runtime cannot resolve this Drum Kit model.\n"
+            .. "\n\nThe current audio-separator model catalog/runtime cannot resolve this Kit Split model.\n"
             .. "Update/repair the STEMwerk runtime model catalog, then retry."
             .. "\n\nExit code: " .. tostring(exitCode or "unknown")
             .. "\nCommand: " .. tostring(cmdLine or "unknown")
@@ -2098,10 +2209,10 @@ end
 
 function showIntelMacDksPolicyBlock(source)
     recordIntelMacDksPolicyBlock(source)
-    local title = trSafeValue("drumsep_intel_mac_unsupported_title", "Drum Kit Split unavailable on Intel Mac")
+    local title = trSafeValue("drumsep_intel_mac_unsupported_title", "Kit Split unavailable on Intel Mac")
     local body = trSafeValue(
         "drumsep_intel_mac_unsupported_body",
-        "Drum Kit Split is not available on Intel Mac in this release. Normal CPU stem separation, including the normal six-stem mode, remains available."
+        "Kit Split and Direct Kit are not available on Intel Mac in this release. Stem Split on the CPU, including the six-stem model, remains available."
     )
     if reaper and type(reaper.ShowMessageBox) == "function" then
         reaper.ShowMessageBox(tostring(body), tostring(title), 0)
@@ -2117,10 +2228,26 @@ local function clearDialogWorkflowSelection()
     activateWorkflowStemSet(false)
 end
 
+isWorkflowComponentAvailable = function(component)
+    if not component or component == "" or component == "normal_stems" then
+        return true
+    end
+    if component == "drum_separation" then
+        if intelMacDksPolicyBlocked() then return false end
+        return not SW_SETUP.componentAllowed or SW_SETUP.componentAllowed("drum_separation")
+    end
+    if intelMacDksPolicyBlocked() then return false end
+    return not SW_SETUP.componentAllowed or SW_SETUP.componentAllowed(component)
+end
+
 local function selectDirectDrumKitWorkflow()
     if intelMacDksPolicyBlocked() then
         clearDialogWorkflowSelection()
         showIntelMacDksPolicyBlock(DKS_WORKFLOW.SOURCE_DIRECT)
+        return false
+    end
+    if not isWorkflowComponentAvailable("drum_separation") then
+        clearDialogWorkflowSelection()
         return false
     end
     dialogWorkflowSource = DKS_WORKFLOW.SOURCE_DIRECT
@@ -2138,6 +2265,10 @@ local function selectExtractDrumKitWorkflow()
         showIntelMacDksPolicyBlock(DKS_WORKFLOW.SOURCE_EXTRACT)
         return false
     end
+    if not isWorkflowComponentAvailable("drum_separation") then
+        clearDialogWorkflowSelection()
+        return false
+    end
     dialogWorkflowSource = DKS_WORKFLOW.SOURCE_EXTRACT
     SETTINGS.workflowMode = DKS_WORKFLOW.WORKFLOW_DRUMKIT
     SETTINGS.workflowSource = DKS_WORKFLOW.SOURCE_EXTRACT
@@ -2147,9 +2278,75 @@ local function selectExtractDrumKitWorkflow()
     return true
 end
 
+selectDereverbWorkflow = function()
+    if not isWorkflowComponentAvailable("vocal_dereverb") then
+        clearDialogWorkflowSelection()
+        return false
+    end
+    dialogWorkflowSource = DEREVERB_WORKFLOW.SOURCE_NORMAL
+    SETTINGS.workflowMode = DEREVERB_WORKFLOW.WORKFLOW_DEREVERB
+    SETTINGS.workflowSource = DEREVERB_WORKFLOW.SOURCE_NORMAL
+    reaper.SetExtState(EXT_SECTION, "active_workflow_mode", DEREVERB_WORKFLOW.WORKFLOW_DEREVERB, false)
+    reaper.SetExtState(EXT_SECTION, "active_workflow_source", DEREVERB_WORKFLOW.SOURCE_NORMAL, false)
+    activateWorkflowStemSet(false)
+    STEMS = DEREVERB_STEMS
+    if SETTINGS_MOD and SETTINGS_MOD.configure then SETTINGS_MOD.configure({ STEMS = STEMS }) end
+    return true
+end
+
+function DEREVERB_WORKFLOW.selectPlusWorkflow(mode)
+    if not isWorkflowComponentAvailable(mode) then
+        clearDialogWorkflowSelection()
+        return false
+    end
+    local switching = SETTINGS.workflowMode ~= mode or not STEMS[1] or not STEMS[1].id
+    dialogWorkflowSource = DEREVERB_WORKFLOW.SOURCE_NORMAL
+    SETTINGS.workflowMode = mode
+    SETTINGS.workflowSource = DEREVERB_WORKFLOW.SOURCE_NORMAL
+    reaper.SetExtState(EXT_SECTION, "active_workflow_mode", mode, false)
+    reaper.SetExtState(EXT_SECTION, "active_workflow_source", SETTINGS.workflowSource, false)
+    if switching then STEMS = DEREVERB_WORKFLOW.plusStemSet(mode, T) end
+    if SETTINGS_MOD and SETTINGS_MOD.configure then SETTINGS_MOD.configure({ STEMS = STEMS }) end
+    if switching and #(DEREVERB_WORKFLOW.plusDeviceChoices(mode, RUNTIME_PLUS_DEVICES)) == 0 then
+        DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(true)
+    end
+end
+
+function DEREVERB_WORKFLOW.getDeviceSelection(mode)
+    local stored = reaper.GetExtState(EXT_SECTION, "plus_device_" .. mode)
+    if stored == "" then return { id = "auto" } end
+    -- Invalid or unavailable explicit preferences fail closed.
+    local id, identity, name = stored:match("^([^\t]+)\t([^\t]+)\t(.+)$")
+    if not identity then return {} end
+    if id == "cpu" and identity ~= "cpu" then return {} end
+    if id ~= "auto" and id ~= "cpu" and identity == "cpu" then return {} end
+    return { id = id, identity = identity, name = name }
+end
+
+function DEREVERB_WORKFLOW.deviceUnavailableMessage(selection)
+    local detail = selection.name or selection.id
+    local reason = detail and detail:find("780M", 1, true) and ("\n" .. T("plus_780m_unavailable")) or ""
+    for _, records in pairs(RUNTIME_PLUS_DEVICES or {}) do
+        for _, row in ipairs(records) do
+            if DEREVERB_WORKFLOW.plusRowBlocked(row) and row.identity == selection.identity then
+                reason = "\n" .. T(DEREVERB_WORKFLOW.plusBlockedReasonKey(row))
+            end
+        end
+    end
+    return T("plus_device_unavailable") .. (detail and ("\n\n" .. detail) or "") .. reason
+end
+
 restoreDialogWorkflowSelection = function()
     local mode = tostring(SETTINGS.workflowMode or "")
     local source = tostring(SETTINGS.workflowSource or "")
+    if DEREVERB_WORKFLOW.plusSpec(mode) then
+        DEREVERB_WORKFLOW.selectPlusWorkflow(mode)
+        return
+    end
+    if mode == DEREVERB_WORKFLOW.WORKFLOW_DEREVERB then
+        selectDereverbWorkflow()
+        return
+    end
     local drumkit = mode == DKS_WORKFLOW.WORKFLOW_DRUMKIT and DKS_WORKFLOW.isDrumKitSource(source)
     if drumkit and intelMacDksPolicyBlocked() then
         clearDialogWorkflowSelection()
@@ -2371,8 +2568,6 @@ messageWindowState = MESSAGES.messageWindowState
 -- Forward declarations (functions defined later in file)
 local main
 local showMessage
-local drawHelpQuickStartHeader
-local drawHelpReaperHeader
 local getRuntimeModeLabel
 local buildFooterLines
 
@@ -5547,200 +5742,13 @@ local function drawUtilityNativeHelpWindow()
         return fallback or key
     end
 
-    local function addLine(lines, textLine)
-        if textLine and textLine ~= "" then lines[#lines + 1] = tostring(textLine) end
-    end
-
-    local function addPair(lines, title, body)
-        if title and title ~= "" then addLine(lines, tostring(title)) end
-        if body and body ~= "" then addLine(lines, "  " .. tostring(body)) end
-    end
-
-    local HEADING_MARKER = "\x01"
-    local function addHead(lines, s)
-        lines[#lines + 1] = HEADING_MARKER .. tostring(s)
-    end
-
     local tabs = {
-        { tr("help_welcome", "Welcome"), function()
-            local lines = {}
-            addHead(lines, tr("help_welcome_title", "Welcome to STEMwerk"))
-            addLine(lines, "  " .. tr("help_native_welcome_sub", "Stem separation workflow utility for REAPER"))
-            addLine(lines, "")
-            addHead(lines, tr("help_native_common_uses", "Common uses"))
-            addPair(lines, tr("help_native_vocals", "Vocals"), tr("help_native_vocals_desc", "Extract for karaoke, remix, or vocal isolation"))
-            addPair(lines, tr("help_native_drums", "Drums"), tr("help_native_drums_desc", "Isolate for sampling, practice, or groove analysis"))
-            addPair(lines, tr("help_native_bass", "Bass"), tr("help_native_bass_desc", "Separate for transcription or low-end mixing"))
-            addPair(lines, tr("help_native_other", "Other"), tr("help_native_other_desc", "Get guitars, keys, synths, and strings cleanly"))
-            return lines
-        end },
-        { tr("help_quickstart", "Quick Start"), function()
-            return { __columns = true,
-                left = function()
-                    local l = {}
-                    addHead(l, tr("help_native_steps", "Steps"))
-                    addLine(l, "  1. " .. tr("help_native_step_select_audio", "Select audio"))
-                    addLine(l, "     " .. tr("help_native_step_select_audio_desc", "Tracks, items, or time selection"))
-                    addLine(l, "  2. " .. tr("help_native_step_choose_model", "Choose Mode and stems"))
-                    addLine(l, "     " .. tr("help_native_step_choose_model_desc", "Fast / Quality / Expanded"))
-                    addLine(l, "  3. " .. tr("help_native_step_set_output", "Set output"))
-                    addLine(l, "     " .. tr("help_native_step_set_output_desc", "New tracks or in-place takes"))
-                    addLine(l, "  4. " .. tr("help_native_step_click_run", "Click Run"))
-                    return l
-                end,
-                right = function()
-                    local l = {}
-                    addHead(l, tr("help_native_keyboard", "Keyboard"))
-                    addLine(l, "  F1      " .. tr("open_help", "Open Help"))
-                    addLine(l, "  Enter   " .. tr("help_native_key_run", "Run"))
-                    addLine(l, "  ESC     " .. tr("close_cancel", "Close / Cancel"))
-                    addLine(l, "  <- ->   " .. tr("help_native_key_help_tabs", "Help tabs"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_presets", "Presets"))
-                    addLine(l, "  K / I   Karaoke / Instrumental")
-                    addLine(l, "  V D B   Vocals / Drums / Bass")
-                    addLine(l, "  F Q S   Fast / Quality / 6-Stem")
-                    addLine(l, "  1-4     " .. tr("help_native_key_toggle_stems", "Toggle stems (1-6 in 6-stem)"))
-                    return l
-                end
-            }
-        end },
-        { tr("help_stems", "Stems"), function()
-            return { __columns = true,
-                left = function()
-                    local l = {}
-                    addHead(l, tr("help_native_4stem", "4-Stem"))
-                    addLine(l, "  " .. tr("help_native_vocals", "Vocals") .. "    " .. tr("help_native_4stem_vocals_desc", "Lead vocals, speech"))
-                    addLine(l, "  " .. tr("help_native_drums", "Drums") .. "     " .. tr("help_native_4stem_drums_desc", "Drums, percussion"))
-                    addLine(l, "  " .. tr("help_native_bass", "Bass") .. "      " .. tr("help_native_4stem_bass_desc", "Low end"))
-                    addLine(l, "  " .. tr("help_native_other", "Other") .. "     " .. tr("help_native_4stem_other_desc", "Instruments, effects"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_6stem", "6-Stem  (htdemucs_6s)"))
-                    addLine(l, "  " .. tr("help_native_6stem_guitar", "Guitar") .. "    " .. tr("help_native_6stem_guitar_desc", "Isolated guitar"))
-                    addLine(l, "  " .. tr("help_native_6stem_piano", "Piano") .. "     " .. tr("help_native_6stem_piano_desc", "Isolated piano"))
-                    addLine(l, "  " .. tr("help_native_6stem_adds", "Adds to the 4-stem set."))
-                    return l
-                end,
-                right = function()
-                    local l = {}
-                    addHead(l, tr("help_native_models", "Mode"))
-                    addLine(l, "  Fast        " .. tr("help_native_mode_fast_desc", "Quicker pass for fast turnaround"))
-                    addLine(l, "  Quality     " .. tr("help_native_mode_quality_desc", "Balanced detail for most work"))
-                    addLine(l, "  Expanded    " .. tr("help_native_mode_expanded_desc", "More detail where available"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_drum_routes", "Drum routes"))
-                    addLine(l, "  Direct Kit  " .. tr("help_native_direct_kit_desc", "Direct drum-kit split"))
-                    addLine(l, "  Kit Split   " .. tr("help_native_kit_split_desc", "Two-step drum workflow"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_method", "Method"))
-                    addLine(l, "  Auto        " .. tr("help_native_method_auto_desc", "Picks the best safe method"))
-                    addLine(l, "  CPU         " .. tr("help_native_method_cpu_desc", "Broadly compatible"))
-                    addLine(l, "  GPU         " .. tr("help_native_method_gpu_desc", "Can be faster when supported"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_output", "Output"))
-                    addLine(l, "  " .. tr("new_tracks", "New tracks"))
-                    addLine(l, "  " .. tr("help_native_in_place_takes", "In-place as takes"))
-                    addLine(l, "")
-                    addHead(l, tr("grouping_label", "Grouping:"))
-                    addLine(l, "  " .. tr("help_native_grouping_note", "Grouping controls whether selected items get their own output groups or share one group per source track."))
-                    return l
-                end
-            }
-        end },
-        { tr("help_reaper", "Reaper"), function()
-            return { __columns = true,
-                left = function()
-                    local l = {}
-                    addHead(l, tr("help_native_selection", "Selection"))
-                    addLine(l, "  " .. tr("help_native_selection_priority", "Items/tracks take priority."))
-                    addLine(l, "  " .. tr("help_native_selection_fallback", "Time selection is fallback."))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_temp_folder", "Temp folder"))
-                    addLine(l, "  " .. tr("help_native_temp_per_run", "STEMwerk_* created per run."))
-                    addLine(l, "  " .. tr("help_native_temp_io", "Input WAV and output stems."))
-                    return l
-                end,
-                right = function()
-                    local l = {}
-                    addHead(l, tr("help_native_cleanup_logs", "Cleanup and logs"))
-                    addLine(l, "  " .. tr("help_native_logs_preserved", "Logs always preserved."))
-                    addLine(l, "  " .. tr("help_native_keep_temp_controls", "Keep temp files controls"))
-                    addLine(l, "  " .. tr("help_native_cleanup_scope", "audio/work cleanup only."))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_support_bundle", "Support bundle"))
-                    addLine(l, "  STEMwerk_Save_Support_Bundle")
-                    addLine(l, "  " .. tr("help_native_support_bundle_where", "from REAPER Action List."))
-                    addLine(l, "  " .. tr("help_native_support_bundle_scope", "Text logs only, no audio."))
-                    return l
-                end
-            }
-        end },
-        { tr("help_ui_modes", "UI Modes"), function()
-            return { __columns = true,
-                left = function()
-                    local l = {}
-                    addHead(l, tr("help_native_ui_mode", "UI mode"))
-                    addLine(l, "  " .. tr("help_native_ui_mode_native", "Native") .. "   " .. tr("help_native_ui_mode_native_desc", "Default utility interface"))
-                    addLine(l, "  " .. tr("help_native_ui_mode_visual", "Visual") .. "   " .. tr("help_native_ui_mode_visual_desc", "flarkAUDIO animated UI"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_switching", "Switching"))
-                    addLine(l, "  [UI]           " .. tr("help_native_switch_ui", "Native -> Visual"))
-                    addLine(l, "  FX right-click  " .. tr("help_native_switch_fx", "Visual -> Native"))
-                    addLine(l, "")
-                    addLine(l, "  " .. tr("help_native_choice_saved", "Choice is saved."))
-                    return l
-                end,
-                right = function()
-                    local l = {}
-                    addHead(l, tr("help_native_visual_only", "Visual mode only"))
-                    addLine(l, "  " .. tr("help_native_visual_cycle_1", "Day/night right-click"))
-                    addLine(l, "  " .. tr("help_native_visual_cycle_2", "cycles colour presets."))
-                    addLine(l, "  " .. tr("help_native_visual_cycle_3", "Native is not in that cycle."))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_dark_light", "Dark / Light"))
-                    addLine(l, "  " .. tr("help_native_dark_light_1", "[D]/[L] changes brightness."))
-                    addLine(l, "  " .. tr("help_native_dark_light_2", "Works in both modes."))
-                    return l
-                end
-            }
-        end },
-        { tr("help_about", "About"), function()
-            return { __columns = true,
-                left = function()
-                    local l = {}
-                    addHead(l, "STEMwerk")
-                    addLine(l, "  " .. tr("help_native_welcome_sub", "Stem separation workflow utility for REAPER"))
-                    addLine(l, "  " .. tr("about_version","Version") .. ": " .. tostring(APP_VERSION or ""))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_separation", "Separation"))
-                    addLine(l, "  " .. tr("help_native_about_4stem", "4-stem: Vocals, Drums, Bass, Other"))
-                    addLine(l, "  " .. tr("help_native_about_6stem", "6-stem: adds Guitar, Piano"))
-                    addLine(l, "  " .. tr("help_native_about_models", "Fast / Quality / Expanded modes"))
-                    addLine(l, "  " .. tr("help_native_about_output", "New tracks or in-place output"))
-                    addLine(l, "  " .. tr("help_native_about_parallel", "Parallel runs multiple tasks where safe"))
-                    addLine(l, "  " .. tr("help_native_about_limits", "CPU and GPU are limited conservatively"))
-                    return l
-                end,
-                right = function()
-                    local l = {}
-                    addHead(l, tr("help_native_engine", "Engine"))
-                    addLine(l, "  " .. tr("help_native_about_engine", "Demucs / audio-separator"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_ui", "UI"))
-                    addLine(l, "  " .. tr("help_native_about_ui_default", "REAPER Native by default"))
-                    addLine(l, "  " .. tr("help_native_about_ui_visual", "flarkAUDIO Visual via [UI]"))
-                    addLine(l, "")
-                    addHead(l, tr("help_native_support", "Support"))
-                    addLine(l, "  " .. tr("help_native_support_intro", "If setup or processing fails:"))
-                    addLine(l, "  - " .. tr("help_native_support_use_bundle", "Use Save Support Bundle."))
-                    addLine(l, "  - " .. tr("help_native_support_no_payloads", "Do not send audio, project, or model files unless asked."))
-                    addLine(l, "  - " .. tr("help_native_support_context", "Include your OS, REAPER version, selected model/device, and what you tried."))
-                    return l
-                end
-            }
-        end },
+        tr("help_welcome", "Welcome"), tr("help_quickstart", "Quick Start"), tr("help_stems", "Stems"),
+        tr("help_reaper", "Files"), tr("help_ui_modes", "UI Modes"), tr("help_about", "About"),
     }
     if helpState.currentTab < 1 or helpState.currentTab > #tabs then helpState.currentTab = 1 end
+    helpState.nativeScrollDrag = helpState.nativeScrollDrag or { dragging = false, dragOffset = 0 }
+    if helpState.nativeLastWheel == nil then helpState.nativeLastWheel = gfx.mouse_wheel or 0 end
 
     col(bg, 1)
     gfx.rect(0, 0, w, h, 1)
@@ -5748,13 +5756,13 @@ local function drawUtilityNativeHelpWindow()
     local pad = math.max(12, math.floor(math.min(w, h) * 0.025))
     local helpScale = math.max(1.0, math.min(1.65, math.min(w / 760, h / 520)))
     local function HS(val) return math.floor(val * helpScale + 0.5) end
-    local topH = HS(58)
+    local topH = HS(50)
     col(border, 0.5)
     gfx.line(0, topH, w, topH)
 
     gfx.setfont(1, "Arial", HS(22), string.byte('b'))
     col(text, 1)
-    gfx.x, gfx.y = pad, 12
+    gfx.x, gfx.y = pad, HS(12)
     gfx.drawstr(tr("help_native_title", "STEMwerk Help"))
     gfx.setfont(1, "Arial", HS(12))
     col(muted, 1)
@@ -5797,115 +5805,96 @@ local function drawUtilityNativeHelpWindow()
 
     local tabY = topH + pad
     local tabX = pad
-    local tabH = HS(36)
+    local tabH = HS(34)
     local clickedTab = nil
     for i, tab in ipairs(tabs) do
-        gfx.setfont(1, "Arial", HS(13))
-        local tabW = math.max(HS(86), gfx.measurestr(tab[1]) + HS(24))
+        gfx.setfont(1, "Arial", HS(14.3))
+        local tabW = math.max(HS(86), gfx.measurestr(tab) + HS(20))
         local hover = mx >= tabX and mx <= tabX + tabW and my >= tabY and my <= tabY + tabH
         col((helpState.currentTab == i) and activeBg or (hover and panel or bg), 1)
         gfx.rect(tabX, tabY, tabW, tabH, 1)
         col(border, (helpState.currentTab == i or hover) and 1 or 0.4)
         gfx.rect(tabX, tabY, tabW, tabH, 0)
         col((helpState.currentTab == i and not dark) and {0.02, 0.02, 0.02} or text, 1)
-        local tw = gfx.measurestr(tab[1])
+        local tw = gfx.measurestr(tab)
         gfx.x, gfx.y = tabX + (tabW - tw) / 2, tabY + (tabH - gfx.texth) / 2
-        gfx.drawstr(tab[1])
+        gfx.drawstr(tab)
         if hover and mouseDown and not helpState.wasMouseDown then clickedTab = i end
         tabX = tabX + tabW + 6
     end
     if clickedTab then helpState.currentTab = clickedTab end
+    if helpState.nativeLastTab ~= helpState.currentTab then
+        helpState.nativeLastTab = helpState.currentTab
+        helpState.nativeScroll = 0
+        if helpState.nativeScrollDrag then helpState.nativeScrollDrag.dragging = false end
+    end
 
     -- Keyboard hint: right-aligned in the tab row, readable but subtle
     gfx.setfont(1, "Arial", HS(12))
     col(text, 0.55)
     local kbHint = tr("help_native_tabs_hint", "<-/-> tabs  |  ESC back")
     local kbHintW = gfx.measurestr(kbHint)
-    gfx.x = w - pad - kbHintW
-    gfx.y = tabY + math.floor((tabH - gfx.texth) / 2)
-    gfx.drawstr(kbHint)
+    if w - pad - kbHintW > tabX + 8 then
+        gfx.x = w - pad - kbHintW
+        gfx.y = tabY + math.floor((tabH - gfx.texth) / 2)
+        gfx.drawstr(kbHint)
+    end
 
     local contentX = pad
     local contentY = tabY + tabH + pad
     local contentW = w - pad * 2
-    local contentH = h - contentY - 44
+    local btnW, btnH = HS(108), HS(34)
+    local btnX, btnY = math.floor((w - btnW) / 2), h - btnH - HS(12)
+    local contentH = btnY - contentY - HS(10)
     -- Content area: no separate fill — blends into canvas bg. Subtle top border only.
     col(border, 0.3)
     gfx.line(contentX, contentY, contentX + contentW, contentY)
 
-    local tab = tabs[helpState.currentTab]
     local lineH = HS(21)
-    local maxW = contentW - 42
-
-    -- Single-column renderer (used when tab returns a plain line array)
-    local function drawSingleCol(lines, startY)
-        local y = startY
-        gfx.setfont(1, "Arial", HS(15))
-        for _, rawLine in ipairs(lines) do
-            if y > contentY + contentH - 20 then break end
-            if rawLine == "" then
-                y = y + math.floor(lineH * 0.7)
-            else
-                local isHead = rawLine:sub(1, 1) == HEADING_MARKER
-                local dLine = isHead and rawLine:sub(2) or rawLine
-                local isInd = (not isHead) and dLine:match("^%s") ~= nil
-                local drawX = contentX + (isInd and 38 or 22)
-                local wrapW = maxW - (isInd and 16 or 0)
-                local wrapped = _wrapTextToWidth(tostring(dLine):gsub("^%s+", ""), wrapW)
-                for _, ln in ipairs(wrapped) do
-                    if y > contentY + contentH - 20 then break end
-                    col(isHead and activeBg or (isInd and muted or text), 1)
-                    gfx.x, gfx.y = drawX, y
-                    gfx.drawstr(ln)
-                    y = y + lineH
-                end
-                y = y + 2
-            end
-        end
+    local buildInfo = PATH_STATE.helper.readBuildInfo and PATH_STATE.helper.readBuildInfo(script_path) or {}
+    local buildLine
+    if buildInfo.channel == "development" then
+        buildLine = tr("about_build_development", "Development build (not a public release)")
+            .. (buildInfo.source_revision and (" · " .. buildInfo.source_revision:sub(1, 12)) or "")
+    end
+    local helpPage = UI_HELP.draw({
+        page = UI_HELP.page(helpState.currentTab, tr, { version = APP_VERSION, build = buildLine }),
+        x = contentX + HS(6), y = contentY + HS(10), w = contentW - HS(26), h = contentH - HS(10),
+        scale = helpScale, grow = { body = 1.28, head = 1.18, title = 1.15 }, smallest = 0.7, scroll = helpState.nativeScroll or 0, clip = true, mx = mx, my = my,
+        iconDir = script_path .. "assets/toolbar_icons/strips_180x60/",
+        style = { text = text, dim = muted, border = border, dark = dark, plain = true,
+            accent = dark and _tc(T_.accentText, { 0.55, 0.80, 0.60 }) or { 0.16, 0.40, 0.22 },
+            link = dark and { 0.45, 0.72, 1.0 } or { 0.05, 0.32, 0.65 } },
+    })
+    if helpPage.url and mouseDown and not helpState.wasMouseDown then UI_HELP.openUrl(helpPage.url) end
+    local visibleContentH = math.max(lineH, contentH - HS(10))
+    local totalContentH = helpPage.height
+    local maxNativeScroll = helpPage.maxScroll
+    local curWheel = gfx.mouse_wheel or 0
+    local wheelDiff = curWheel - (helpState.nativeLastWheel or curWheel)
+    helpState.nativeLastWheel = curWheel
+    local overContent = mx >= contentX and mx <= contentX + contentW and my >= contentY and my <= contentY + contentH
+    local nativeGeom
+    helpState.nativeScroll, nativeGeom = UI_DRAW.handleVerticalScrollbar({
+        state = helpState.nativeScrollDrag,
+        scroll = helpState.nativeScroll or 0,
+        maxScroll = maxNativeScroll,
+        pageStep = math.max(lineH, math.floor(visibleContentH * 0.85)),
+        wheelHover = overContent,
+        wheelDelta = (wheelDiff ~= 0) and ((wheelDiff > 0 and -1 or 1) * lineH * 2) or 0,
+        track = { x = contentX + contentW - HS(8), y = contentY + HS(4), w = HS(5), h = math.max(1, contentH - HS(8)) },
+        hitPadX = HS(6),
+        thumbMinH = HS(18),
+        contentRatio = visibleContentH / math.max(1, totalContentH),
+        mx = mx,
+        my = my,
+        mouseDown = mouseDown,
+        wasMouseDown = helpState.wasMouseDown,
+    })
+    if nativeGeom then
+        UI_DRAW.drawVerticalScrollbar(nativeGeom, border, activeBg, 0.35, 0.90)
     end
 
-    -- Two-column renderer (used when tab returns {__columns=true, left=fn, right=fn})
-    local function drawOneCol(lines, startX, colW, startY)
-        local y = startY
-        gfx.setfont(1, "Arial", HS(15))
-        for _, rawLine in ipairs(lines) do
-            if y > contentY + contentH - 20 then break end
-            if rawLine == "" then
-                y = y + math.floor(lineH * 0.5)
-            else
-                local isHead = rawLine:sub(1, 1) == HEADING_MARKER
-                local dLine = isHead and rawLine:sub(2) or rawLine
-                local isInd = (not isHead) and dLine:match("^%s") ~= nil
-                local dx = startX + (isInd and 14 or 4)
-                local ww = colW - (isInd and 18 or 8)
-                local wrapped = _wrapTextToWidth(tostring(dLine):gsub("^%s+", ""), ww)
-                for _, ln in ipairs(wrapped) do
-                    if y > contentY + contentH - 20 then break end
-                    col(isHead and activeBg or (isInd and muted or text), 1)
-                    gfx.x, gfx.y = dx, y
-                    gfx.drawstr(ln)
-                    y = y + lineH
-                end
-                y = y + 1
-            end
-        end
-    end
-
-    local tabContent = tab[2]()
-    if type(tabContent) == "table" and tabContent.__columns then
-        local colW = math.floor((contentW - pad) / 2)
-        local divX = contentX + colW + math.floor(pad * 0.5)
-        col(border, 0.35)
-        gfx.line(divX, contentY + HS(8), divX, contentY + contentH - HS(8))
-        local startY = contentY + HS(12)
-        drawOneCol(tabContent.left and tabContent.left() or {}, contentX + HS(6), colW - HS(10), startY)
-        drawOneCol(tabContent.right and tabContent.right() or {}, divX + HS(6), colW - HS(10), startY)
-    else
-        drawSingleCol(type(tabContent) == "table" and tabContent or {}, contentY + HS(14))
-    end
-
-    local btnW, btnH = HS(108), HS(34)
-    local btnX, btnY = (w - btnW) / 2, h - HS(54)
     local backHover = mx >= btnX and mx <= btnX + btnW and my >= btnY and my <= btnY + btnH
     local backFill = backHover
         and _tc(T_.buttonPrimaryHover, dark and {0.36,0.54,0.38} or {0.62,0.74,0.64})
@@ -5928,6 +5917,10 @@ local function drawUtilityNativeHelpWindow()
         helpState.currentTab = math.max(1, helpState.currentTab - 1)
     elseif char == 1919379572 then      -- Right arrow: next tab
         helpState.currentTab = math.min(#tabs, helpState.currentTab + 1)
+    elseif maxNativeScroll > 0 then
+        local keyScroll = UI_DRAW.keyboardScroll(char, helpState.nativeScroll or 0, maxNativeScroll,
+            lineH, math.max(lineH, math.floor(visibleContentH * 0.85)))
+        if keyScroll then helpState.nativeScroll = keyScroll end
     end
 
     if _helpUC and _helpUC.tooltipText then
@@ -5976,7 +5969,6 @@ local function drawArtGallery()
     local mx, my = gfx.mouse_x, gfx.mouse_y
     local mouseDown = gfx.mouse_cap & 1 == 1
     local rightMouseDown = gfx.mouse_cap & 2 == 2
-    local rightMouseDown = gfx.mouse_cap & 2 == 2
     local middleMouseDown = gfx.mouse_cap & 64 == 64  -- Middle mouse button
     local time = os.clock() - artGalleryState.startTime
 
@@ -5987,6 +5979,9 @@ local function drawArtGallery()
 
     -- === MOUSE WHEEL ZOOM ===
     local mouseWheel = gfx.mouse_wheel
+    if artGalleryState.lastMouseWheel == nil then
+        artGalleryState.lastMouseWheel = mouseWheel
+    end
     if mouseWheel ~= artGalleryState.lastMouseWheel then
         local delta = (mouseWheel - artGalleryState.lastMouseWheel) / 120
 
@@ -6028,8 +6023,6 @@ local function drawArtGallery()
     end
 
     -- Mouse handling depends on tab
-    local rightMouseDown = gfx.mouse_cap & 2 == 2
-
     if helpState.currentTab == 5 then
         -- === GALLERY TAB MOUSE CONTROLS ===
         -- Left-click drag = pan
@@ -6125,15 +6118,7 @@ local function drawArtGallery()
     helpState.textPanY = helpState.textPanY + (helpState.targetTextPanY - helpState.textPanY) * smoothing
 
     local function resetTextView()
-        local defaultZoom = 1.0
-        if helpState.currentTab == 1 then
-            defaultZoom = 0.92
-        elseif helpState.currentTab == 2 then
-            defaultZoom = 0.90
-        elseif helpState.currentTab == 3 then
-            defaultZoom = 0.85
-        end
-        helpState.targetTextZoom = defaultZoom
+        helpState.targetTextZoom = 1.0
         helpState.targetTextPanX = 0
         helpState.targetTextPanY = 0
     end
@@ -6237,7 +6222,7 @@ local function drawArtGallery()
     -- Tab widths (shrink tab font if needed on small windows)
     local tabWidths = {}
     local totalTabW = 0
-    local tabFont = UI(11)
+    local tabFont = UI(12)
     gfx.setfont(1, "Arial", tabFont)
     for i, tab in ipairs(tabs) do
         tabWidths[i] = gfx.measurestr(tab) + UI(20)
@@ -6344,6 +6329,32 @@ local function drawArtGallery()
         textOffsetY = helpState.textPanY
         -- Apply Y offset directly to content area for text tabs
         contentY = contentY + textOffsetY
+    end
+
+    -- The pages of Help on top of the art. The whole background is dimmed evenly, without a panel.
+    local helpLinkHover
+    local function drawHelpPage(top)
+        local bottom = h - UI(40)
+        local shade = SETTINGS.darkMode and 0 or 1
+        gfx.set(shade, shade, shade, 0.36)
+        gfx.rect(0, UI(40), w, h - UI(80), 1)
+        -- About keeps its "?" beside the page, above the credits.
+        local width = math.min(w - UI(helpState.currentTab == 6 and 84 or 36), UI(700))
+        local result = UI_HELP.draw({
+            page = UI_HELP.page(helpState.currentTab, T, { visual = true }),
+            x = math.floor((w - width) / 2), y = top, w = width, h = bottom - top,
+            offsetX = textOffsetX, offsetY = textOffsetY, centered = true,
+            scale = baseScale * 0.80 * helpState.textZoom, smallest = 0.6, grow = { body = 1.18, head = 1.1 }, mx = mx, my = my,
+            iconDir = script_path .. "assets/toolbar_icons/strips_180x60/",
+            style = { text = THEME.text, border = THEME.border, shadow = 0.55, dark = SETTINGS.darkMode,
+                dim = SETTINGS.darkMode and { 0.84, 0.84, 0.88 } or { 0.22, 0.22, 0.26 },
+                accent = SETTINGS.darkMode and { 0.45, 1.0, 0.68 } or { 0.05, 0.45, 0.22 },
+                link = SETTINGS.darkMode and { 0.50, 0.80, 1.0 } or { 0.05, 0.32, 0.70 } },
+        })
+        helpLinkHover = result.url
+        if result.url and not mouseDown and helpState.wasMouseDown and not helpState.wasDrag then
+            UI_HELP.openUrl(result.url)
+        end
     end
 
     -- === TAB CONTENT ===
@@ -7320,18 +7331,20 @@ local function drawArtGallery()
 
         -- === TEXT CONTENT (drawn AFTER background) ===
 
+        drawHelpPage(contentY - textOffsetY + UI(58))
+
         -- Large animated STEMwerk title (replaces old "STEMperator" typography)
         do
-            local fontSize = PS(welcomeFonts.title or 44)
+            local fontSize = UI(welcomeFonts.title or 44)
             local titleW = measureStemwerkLogo(fontSize, "Arial", true)
             local titleX = (w - titleW) / 2 + textOffsetX
-            local titleY = contentY + PS(welcomeSpacing.titleTop or 12)
+            local titleY = contentY + UI(welcomeSpacing.titleTop or 2)
             drawWavingStemwerkLogo({
                 x = titleX,
                 y = titleY,
                 fontSize = fontSize,
                 time = os.clock(),
-                amp = PS(2),
+                amp = UI(2),
                 speed = 3,
                 phase = 0.2,
                 alphaStem = 1.0,
@@ -7341,70 +7354,9 @@ local function drawArtGallery()
             })
         end
 
-        -- Subtitle
-        gfx.setfont(1, "Arial", PS(welcomeFonts.subtitle or 16))
-        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-        local welcomeSub = T("help_welcome_sub")
-        local wsW = gfx.measurestr(welcomeSub)
-        gfx.x = (w - wsW) / 2 + textOffsetX
-        gfx.y = contentY + PS(welcomeSpacing.subtitleTop or 60)
-        gfx.drawstr(welcomeSub)
-
-        -- Divider line
-        gfx.set(0.4, 0.4, 0.5, 0.5)
-        gfx.line(
-            w * (welcomeSpacing.dividerXStartFactor or 0.2) + textOffsetX,
-            contentY + PS(welcomeSpacing.dividerTop or 85),
-            w * (welcomeSpacing.dividerXEndFactor or 0.8) + textOffsetX,
-            contentY + PS(welcomeSpacing.dividerTop or 85)
-        )
-
-        -- Features list - LARGER and more descriptive
-        local features = {
-            {icon = "♪", color = stemColors[1], title = T("help_feature_vocals"), desc = T("help_feature_vocals_desc")},
-            {icon = "●", color = stemColors[2], title = T("help_feature_drums"), desc = T("help_feature_drums_desc")},
-            {icon = "≡", color = stemColors[3], title = T("help_feature_bass"), desc = T("help_feature_bass_desc")},
-            {icon = "✦", color = stemColors[4], title = T("help_feature_other"), desc = T("help_feature_other_desc")},
-        }
-        local featureY = contentY + PS(welcomeSpacing.featuresTop or 100)
-        local featureSpacing = PS(welcomeSpacing.featureSpacing or 50)
-        local leftCol = PS(welcomeSpacing.leftCol or 40) + textOffsetX
-
-        for i, feat in ipairs(features) do
-            -- Colored icon/badge
-            gfx.set(feat.color[1], feat.color[2], feat.color[3], 0.9)
-            gfx.circle(
-                leftCol + PS(welcomeSpacing.badgeOffsetX or 15),
-                featureY + PS(welcomeSpacing.badgeOffsetY or 12),
-                PS(welcomeSpacing.badgeRadius or 18),
-                1,
-                1
-            )
-
-            -- Feature title (theme-aware)
-            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-            gfx.setfont(1, "Arial", PS(welcomeFonts.featureTitle or 16), string.byte('b'))
-            gfx.x = leftCol + PS(welcomeSpacing.featureTextOffsetX or 45)
-            gfx.y = featureY
-            gfx.drawstr(feat.title)
-
-            -- Feature description (theme-aware)
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 0.9)
-            gfx.setfont(1, "Arial", PS(welcomeFonts.featureDesc or 13))
-            gfx.x = leftCol + PS(welcomeSpacing.featureTextOffsetX or 45)
-            gfx.y = featureY + PS(welcomeSpacing.featureDescOffsetY or 22)
-            gfx.drawstr(feat.desc)
-
-            featureY = featureY + featureSpacing
-        end
-
-        -- Version removed from Welcome (requested).
-
     elseif helpState.currentTab == 2 then
         -- === QUICK START TAB + AUDIO REACTIVE ===
-        local helpLayoutTokens = (UI_TOKENS and UI_TOKENS.helpLayout) or {}
-
-        local quickStartAudio = UI_BACKGROUNDS.drawQuickStartBackground({
+        UI_BACKGROUNDS.drawQuickStartBackground({
             w = w,
             h = h,
             contentY = contentY,
@@ -7419,103 +7371,24 @@ local function drawArtGallery()
             drawProceduralArtInternal = drawProceduralArtInternal,
             SETTINGS = SETTINGS,
         })
-        local audioPeak = quickStartAudio.audioPeak or 0
-
-        UI_BACKGROUNDS.handleStandardHelpBackgroundClick({
-            mouseDown = mouseDown,
-            wasMouseDown = helpState.wasMouseDown,
-            mx = mx,
-            my = my,
-            clickStartX = helpState.clickStartX,
-            clickStartY = helpState.clickStartY,
-            h = h,
-            UI = UI,
-            PS = PS,
-            onGenerateArt = generateNewArt,
-        })
-
-        drawHelpQuickStartHeader(w, contentY, textOffsetX, PS)
-
-        local quickStartFrame = UI_HELP_LAYOUT.computeContentFrame({
-            tokens = helpLayoutTokens,
-            S = PS,
-            w = w,
-            h = h,
-            contentY = contentY,
-            textOffsetX = textOffsetX,
-        })
-        local panelX = quickStartFrame.x
-        local panelY = quickStartFrame.y
-        local panelH = quickStartFrame.h
-
-        -- Steps - LARGER with more detail (all translated)
-        local steps = {
-            {num = "1", title = T("help_step1_title"), desc = T("help_step1_desc"),
-             detail = T("help_step1_detail")},
-            {num = "2", title = T("help_step2_title"), desc = T("help_step2_desc"),
-             detail = T("help_step2_detail")},
-            {num = "3", title = T("help_step3_title"), desc = T("help_step3_desc"),
-             detail = T("help_step3_detail")},
-        }
-        local stepY = panelY + PS(20)
-        local stepSpacing = (panelH - PS(40)) / 3
-
-        for i, step in ipairs(steps) do
-            -- Step number circle
-            local circleX = panelX + PS(40)
-            local circleR = PS(22)
-            local circleY = stepY + PS(18)
-
-            -- Glow effect behind circle
-            for r = circleR + PS(6), circleR, -PS(2) do
-                gfx.set(stemColors[i][1], stemColors[i][2], stemColors[i][3], 0.15 + audioPeak * 0.2)
-                gfx.circle(circleX, circleY, r, 1, 1)
-            end
-
-            gfx.set(stemColors[i][1], stemColors[i][2], stemColors[i][3], 1)
-            gfx.circle(circleX, circleY, circleR, 1, 1)
-            gfx.set(1, 1, 1, 1) -- White number
-            gfx.setfont(1, "Arial", PS(18), string.byte('b'))
-            local numW, numH = gfx.measurestr(step.num)
-            gfx.x = circleX - numW / 2
-            gfx.y = circleY - numH / 2
-            gfx.drawstr(step.num)
-
-            -- Step title (high contrast)
-            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-            gfx.setfont(1, "Arial", PS(16), string.byte('b'))
-            gfx.x = circleX + circleR + PS(20)
-            gfx.y = circleY - PS(18)
-            gfx.drawstr(step.title)
-
-            -- Step description (forced contrast)
-            gfx.setfont(1, "Arial", PS(13))
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            gfx.x = circleX + circleR + PS(20)
-            gfx.y = circleY + PS(4)
-            gfx.drawstr(step.desc)
-
-            stepY = stepY + stepSpacing
+        drawHelpPage(contentY - textOffsetY)
+        if not helpLinkHover then
+            UI_BACKGROUNDS.handleStandardHelpBackgroundClick({
+                mouseDown = mouseDown,
+                wasMouseDown = helpState.wasMouseDown,
+                mx = mx,
+                my = my,
+                clickStartX = helpState.clickStartX,
+                clickStartY = helpState.clickStartY,
+                h = h,
+                UI = UI,
+                PS = PS,
+                onGenerateArt = generateNewArt,
+            })
         end
 
-        -- Pro tip at bottom (blinking text)
-        local proTipText = T("help_pro_tip")
-        gfx.setfont(1, "Arial", PS(13), string.byte('b'))
-        local blink = 0.6 + math.sin(time * 4) * 0.4
-        if SETTINGS.darkMode then
-            gfx.set(stemColors[4][1], stemColors[4][2], stemColors[4][3], blink)
-        else
-            gfx.set(stemColors[4][1] * 0.7, stemColors[4][2] * 0.7, stemColors[4][3] * 0.7, 0.9)
-        end
-        local ptW = gfx.measurestr(proTipText)
-        gfx.x = (w - ptW) / 2 + textOffsetX
-        gfx.y = panelY + panelH - PS(30)
-        gfx.drawstr(proTipText)
-
-    elseif helpState.currentTab == 3 then
-        -- === STEMS TAB - COMPREHENSIVE STEM INFO ===
-        local helpLayoutTokens = (UI_TOKENS and UI_TOKENS.helpLayout) or {}
-        -- Subtle procedural art background (aligned with standard Help tabs)
+    elseif helpState.currentTab == 3 or helpState.currentTab == 4 then
+        -- === STEMS AND FILES ===
         UI_BACKGROUNDS.drawStandardHelpBackground({
             w = w,
             h = h,
@@ -7524,229 +7397,21 @@ local function drawArtGallery()
             drawProceduralArt = drawProceduralArt,
             SETTINGS = SETTINGS,
         })
-
-        UI_BACKGROUNDS.handleStandardHelpBackgroundClick({
-            mouseDown = mouseDown,
-            wasMouseDown = helpState.wasMouseDown,
-            mx = mx,
-            my = my,
-            clickStartX = helpState.clickStartX,
-            clickStartY = helpState.clickStartY,
-            h = h,
-            UI = UI,
-            PS = PS,
-            onGenerateArt = generateNewArt,
-        })
-
-        local stemTitle = T("help_stems_title")
-        local subText = T("help_stems_sub")
-        local stemsHeader = UI_HELP_LAYOUT.computeHeaderLayout({
-            tokens = helpLayoutTokens,
-            S = PS,
-            w = w,
-            contentY = contentY,
-            textOffsetX = textOffsetX,
-            title = stemTitle,
-            subtitle = subText,
-        })
-
-        -- Title (theme-aware)
-        gfx.setfont(1, "Arial", stemsHeader.titleFont, string.byte('b'))
-        gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-        gfx.x = stemsHeader.titleX
-        gfx.y = stemsHeader.titleY
-        gfx.drawstr(stemTitle)
-
-        -- Subtitle (translated, theme-aware)
-        gfx.setfont(1, "Arial", stemsHeader.subtitleFont)
-        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-        gfx.x = stemsHeader.subtitleX
-        gfx.y = stemsHeader.subtitleY
-        gfx.drawstr(subText)
-
-        local stemsFrame = UI_HELP_LAYOUT.computeContentFrame({
-            tokens = helpLayoutTokens,
-            S = PS,
-            w = w,
-            h = h,
-            contentY = contentY,
-            textOffsetX = textOffsetX,
-        })
-        local stemsBody = UI_HELP_LAYOUT.computeBodyColumn({
-            tokens = helpLayoutTokens,
-            S = PS,
-            frame = stemsFrame,
-            bodyWrapWidth = helpLayoutTokens.stemsBodyWrapWidth or helpLayoutTokens.bodyWrapWidth,
-        })
-        local cardX = stemsBody.x
-        local cardCenterX = cardX + PS(35)
-        local textX = cardX + PS(70)
-
-        -- Stem explanations - All translated
-        local stems = {
-            {name = T("stem_vocals"), color = stemColors[1], desc = T("help_stem_vocals_desc"),
-             uses = T("help_stem_vocals_uses")},
-            {name = T("stem_drums"), color = stemColors[2], desc = T("help_stem_drums_desc"),
-             uses = T("help_stem_drums_uses")},
-            {name = T("stem_bass"), color = stemColors[3], desc = T("help_stem_bass_desc"),
-             uses = T("help_stem_bass_uses")},
-            {name = T("stem_other"), color = stemColors[4], desc = T("help_stem_other_desc"),
-             uses = T("help_stem_other_uses")},
-        }
-
-        local stemY = stemsFrame.y
-        local cardH = PS(65)
-        local cardGap = PS(10)
-
-        for i, stem in ipairs(stems) do
-            -- Color accent bar on left (no card background)
-            gfx.set(stem.color[1], stem.color[2], stem.color[3], 1)
-            gfx.rect(cardX, stemY, PS(8), cardH, 1)
-
-            -- Stem icon circle
-            gfx.set(stem.color[1], stem.color[2], stem.color[3], 0.9)
-            gfx.circle(cardCenterX, stemY + cardH/2, PS(20), 1, 1)
-
-            -- Letter in circle (always white for contrast on colored circle)
-            gfx.set(1, 1, 1, 1)
-            gfx.setfont(1, "Arial", PS(16), string.byte('b'))
-            local letter = stem.name:sub(1, 1)
-            local lW = gfx.measurestr(letter)
-            gfx.x = cardCenterX - lW/2
-            gfx.y = stemY + cardH/2 - PS(9)
-            gfx.drawstr(letter)
-
-            -- Stem name - darker in light mode for readability
-            if SETTINGS.darkMode then
-                gfx.set(stem.color[1], stem.color[2], stem.color[3], 1)
-            else
-                gfx.set(stem.color[1] * 0.7, stem.color[2] * 0.7, stem.color[3] * 0.7, 1)
-            end
-            gfx.setfont(1, "Arial", PS(18), string.byte('b'))
-            gfx.x = textX
-            gfx.y = stemY + PS(8)
-            gfx.drawstr(stem.name)
-
-            -- Contains description (theme-aware)
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            gfx.setfont(1, "Arial", PS(12))
-            gfx.x = textX
-            gfx.y = stemY + PS(28)
-            gfx.drawstr(stem.desc)
-
-            -- Use cases (if space) (theme-aware)
-            if contentH > PS(350) then
-                gfx.set(THEME.textHint[1], THEME.textHint[2], THEME.textHint[3], 0.9)
-                gfx.setfont(1, "Arial", PS(10))
-                gfx.x = textX
-                gfx.y = stemY + PS(45)
-                gfx.drawstr(stem.uses)
-            end
-
-            stemY = stemY + cardH + cardGap
+        drawHelpPage(contentY - textOffsetY)
+        if not helpLinkHover then
+            UI_BACKGROUNDS.handleStandardHelpBackgroundClick({
+                mouseDown = mouseDown,
+                wasMouseDown = helpState.wasMouseDown,
+                mx = mx,
+                my = my,
+                clickStartX = helpState.clickStartX,
+                clickStartY = helpState.clickStartY,
+                h = h,
+                UI = UI,
+                PS = PS,
+                onGenerateArt = generateNewArt,
+            })
         end
-
-        -- 6-stem model note (translated, better styled)
-        if contentH > PS(400) then
-            local stemsCenterX = stemsBody.x + stemsBody.w / 2
-            -- Blinking indicator
-            local blink6 = 0.7 + math.sin(time * 3) * 0.3
-            gfx.setfont(1, "Arial", PS(13), string.byte('b'))
-            gfx.set(stemColors[4][1], stemColors[4][2], stemColors[4][3], blink6)
-            local model6Title = T("help_6stem_title")
-            local m6W = gfx.measurestr(model6Title)
-            gfx.x = stemsCenterX - m6W / 2
-            gfx.y = stemY + PS(10)
-            gfx.drawstr(model6Title)
-
-            gfx.setfont(1, "Arial", PS(11))
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            local model6Desc = T("help_6stem_desc")
-            local m6dW = gfx.measurestr(model6Desc)
-            gfx.x = stemsCenterX - m6dW / 2
-            gfx.y = stemY + PS(28)
-            gfx.drawstr(model6Desc)
-        end
-
-    elseif helpState.currentTab == 4 then
-        -- === REAPER FILES TAB ===
-        local helpLayoutTokens = (UI_TOKENS and UI_TOKENS.helpLayout) or {}
-
-        -- Subtle procedural art background (gated by FX toggle)
-        UI_BACKGROUNDS.drawStandardHelpBackground({
-            w = w,
-            h = h,
-            time = time,
-            UI = UI,
-            drawProceduralArt = drawProceduralArt,
-            SETTINGS = SETTINGS,
-        })
-
-        -- Click for new art (same area rules as Gallery)
-        if not mouseDown and helpState.wasMouseDown then
-            local tabAreaBottom = UI(40)
-            local closeBtnTop = h - UI(50)
-            local startY = helpState.clickStartY or my
-            if startY > tabAreaBottom and startY < closeBtnTop then
-                local dx = mx - (helpState.clickStartX or mx)
-                local dy = my - (helpState.clickStartY or my)
-                local dragThreshold = PS(6)
-                if (dx * dx + dy * dy) <= (dragThreshold * dragThreshold) then
-                    generateNewArt()
-                end
-            end
-        end
-
-        drawHelpReaperHeader(w, contentY, textOffsetX, PS)
-
-        local reaperFrame = UI_HELP_LAYOUT.computeContentFrame({
-            tokens = helpLayoutTokens,
-            S = PS,
-            w = w,
-            h = h,
-            contentY = contentY,
-            textOffsetX = textOffsetX,
-        })
-        local panelX = reaperFrame.x
-        local panelY = reaperFrame.y
-
-        local bodyColumn = UI_HELP_LAYOUT.computeBodyColumn({
-            tokens = helpLayoutTokens,
-            S = PS,
-            frame = reaperFrame,
-            bodyWrapWidth = helpLayoutTokens.reaperBodyWrapWidth or helpLayoutTokens.bodyWrapWidth,
-        })
-        local sectionX = bodyColumn.x
-        local sectionY = panelY + PS(helpLayoutTokens.panelInnerPadding or 15)
-        local maxW = bodyColumn.w
-        local sectionGap = PS(helpLayoutTokens.sectionGap or 12)
-
-        local function drawHelpSection(titleKey, bodyKey)
-            local title = T(titleKey)
-            local body = T(bodyKey)
-            gfx.setfont(1, "Arial", PS(16), string.byte('b'))
-            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-            gfx.x = sectionX
-            gfx.y = sectionY
-            gfx.drawstr(title)
-            sectionY = sectionY + PS(20)
-
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            gfx.setfont(1, "Arial", PS(12))
-            local lines = _wrapTextToWidth(body or "", maxW)
-            for _, ln in ipairs(lines) do
-                gfx.x = sectionX
-                gfx.y = sectionY
-                gfx.drawstr(ln)
-                sectionY = sectionY + PS(16)
-            end
-            sectionY = sectionY + sectionGap
-        end
-
-        drawHelpSection("help_reaper_selection_title", "help_reaper_selection_body")
-        drawHelpSection("help_reaper_temp_title", "help_reaper_temp_body")
-        drawHelpSection("help_reaper_logs_title", "help_reaper_logs_body")
-        drawHelpSection("help_reaper_cleanup_title", "help_reaper_cleanup_body")
 
     elseif helpState.currentTab == 6 then
         -- === ABOUT TAB ===
@@ -7772,15 +7437,15 @@ local function drawArtGallery()
         -- Draw the procedural art with zoom and rotation
         drawProceduralArt(zoomedX, zoomedY, zoomedW, zoomedH, time, helpState.rotation, true)
 
-        -- Readability overlay removed (requested): avoid large rectangular "panel" look.
+        drawHelpPage(tabAreaH + UI(80))
 
-        -- Content
+        -- The logo, subtitle and version keep their place above the page.
         local centerX = w / 2 + textOffsetX
-        local contentY = tabAreaH + PS(aboutSpacing.contentTop or 30) + textOffsetY
+        local contentY = tabAreaH + UI(8) + textOffsetY
 
         -- Title (big animated STEMwerk)
         do
-            local fontSize = PS(aboutFonts.title or 34)
+            local fontSize = UI(aboutFonts.title or 34)
             local titleW = measureStemwerkLogo(fontSize, "Arial", true)
             local titleX = centerX - titleW / 2
             local titleY = contentY
@@ -7789,7 +7454,7 @@ local function drawArtGallery()
                 y = titleY,
                 fontSize = fontSize,
                 time = os.clock(),
-                amp = PS(2),
+                amp = UI(2),
                 speed = 3,
                 phase = 0.2,
                 alphaStem = 1.0,
@@ -7799,118 +7464,28 @@ local function drawArtGallery()
             })
         end
 
-        contentY = contentY + PS(aboutSpacing.titleToSubtitleGap or 36)
+        contentY = contentY + UI(aboutSpacing.titleToSubtitleGap or 36)
 
         -- Subtitle
-        gfx.setfont(1, "Arial", PS(aboutFonts.subtitle or 12))
+        gfx.setfont(1, "Arial", UI(aboutFonts.subtitle or 12))
         gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
         local subtitle = T("about_subtitle")
         local subW = gfx.measurestr(subtitle)
         gfx.x = centerX - subW / 2
         gfx.y = contentY
         gfx.drawstr(subtitle)
-
-        contentY = contentY + PS(aboutSpacing.subtitleToFeaturesGap or 24)
-        -- Give the tab title/subtitle area a bit more breathing room before "Features".
-        contentY = contentY + PS(aboutSpacing.preFeaturesGap or 10)
-
-        -- (Credits moved to bottom corners - see after content section)
-
-        -- Two-column information layout (Features + Support).
-        local leftColX = math.floor(w * 0.08)
-        local rightColX = math.floor(w * 0.55)
-        local colW = math.max(PS(180), math.floor(w * 0.38))
-        local rightColMaxW = math.max(PS(170), w - rightColX - math.floor(w * 0.08))
-        colW = math.min(colW, rightColMaxW)
-        local leftY = contentY
-        local rightY = contentY
-        local creditY = h - UI(aboutSpacing.creditsBottom or 18)
-        local contentBottom = creditY - PS(24)
-
-        local headingSize = PS(aboutFonts.featuresTitle or 12)
-        local bodySize = PS(aboutFonts.feature or 10)
-        local rowGap = PS(aboutSpacing.featureRowGap or 16)
-        local sectionGap = PS(aboutSpacing.featuresTitleToListGap or 20)
-
-        -- Left column: Features
         do
-            gfx.setfont(1, "Arial", headingSize, string.byte('b'))
-            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-            local featuresTitle = T("about_features_title")
-            gfx.x = leftColX
-            gfx.y = leftY
-            gfx.drawstr(featuresTitle)
-            leftY = leftY + sectionGap
-
-            gfx.setfont(1, "Arial", bodySize)
-            local features = {
-                {color = stemColors[1], text = T("about_feature_1")},
-                {color = stemColors[2], text = T("about_feature_2")},
-                {color = stemColors[3], text = T("about_feature_3")},
-                {color = stemColors[4], text = T("about_feature_4")},
-                {color = stemColors[5], text = T("about_feature_5")},
-            }
-            local bullet = "●"
-            local bulletW = gfx.measurestr(bullet)
-            local bulletGap = PS(aboutSpacing.featureBulletGap or 10)
-            local textW = math.max(PS(120), colW - bulletW - bulletGap)
-
-            for _, feat in ipairs(features) do
-                local wrapped = _wrapTextToWidth(feat.text or "", textW)
-                for i, ln in ipairs(wrapped) do
-                    if leftY + rowGap > contentBottom then
-                        break
-                    end
-                    if i == 1 then
-                        gfx.set(feat.color[1], feat.color[2], feat.color[3], 0.8)
-                        gfx.x = leftColX
-                        gfx.y = leftY
-                        gfx.drawstr(bullet)
-                    end
-                    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-                    gfx.x = leftColX + bulletW + bulletGap
-                    gfx.y = leftY
-                    gfx.drawstr(ln)
-                    leftY = leftY + rowGap
-                end
-            end
+            -- Version (and development-build marker) line under the subtitle, inside the existing spacing gap.
+            local bi = PATH_STATE.helper.readBuildInfo and PATH_STATE.helper.readBuildInfo(script_path) or {}
+            local verLine = (T("about_version") or "Version") .. " " .. tostring(APP_VERSION or "")
+            if bi.channel == "development" then verLine = verLine .. "  ·  " .. (T("about_build_development") or "Development build (not a public release)") end
+            gfx.setfont(1, "Arial", UI(math.max(8, (aboutFonts.subtitle or 12) - 3)))
+            gfx.set(THEME.textHint[1], THEME.textHint[2], THEME.textHint[3], 1)
+            local verW = gfx.measurestr(verLine)
+            gfx.x = centerX - verW / 2
+            gfx.y = contentY + UI(15)
+            gfx.drawstr(verLine)
         end
-
-        -- Right column: Support
-        do
-            gfx.setfont(1, "Arial", headingSize, string.byte('b'))
-            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-            local supportTitle = T("help_native_support") or "Support"
-            gfx.x = rightColX
-            gfx.y = rightY
-            gfx.drawstr(supportTitle)
-            rightY = rightY + sectionGap
-
-            gfx.setfont(1, "Arial", bodySize)
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            local supportLines = {
-                T("help_native_support_intro") or "If setup or processing fails:",
-                "- " .. (T("help_native_support_use_bundle") or "Use Save Support Bundle."),
-                "- " .. (T("help_native_support_no_payloads") or "Do not send audio, project, or model files unless asked."),
-                "- " .. (T("help_native_support_context") or "Include your OS, REAPER version, selected model/device, and what you tried."),
-            }
-            for _, line in ipairs(supportLines) do
-                local wrapped = _wrapTextToWidth(tostring(line), colW)
-                for _, ln in ipairs(wrapped) do
-                    if rightY + rowGap > contentBottom then
-                        break
-                    end
-                    gfx.x = rightColX
-                    gfx.y = rightY
-                    gfx.drawstr(ln)
-                    rightY = rightY + rowGap
-                end
-            end
-        end
-
-        contentY = math.max(leftY, rightY) + PS(aboutSpacing.featuresToCreditsGap or 20)
-
-        -- (Tip removed; replaced by tooltip on the help hint icon)
 
         -- Bottom credits (left/right corners)
         do
@@ -8209,6 +7784,7 @@ end
 local function showArtGallery()
     loadSettings()
     updateTheme()
+    UI_HELP.forgetImages()
 
     artGalleryState.currentArt = 1
     artGalleryState.wasMouseDown = false
@@ -8505,10 +8081,9 @@ local function drawMessageWindow()
     })
 
     -- === Tagline (ABOVE waveform) ===
-    gfx.setfont(1, "Arial", PS(11))
-    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    local tagline = "STEM Separation"
-    local tagW = gfx.measurestr(tagline)
+    local heading = messageWindowState.title or "STEMwerk"
+    local tagline, tagW = UI_DRAW.fitTextToBox(heading, w - PS(26), PS(13), PS(10))
+    gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
     gfx.x = (w - tagW) / 2
     gfx.y = PS(68)
     gfx.drawstr(tagline)
@@ -8544,8 +8119,8 @@ local function drawMessageWindow()
     gfx.setfont(1, "Arial", msgFontSize, string.byte('b'))
 
     local r, g, b, pulseAlpha
-    if _msgUtility then
-        r, g, b = THEME.textDim[1], THEME.textDim[2], THEME.textDim[3]
+    if _msgUtility or messageWindowState.icon ~= "info" then
+        r, g, b = THEME.text[1], THEME.text[2], THEME.text[3]
         pulseAlpha = 1
     else
         pulseAlpha = 0.6 + math.sin(time * 3) * 0.4
@@ -8562,34 +8137,31 @@ local function drawMessageWindow()
 
     local msg = tostring(messageWindowState.message or T("select_audio") or "")
     local msgMaxW = math.min(w - PS(70), PS(_isErrorMode and 560 or 480))
-    local btnW = PS(70)
+    local closeLabel = messageWindowState.onClose and T("complete_back_to_main") or T("close_stemwerk")
+    gfx.setfont(1, "Arial", PS(13), string.byte('b'))
+    local btnW = math.max(PS(70), gfx.measurestr(closeLabel) + PS(14))
     local btnH = PS(20)
     local btnSpacing = PS(10)
     local totalBtnsW = btnW * 2 + btnSpacing
     local btnY = h - PS(40)
     local footerTopY = _isErrorMode and (btnY - btnH - PS(18)) or (btnY - PS(12))
-    local msgTopY = PS(_isErrorMode and 190 or 210)
+    local bodyTop = PS(_msgUtility and 90 or 154)
+    local preferredTop = PS(_isErrorMode and 190 or 210)
     local msgLineGap = PS(_isErrorMode and 3 or 4)
-    local msgLines = _wrapTextToWidth(msg, msgMaxW)
-    if #msgLines == 0 then msgLines = { msg } end
-    local msgLineH = gfx.texth + msgLineGap
-    local maxMsgLines = math.max(3, math.floor((footerTopY - msgTopY) / math.max(1, msgLineH)))
-    while _isErrorMode and #msgLines > maxMsgLines and msgFontSize > PS(11) do
-        msgFontSize = msgFontSize - 1
+    local msgLines, msgLineH, maxMsgLines
+    repeat
         gfx.setfont(1, "Arial", msgFontSize, string.byte('b'))
         msgLines = _wrapTextToWidth(msg, msgMaxW)
-        if #msgLines == 0 then msgLines = { msg } end
         msgLineH = gfx.texth + msgLineGap
-        maxMsgLines = math.max(3, math.floor((footerTopY - msgTopY) / math.max(1, msgLineH)))
+        maxMsgLines = math.max(0, math.floor((footerTopY - bodyTop + msgLineGap) / math.max(1, msgLineH)))
+        if #msgLines <= maxMsgLines or msgFontSize <= PS(11) then break end
+        msgFontSize = msgFontSize - 1
+    until false
+    if #msgLines > maxMsgLines then
+        for i = #msgLines, maxMsgLines + 1, -1 do msgLines[i] = nil end
+        if maxMsgLines > 0 then msgLines[maxMsgLines] = "..." end
     end
-    if _isErrorMode and #msgLines > maxMsgLines then
-        local clipped = {}
-        for i = 1, math.max(1, maxMsgLines - 1) do
-            clipped[#clipped + 1] = msgLines[i]
-        end
-        clipped[#clipped + 1] = "..."
-        msgLines = clipped
-    end
+    local msgTopY = math.max(bodyTop, math.min(preferredTop, footerTopY - #msgLines * msgLineH + msgLineGap))
     local widestMsgW = 0
     for _, line in ipairs(msgLines) do
         widestMsgW = math.max(widestMsgW, gfx.measurestr(line))
@@ -8709,7 +8281,7 @@ local function drawMessageWindow()
 
     gfx.set(1, 1, 1, 1)
     gfx.setfont(1, "Arial", PS(13), string.byte('b'))
-    local closeText = T("close")
+    local closeText = closeLabel
     local closeW = gfx.measurestr(closeText)
     gfx.x = btnX + (btnW - closeW) / 2
     gfx.y = btnY + (btnH - gfx.texth) / 2
@@ -8772,7 +8344,7 @@ local function drawMessageWindow()
         if helpHover then
             return "artgallery"
         elseif hover then
-            return "close"
+            return messageWindowState.onClose and "back" or "close"
         end
     end
 
@@ -8830,7 +8402,7 @@ local function drawMessageWindow()
     -- (In monitoring mode, user should select audio first, not just press Enter)
     if not messageWindowState.monitorSelection then
         if char == 13 then
-            return "close"
+            return messageWindowState.onClose and "back" or "close"
         end
     end
 
@@ -8908,20 +8480,14 @@ local function messageWindowLoop()
     end
 
     local result = drawMessageWindow()
-    if result == "close" then
-        local onClose = messageWindowState.onClose
+    if result == "close" or result == "back" then
+        local onClose = result == "back" and messageWindowState.onClose
         -- Save window position/size before closing
         captureWindowGeometry("STEMwerk")
         saveSettings()
         gfx.quit()
         messageWindowState.onClose = nil
         messageWindowState.monitorSelection = false
-        if messageWindowState.monitorSelection then
-            local mainHwnd = reaper.GetMainHwnd()
-            if mainHwnd and reaper.JS_Window_SetFocus then
-                reaper.JS_Window_SetFocus(mainHwnd)
-            end
-        end
         if onClose then
             reaper.defer(onClose)
         end
@@ -9167,10 +8733,10 @@ local function intelMacDrumsepUnsupported()
 end
 
 local function showIntelMacDrumsepUnsupportedMessage()
-    local title = trSafeValue("drumsep_intel_mac_unsupported_title", "Drum Kit Split unavailable on Intel Mac")
+    local title = trSafeValue("drumsep_intel_mac_unsupported_title", "Kit Split unavailable on Intel Mac")
     local body = trSafeValue(
         "drumsep_intel_mac_unsupported_body",
-        "Drum Kit Split is not enabled on Intel Mac in this release. Normal CPU stem separation is available. For Drum Kit Split, use Apple Silicon or a supported GPU/accelerated platform."
+        "Kit Split and Direct Kit are not enabled on Intel Mac in this release. Stem Split is available on the CPU. For Kit Split or Direct Kit, use Apple Silicon or a supported GPU/accelerated platform."
     )
     if reaper and type(reaper.ShowMessageBox) == "function" then
         reaper.ShowMessageBox(tostring(body), tostring(title), 0)
@@ -9222,20 +8788,31 @@ function renderResultTitleArea(ctx)
     local drumKitCopy = isDrumKitResultCopy(selectedStems)
     local titleY = PS(spacing.titleY or 100)
 
+    local isExtractCopy = isExtractDrumKitWorkflowActive()
+        or (resultData and (tostring(resultData.workflowSource or "") == DKS_WORKFLOW.SOURCE_EXTRACT
+            or tostring(resultData.workflowLabel or "") == trSafeValue("workflow_edks_label", "Kit Split")))
     if drumKitCopy then
         local title
         if resultStatus == "partial" then
-            title = isExtractDrumKitWorkflowActive()
+            title = isExtractCopy
                 and trSafeValue("edks_partial_title", "Kit Split partially completed")
                 or trSafeValue("drumkit_partial_title", "Direct Kit partially completed")
         else
-            title = activeDrumKitCompleteTitle()
+            title = isExtractCopy
+                and trSafeValue("edks_complete_title", "Kit Split completed successfully!")
+                or activeDrumKitCompleteTitle()
         end
         local titleW = gfx.measurestr(title)
         local titleX = (w - titleW) / 2
         gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
         gfx.x = titleX
         gfx.y = titleY
+        gfx.drawstr(title)
+    elseif resultData and resultStatus == "partial" then
+        local title = trSafeValue("plus_multi_partial_title", "Partially completed")
+        gfx.x = (w - gfx.measurestr(title)) / 2
+        gfx.y = titleY
+        gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
         gfx.drawstr(title)
     elseif utilityMode then
         local stemPart = "STEM"
@@ -9281,12 +8858,7 @@ function renderResultTitleArea(ctx)
     local stemX = (w - totalStemWidth) / 2
     for _, stem in ipairs(selectedStems) do
         local stemLabel = getStemDisplayName(stem)
-        if utilityMode then
-            local ur, ug, ub = utilityProgressMutedColor()
-            gfx.set(ur, ug, ub, 1)
-        else
-            gfx.set(stem.color[1]/255, stem.color[2]/255, stem.color[3]/255, 1)
-        end
+        gfx.set(stem.color[1]/255, stem.color[2]/255, stem.color[3]/255, 1)
         gfx.rect(stemX, stemY, stemBoxSize, stemBoxSize, 1)
         gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
         gfx.x = stemX + stemBoxSize + PS(spacing.stemLabelGap or 5)
@@ -9297,37 +8869,123 @@ function renderResultTitleArea(ctx)
 
 end
 
+-- Red that stays readable on both themes, for what the user must not miss.
+function HELPERS.setNoticeColor(alpha)
+    if isThemeLightMode() then
+        gfx.set(0.55, 0.10, 0.10, alpha or 1)
+    else
+        gfx.set(1, 0.49, 0.49, alpha or 1)
+    end
+end
+
 function renderResultMessageBox(ctx)
     local w, h, PS = ctx.w, ctx.h, ctx.PS
     local resultTokens = (UI_TOKENS and UI_TOKENS.result) or {}
     local padding = resultTokens.padding or {}
     local fonts = resultTokens.fonts or {}
+    local msgLines, msgLineTips = buildResultMessageLines()
+    local textTop = PS(padding.messageTextTop or 8)
     local msgBoxY = PS(padding.messageBoxTop or 170)
-    local msgBoxH = PS(padding.messageBoxHeight or 70)
+    local minBoxH = PS(padding.messageBoxHeight or 70)
+    local maxBoxH = math.max(minBoxH, h - msgBoxY - PS(48))
     local msgBoxX = PS(padding.messageBoxX or 20)
-    local msgBoxW = w - (msgBoxX * 2)
-    local resultBoxAlpha = (SETTINGS and SETTINGS.darkMode) and 0.30 or 0.82
-    local msgBoxRadius = getThemeRadius(PS, 10, math.floor(math.min(msgBoxW, msgBoxH) / 2))
-    local msgBoxBorderWeight = getThemeBorderWeight(PS, 1)
-    drawThemeSurfaceBox(msgBoxX, msgBoxY, msgBoxW, msgBoxH, THEME.inputBg, THEME.border, resultBoxAlpha, (SETTINGS and SETTINGS.darkMode) and 0.6 or 0.9, msgBoxRadius, msgBoxBorderWeight, 0.85, "card")
+    local msgBoxW = w - msgBoxX * 2
+    local fitW = math.max(1, msgBoxW - PS(18))
+    local fontSize = PS(fonts.message or 11)
+    local wrapped, wrappedTips, wrappedNotice, lineStep
+    repeat
+        gfx.setfont(1, "Arial", fontSize)
+        lineStep = gfx.texth + PS(1)
+        wrapped = {}
+        wrappedTips = {}
+        wrappedNotice = {}
+        local spaced = false
+        for idx, rawLine in ipairs(msgLines) do
+            local tip = msgLineTips and msgLineTips[idx] or nil
+            local notice = HELPERS.isStorageNotice(rawLine)
+            if notice and not spaced and #wrapped > 0 then
+                wrapped[#wrapped + 1] = ""
+                spaced = true
+            end
+            for _, line in ipairs(_wrapTextToWidth(rawLine, fitW, true)) do
+                wrapped[#wrapped + 1] = line
+                wrappedTips[#wrapped] = tip
+                wrappedNotice[#wrapped] = notice
+            end
+        end
+        if #wrapped * lineStep + textTop * 2 <= maxBoxH or fontSize <= math.max(11, PS(9)) then break end
+        fontSize = fontSize - 1
+    until false
+    local msgBoxH = math.min(maxBoxH, math.max(minBoxH, #wrapped * lineStep + textTop * 2))
+    local resultBoxAlpha = 1
+    local resultBoxRadius = getThemeRadius(PS, 10, math.floor(math.min(msgBoxW, msgBoxH) / 2))
+    local resultBoxBorderWeight = getThemeBorderWeight(PS, 1)
+    drawThemeSurfaceBox(msgBoxX, msgBoxY, msgBoxW, msgBoxH, THEME.inputBg, THEME.border, resultBoxAlpha, 0.9, resultBoxRadius, resultBoxBorderWeight, 0.85, "card")
 
+    local visible = math.max(1, math.floor((msgBoxH - textTop * 2) / lineStep))
+    local maxScroll = math.max(0, #wrapped - visible)
+    resultWindowState.msgMax, resultWindowState.msgVisible = maxScroll, visible
+    local mx, my = tonumber(ctx.mx) or -1, tonumber(ctx.my) or -1
+    local overBox = mx >= msgBoxX and mx <= msgBoxX + msgBoxW and my >= msgBoxY and my <= msgBoxY + msgBoxH
+    local wheel = tonumber(gfx.mouse_wheel) or 0
+    local wheelDelta = 0
+    if overBox and maxScroll > 0 and wheel ~= 0 then
+        wheelDelta = -wheel / 120
+        gfx.mouse_wheel = 0
+    end
+    resultWindowState.msgScrollDrag = resultWindowState.msgScrollDrag or { dragging = false, dragOffset = 0 }
+    local scroll, sbGeom, sbActive = UI_DRAW.handleVerticalScrollbar({
+        state = resultWindowState.msgScrollDrag,
+        scroll = resultWindowState.messageScroll or 0,
+        maxScroll = maxScroll,
+        pageStep = math.max(1, visible - 1),
+        wheelHover = overBox,
+        wheelDelta = wheelDelta,
+        track = { x = msgBoxX + msgBoxW - PS(6), y = msgBoxY + PS(4), w = PS(3), h = math.max(1, msgBoxH - PS(8)) },
+        hitPadX = PS(6),
+        thumbMinH = PS(8),
+        contentRatio = visible / math.max(1, #wrapped),
+        mx = mx,
+        my = my,
+        mouseDown = ctx.mouseDown == true,
+        wasMouseDown = resultWindowState.msgBoxWasDown == true,
+    })
+    resultWindowState.msgBoxWasDown = (ctx.mouseDown == true)
+    resultWindowState.messageScroll = scroll
+    if sbActive and GUI then GUI.uiClickedThisFrame = true end
+    local allowTooltip = not (SETTINGS and SETTINGS.tooltips == false) and not (resultWindowState.msgScrollDrag.dragging == true)
     gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-    gfx.setfont(1, "Arial", PS(fonts.message or 11))
-    local msgLines = buildResultMessageLines()
-    local msgY = msgBoxY + PS(padding.messageTextTop or 8)
-    for _, line in ipairs(msgLines) do
-        local lineW = gfx.measurestr(line)
-        gfx.x = (w - lineW) / 2
-        gfx.y = msgY
+    for i = 1, math.min(#wrapped, visible) do
+        local line = wrapped[i + scroll]
+        local lw = gfx.measurestr(line)
+        local lx = (w - lw) / 2
+        local ly = msgBoxY + textTop + (i - 1) * lineStep
+        gfx.x = lx
+        gfx.y = ly
+        if wrappedNotice[i + scroll] then HELPERS.setNoticeColor()
+        else gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1) end
         gfx.drawstr(line)
-        msgY = msgY + PS(padding.messageLineStep or 13)
+        local lineTip = wrappedTips[i + scroll]
+        if allowTooltip and lineTip and lineTip ~= "" and ctx.mx and ctx.my then
+            if ctx.mx >= lx and ctx.mx <= lx + lw and ctx.my >= ly and ctx.my < ly + lineStep then
+                ctx.tooltipText = lineTip
+                ctx.tooltipX = ctx.mx + PS(10)
+                ctx.tooltipY = ctx.my + PS(15)
+            end
+        end
+    end
+    if sbGeom then
+        UI_DRAW.drawVerticalScrollbar(sbGeom, THEME.border, THEME.accent, 0.35, 0.90)
+    end
+    if resultWindowState.msgScrollDrag.dragging then
+        ctx.tooltipText = nil
     end
 end
 
 function attachResultRuntimeMetadata(data)
     if type(data) ~= "table" then return data end
 
-    local state = type(progressState) == "table" and progressState or nil
+    local state = not data.observedBackends and type(progressState) == "table" and progressState or nil
     local runtimeObserved = state and preferredRuntimeSelection(
         state._runtimeSelected,
         state._stage2Runtime,
@@ -9338,6 +8996,18 @@ function attachResultRuntimeMetadata(data)
 
     if not data.deviceName or data.deviceName == "" then
         data.deviceName = tostring((state and state._deviceName) or "")
+    end
+    if not data.cpuDeviceName or data.cpuDeviceName == "" then
+        data.cpuDeviceName = tostring((state and state._cpuDeviceName) or "")
+    end
+    if not data.stage1DeviceName or data.stage1DeviceName == "" then
+        data.stage1DeviceName = tostring((state and state._stage1DeviceName) or "")
+    end
+    if not data.stage2DeviceName or data.stage2DeviceName == "" then
+        data.stage2DeviceName = tostring((state and state._stage2DeviceName) or "")
+    end
+    if not data.stage2Status or data.stage2Status == "" then
+        data.stage2Status = tostring((state and state._stage2Status) or "")
     end
     if not data.deviceRequest or data.deviceRequest == "" then
         data.deviceRequest = tostring((state and state._normalizedDeviceRequest) or (SETTINGS and SETTINGS.device) or "")
@@ -9365,24 +9035,14 @@ function attachResultRuntimeMetadata(data)
             data.backendRuntime,
             data.effectiveDevice
         )
-        local requested = tostring(data.deviceRequest or ""):lower()
-        if selected:find("directml", 1, true) or requested:find("directml", 1, true) then
+        if selected:find("directml", 1, true) then
             data.backend = "directml"
-        elseif selected == "mps" or requested == "mps" then
+        elseif selected == "mps" then
             data.backend = "mps"
-        elseif selected == "rocm" or selected == "cuda" or selected:match("^cuda:%d+") or requested == "gpu" or requested == "rocm" or requested == "cuda" or requested:match("^cuda:%d+") then
+        elseif selected == "rocm" or selected == "cuda" or selected:match("^cuda:%d+") then
             data.backend = "gpu"
-        elseif selected == "cpu" or requested == "cpu" then
+        elseif selected == "cpu" then
             data.backend = "cpu"
-        elseif multiTrackQueue and multiTrackQueue.schedulerPolicyBackend and multiTrackQueue.schedulerPolicyBackend ~= "" then
-            data.backend = tostring(multiTrackQueue.schedulerPolicyBackend)
-        elseif data.deviceName and data.deviceName ~= "" then
-            local dn = tostring(data.deviceName):lower()
-            if dn:find("nvidia", 1, true) or dn:find("geforce", 1, true) or dn:find("rtx", 1, true) or dn:find("gtx", 1, true)
-                or dn:find("amd", 1, true) or dn:find("radeon", 1, true) or dn:find("intel", 1, true)
-            then
-                data.backend = "gpu"
-            end
         end
     end
 
@@ -9445,7 +9105,6 @@ end
 
 function resolveResultMethodLabel(data)
     local backend = tostring((data and data.backend) or ""):lower()
-    local deviceRequest = tostring((data and data.deviceRequest) or ""):lower()
     local runtimeSelected = preferredRuntimeSelection(
         data and data.runtimeSelected,
         data and data.stage2Runtime,
@@ -9459,7 +9118,7 @@ function resolveResultMethodLabel(data)
         data and data.stage2Runtime,
         data and data.stage1Runtime,
         data and data.effectiveDevice,
-        data and data.deviceName
+        runtimeSelected ~= "" and data and data.deviceName or nil
     )
     local rocmLabel = trSafeValue("footer_device_rocm_label", "AMD ROCm")
     local cudaLabel = trSafeValue("footer_device_cuda_label", "NVIDIA CUDA")
@@ -9470,22 +9129,22 @@ function resolveResultMethodLabel(data)
         return explicitLabel
     end
 
-    if backend == "directml" or deviceRequest:find("directml", 1, true) or runtimeSelected:find("directml", 1, true) then
+    if backend == "directml" or runtimeSelected:find("directml", 1, true) then
         return sanitizeUserFacingMethodLabel("directml")
     end
-    if backend == "mps" or deviceRequest == "mps" or runtimeSelected == "mps" then
+    if backend == "mps" or runtimeSelected == "mps" then
         return sanitizeUserFacingMethodLabel("mps")
     end
-    if runtimeSelected == "rocm" or deviceRequest == "rocm" then
+    if runtimeSelected == "rocm" then
         return sanitizeUserFacingMethodLabel("rocm")
     end
-    if runtimeSelected == "cuda" or runtimeSelected:match("^cuda:%d+") or deviceRequest == "cuda" or deviceRequest:match("^cuda:%d+") then
+    if runtimeSelected == "cuda" or runtimeSelected:match("^cuda:%d+") then
         return sanitizeUserFacingMethodLabel("cuda")
     end
-    if backend == "cpu" or runtimeSelected == "cpu" or deviceRequest == "cpu" then
+    if backend == "cpu" or runtimeSelected == "cpu" then
         return sanitizeUserFacingMethodLabel("cpu")
     end
-    if backend == "gpu" or deviceRequest == "gpu" then
+    if backend == "gpu" then
         return sanitizeUserFacingMethodLabel("gpu")
     end
     return sanitizeUserFacingMethodLabel(data and data.methodLabel or "")
@@ -9495,50 +9154,49 @@ end
 -- (Selected device / auto_selected_preferred / normal_workflow_backend_preview_name).
 -- DrumSep-only runs never emit one, so an empty value, a bare device id echo or a
 -- generic placeholder must not be presented as the device that did the work.
--- Conservative queue ETA: an honest "no estimate yet" beats a confident wrong
--- one. Returns 0 whenever the signal cannot be trusted -- too early, unknown
--- work still queued, or no measurable throughput -- and both ETA render sites
--- already hide the value when it is 0.
--- Global, not local: this chunk sits at Lua's 200-local ceiling.
-function estimateQueueEta(opts)
-    opts = opts or {}
-    local minElapsedSeconds = 20
-    local minProgressPercent = 10
-    local minReportableEta = 5
-    local totalAudio = tonumber(opts.totalAudioDur or 0) or 0
-    local completedAudio = tonumber(opts.completedAudioDur or 0) or 0
-    local elapsed = tonumber(opts.elapsedSinceFirstJob or 0) or 0
-    local overallProgress = tonumber(opts.overallProgress or 0) or 0
-    local previousEta = tonumber(opts.previousEta or 0) or 0
-
-    if opts.pendingUnknownDuration then return 0 end
-    if elapsed < minElapsedSeconds or overallProgress < minProgressPercent then return 0 end
-    if totalAudio <= 0 or completedAudio <= 0 then return 0 end
-
-    local throughput = completedAudio / elapsed
-    local remaining = totalAudio - completedAudio
-    if throughput <= 0 or remaining <= 0 then return 0 end
-
-    local estimate = remaining / throughput
-    -- Guard against inf/NaN reaching the formatter.
-    if estimate ~= estimate or estimate == math.huge then return 0 end
-    if previousEta > 0 then
-        estimate = previousEta * 0.8 + estimate * 0.2
+-- Each valid estimate represents the last inference stage of one running
+-- worker. Concurrent jobs finish when the slowest does. Waiting jobs and
+-- earlier stages have no measured remaining service time.
+function estimateQueueEta(jobs)
+    local remaining = 0
+    for _, job in ipairs(jobs or {}) do
+        if not job.done then
+            local counter = job.counter
+            local eta = tonumber(job.counterEta)
+            if not job.startTime or not counter or not eta or eta ~= eta or eta == math.huge or eta <= 0 then
+                return 0
+            end
+            -- A pass-local counter's estimate already includes the passes to come.
+            if (counter.pass and not counter.passLocal and counter.pass ~= counter.passes)
+                or (job.workflowSource == "dks_extract" and counter.key ~= "DrumSep:batches")
+                or (job.workflowMode == "vocal_dereverb" and counter.key ~= "FoxJoy:chunks") then
+                return 0
+            end
+            remaining = math.max(remaining, eta)
+        end
     end
-    return math.max(minReportableEta, math.floor(estimate + 0.5))
+    return remaining >= 5 and math.floor(remaining + 0.5) or 0
 end
 
 function resolveResultDeviceName(data)
     local name = tostring((data and data.deviceName) or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    if name == "" then return "" end
+    if name == "" then return "", "" end
     local lower = name:lower()
-    if lower == "auto" or lower == "cpu" or lower == "gpu" or lower == "directml" then return "" end
+    if lower == "auto" or lower == "cpu" or lower == "gpu" or lower == "directml" then return "", "" end
     for _, prefix in ipairs({ "cuda", "directml", "privateuseone", "gpu" }) do
         if lower:match("^" .. prefix .. "%s*:?%s*%d*$") or lower:match("^" .. prefix .. "%s+gpu%s*%d*$") then
-            return ""
+            return "", ""
         end
     end
-    return name
+    -- Report the compact display name, never the raw identifier. Guarded inline
+    -- because harnesses run this resolver on its own.
+    local sharedFormatter = type(DEVICE_RUNTIME) == "table" and DEVICE_RUNTIME.formatHardwareDisplayName
+    if type(sharedFormatter) == "function" then
+        local formatted = tostring(sharedFormatter(name) or "")
+        if formatted == "" then return "", "" end
+        return formatted, name
+    end
+    return name, name
 end
 
 -- Method says CPU vs GPU; Backend names the implementation that ran it
@@ -9547,13 +9205,78 @@ end
 -- read this one resolver so their wording cannot drift apart again. CPU returns no
 -- backend, so a CPU-via-DirectML/ROCm fallback can never claim an accelerator.
 function resolveResultReportingTriple(data)
-    local label = resolveResultMethodLabel(data)
-    if label == "" then return "", "", "" end
     local cpuLabel = trSafeValue("footer_device_cpu_label", "CPU")
-    if label == cpuLabel then return cpuLabel, "", "" end
     local gpuLabel = trSafeValue("footer_device_gpu_intent", "GPU")
+    if data and data.observedBackends then
+        local labels, cpu, gpu = {}, false, false
+        for backend in pairs(data.observedBackends) do
+            if backend == "cpu" then cpu = true else gpu = true end
+            if backend ~= "gpu" or not (data.observedBackends.rocm or data.observedBackends.cuda
+                or data.observedBackends.mps or data.observedBackends.directml) then
+                labels[#labels + 1] = sanitizeUserFacingMethodLabel(backend)
+            end
+        end
+        table.sort(labels)
+        if #labels == 0 then return "", "", "", "" end
+        if cpu and not gpu then return cpuLabel, "", "", "" end
+        local method = cpu and trSafeValue("result_method_mixed_gpu_cpu", "Mixed (GPU + CPU)")
+            or (#labels > 1 and trSafeValue("result_method_mixed_gpu", "Mixed (GPU)") or gpuLabel)
+        local backendLabel = table.concat(labels, " + ")
+        local dev, fullDev = resolveResultDeviceName(data)
+        return method, backendLabel ~= gpuLabel and backendLabel or "", dev or "", fullDev or ""
+    end
+    local stage2StatusLower = tostring((data and data.stage2Status) or ""):lower()
+    if stage2StatusLower ~= "skipped_digital_silence" then
+        local function stageBackend(rt)
+            local raw = tostring(rt or ""):gsub("^%s+", ""):gsub("%s+$", "")
+            local low = raw:lower()
+            if low == "" or low == "normal" or low == "drumsep" then return "" end
+            return sanitizeUserFacingMethodLabel(raw)
+        end
+        local s1Backend = stageBackend(data and data.stage1Runtime)
+        local s2Backend = stageBackend(data and data.stage2Runtime)
+        if s1Backend ~= "" and s2Backend ~= "" and s1Backend ~= s2Backend then
+            local hasCpu = (s1Backend == cpuLabel) or (s2Backend == cpuLabel)
+            local mixedMethod = hasCpu
+                and trSafeValue("result_method_mixed_gpu_cpu", "Mixed (GPU + CPU)")
+                or trSafeValue("result_method_mixed_gpu", "Mixed (GPU)")
+            local combinedBackend = s1Backend .. " + " .. s2Backend
+            local function stageDev(devRaw, bLabel)
+                if bLabel == cpuLabel then
+                    local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data and data.cpuDeviceName })
+                    if cpuDev ~= "" then return cpuDev, fullCpuDev or "" end
+                    return cpuLabel, ""
+                end
+                local d, fd = resolveResultDeviceName({ deviceName = devRaw })
+                if d ~= "" then return d, fd or "" end
+                local fallbackDev, fallbackFull = resolveResultDeviceName(data)
+                return fallbackDev or "", fallbackFull or ""
+            end
+            local s1Dev, fullS1Dev = stageDev(data and data.stage1DeviceName, s1Backend)
+            local s2Dev, fullS2Dev = stageDev(data and data.stage2DeviceName, s2Backend)
+            s1Dev, fullS1Dev = s1Dev or "", fullS1Dev or ""
+            s2Dev, fullS2Dev = s2Dev or "", fullS2Dev or ""
+            local combinedDevice = ""
+            if s1Dev ~= "" and s2Dev ~= "" and s1Dev ~= s2Dev then
+                combinedDevice = s1Dev .. " + " .. s2Dev
+            else
+                combinedDevice = (s1Dev ~= "" and s1Dev) or s2Dev
+            end
+            local combinedFull = ""
+            if fullS1Dev ~= "" and fullS2Dev ~= "" and fullS1Dev ~= fullS2Dev then
+                combinedFull = fullS1Dev .. " + " .. fullS2Dev
+            else
+                combinedFull = (fullS1Dev ~= "" and fullS1Dev) or fullS2Dev
+            end
+            return mixedMethod, combinedBackend, combinedDevice, combinedFull
+        end
+    end
+    local label = resolveResultMethodLabel(data)
+    if label == "" then return "", "", "", "" end
+    if label == cpuLabel then return cpuLabel, "", "" end
     local backendLabel = (label ~= gpuLabel) and label or ""
-    return gpuLabel, backendLabel, resolveResultDeviceName(data)
+    local dev, fullDev = resolveResultDeviceName(data)
+    return gpuLabel, backendLabel, dev or "", fullDev or ""
 end
 
 function resolveSingleTrackMethodLabel(data)
@@ -9576,7 +9299,7 @@ end
 -- line, plus the optional follow-up line carrying Backend and Device.
 -- Global, not local: this chunk sits at Lua's 200-local ceiling.
 function resultMethodReportingText(data)
-    local method, backend, device = resolveResultReportingTriple(data)
+    local method, backend, device, fullDevice = resolveResultReportingTriple(data)
     local suffix = ""
     if method ~= "" then
         suffix = " | " .. string.format(trSafeValue("result_method_line", "Method: %s"), method)
@@ -9589,7 +9312,7 @@ function resultMethodReportingText(data)
         local deviceText = string.format(trSafeValue("result_device_line", "Device: %s"), device)
         detail = (detail ~= "") and (detail .. " | " .. deviceText) or deviceText
     end
-    return suffix, detail
+    return suffix, detail, fullDevice or ""
 end
 
 -- failedJobIndices is a raw comma-joined list of job NUMBERS ("2", "1,2").
@@ -9635,13 +9358,15 @@ function buildResultMessageLines()
                 table.insert(msgLines, line)
             end
         end
-        return msgLines
+        return msgLines, {}
     end
 
     data = attachResultRuntimeMetadata(data)
 
     -- Dynamic (retranslatable) message
+    if data.fidelityNotes then HELPERS.translateNoteLines(data.fidelityNotes) end
     local lines = {}
+    local lineTips = {}
     local timeStr = string.format("%d:%02d", math.floor((data.totalTimeSec or 0) / 60), (data.totalTimeSec or 0) % 60)
     local function buildInlineActionText(action)
         if type(action) ~= "table" or not action.key then return "" end
@@ -9659,6 +9384,103 @@ function buildResultMessageLines()
     local drumKitCopyActive = data.drumKitCopy
     if drumKitCopyActive == nil then
         drumKitCopyActive = isDrumKitWorkflowActive() or isDrumKitResultCopy(selectedStems)
+    end
+
+    local function formatStageEntry(runtimeRaw, devNameRaw, stageStatus)
+        if tostring(stageStatus or ""):lower() == "skipped_digital_silence" then
+            return trSafeValue("result_stage2_skipped_silence", "Skipped (digital silence)"), ""
+        end
+        local rt = tostring(runtimeRaw or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local rtLower = rt:lower()
+        if rtLower == "" or rtLower == "normal" or rtLower == "drumsep" then return "", "" end
+        local backend = sanitizeUserFacingMethodLabel(rt)
+        if backend == "" then backend = rt end
+        local cpuLabel = trSafeValue("footer_device_cpu_label", "CPU")
+        if backend == cpuLabel then
+            local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
+            if cpuDev ~= "" then
+                return string.format("%s (%s)", backend, cpuDev), fullCpuDev or ""
+            end
+            return backend, ""
+        end
+        local dev, fullDev = resolveResultDeviceName({ deviceName = devNameRaw })
+        if dev ~= "" then
+            return string.format("%s (%s)", backend, dev), fullDev or ""
+        end
+        return backend, ""
+    end
+
+    local function appendWorkflowUniformLines(targetLines)
+        local tripleMethod, tripleBackend = resolveResultReportingTriple(data)
+        local cpuLabel = trSafeValue("footer_device_cpu_label", "CPU")
+        if tripleMethod == cpuLabel and tripleBackend == "" then
+            local cpuDev, fullCpuDev = resolveResultDeviceName({ deviceName = data.cpuDeviceName })
+            if cpuDev == "" then
+                cpuDev = trSafeValue("result_device_generic_cpu", "Generic CPU")
+            end
+            local cpuDetail = string.format(trSafeValue("result_backend_line", "Backend: %s"), cpuLabel)
+                .. " | "
+                .. string.format(trSafeValue("result_device_line", "Device: %s"), cpuDev)
+            table.insert(targetLines, cpuDetail)
+            if fullCpuDev and fullCpuDev ~= "" then
+                lineTips[#targetLines] = fullCpuDev
+            end
+        end
+
+        local wfLabel = tostring(data.workflowLabel or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local wfModel = tostring(data.workflowModel or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        if wfLabel ~= "" and wfModel ~= "" and wfLabel ~= wfModel then
+            table.insert(targetLines, string.format(trSafeValue("result_workflow_model_line", "Workflow: %s (%s)"), wfLabel, wfModel))
+        elseif wfLabel ~= "" then
+            table.insert(targetLines, string.format(trSafeValue("result_workflow_only_line", "Workflow: %s"), wfLabel))
+        end
+
+        local metaParts = {}
+        if data.outputModeKey and data.outputModeKey ~= "" then
+            metaParts[#metaParts + 1] = string.format(
+                trSafeValue("result_output_mode_part", "Output: %s"),
+                trSafeValue(data.outputModeKey, data.outputModeKey)
+            )
+        end
+        if data.sourceHandlingKey and data.sourceHandlingKey ~= "" then
+            metaParts[#metaParts + 1] = string.format(
+                trSafeValue("result_source_handling_part", "Source: %s"),
+                trSafeValue(data.sourceHandlingKey, data.sourceHandlingKey)
+            )
+        end
+        if #metaParts > 0 then
+            table.insert(targetLines, table.concat(metaParts, " | "))
+        end
+
+        local genCount = tonumber(data.generatedOutputs)
+        local impCount = tonumber(data.stemsCreated)
+        local jobsSucc = tonumber(data.sourceJobsSucceeded)
+        local jobsTotal = tonumber(data.sourceJobsTotal)
+        local countParts = {}
+        if genCount and genCount > 0 then
+            countParts[#countParts + 1] = string.format(trSafeValue("result_generated_outputs_part", "Generated: %d"), genCount)
+        end
+        if impCount and impCount >= 0 and (genCount ~= nil or jobsTotal ~= nil) then
+            countParts[#countParts + 1] = string.format(trSafeValue("result_imported_stems_part", "Imported: %d"), impCount)
+        end
+        if jobsSucc ~= nil and jobsTotal ~= nil and jobsTotal > 0 then
+            countParts[#countParts + 1] = string.format(trSafeValue("result_source_jobs_part", "Jobs: %d/%d"), jobsSucc, jobsTotal)
+        end
+        if #countParts > 0 then
+            table.insert(targetLines, table.concat(countParts, " | "))
+        end
+
+        local s1Text, fullS1 = formatStageEntry(data.stage1Runtime, data.stage1DeviceName, nil)
+        local s2Text, fullS2 = formatStageEntry(data.stage2Runtime, data.stage2DeviceName, data.stage2Status)
+        if s1Text ~= "" and s2Text ~= "" and s1Text ~= s2Text then
+            table.insert(targetLines, string.format(trSafeValue("result_stages_line", "Stage 1: %s | Stage 2: %s"), s1Text, s2Text))
+            local stageTip = (fullS1 and fullS1 ~= "" and fullS2 and fullS2 ~= "" and fullS1 ~= fullS2)
+                and (fullS1 .. " | " .. fullS2)
+                or ((fullS1 and fullS1 ~= "" and fullS1) or fullS2)
+            if stageTip and stageTip ~= "" then
+                lineTips[#targetLines] = stageTip
+            end
+        end
     end
 
     if data.kind == "multi_new_tracks" then
@@ -9679,7 +9501,11 @@ function buildResultMessageLines()
             if failedLine ~= "" then
                 table.insert(lines, failedLine)
             end
-            return lines
+            appendWorkflowUniformLines(lines)
+            for _, note in ipairs(data.fidelityNotes or {}) do
+                table.insert(lines, note)
+            end
+            return lines, lineTips
         end
         local stemWord = drumKitCopy
             and trPlural(stemsCreated, "drumkit_result_track_one", "drumkit_result_track_many", "drum track", "drum tracks")
@@ -9703,16 +9529,23 @@ function buildResultMessageLines()
         local speedStr = string.format("%.2fx", data.realtimeFactor or 0)
         local runtimeMode, _, runtimeReason = getRuntimeModeLabel(data)
         local line2 = string.format(T("result_stats") or "Time: %s | Speed: %s realtime | Mode: %s", timeStr, speedStr, runtimeMode)
-        local methodSuffix, methodDetail = resultMethodReportingText(data)
+        local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)
         line2 = line2 .. methodSuffix
         table.insert(lines, line1)
         table.insert(lines, line2)
         if methodDetail ~= "" then
             table.insert(lines, methodDetail)
+            if methodDeviceTip and methodDeviceTip ~= "" then
+                lineTips[#lines] = methodDeviceTip
+            end
         end
+        appendWorkflowUniformLines(lines)
         if runtimeReason ~= "" then
             local reasonLabel = T("mode_reason_label") or "Reason"
             table.insert(lines, string.format("%s: %s", reasonLabel, runtimeReason))
+        end
+        for _, note in ipairs(data.fidelityNotes or {}) do
+            table.insert(lines, note)
         end
     elseif data.kind == "multi_in_place" then
         local itemCount = data.itemCount or 0
@@ -9746,19 +9579,27 @@ function buildResultMessageLines()
                 table.insert(lines, failedLine)
             end
         end
-        local methodSuffix, methodDetail = resultMethodReportingText(data)
+        local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)
         line2 = line2 .. methodSuffix
         table.insert(lines, line1)
         table.insert(lines, line2)
         if methodDetail ~= "" then
             table.insert(lines, methodDetail)
+            if methodDeviceTip and methodDeviceTip ~= "" then
+                lineTips[#lines] = methodDeviceTip
+            end
         end
+        appendWorkflowUniformLines(lines)
         if runtimeReason ~= "" then
             local reasonLabel = T("mode_reason_label") or "Reason"
             table.insert(lines, string.format("%s: %s", reasonLabel, runtimeReason))
         end
+        for _, note in ipairs(data.fidelityNotes or {}) do
+            table.insert(lines, note)
+        end
     elseif data.kind == "single" then
         local line1 = nil
+        local extraFallbackLines = {}
         if data.stemsCreated and data.sourceCount and data.sourceKind then
             local stemsCreated = data.stemsCreated or 0
             local sourceCount = data.sourceCount or 0
@@ -9773,7 +9614,7 @@ function buildResultMessageLines()
                         stemsCreated,
                         stemWord
                     )
-                    or string.format(T("result_time_selection_created") or "%d stem %s created from time selection.", stemsCreated, stemWord)
+                    or string.format(T("result_time_selection_created") or "%d %s created from time selection.", stemsCreated, stemWord)
             else
                 local srcWord = drumKitCopy
                     and trPlural(sourceCount, "drumkit_result_source_item_one", "drumkit_result_source_item_many", "source item", "source items")
@@ -9787,10 +9628,13 @@ function buildResultMessageLines()
                 local count = data.count or 0
                 local trackWord = drumKitCopyActive
                     and trPlural(count, "footer_drum_track", "footer_drum_tracks", "drum track", "drum tracks")
-                    or trPlural(count, "footer_track", "footer_tracks", "track", "tracks")
+                    -- The time selection sentence has no "stem" of its own.
+                    or (data.mainKey == "result_time_selection_created"
+                        and trPlural(count, "result_stem_track_one", "result_stem_track_many", "stem track", "stem tracks")
+                        or trPlural(count, "footer_track", "footer_tracks", "track", "tracks"))
                 line1 = drumKitCopyActive
                     and string.format(T("drumkit_result_created_generic") or "%d %s created.", count, trackWord)
-                    or string.format(T(data.mainKey) or "%d stem %s created.", count, trackWord)
+                    or string.format(T(data.mainKey) or "%d %s created.", count, trackWord)
             elseif drumKitCopyActive and data.mainKey == "result_stems_added_takes_hint" then
                 local partWord = trPlural((data.count or 0), "footer_drum_track", "footer_drum_tracks", "drum part", "drum parts")
                 line1 = string.format(
@@ -9804,10 +9648,23 @@ function buildResultMessageLines()
                 line1 = T(data.mainKey) or ""
             end
         else
-            line1 = data.fallback or ""
+            local fb = tostring(data.fallback or "")
+            local first = true
+            for part in (fb .. "\n"):gmatch("([^\n]*)\n") do
+                if first then
+                    line1 = part
+                    first = false
+                elseif part ~= "" then
+                    extraFallbackLines[#extraFallbackLines + 1] = part
+                end
+            end
+            line1 = line1 or fb
         end
         table.insert(lines, line1)
-        if data.actionKey then
+        for _, extra in ipairs(extraFallbackLines) do
+            table.insert(lines, extra)
+        end
+        if data.actionKey and not (data.workflowLabel and data.sourceHandlingKey == data.actionKey) then
             local actionKey = data.actionKey
             if drumKitCopyActive and actionKey == "result_item_muted" then
                 actionKey = "drumkit_result_item_muted"
@@ -9819,7 +9676,7 @@ function buildResultMessageLines()
             table.insert(lines, T(actionKey) or "")
         end
         local speed = tonumber(data.realtimeFactor or 0) or 0
-        local methodSuffix, methodDetail = resultMethodReportingText(data)
+        local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)
         if speed > 0 then
             local speedStr = string.format("%.2fx", speed)
             local line2 = string.format(T("result_time_speed_line") or "Time: %s | Speed: %s realtime", timeStr, speedStr)
@@ -9830,6 +9687,13 @@ function buildResultMessageLines()
         end
         if methodDetail ~= "" then
             table.insert(lines, methodDetail)
+            if methodDeviceTip and methodDeviceTip ~= "" then
+                lineTips[#lines] = methodDeviceTip
+            end
+        end
+        appendWorkflowUniformLines(lines)
+        for _, note in ipairs(data.fidelityNotes or {}) do
+            table.insert(lines, note)
         end
     end
 
@@ -9844,7 +9708,7 @@ function buildResultMessageLines()
         end
     end
 
-    return lines
+    return lines, lineTips
 end
 
 drawGlossyPill = function(x, y, w, h, baseR, baseG, baseB, baseA)
@@ -10012,6 +9876,7 @@ end
 
 UI_DRAW.configure({
     S = S,
+    isThemeLightMode = isThemeLightMode,
     getTooltipPalette = getTooltipPalette,
     getThemeRadius = getThemeRadius,
     getThemeBorderWeight = getThemeBorderWeight,
@@ -10101,12 +9966,9 @@ end
 -- Forward declaration (defined later)
 local explodeTakesFromItem
 
--- Apply a post-process explode mode to selected candidate items (created by the last in-place run).
--- This runs immediately on click, without re-processing audio.
-local function applyPostProcessToSelectedCandidates(mode)
-    mode = tostring(mode or "none")
-    if mode == "none" then return 0 end
-
+-- Prefer selected items created by STEMwerk and keep direct multi-take
+-- selection as the fallback for both Main and the toolbar action.
+function WORKFLOW.collectExplodeCandidates()
     -- Gather selected candidates that are still valid and have multiple takes
     local itemsToProcess = {}
     for i = #postProcessCandidates, 1, -1 do
@@ -10149,16 +10011,24 @@ local function applyPostProcessToSelectedCandidates(mode)
         end
     end
 
+    return itemsToProcess
+end
+
+local function applyPostProcessToSelectedCandidates(mode, itemsToProcess)
     if #itemsToProcess == 0 then return 0 end
     if not explodeTakesFromItem then return 0 end
 
     local totalCreated = 0
     reaper.Undo_BeginBlock()
     reaper.PreventUIRefresh(1)
-    for _, item in ipairs(itemsToProcess) do
-        totalCreated = totalCreated + (explodeTakesFromItem(item, mode, true) or 0)
-    end
+    local ok, failure = xpcall(function()
+        for _, item in ipairs(itemsToProcess) do
+            totalCreated = totalCreated + (explodeTakesFromItem(item, mode, true) or 0)
+        end
+    end, debug.traceback)
+    reaper.PreventUIRefresh(-1)
     reaper.Undo_EndBlock("STEMwerk: Explode takes", -1)
+    if not ok then error(failure) end
 
     if totalCreated > 0 then
         clearPostProcessCandidates()
@@ -10298,7 +10168,7 @@ function drawMainDialogModalOverlay()
         local piInputX  = (gfx.w - piBoxW) / 2 + piTxtX
         local piInputW  = piBoxW - piTxtX - piPad        -- full-width inside box
         local piFieldW  = piInputW - piClearW - S(4)
-        local piHintH   = UI_PATH_INPUT.hasClipboard() and 0 or piLineH
+        local piHintH   = UI_PATH_INPUT.canPaste() and 0 or piLineH
         local piBoxH    = piPad + piTopBar + S(10) + piTitleH + S(8)
                         + (#piLines * piLineH) + S(10)
                         + piLineH + piInputH + S(4)      -- label + field
@@ -10454,8 +10324,9 @@ function drawMainDialogModalOverlay()
         end
         if piBrowseHov and piRel and piWas then
             GUI.modalWasMouseDown = false
-            local dir = UI_PATH_INPUT.browseForFolder(ps.value)
-            if dir then ps.value = dir; ps.cursor = #dir; ps.allSelected = false end
+            local dir, why = UI_PATH_INPUT.browseForFolder(ps.value)
+            if dir then ps.value = dir; ps.cursor = #dir; ps.allSelected = false
+            elseif why == "failed" then modal.message, modal.icon = T("custom_folder_picker_failed"), "warning" end
         elseif piOkHov and piRel and piWas then
             local sv, fn = ps.value, modal.onSubmit
             GUI.modal = nil
@@ -10478,9 +10349,13 @@ function drawMainDialogModalOverlay()
     local pad = S(14)
     local iconR = S(12)
     local topBarH = S(3)
-    local btnW = S(96)
+    local btnW = S(110)
     local btnH = S(28)
-    local maxBoxW = S(360)
+    local isConfirmation = modal.mode == "source_confirmation"
+    -- A question with two answers: clicking next to it answers nothing.
+    local isChoice = modal.mode == "storage_prompt"
+    if isChoice then btnW = S(140) end
+    local maxBoxW = S((isConfirmation or isChoice) and 540 or 400)
     local boxW = math.min(gfx.w - S(40), maxBoxW)
     local contentW = boxW - pad * 2
     local textX = pad + iconR * 2 + S(10)
@@ -10498,7 +10373,7 @@ function drawMainDialogModalOverlay()
     local titleH = gfx.texth
     gfx.setfont(1, "Arial", S(12))
     local lineH = gfx.texth + S(2)
-    local lines = _wrapTextToWidth(msg, math.max(S(120), textW))
+    local lines = _wrapTextToWidth(msg, math.max(S(120), textW), true)
     if #lines == 0 then lines = {msg} end
 
     local inputGap = isInputModal and S(10) or 0
@@ -10604,35 +10479,40 @@ function drawMainDialogModalOverlay()
         y = valueY + inputH
     end
 
+    local twoButtons = isInputModal or isConfirmation or isChoice
+    if isConfirmation and char == 9 then modal.confirmFocused = not modal.confirmFocused end
     -- OK / Cancel buttons
     local btnGap = S(10)
-    local btnX = isInputModal and (boxX + (boxW - ((btnW * 2) + btnGap)) / 2) or (boxX + (boxW - btnW) / 2)
+    local firstX = twoButtons and (boxX + (boxW - (btnW * 2 + btnGap)) / 2) or (boxX + (boxW - btnW) / 2)
+    local btnX = isConfirmation and (firstX + btnW + btnGap) or firstX
     local btnY = boxY + boxH - btnH - pad
     local hover = mx >= btnX and mx <= btnX + btnW and my >= btnY and my <= btnY + btnH
     local col = hover and THEME.buttonPrimaryHover or THEME.buttonPrimary
+    local okOutline = isConfirmation and modal.confirmFocused and THEME.text or THEME.border
 
     local br = getThemeRadius(S, math.floor(btnH / 2), math.floor(btnH / 2))
     local buttonBorderWeight = getThemeBorderWeight(S, 1)
-    drawThemeSurfaceBox(btnX, btnY, btnW, btnH, col, THEME.border, 1, 0.95, br, buttonBorderWeight, 0.95, "button")
+    drawThemeSurfaceBox(btnX, btnY, btnW, btnH, col, okOutline, 1, 0.95, br, buttonBorderWeight, 0.95, "button")
 
-    gfx.set(1, 1, 1, 1)
+    UI_DRAW.setContrastingText(col[1], col[2], col[3])
     gfx.setfont(1, "Arial", S(12), string.byte('b'))
-    local okText = T("ok") or "OK"
+    local okText = modal.okText or (isConfirmation and T("main_confirm_source_continue")) or (T("ok") or "OK")
     local okW = gfx.measurestr(okText)
     gfx.x = btnX + (btnW - okW) / 2
     gfx.y = btnY + (btnH - gfx.texth) / 2
     gfx.drawstr(okText)
 
     local cancelX, cancelHover = nil, false
-    if isInputModal then
-        cancelX = btnX + btnW + btnGap
+    if twoButtons then
+        cancelX = isConfirmation and firstX or (btnX + btnW + btnGap)
         cancelHover = mx >= cancelX and mx <= cancelX + btnW and my >= btnY and my <= btnY + btnH
         local cancelCol = cancelHover and THEME.buttonHover or THEME.button
-        drawThemeSurfaceBox(cancelX, btnY, btnW, btnH, cancelCol, THEME.border, 1, 0.95, br, buttonBorderWeight, 0.95, "button")
+        local cancelOutline = isConfirmation and not modal.confirmFocused and THEME.text or THEME.border
+        drawThemeSurfaceBox(cancelX, btnY, btnW, btnH, cancelCol, cancelOutline, 1, 0.95, br, buttonBorderWeight, 0.95, "button")
 
-        local cancelText = T("cancel") or "Cancel"
+        local cancelText = modal.cancelText or T("cancel") or "Cancel"
         local cancelW = gfx.measurestr(cancelText)
-        gfx.set(1, 1, 1, 1)
+        UI_DRAW.setContrastingText(cancelCol[1], cancelCol[2], cancelCol[3])
         gfx.x = cancelX + (btnW - cancelW) / 2
         gfx.y = btnY + (btnH - gfx.texth) / 2
         gfx.drawstr(cancelText)
@@ -10640,18 +10520,23 @@ function drawMainDialogModalOverlay()
 
     local overBox = mx >= boxX and mx <= boxX + boxW and my >= boxY and my <= boxY + boxH
     local clickedOk = (not mouseDown) and GUI.modalWasMouseDown and hover
-    local clickedCancel = isInputModal and (not mouseDown) and GUI.modalWasMouseDown and cancelHover
-    local clickedOutside = (not mouseDown) and GUI.modalWasMouseDown and (not overBox)
+    if isConfirmation or isChoice then
+        if mouseDown and not GUI.modalWasMouseDown then modal.pressedConfirm = hover end
+        clickedOk = clickedOk and modal.pressedConfirm == true
+    end
+    local clickedCancel = twoButtons and (not mouseDown) and GUI.modalWasMouseDown and cancelHover
+    local clickedOutside = (not isChoice) and (not mouseDown) and GUI.modalWasMouseDown and (not overBox)
     local keyCancel = (char == 27)
-    local keySubmit = isInputModal and (char == 13)
-    local keyClose = (not isInputModal) and ((char == 27) or (char == 13))
+    local keySubmit = (isInputModal or (isConfirmation and modal.confirmFocused)) and (char == 13)
+    local keyClose = (not isInputModal) and ((char == 27) or (char == 13 and not isChoice))
     if clickedOk or keySubmit then
         local onSubmit = modal.onSubmit
         local value = tostring(modal.inputValue or "")
         GUI.modal = nil
         if onSubmit then onSubmit(value) end
     elseif clickedCancel or clickedOutside or keyCancel or keyClose then
-        local onCancel = modal.onCancel
+        -- Esc is no answer to a two-answer question: nothing changes and it is asked again.
+        local onCancel = (clickedCancel or not isChoice) and modal.onCancel or nil
         GUI.modal = nil
         if onCancel then onCancel() end
     end
@@ -10667,6 +10552,113 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
     local deviceBoxW = deviceColW
     local deviceY = contentTop + S(20)
 
+    local function deviceFont(label)
+        local minFont = S(8)
+        local availableW = deviceBoxW - S(8)
+        local _, _, fitted = fitTextToBox(label, availableW, commonBtnFontSize, minFont)
+        -- Some native font sizes round up to the same pixel width.
+        while fitted > minFont and gfx.measurestr(label) > availableW do
+            fitted = fitted - 1
+            gfx.setfont(1, "Arial", fitted)
+        end
+        return fitted
+    end
+
+    local mode = SETTINGS.workflowMode
+    if DEREVERB_WORKFLOW.plusSpec(mode) then
+        local choices = DEREVERB_WORKFLOW.plusDeviceChoices(mode, RUNTIME_PLUS_DEVICES)
+        local selected = DEREVERB_WORKFLOW.getDeviceSelection(mode)
+        local current = DEREVERB_WORKFLOW.findPlusDevice(mode, selected, RUNTIME_PLUS_DEVICES)
+        local unavailable = {}
+        for _, row in ipairs(choices) do
+            if DEREVERB_WORKFLOW.plusRowBlocked(row) then unavailable[#unavailable + 1] = row end
+        end
+        for _, row in ipairs(choices) do
+            if not DEREVERB_WORKFLOW.plusRowBlocked(row) then
+            local label
+            if row.id == "auto" then
+                if row.type == "rocm" or row.type == "cuda" or row.type == "mps" or row.type == "directml" then
+                    -- Stage J1: always name the predicted qualified adapter;
+                    -- drawRadio shrinks the text instead of hiding the GPU.
+                    label = MAIN_CONTEXT.autoDeviceLabel(row.name)
+                else
+                    label = T("plus_auto_cpu")
+                end
+            else
+                label = row.name
+                if row.id ~= "cpu" then
+                    label = MAIN_CONTEXT.shortGpuName(row.name)
+                end
+            end
+            if drawRadio(col4X, deviceY, current and current.id == row.id and current.identity == row.identity,
+                label, nil, deviceBoxW, nil, nil, deviceFont(label), true) then
+                reaper.SetExtState(EXT_SECTION, "plus_device_" .. mode,
+                    table.concat({row.id, row.identity, row.name}, "\t"), true)
+                current = row
+            end
+            local tip
+            if row.id == "auto" then
+                if row.type == "rocm" or row.type == "cuda" or row.type == "mps" or row.type == "directml" then
+                    tip = string.format(mainTrSafe("plus_auto_gpu_desc", "Auto selects %s [%s]."),
+                        row.name, row.targetId or row.id)
+                else
+                    tip = T(#unavailable > 0 and "plus_auto_cpu_unsupported_desc" or "plus_auto_cpu_desc")
+                end
+            else
+                tip = row.name .. " [" .. row.id .. "]"
+            end
+            setTooltip(col4X, deviceY, deviceBoxW, btnH, tip)
+            deviceY = deviceY + S(22)
+            end
+        end
+        -- Greyed out and not clickable, with the reason visible without hovering.
+        for _, row in ipairs(unavailable) do
+            local label = string.format(T("plus_row_unavailable"), MAIN_CONTEXT.shortGpuName(row.name))
+            local reason = T(DEREVERB_WORKFLOW.plusBlockedReasonKey(row))
+            local top = deviceY
+            gfx.setfont(1, "Arial", S(10))
+            local labelLines = _wrapTextToWidth(label, deviceBoxW - S(8))
+            local boxH = math.max(S(20), #labelLines * gfx.texth + S(6))
+            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 0.55)
+            gfx.rect(col4X, deviceY, deviceBoxW, boxH, 0)
+            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 0.8)
+            local lineY = deviceY + (boxH - #labelLines * gfx.texth) / 2
+            for _, line in ipairs(labelLines) do
+                gfx.x = col4X + math.max(S(4), (deviceBoxW - gfx.measurestr(line)) / 2)
+                gfx.y = lineY
+                gfx.drawstr(line)
+                lineY = lineY + gfx.texth
+            end
+            deviceY = deviceY + boxH + S(2)
+            gfx.setfont(1, "Arial", S(9))
+            for _, line in ipairs(_wrapTextToWidth(reason, deviceBoxW)) do
+                gfx.x, gfx.y = col4X, deviceY
+                gfx.drawstr(line)
+                deviceY = deviceY + gfx.texth + S(1)
+            end
+            setTooltip(col4X, top, deviceBoxW, deviceY - top, row.name .. "\n" .. reason)
+            deviceY = deviceY + S(4)
+        end
+        if not current then
+            gfx.setfont(1, "Arial", S(9))
+            local lines = _wrapTextToWidth(T("plus_device_unavailable_short"), deviceBoxW)
+            local lineH = gfx.texth + S(1)
+            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
+            for _, line in ipairs(lines) do
+                gfx.x, gfx.y = col4X, deviceY
+                gfx.drawstr(line)
+                deviceY = deviceY + lineH
+            end
+            deviceY = deviceY + S(4)
+            if drawRadio(col4X, deviceY, false, T("plus_refresh_devices"), nil, deviceBoxW,
+                nil, nil, commonBtnFontSize) then
+                DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(true)
+            end
+            setTooltip(col4X, deviceY, deviceBoxW, btnH, DEREVERB_WORKFLOW.deviceUnavailableMessage(selected))
+        end
+        return
+    end
+
     local deviceList = {}
     local seen = {}
     local function addDevice(base, available)
@@ -10677,6 +10669,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
             fullName = base.fullName or base.name or base.id,
             uiName = base.uiName or base.name or base.id,
             type = base.type or "",
+            identity = base.identity,
             desc = base.desc,
             descKey = base.descKey,
             available = available,
@@ -10799,6 +10792,21 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         local directmlDeviceNames = schedulerRuntimeDirectmlDeviceNames(directmlState, capabilityState)
         rocmReady = rocmReady and rocmPython ~= ""
         local cpuReady = isOkState(cpuState, "DRUMSEP_RUNTIME_STATUS", "STATUS") and cpuPython ~= ""
+        local managedLinux = OS == "Linux" and fileExists(stateDir .. PATH_SEP .. "components.json")
+        local nvidiaDevices = {}
+        if managedLinux then
+            local verified = SW_SETUP.getComponentReadiness("drum_separation").backends or {}
+            cpuReady = verified.cpu == true
+            rocmReady = verified.rocm == true and rocmReady
+            for _, dev in ipairs(RUNTIME_DEVICES or {}) do
+                local id = tostring(dev.id or "")
+                local name = tostring(dev.fullName or dev.name or "")
+                if id:match("^cuda:%d+$") and name:lower():find("nvidia", 1, true) then
+                    nvidiaDevices[#nvidiaDevices + 1] = {id = id, name = name}
+                end
+            end
+            cudaReady = verified.cuda == true and #nvidiaDevices > 0
+        end
         local mpsAvailable = false
 
         if OS == "macOS" and (ARCH == "arm64" or ARCH == "aarch64") then
@@ -10815,13 +10823,17 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         if rocmReady or cpuReady or cudaReady or directmlReady then
             add("auto", "Auto", "auto", "device_auto_dks_desc")
         end
-        if cpuReady or rocmReady or cudaReady or directmlReady then
+        if cpuReady or (not managedLinux and (rocmReady or cudaReady or directmlReady)) then
             add("cpu", "CPU", "cpu", "device_cpu_desc")
         end
         if mpsAvailable and cpuReady then
             add("mps", "Apple MPS", "mps", "device_mps_desc")
         end
-        if rocmReady and rocmCudaAvailable then
+        if managedLinux and cudaReady then
+            for _, dev in ipairs(nvidiaDevices) do
+                add(dev.id, dev.name, "cuda", "device_cuda_desc")
+            end
+        elseif rocmReady and rocmCudaAvailable and not (managedLinux and #nvidiaDevices > 0) then
             local idx = 0
             for rawName in rocmDeviceNames:gmatch("[^|]+") do
                 local trimmed = tostring(rawName):gsub("^%s+", ""):gsub("%s+$", "")
@@ -10857,7 +10869,8 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
             end
         end
 
-        return (#devices > 0) and devices or nil
+        local managedNvidia = managedLinux and (#nvidiaDevices > 0 or cudaState.BACKEND == "cuda")
+        if managedLinux or #devices > 0 then return devices, managedNvidia end
     end
 
     local function isIntegratedAmdGraphicsName(name)
@@ -10887,7 +10900,12 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
     end
 
     local directDksRoute = isDirectDrumKitDeviceRoute()
-    local runtimeDevicesForUi = directDksRoute and buildDirectDksDeviceList() or RUNTIME_DEVICES
+    local runtimeDevicesForUi, managedNvidia = RUNTIME_DEVICES, false
+    if directDksRoute then
+        local drumDevices
+        drumDevices, managedNvidia = buildDirectDksDeviceList()
+        runtimeDevicesForUi = drumDevices or runtimeDevicesForUi
+    end
 
     if runtimeDevicesForUi then
         for _, rd in ipairs(runtimeDevicesForUi) do
@@ -10898,6 +10916,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
                     existing.fullName = rd.fullName or rd.name or existing.fullName
                     existing.uiName = rd.uiName or existing.uiName
                     existing.type = rd.type or existing.type
+                    existing.identity = rd.identity or existing.identity
                     existing.desc = rd.desc or existing.desc
                     existing.descKey = rd.descKey or existing.descKey
                     existing.available = true
@@ -11002,7 +11021,13 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
             break
         end
     end
-    if not selectedDeviceValid then
+    local requestedDevice = tostring(SETTINGS.device or "")
+    local explicitNvidia = managedNvidia and (requestedDevice == "cuda" or requestedDevice:match("^cuda:%d+$"))
+    local chosen = DEVICE_RUNTIME.findChosenDevice(deviceList)
+    if chosen and SETTINGS.device ~= chosen.id then
+        SETTINGS.device = chosen.id
+        if saveSettings then saveSettings() end
+    elseif not selectedDeviceValid and not explicitNvidia then
         SETTINGS.device = directDksRoute and "auto" or "cpu"
         if saveSettings then saveSettings() end
     end
@@ -11163,9 +11188,9 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
     local function windowsExplicitGpuLabel(dev, gpuCount)
         if not dev then return "" end
         local backend = deviceBackendPrefix(dev)
-        local base = sanitizeFriendlyName(dev.fullName or dev.name or dev.id) or ""
+        local base = hardwareDisplayLabel(sanitizeFriendlyName(dev.fullName or dev.name or dev.id)) or ""
         if base == "" or isPlaceholderName(base) then
-            base = sanitizeFriendlyName(dev.name or dev.id) or ""
+            base = hardwareDisplayLabel(sanitizeFriendlyName(dev.name or dev.id)) or ""
         end
         local idx = tonumber(tostring(dev.id or ""):match(":(%d+)$")) or 0
         local suffix = gpuCount > 1 and (" " .. tostring(idx)) or ""
@@ -11195,7 +11220,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
     local function buildDeviceUiLabel(dev)
         if not dev then return "" end
         if dev.id == "auto" or dev.id == "cpu" then
-            return dev.name or dev.id
+            return hardwareDisplayLabel(dev.name or dev.id)
         end
         if OS == "Windows" and isGpuLikeDevice(dev) then
             local gpuCount = 0
@@ -11209,9 +11234,9 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
                 return explicit
             end
         end
-        local base = sanitizeFriendlyName(dev.fullName or dev.name or dev.id) or ""
+        local base = hardwareDisplayLabel(sanitizeFriendlyName(dev.fullName or dev.name or dev.id)) or ""
         if base == "" or isPlaceholderName(base) then
-            base = sanitizeFriendlyName(dev.name or dev.id) or ""
+            base = hardwareDisplayLabel(sanitizeFriendlyName(dev.name or dev.id)) or ""
         end
         if base == "" or isPlaceholderName(base) then
             local idx = tonumber(tostring(dev.id):match(":(%d+)$")) or 0
@@ -11265,19 +11290,28 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         return normalizeUserFacingDeviceLabel(name)
     end
 
+    local function pickBestAutoDevice(list)
+        local sawMps, firstGpu, preferredGpu = false, nil, nil
+        for _, d in ipairs(list or {}) do
+            local isMps = tostring(d.id or "") == "mps" or tostring(d.type or "") == "mps"
+            if isMps then
+                sawMps = true
+            elseif d.id and not (d.id == "auto" or d.id == "cpu") then
+                if not firstGpu then firstGpu = d end
+                if OS == "Linux" and not isIntegratedAmdGraphicsName(d.fullName or d.name or "") then
+                    preferredGpu = preferredGpu or d
+                end
+            end
+        end
+        return preferredGpu or firstGpu, sawMps
+    end
+
     local function chosenDeviceLabel()
         local selId = SETTINGS.device or "auto"
         if selId == "auto" then
-            local sawMps = false
-            if runtimeDevicesForUi then
-                for _, d in ipairs(runtimeDevicesForUi) do
-                    local isMps = tostring(d.id or "") == "mps" or tostring(d.type or "") == "mps"
-                    if isMps then
-                        sawMps = true
-                    elseif d.id and not (d.id == "auto" or d.id == "cpu") then
-                        return cleanDeviceLabel(d.fullName or d.name or d.id)
-                    end
-                end
+            local bestGpu, sawMps = pickBestAutoDevice(runtimeDevicesForUi)
+            if bestGpu then
+                return cleanDeviceLabel(bestGpu.fullName or bestGpu.name or bestGpu.id)
             end
             if sawMps then
                 if (not directDksRoute) and OS == "macOS" and (ARCH == "arm64" or ARCH == "aarch64") then
@@ -11296,12 +11330,30 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         return tostring(selId)
     end
 
+    -- Stage J1: show the Stage I1 Auto prediction on the Auto button itself.
+    -- This is a prediction for display only; SETTINGS.device stays "auto"
+    -- and the worker still resolves (and reports) the actual device.
+    local predictedAutoName = nil
+    do
+        local bestGpu, sawMps = pickBestAutoDevice(runtimeDevicesForUi)
+        if bestGpu then
+            predictedAutoName = bestGpu.fullName or bestGpu.name or bestGpu.id
+        elseif sawMps and (not directDksRoute) and OS == "macOS" and (ARCH == "arm64" or ARCH == "aarch64") then
+            predictedAutoName = T("device_mps_label") or "Apple MPS"
+        end
+    end
     for _, device in ipairs(deviceList) do
         local label = device.uiName or device.name
+        if device.id == "auto" and predictedAutoName and predictedAutoName ~= "" then
+            label = MAIN_CONTEXT.autoDeviceLabel(predictedAutoName)
+        elseif device.id ~= "auto" and device.id ~= "cpu" and device.id ~= "mps" then
+            label = MAIN_CONTEXT.shortGpuName(device.fullName or label)
+        end
         -- Use theme accent color for the selected device (same as Model selection)
-        -- Use common fixed font size; drawRadio will handle individual shrink-to-fit if needed.
-        if drawRadio(col4X, deviceY, SETTINGS.device == device.id, label, nil, deviceBoxW, nil, nil, commonBtnFontSize) then
+        -- Fit adapter names before drawing them so the model number stays visible.
+        if drawRadio(col4X, deviceY, SETTINGS.device == device.id, label, nil, deviceBoxW, nil, nil, deviceFont(label), true) then
             SETTINGS.device = device.id
+            DEVICE_RUNTIME.rememberChosenDevice(device.id, device.fullName or device.name, device.identity)
             saveSettings()
         end
         local descKey = deviceDescKeys[device.id] or "device_auto_desc"
@@ -11314,7 +11366,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         end
         -- Include exact device id + full name in tooltip for clarity (especially when UI label is shortened).
         if device.id and device.fullName and device.fullName ~= "" then
-            local labelIsShortened = (device.uiName and device.uiName ~= "" and device.uiName ~= device.fullName)
+            local labelIsShortened = (label ~= device.fullName)
             local isGpuLike = (tostring(device.id):match("^cuda:%d+$") or tostring(device.id):match("^directml:%d+$") or device.type == "cuda" or device.type == "directml")
             if labelIsShortened or isGpuLike then
                 tip = tostring(tip or "") .. "\n\n" .. tostring(device.id) .. " - " .. tostring(device.fullName)
@@ -11344,16 +11396,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         if device.id then
             local backend_label = nil
             if tostring(device.id) == "auto" then
-                local bestDevice = nil
-                if RUNTIME_DEVICES then
-                    for _, d in ipairs(RUNTIME_DEVICES) do
-                        local isMps = tostring(d.id or "") == "mps" or tostring(d.type or "") == "mps"
-                        if not isMps and d.id and not (d.id == "auto" or d.id == "cpu") then
-                            bestDevice = d
-                            break
-                        end
-                    end
-                end
+                local bestDevice = select(1, pickBestAutoDevice(runtimeDevicesForUi or RUNTIME_DEVICES))
                 if bestDevice then
                     local bestLabel = backendTypeLabel(bestDevice)
                     backend_label = (T("best_device_label") or "Best device") .. ": " .. bestLabel
@@ -11370,7 +11413,7 @@ local function drawDeviceColumn(col4X, deviceColW, contentTop, btnH, commonBtnFo
         local chosen_prefix = T("chosen_device_label") or "Chosen device"
         local chosen_label = chosenDeviceLabel()
         if tostring(device.id) == "auto" and chosen_label and chosen_label ~= "" then
-            tip = tostring(tip or "") .. "\n\n" .. chosen_prefix .. ": " .. chosen_label
+            tip = tostring(tip or "") .. "\n\n" .. chosen_prefix .. ": " .. (predictedAutoName or chosen_label)
         end
         setTooltip(col4X, deviceY, deviceBoxW, btnH, tip)
         deviceY = deviceY + S(22)
@@ -11477,62 +11520,6 @@ function GUI._handleNoSelection()
     return false
 end
 
-drawHelpQuickStartHeader = function(w, contentY, textOffsetX, PS)
-    local function PX(val) return (PS and PS(val)) or val end
-    local qsTitle = getLangText("help_quickstart_title", "Quick Start")
-    local subText = getLangText("help_quickstart_sub", "A fast guide to getting stems in REAPER.")
-    local helpLayoutTokens = (UI_TOKENS and UI_TOKENS.helpLayout) or {}
-    local header = UI_HELP_LAYOUT.computeHeaderLayout({
-        tokens = helpLayoutTokens,
-        S = PX,
-        w = w,
-        contentY = contentY,
-        textOffsetX = textOffsetX,
-        title = qsTitle,
-        subtitle = subText,
-    })
-
-    gfx.setfont(1, "Arial", header.titleFont, string.byte('b'))
-    gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-    gfx.x = header.titleX
-    gfx.y = header.titleY
-    gfx.drawstr(qsTitle)
-
-    gfx.setfont(1, "Arial", header.subtitleFont)
-    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    gfx.x = header.subtitleX
-    gfx.y = header.subtitleY
-    gfx.drawstr(subText)
-end
-
-drawHelpReaperHeader = function(w, contentY, textOffsetX, PS)
-    local function PX(val) return (PS and PS(val)) or val end
-    local repTitle = getLangText("help_reaper_title", "REAPER")
-    local repSub = getLangText("help_reaper_sub", "Selection, temp files, and cleanup")
-    local helpLayoutTokens = (UI_TOKENS and UI_TOKENS.helpLayout) or {}
-    local header = UI_HELP_LAYOUT.computeHeaderLayout({
-        tokens = helpLayoutTokens,
-        S = PX,
-        w = w,
-        contentY = contentY,
-        textOffsetX = textOffsetX,
-        title = repTitle,
-        subtitle = repSub,
-    })
-
-    gfx.setfont(1, "Arial", header.titleFont, string.byte('b'))
-    gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-    gfx.x = header.titleX
-    gfx.y = header.titleY
-    gfx.drawstr(repTitle)
-
-    gfx.setfont(1, "Arial", header.subtitleFont)
-    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    gfx.x = header.subtitleX
-    gfx.y = header.subtitleY
-    gfx.drawstr(repSub)
-end
-
 local STEM_NAME_KEY_BY_ID = {
     vocals = "stem_vocals",
     drums = "stem_drums",
@@ -11540,17 +11527,28 @@ local STEM_NAME_KEY_BY_ID = {
     other = "stem_other",
     guitar = "stem_guitar",
     piano = "stem_piano",
+    instrumental = "plus_stem_instrumental",
+    dry_vocal = "plus_stem_dry_vocal",
+    vocal_reverb = "plus_stem_vocal_reverb",
 }
 
 getStemDisplayName = function(stemOrName)
     local raw = stemOrName
+    local labelKey = nil
+    local stemId = nil
     if type(stemOrName) == "table" then
-        raw = stemOrName.name or stemOrName.file or ""
+        labelKey = stemOrName.labelKey
+        stemId = stemOrName.id
+        raw = stemOrName.name or stemOrName.id or stemOrName.file or ""
     end
-    raw = tostring(raw or "")
-    if raw == "" then return "" end
-
-    local id = raw:lower():gsub("%.wav$", "")
+    if type(labelKey) == "string" and labelKey ~= "" then
+        local translated = T(labelKey)
+        if translated and translated ~= "" and translated ~= labelKey then
+            return translated
+        end
+    end
+    local idCandidate = tostring(stemId or raw or "")
+    local id = idCandidate:lower():gsub("%.wav$", "")
     local key = STEM_NAME_KEY_BY_ID[id]
     if key then
         local translated = T(key)
@@ -11558,6 +11556,8 @@ getStemDisplayName = function(stemOrName)
             return translated
         end
     end
+    raw = tostring(raw or "")
+    if raw == "" then return "" end
     return raw
 end
 
@@ -11593,8 +11593,10 @@ getRuntimeModeLabel = function(queue)
     return runtimeMode, runtimeNote, runtimeReason
 end
 
-local function resolveTimeSelectionTargets()
-    local startTime, endTime = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+local function resolveTimeSelectionTargets(startTime, endTime)
+    if startTime == nil then
+        startTime, endTime = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+    end
     if startTime >= endTime then return nil end
     local minOverlapSec = 1 / 100
 
@@ -11783,7 +11785,9 @@ function HELPERS.hasExplicitOverlapSelection(startTime, endTime)
 end
 
 buildFooterLines = function()
-    local is6Stem = (tostring(SETTINGS.model or "") == "htdemucs_6s")
+    -- Stage J1: describe the effective, workflow-normalized output.
+    local footerSettings = MAIN_CONTEXT.effectiveSettings(SETTINGS)
+    local is6Stem = MAIN_CONTEXT.isSixStem(MAIN_CONTEXT.workflowId(SETTINGS))
     local rawSelTrackCount = reaper.CountSelectedTracks(0) or 0
     local rawSelItemCount = reaper.CountSelectedMediaItems(0) or 0
 
@@ -11933,7 +11937,7 @@ buildFooterLines = function()
             local itemCount = #items
             if itemCount > 0 then
                 trackCount = trackCount + 1
-                if SETTINGS.createNewTracks then
+                if footerSettings.createNewTracks then
                     if itemCount > 1 then
                         anyPerItem = true
                         jobCount = jobCount + itemCount
@@ -11946,10 +11950,10 @@ buildFooterLines = function()
             end
         end
 
-        if SETTINGS.createNewTracks then
+        if footerSettings.createNewTracks then
             summary.targetIsItem = anyPerItem
             summary.targetCount = anyPerItem and jobCount or trackCount
-            summary.folderCount = SETTINGS.createFolder and jobCount or 0
+            summary.folderCount = footerSettings.createFolder and jobCount or 0
         else
             summary.targetIsItem = true
             summary.targetCount = jobCount
@@ -12108,12 +12112,13 @@ buildFooterLines = function()
 
     if stemsPerTrack == 0 then
         outLine = "[!] " .. (T("no_stems_selected") or "No Stems Selected")
-        locLine = T("please_select_stem") or "Please select stems in the center column."
+        locLine = DEREVERB_WORKFLOW.plusSpec(workflowModeFooter) and T("plus_select_stem")
+            or T("please_select_stem") or "Please select stems in the center column."
     else
         if viaTimeSelection then
             local folderCountOut = summary.targetCount
             local totalOutputStems = summary.outputStems
-            if SETTINGS.createNewTracks and SETTINGS.createFolder and folderCountOut > 0 then
+            if footerSettings.createNewTracks and footerSettings.createFolder and folderCountOut > 0 then
                 outLine = trFmt(
                     "footer_line_output_time_folders",
                     "Output: %d %s, %d %s from time selection",
@@ -12133,14 +12138,14 @@ buildFooterLines = function()
             if timeSelText and timeSelText ~= "" then
                 outLine = outLine .. " · " .. timeSelText
             end
-        elseif SETTINGS.createNewTracks then
+        elseif footerSettings.createNewTracks then
             local folderCountOut = (summary.folderCount or 0) > 0 and summary.folderCount or summary.targetCount
             local sourceCountOut = summary.targetCount
             local totalOutputStems = summary.outputStems
             local sourceUnitOut = summary.targetIsItem
                 and trSingularPlural(sourceCountOut, "footer_item", "footer_items")
                 or trSingularPlural(sourceCountOut, "footer_track", "footer_tracks")
-            if SETTINGS.createFolder and folderCountOut > 0 then
+            if footerSettings.createFolder and folderCountOut > 0 then
                 outLine = trFmt(
                     "footer_line_output_tracks_folders",
                     "Output: %d %s, %d %s from %d %s",
@@ -12187,14 +12192,18 @@ buildFooterLines = function()
         local selectedNames = {}
         for _, stem in ipairs(footerStemSet) do
             if stem.selected and (not stem.sixStemOnly or is6Stem) then
-                table.insert(selectedNames, T(stem.name:lower()))
+                table.insert(selectedNames, T(stem.labelKey or stem.name:lower()))
             end
         end
         local namesStr = table.concat(selectedNames, ", ")
 
-        if SETTINGS.createNewTracks then
+        if footerSettings.createNewTracks then
             local baseLoc
-            if summary.targetIsItem and effectiveTargets > 1 then
+            if not footerSettings.createFolder then
+                baseLoc = drumKitFooterMode
+                    and trSafe("footer_location_new_drum_tracks", "New drum tracks below source")
+                    or trSafe("footer_location_new_tracks", "New tracks below source")
+            elseif summary.targetIsItem and effectiveTargets > 1 then
                 baseLoc = drumKitFooterMode
                     and trSafe("footer_per_item_drum_folders", "Per-item drum folders")
                     or trSafe("footer_per_item_folders", "Per-item stem folders")
@@ -12214,7 +12223,7 @@ buildFooterLines = function()
                     namesStr
                 )
             end
-        elseif SETTINGS.outputMode == "in-place" or not SETTINGS.createNewTracks then
+        elseif SETTINGS.outputMode == "in-place" or not footerSettings.createNewTracks then
             if drumKitFooterMode then
                 locLine = trFmt("footer_line_location_simple", "Location: %s", trSafe("in_place", "In-place"))
             else
@@ -12567,7 +12576,7 @@ function renderProcessingHeader(ctx)
 
     y = y + S(8)
     gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    drawColumnHeader(T("processing_mode") or "Processing:", x, w, headerFont, y)
+    drawColumnHeader(T("main_source_jobs"), x, w, headerFont, y)
     setTooltip(x, y, w, S(16), T("tooltip_section_processing") or "Choose sequential or parallel processing.")
     gfx.setfont(1, "Arial", S(13))
     y = y + S(20)
@@ -12582,25 +12591,16 @@ function renderProcessingHeader(ctx)
     y = y + S(28)
     gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
     local tempHeaderY = y
-    drawColumnHeader(T("temp_files") or "Temp files:", x, w, headerFont, tempHeaderY)
+    drawColumnHeader(T("main_work_files"), x, w, headerFont, tempHeaderY)
     setTooltip(x, tempHeaderY, w, S(16), T("tooltip_section_cleanup") or "Choose what happens to temporary working files after processing.")
     gfx.setfont(1, "Arial", S(13))
 
     y = tempHeaderY + S(20)
-    local keepLabel = T("temp_files_keep") or "Keep"
-    local deleteLabel = T("temp_files_delete") or "Delete"
-    local tempLabel = SETTINGS.keepTempFiles and keepLabel or deleteLabel
-    local tempR, tempG, tempB
-    local _procUtility = type(isThemeUtilityMode) == "function" and isThemeUtilityMode()
-    if SETTINGS.keepTempFiles then
-        tempR = THEME.accent[1] * 255
-        tempG = THEME.accent[2] * 255
-        tempB = THEME.accent[3] * 255
-    else
-        tempR, tempG, tempB = 179, 51, 51
-    end
-    if drawCheckbox(x, y, true, tempLabel, tempR, tempG, tempB, w, btnFont) then
+    local tempLabel = SETTINGS.keepTempFiles and T("temp_files_keep") or T("main_work_files_auto_delete")
+    local _, _, tempFont = fitTextToBox(tempLabel, w - S(8), btnFont, S(8))
+    if drawRadio(x, y, true, tempLabel, nil, w, nil, nil, tempFont, true) then
         SETTINGS.keepTempFiles = not SETTINGS.keepTempFiles
+        saveSettings()
     end
     local tempTip = SETTINGS.keepTempFiles and T("tooltip_keep_temp_files") or T("tooltip_delete_temp_files")
     setTooltip(x, y, w, btnH, tempTip)
@@ -12608,501 +12608,677 @@ function renderProcessingHeader(ctx)
     proc.y = y
 end
 
+function mainTrSafe(key, fallback)
+    local translated = type(T) == "function" and T(key) or nil
+    local rawKey = tostring(key or "")
+    local humanized = rawKey:gsub("_", " ")
+    if translated == nil then return fallback end
+    translated = tostring(translated)
+    if translated == "" or translated == rawKey or translated == humanized then
+        return fallback
+    end
+    return translated
+end
+
+-- Stage J1: one font size per column so that its longest label fits
+-- (localized NL/DE labels shrink uniformly instead of being truncated).
+function mainColumnFont(labels, boxW, baseFont)
+    local font = baseFont
+    for _, label in ipairs(labels) do
+        local _, _, fitted = fitTextToBox(tostring(label or ""), boxW - S(16), baseFont, S(8))
+        if fitted and fitted < font then font = fitted end
+    end
+    return font
+end
+
+-- Stage J1: Simple/Advanced presentation toggle (top-left). Switching only
+-- changes which controls are drawn; SETTINGS keeps every processing value.
+function renderUiModeToggle(ctx)
+    if not ctx then return end
+    local S = ctx.S
+    local utilityMode = type(isThemeUtilityMode) == "function" and isThemeUtilityMode()
+    local h = S(18)
+    local y = utilityMode and S(8) or S(6)
+    local x = S(10)
+    local font = math.max(S(8), math.floor(S(10) + 0.5))
+    local labels = {
+        { id = MAIN_CONTEXT.UI_SIMPLE, text = mainTrSafe("ui_mode_simple", "Simple") },
+        { id = MAIN_CONTEXT.UI_ADVANCED, text = mainTrSafe("ui_mode_advanced", "Advanced") },
+    }
+    gfx.setfont(1, "Arial", font)
+    local tip = mainTrSafe("tooltip_main_ui_mode",
+        "Simple shows the essential choices. Advanced shows every model, output and cleanup option. Both use the same settings; switching never changes them.")
+    local accent = { THEME.accent[1] * 255, THEME.accent[2] * 255, THEME.accent[3] * 255 }
+    for _, item in ipairs(labels) do
+        local w = math.max(S(48), gfx.measurestr(item.text) + S(14))
+        local selected = SETTINGS.uiMode == item.id
+        if drawToggleButton(x, y, w, h, item.text, selected, accent, font) and not selected then
+            SETTINGS.uiMode = item.id
+            saveSettings()
+        end
+        setTooltip(x, y, w, h, tip)
+        x = x + w + S(3)
+    end
+end
+
+
+-- Both Main modes use the same mutually exclusive After options.
+function muteOriginalFromMain(simple)
+    if simple and not MAIN_CONTEXT.effectiveSettings(SETTINGS).createNewTracks then return end
+    local enabling = not SETTINGS.muteOriginal
+    if simple then
+        enabling = MAIN_CONTEXT.effectiveOptions(MAIN_CONTEXT.workflowId(SETTINGS), SETTINGS).source ~= "item_muted"
+    end
+    if enabling then
+        local conflicts = SETTINGS.deleteOriginal or SETTINGS.deleteOriginalTrack or SETTINGS.muteOriginalTrack
+            or SETTINGS.muteSelection or SETTINGS.deleteSelection
+        if simple and conflicts and reaper.ShowMessageBox(
+            T("main_replace_source_prompt"), T("mute_original"), 4) ~= 6 then return end
+        SETTINGS.deleteOriginal, SETTINGS.deleteOriginalTrack, SETTINGS.muteOriginalTrack = false, false, false
+        SETTINGS.muteSelection, SETTINGS.deleteSelection = false, false
+    end
+    SETTINGS.muteOriginal = enabling
+    saveSettings()
+end
+
+-- Simple-mode output summary with direct access to the shared item-mute option.
+function renderOutputSummary(ctx, x, y, w, wfId)
+    local S = ctx.S
+    local opts = MAIN_CONTEXT.effectiveOptions(wfId, SETTINGS)
+    local family = opts.family
+    local lineFont = math.max(S(9), math.floor(S(11) + 0.5))
+    local rows = {}
+    local function add(text, warn, tip)
+        if text and text ~= "" then rows[#rows + 1] = { text = text, warn = warn, tip = tip } end
+    end
+    local plusTip = family == "plus" and mainTrSafe("main_plus_output_fixed",
+        "Vocals HQ and Vocals De-Reverb always create new tracks.") or nil
+    add(opts.createNewTracks and (T("new_tracks") or "New tracks") or (T("in_place") or "In-place"), false,
+        plusTip or (opts.createNewTracks and T("tooltip_new_tracks") or T("tooltip_in_place")))
+    local storage = opts.stemFileDestination
+    local unsaved = storage == "project_media" and not HELPERS.isProjectSaved()
+    local storageLabel = unsaved and T("main_temp_folder")
+        or (storage == "project_media" and HELPERS.getStemFileProjectLabel())
+        or (storage == "custom" and HELPERS.getStemFileCustomLabel()) or T("main_temp_folder")
+    add(tostring(HELPERS.getStemFilesHeaderLabel()):gsub(":%s*$", "") .. ": " .. storageLabel, unsaved,
+        unsaved and T("stem_storage_unsaved_before")
+        or (storage == "custom" and HELPERS.trimString(SETTINGS.customStemDir) ~= "" and SETTINGS.customStemDir)
+        or (storage == "project_media" and HELPERS.getStemFilesProjectTooltip()) or HELPERS.getStemFilesTempTooltip())
+    local sourceKeys = {
+        kept = { "summary_source_kept", "Original kept" },
+        takes_added = { "summary_takes_added", "Stems added as takes" },
+        item_muted = { "mute_original", "Mute original" },
+        track_muted = { "mute_track", "Mute track" },
+        item_deleted = { "delete_original", "Delete original" },
+        track_deleted = { "delete_track", "Delete track" },
+        selection_muted = { "mute_selection", "Mute selection" },
+        selection_deleted = { "delete_selection", "Delete selection" },
+    }
+    local sk = sourceKeys[opts.source] or sourceKeys.kept
+    add(mainTrSafe(sk[1], sk[2]), opts.destructive, opts.source == "selection_deleted" and T("tooltip_delete_selection")
+        or mainTrSafe("tooltip_summary_source", "What happens to the original audio. Change it in Advanced."))
+    if opts.createFolder then add(T("create_folder") or "Folder", false, T("tooltip_create_folder")) end
+    if opts.createNewTracks and opts.outputGrouping == "source_track" then
+        add(T("grouping_per_source_track") or "Per track", false, T("tooltip_grouping_per_source_track"))
+    end
+    if (not opts.createNewTracks) and opts.postProcessTakes ~= "none" then
+        add(stripExplodePrefix(T(opts.postProcessTakes == "explode_new_tracks" and "explode_to_new_tracks"
+            or opts.postProcessTakes) or opts.postProcessTakes), true, T("main_confirm_explode_detail"))
+    end
+    local colorKeys = {
+        both = { "summary_colors_both", "Stem colours: tracks + items" },
+        no_track = { "summary_colors_items", "Stem colours: items only" },
+        no_media = { "summary_colors_tracks", "Stem colours: tracks only" },
+        off = { "summary_colors_off", "Stem colours: off" },
+    }
+    local ck = colorKeys[HELPERS.getColorMode()] or colorKeys.both
+    add(mainTrSafe(ck[1], ck[2]), false, nil)
+
+    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
+    drawColumnHeader(T("output") or "Output:", x, w, S(10), y)
+    setTooltip(x, y, w, S(16), mainTrSafe("tooltip_summary_header",
+        "Simple mode shows the output STEMwerk will use. Advanced options you set earlier stay active and are listed here."))
+    gfx.setfont(1, "Arial", lineFont)
+    local lineH = gfx.texth + S(5)
+    local boxY = y + S(20)
+    local boxH = #rows * lineH + S(8)
+    drawThemeSurfaceBox(x, boxY, w, boxH, THEME.inputBg, THEME.border, 0.55, 0.6, S(4), 1, 0, "card")
+    local ty = boxY + S(4)
+    for _, row in ipairs(rows) do
+        local text = fitTextToBox("• " .. row.text, w - S(10), lineFont, S(8))
+        gfx.setfont(1, "Arial", lineFont)
+        if row.warn and isThemeLightMode() then
+            gfx.set(0.55, 0.10, 0.10, 1)
+        elseif row.warn then
+            gfx.set(1, 0.49, 0.49, 1)
+        else
+            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
+        end
+        gfx.x, gfx.y = x + S(6), ty
+        gfx.drawstr(text)
+        if row.tip then setTooltip(x, ty, w, lineH, row.tip) end
+        ty = ty + lineH
+    end
+    local btnY = boxY + boxH + S(8)
+    local muteLabel = T("mute_original")
+    local muteTip = T("tooltip_main_mute_original")
+    if opts.createNewTracks then
+        local accent = THEME.accent
+        -- Reflect the effective state, including persisted track-level precedence.
+        if drawCheckbox(x, btnY, opts.source == "item_muted", muteLabel,
+            accent[1] * 255, accent[2] * 255, accent[3] * 255, w, lineFont) then
+            muteOriginalFromMain(true)
+        end
+    else
+        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
+        gfx.setfont(1, "Arial", lineFont)
+        gfx.x, gfx.y = x + S(6), btnY + S(2)
+        gfx.drawstr(T("main_mute_requires_new_tracks"))
+        muteTip = T("tooltip_main_mute_requires_new_tracks")
+    end
+    setTooltip(x, btnY, w, S(20), muteTip)
+    btnY = btnY + S(24)
+    local label = mainTrSafe("summary_change_in_advanced", "Change in Advanced")
+    if drawButton(x, btnY, w, S(20), label, false, {80, 80, 90}, math.max(S(9), math.floor(S(11) + 0.5))) then
+        SETTINGS.uiMode = MAIN_CONTEXT.UI_ADVANCED
+        saveSettings()
+    end
+    setTooltip(x, btnY, w, S(20), mainTrSafe("tooltip_summary_advanced",
+        "Show all output, storage, grouping, folder, coloring and original-item options."))
+end
+
 function renderMainColumns(ctx)
     if not ctx then return end
     local S = ctx.S
     local contentTop = ctx.contentTop or S(45)
-    local is6Stem = ctx.is6Stem
+    -- Stage J1: one authoritative workflow context drives every column.
+    local wfId = MAIN_CONTEXT.workflowId(SETTINGS)
+    local wfFamily = MAIN_CONTEXT.family(wfId)
+    local ctl = MAIN_CONTEXT.controls(wfId, SETTINGS.uiMode)
+    local is6Stem = MAIN_CONTEXT.isSixStem(wfId)
+    local effS = MAIN_CONTEXT.effectiveSettings(SETTINGS, wfId)
     local utilityMode = type(isThemeUtilityMode) == "function" and isThemeUtilityMode()
+    local trSafe = mainTrSafe
 
     gfx.setfont(1, "Arial", S(13))
     local mainHeaderFont = S(10)
-
-    local gutter = S(10)
-    local presetsW = S(64)
-    local stemsW = S(64)
-    local modelColW = S(72)
-    local deviceColW = S(62)
-    local outputColW = S(78)
-    local afterColW = S(80)
-
-    local col1X = S(10)
-    local col2X = col1X + presetsW + gutter
-    local col3X = col2X + stemsW + gutter
-    local col4X = col3X + modelColW + gutter
-    local col5X = col4X + deviceColW + gutter
-    local col6X = col5X + outputColW + gutter
-
-    local colW = presetsW
+    local gutter = S(5)
     local btnH = S(20)
 
-    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    drawColumnHeader(T("presets"), col1X, presetsW, mainHeaderFont, contentTop)
-    setTooltip(col1X, contentTop, presetsW, S(16), T("tooltip_section_presets") or "Quick choices for common stem sets.")
-
-    local function trSafe(key, fallback)
-        local translated = type(T) == "function" and T(key) or nil
-        local rawKey = tostring(key or "")
-        local humanized = rawKey:gsub("_", " ")
-        if translated == nil then return fallback end
-        translated = tostring(translated)
-        if translated == "" or translated == rawKey or translated == humanized then
-            return fallback
-        end
-        return translated
+    local cols = {
+        { id = "workflow", weight = 80, maxW = S(104) },
+        { id = "stems", weight = ctl.soloPresets and 80 or 76, maxW = S(108) },
+    }
+    if ctl.modelChoice or ctl.modelInfo or ctl.processing then
+        cols[#cols + 1] = { id = "model", weight = 66, maxW = S(104) }
     end
-
-    local presetLabelKaraoke = (T("karaoke") or "Karaoke") .. " (K)"
-    local presetLabelAll     = (T("all_stems") or "All")    .. " (A)"
-    local presetLabelDrumKit = trSafe("workflow_drumkit_short_label", "Direct Kit") .. " (Z)"
-    local presetLabelEdks    = trSafe("workflow_edks_short_label", "Kit Split") .. " (X)"
-    local presetLabelVocals  = (T("vocals") or "Vocals")    .. " (V)"
-    local presetLabelDrums   = (T("drums") or "Drums")      .. " (D)"
-    local presetLabelBass    = (T("bass") or "Bass")        .. " (B)"
-    local presetLabelOther   = (T("other") or "Other")      .. " (O)"
-    local presetLabelPiano   = (T("piano") or "Piano")      .. " (P)"
-    local presetLabelGuitar  = (T("guitar") or "Guitar")    .. " (G)"
-    local presetLabels = { presetLabelKaraoke, presetLabelAll, presetLabelDrumKit, presetLabelEdks, presetLabelVocals, presetLabelDrums, presetLabelBass, presetLabelOther }
-    if is6Stem then
-        presetLabels[#presetLabels + 1] = presetLabelPiano
-        presetLabels[#presetLabels + 1] = presetLabelGuitar
+    cols[#cols + 1] = { id = "device", weight = 80, maxW = S(116) }
+    if ctl.outputSummary then
+        cols[#cols + 1] = { id = "summary", weight = 154, maxW = S(176) }
+    else
+        cols[#cols + 1] = { id = "output", weight = 74, maxW = S(100) }
+        cols[#cols + 1] = { id = "after", weight = 80, maxW = S(104) }
     end
-    -- Keep Native mode unchanged, but slightly relax Visual-mode button labels so long text fits more cleanly.
+    local layoutW = S(MAIN_CONTEXT.LAYOUT_W)
+    local contentX = math.max(S(10), math.floor(((ctx.w or gfx.w) - layoutW) / 2) + S(10))
+    local L = MAIN_CONTEXT.columnLayout(cols, contentX, layoutW - S(20), gutter)
+
     local _ubfs = utilityMode
         and math.max(S(8), math.floor(S(13) * 0.72 + 0.5))
         or math.max(S(11), math.floor(S(13) * 0.92 + 0.5))
-
-    local presetsBtnFontSize = _ubfs
-
-    local processingLabels = {
-        T("parallel") or "Parallel",
-        T("sequential") or "Sequential",
-        T("temp_files_keep") or "Keep",
-        T("temp_files_delete") or "Delete",
-    }
     local processingBtnFontSize = _ubfs
-
-    local footerStatusFontSize = S(9)
-    local footerStatusSubFontSize = S(8)
-    gfx.setfont(1, "Arial", footerStatusFontSize)
-    local footerStatusLineH = gfx.texth
-    gfx.setfont(1, "Arial", footerStatusSubFontSize)
-    local footerStatusSubLineH = gfx.texth
-    local footerStatusBlockH = footerStatusLineH + footerStatusSubLineH + S(6) * 2 + S(2)
-    local footerRow4Y = (ctx.h or gfx.h) - footerStatusBlockH - S(10) - btnH
-    local presetBottomLimit = footerRow4Y - S(6)
-
-    local presetPrimaryCount = is6Stem and 6 or 4
-    local presetStep = S(22)
-    local presetSectionGap = S(28)
-    local function estimatePresetBottom(startY, step, gap, count)
-        local bottom = startY + btnH
-        if count >= 2 then bottom = bottom + step end
-        if count >= 3 then bottom = bottom + step + gap end
-        if count >= 4 then bottom = bottom + step end
-        if count >= 5 then bottom = bottom + gap end
-        if count > 5 then bottom = bottom + (count - 5) * step end
-        return bottom
-    end
-    local presetButtonCount = presetPrimaryCount + 4
-    local presetStartY = contentTop + S(20)
-    if estimatePresetBottom(presetStartY, presetStep, presetSectionGap, presetButtonCount) > presetBottomLimit then
-        presetStep = btnH
-        presetSectionGap = S(24)
-    end
-
-    local presetY = presetStartY
-    gfx.setfont(1, "Arial", S(13))
-
     local _utilDanger = {179, 51, 51}
+
+    -- Active preset state (Normal workflow only).
     local _pa = {}
     do
-        local workflowMode = tostring(SETTINGS.workflowMode or "")
-        local workflowSource = tostring(dialogWorkflowSource or SETTINGS.workflowSource or "")
-        local inDrumKitWorkflow = workflowMode == DKS_WORKFLOW.WORKFLOW_DRUMKIT and DKS_WORKFLOW.isDrumKitSource(workflowSource)
         local function ss(i) return STEMS[i] and STEMS[i].selected or false end
         local v, d, b, o = ss(1), ss(2), ss(3), ss(4)
         local g, p = ss(5), ss(6)
         local no56 = not is6Stem or ((not g) and (not p))
         local yes56 = not is6Stem or (g and p)
-        _pa.karaoke = (not v) and d and b and o and yes56
-        _pa.all     = v and d and b and o and yes56
-        _pa.drumkit = workflowSource == DKS_WORKFLOW.SOURCE_DIRECT or DKS_WORKFLOW.isDirectPreset(workflowSource)
-        _pa.edks    = workflowSource == DKS_WORKFLOW.SOURCE_EXTRACT
-        _pa.vocals  = v and (not d) and (not b) and (not o) and no56
-        _pa.drums   = (not v) and d and (not b) and (not o) and no56
-        _pa.bass    = (not v) and (not d) and b and (not o) and no56
-        _pa.other   = (not v) and (not d) and (not b) and o and no56
-        _pa.guitar  = is6Stem and (not v) and (not d) and (not b) and (not o) and g and (not p)
-        _pa.piano   = is6Stem and (not v) and (not d) and (not b) and (not o) and (not g) and p
-        if inDrumKitWorkflow then
-            _pa.karaoke = false
-            _pa.all = false
-            _pa.vocals = false
-            _pa.drums = false
-            _pa.bass = false
-            _pa.other = false
-            _pa.guitar = false
-            _pa.piano = false
+        if wfFamily == "normal" then
+            _pa.karaoke = (not v) and d and b and o and yes56
+            _pa.all     = v and d and b and o and yes56
+            _pa.vocals  = v and (not d) and (not b) and (not o) and no56
+            _pa.drums   = (not v) and d and (not b) and (not o) and no56
+            _pa.bass    = (not v) and (not d) and b and (not o) and no56
+            _pa.other   = (not v) and (not d) and (not b) and o and no56
+            _pa.guitar  = is6Stem and (not v) and (not d) and (not b) and (not o) and g and (not p)
+            _pa.piano   = is6Stem and (not v) and (not d) and (not b) and (not o) and (not g) and p
         end
     end
-    local function drawPresetBtn(py, label, rawColor, isActive, preferStemColor)
-        if not utilityMode and preferStemColor then
-            return drawToggleButton(col1X, py, colW, btnH, label, isActive == true, rawColor, presetsBtnFontSize)
-        end
-        return drawRadio(col1X, py, isActive, label, nil, colW, nil, nil, presetsBtnFontSize)
-    end
-    if drawPresetBtn(presetY, presetLabelKaraoke, {80, 80, 90}, _pa.karaoke) then clearDialogWorkflowSelection(); applyPresetKaraoke() end
-    setTooltipWithShortcut(col1X, presetY, colW, btnH, T("tooltip_preset_karaoke"), "K", {255, 200, 100})
-    presetY = presetY + S(22)
-    if drawPresetBtn(presetY, presetLabelAll, {80, 80, 90}, _pa.all) then clearDialogWorkflowSelection(); applyPresetAll() end
-    setTooltipWithShortcut(col1X, presetY, colW, btnH, T("tooltip_preset_all"), "A", {255, 200, 100})
 
-    presetY = presetY + presetSectionGap
-
-    if not intelMacDksPolicyBlocked() then
-        if drawPresetBtn(presetY, presetLabelDrumKit, {170, 150, 240}, _pa.drumkit) then selectDirectDrumKitWorkflow() end
-        setTooltipWithShortcut(
-            col1X, presetY, colW, btnH,
-            trSafe("workflow_drumkit_label", "Direct Kit") .. "\n" .. trSafe("tooltip_preset_drumkit", "For drum-only tracks or samples. Splits the drum signal directly into kit parts."),
-            "Z", {170, 150, 240}
-        )
-        presetY = presetY + presetStep
-
-        if drawPresetBtn(presetY, presetLabelEdks, {150, 132, 228}, _pa.edks) then selectExtractDrumKitWorkflow() end
-        setTooltipWithShortcut(
-            col1X, presetY, colW, btnH,
-            trSafe("workflow_edks_label", "Kit Split") .. "\n" .. trSafe("tooltip_preset_edks", "Quality mode for full mixes. Separates drums first, then splits them into kit parts."),
-            "X", {150, 132, 228}
-        )
-        presetY = presetY + presetSectionGap
-    end
-
-    if drawPresetBtn(presetY, presetLabelVocals, {255, 100, 100}, _pa.vocals, true) then clearDialogWorkflowSelection(); applyPresetVocalsOnly() end
-    setTooltipWithShortcut(col1X, presetY, colW, btnH, T("tooltip_preset_vocals"), "V", {255, 100, 100})
-    presetY = presetY + presetStep
-    if drawPresetBtn(presetY, presetLabelDrums, {100, 200, 255}, _pa.drums, true) then clearDialogWorkflowSelection(); applyPresetDrumsOnly() end
-    setTooltipWithShortcut(col1X, presetY, colW, btnH, T("tooltip_preset_drums"), "D", {100, 200, 255})
-    presetY = presetY + presetStep
-    if drawPresetBtn(presetY, presetLabelBass, {150, 100, 255}, _pa.bass, true) then clearDialogWorkflowSelection(); applyPresetBassOnly() end
-    setTooltipWithShortcut(col1X, presetY, colW, btnH, T("tooltip_preset_bass"), "B", {150, 100, 255})
-    presetY = presetY + presetStep
-    if drawPresetBtn(presetY, presetLabelOther, {100, 255, 150}, _pa.other, true) then clearDialogWorkflowSelection(); applyPresetOtherOnly() end
-    setTooltipWithShortcut(col1X, presetY, colW, btnH, T("tooltip_preset_other"), "O", {100, 255, 150})
-    presetY = presetY + presetStep
-
-    if is6Stem then
-        if drawPresetBtn(presetY, presetLabelGuitar, {255, 180, 100}, _pa.guitar, true) then clearDialogWorkflowSelection(); applyPresetGuitarOnly() end
-        setTooltipWithShortcut(col1X, presetY, colW, btnH, T("tooltip_preset_guitar"), "G", {255, 180, 100})
-        presetY = presetY + presetStep
-        if drawPresetBtn(presetY, presetLabelPiano, {255, 120, 200}, _pa.piano, true) then clearDialogWorkflowSelection(); applyPresetPianoOnly() end
-        setTooltipWithShortcut(col1X, presetY, colW, btnH, T("tooltip_preset_piano"), "P", {255, 120, 200})
-        presetY = presetY + presetStep
-    end
-
+    -- Column 1: workflow selection (+ Normal presets).
+    local col1X, colW = L.workflow.x, L.workflow.w
     gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    local stemsHeader = ((dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT))
-        and trSafe("drum_stems_label", "Drum Stems:")
-        or (is6Stem and T("stems_6") or "Stems:")
-    drawColumnHeader(stemsHeader, col2X, stemsW, mainHeaderFont, contentTop)
-    setTooltip(col2X, contentTop, stemsW, S(16), T("tooltip_section_stems") or "Choose which stems to create.")
+    drawColumnHeader(trSafe("workflow_header", "Workflow:"), col1X, colW, mainHeaderFont, contentTop)
+    setTooltip(col1X, contentTop, colW, S(16), trSafe("tooltip_section_workflow",
+        "Choose what STEMwerk separates. Only installed and verified workflows are shown."))
+    local wfRows = {
+        { label = trSafe("workflow_normal_short_label", "Stem Split"), active = (wfFamily == "normal"),
+          tip = trSafe("workflow_normal_short_label", "Stem Split") .. "\n" .. trSafe("components_normal_stems_description",
+              "Separates vocals and instruments into stems using the existing presets."),
+          select = function() clearDialogWorkflowSelection() end },
+    }
+    if isWorkflowComponentAvailable("drum_separation") then
+        wfRows[#wfRows + 1] = { label = trSafe("workflow_edks_short_label", "Kit Split"), active = (wfId == "kit_split"),
+            tip = trSafe("workflow_edks_label", "Kit Split") .. "\n" .. trSafe("tooltip_preset_edks",
+                "Quality mode for full mixes. Separates drums first, then splits them into kit parts."),
+            key = "X", color = {150, 132, 228}, select = selectExtractDrumKitWorkflow }
+        wfRows[#wfRows + 1] = { label = trSafe("workflow_drumkit_short_label", "Direct Kit"), active = (wfId == "direct_kit"),
+            tip = trSafe("workflow_drumkit_label", "Direct Kit") .. "\n" .. trSafe("tooltip_preset_drumkit",
+                "For drum-only tracks or samples. Splits the drum signal directly into kit parts."),
+            key = "Z", color = {170, 150, 240}, select = selectDirectDrumKitWorkflow }
+    end
+    local plusGap = true -- the vocal workflows stand apart from the three above
+    for _, mode in ipairs(DEREVERB_WORKFLOW.plusModes) do
+        if isWorkflowComponentAvailable(mode) then
+            local spec = DEREVERB_WORKFLOW.plusSpec(mode)
+            wfRows[#wfRows + 1] = { label = T(spec.labelKey), active = (SETTINGS.workflowMode == mode),
+                tip = T(spec.labelKey) .. "\n" .. T(spec.helpKey), gap = plusGap,
+                select = function() DEREVERB_WORKFLOW.selectPlusWorkflow(mode) end }
+            plusGap = false
+        end
+    end
+    local wfY = contentTop + S(20)
+    local wfLabels = { (T("karaoke") or "Karaoke") .. " (K)", (T("all_stems") or "All") .. " (A)" }
+    for _, row in ipairs(wfRows) do wfLabels[#wfLabels + 1] = row.label end
+    local wfFont = mainColumnFont(wfLabels, colW, _ubfs)
+    for _, row in ipairs(wfRows) do
+        if row.gap then wfY = wfY + S(6) end
+        if drawRadio(col1X, wfY, row.active, row.label, nil, colW, nil, nil, wfFont, true) and not row.active then
+            row.select()
+        end
+        if row.key then
+            setTooltipWithShortcut(col1X, wfY, colW, btnH, row.tip, row.key, row.color)
+        else
+            setTooltip(col1X, wfY, colW, btnH, row.tip)
+        end
+        wfY = wfY + S(22)
+    end
+    if ctl.presets then
+        wfY = wfY + S(6)
+        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
+        drawColumnHeader(T("presets"), col1X, colW, mainHeaderFont, wfY)
+        setTooltip(col1X, wfY, colW, S(16), T("tooltip_section_presets") or "Quick choices for common stem sets.")
+        wfY = wfY + S(20)
+        local function presetBtn(py, label, isActive)
+            return drawRadio(col1X, py, isActive, label, nil, colW, nil, nil, wfFont, true)
+        end
+        if presetBtn(wfY, (T("karaoke") or "Karaoke") .. " (K)", _pa.karaoke) then applyPresetKaraoke() end
+        setTooltipWithShortcut(col1X, wfY, colW, btnH, T("tooltip_preset_karaoke"), "K", {255, 200, 100})
+        wfY = wfY + S(22)
+        if presetBtn(wfY, (T("all_stems") or "All") .. " (A)", _pa.all) then applyPresetAll() end
+        setTooltipWithShortcut(col1X, wfY, colW, btnH, T("tooltip_preset_all"), "A", {255, 200, 100})
+    end
 
-    local stemY = contentTop + S(20)
-    gfx.setfont(1, "Arial", S(13))
+    -- Column 2: stems for the active workflow.
+    local col2X, stemsW = L.stems.x, L.stems.w
+    local drumModeActive = (wfFamily == "drumkit")
+    local plusSpec = DEREVERB_WORKFLOW.plusSpec(SETTINGS.workflowMode)
+    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
+    local stemsHeader = drumModeActive and trSafe("drum_stems_label", "Drum Stems:")
+        or ((not plusSpec and is6Stem) and T("stems_6") or (T("stems_6") or "Stems:"))
+    drawColumnHeader(stemsHeader, col2X, stemsW, mainHeaderFont, contentTop)
+    setTooltip(col2X, contentTop, stemsW, S(16), plusSpec and T("plus_selective_import_desc")
+        or T("tooltip_section_stems") or "Choose which stems to create.")
     local stemTooltipKeys = {
-        Vocals = "tooltip_stem_vocals",
-        Drums = "tooltip_stem_drums",
-        Bass = "tooltip_stem_bass",
-        Other = "tooltip_stem_other",
-        Guitar = "tooltip_stem_guitar",
-        Piano = "tooltip_stem_piano"
+        Vocals = "tooltip_stem_vocals", Drums = "tooltip_stem_drums", Bass = "tooltip_stem_bass",
+        Other = "tooltip_stem_other", Guitar = "tooltip_stem_guitar", Piano = "tooltip_stem_piano",
     }
     local drumStemTooltipKeys = {
-        ["Kick"] = "tooltip_stem_drumkit_kick",
-        ["Snare"] = "tooltip_stem_drumkit_snare",
-        ["Toms"] = "tooltip_stem_drumkit_toms",
-        ["Hi-Hat"] = "tooltip_stem_drumkit_hihat",
-        ["Ride"] = "tooltip_stem_drumkit_ride",
-        ["Crash"] = "tooltip_stem_drumkit_crash",
+        ["Kick"] = "tooltip_stem_drumkit_kick", ["Snare"] = "tooltip_stem_drumkit_snare",
+        ["Toms"] = "tooltip_stem_drumkit_toms", ["Hi-Hat"] = "tooltip_stem_drumkit_hihat",
+        ["Ride"] = "tooltip_stem_drumkit_ride", ["Crash"] = "tooltip_stem_drumkit_crash",
     }
-    local stemLabels = {}
-    for _, st in ipairs(STEMS) do
-        if not st.sixStemOnly or is6Stem then
-            local k = tostring(st.name or ""):lower()
-            local dn = T(k) or st.name
-            stemLabels[#stemLabels + 1] = tostring(dn) .. " (" .. st.key .. ")"
-        end
-    end
-    local stemsBtnFontSize = _ubfs
-
+    -- Advanced Normal: single-stem presets sit beside their stem (same V/D/B/O/G/P shortcuts).
+    local soloPresets = ctl.soloPresets and {
+        Vocals = { key = "V", fn = applyPresetVocalsOnly, active = _pa.vocals, tip = "tooltip_preset_vocals" },
+        Drums = { key = "D", fn = applyPresetDrumsOnly, active = _pa.drums, tip = "tooltip_preset_drums" },
+        Bass = { key = "B", fn = applyPresetBassOnly, active = _pa.bass, tip = "tooltip_preset_bass" },
+        Other = { key = "O", fn = applyPresetOtherOnly, active = _pa.other, tip = "tooltip_preset_other" },
+        Guitar = { key = "G", fn = applyPresetGuitarOnly, active = _pa.guitar, tip = "tooltip_preset_guitar" },
+        Piano = { key = "P", fn = applyPresetPianoOnly, active = _pa.piano, tip = "tooltip_preset_piano" },
+    } or nil
+    local soloW = soloPresets and S(20) or 0
+    local toggleW = soloPresets and (stemsW - soloW - S(3)) or stemsW
+    local stemY = contentTop + S(20)
     for i, stem in ipairs(STEMS) do
         if not stem.sixStemOnly or is6Stem then
             local k = tostring(stem.name or ""):lower()
-            local displayName = ((dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT))
-                and stem.name
-                or (T(k) or stem.name)
-            local label = tostring(displayName) .. " (" .. stem.key .. ")"
+            local displayName = drumModeActive and stem.name or (T(stem.labelKey or k) or stem.name)
+            local label = plusSpec and displayName or (tostring(displayName) .. " (" .. stem.key .. ")")
+            local fitted, _, font = fitTextToBox(label, toggleW - S(8), _ubfs, S(9))
+            if fitted ~= label and not plusSpec then
+                -- Keep the stem name readable; its number key stays in the tooltip.
+                fitted, _, font = fitTextToBox(tostring(displayName), toggleW - S(8), _ubfs, S(8))
+            end
             local clicked
             if utilityMode then
-                clicked = drawRadio(col2X, stemY, stem.selected, label, nil, colW, nil, nil, stemsBtnFontSize)
+                clicked = drawRadio(col2X, stemY, stem.selected, fitted, nil, toggleW, nil, nil, font, true)
             else
-                clicked = drawToggleButton(col2X, stemY, colW, btnH, label, stem.selected, stem.color, stemsBtnFontSize)
+                clicked = drawToggleButton(col2X, stemY, toggleW, btnH, fitted, stem.selected, stem.color, font)
             end
             if clicked then toggleStemSelection(i) end
-            local tooltipKey = ((dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT) or (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT))
-                and (drumStemTooltipKeys[stem.name] or "tooltip_stem_other")
+            local tooltipKey = drumModeActive and (drumStemTooltipKeys[stem.name] or "tooltip_stem_other")
                 or (stemTooltipKeys[stem.name] or "tooltip_stem_other")
-            setTooltipWithShortcut(col2X, stemY, colW, btnH, trSafe(tooltipKey, displayName .. " [" .. stem.key .. "]"), stem.key, stem.color)
+            local stemHelp = plusSpec and (displayName .. "\n" .. T("plus_selective_import_desc"))
+                or trSafe(tooltipKey, displayName .. " [" .. stem.key .. "]")
+            setTooltipWithShortcut(col2X, stemY, toggleW, btnH, stemHelp, stem.key, stem.color)
+            local solo = soloPresets and soloPresets[stem.name]
+            if solo then
+                local sx = col2X + stemsW - soloW
+                local soloClicked
+                if utilityMode then
+                    soloClicked = drawRadio(sx, stemY, solo.active, solo.key, nil, soloW, nil, nil, font, true)
+                else
+                    soloClicked = drawToggleButton(sx, stemY, soloW, btnH, solo.key, solo.active, stem.color, font)
+                end
+                if soloClicked then clearDialogWorkflowSelection(); solo.fn() end
+                setTooltipWithShortcut(sx, stemY, soloW, btnH, T(solo.tip), solo.key, stem.color)
+            end
             stemY = stemY + S(22)
         end
     end
 
-    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    local drumModeActive = dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT or dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT
-    local modelHeaderKey = drumModeActive and "drum_mode" or "model"
-    local modelHeaderFallback = drumModeActive and "Mode:" or "Model:"
-    local modelHeaderTipKey = drumModeActive and "tooltip_section_drum_mode" or "tooltip_section_model"
-    local modelHeaderTipFallback = drumModeActive and "Choose drum-kit mode and detail level." or "Choose speed/quality and stem model."
-    drawColumnHeader(T(modelHeaderKey) or modelHeaderFallback, col3X, modelColW, mainHeaderFont, contentTop)
-    setTooltip(col3X, contentTop, modelColW, S(16), T(modelHeaderTipKey) or modelHeaderTipFallback)
-    gfx.setfont(1, "Arial", S(13))
-
-    local modelBoxW = modelColW
-    local modelLabels = {}
-    for i = 1, #MODELS do
-        modelLabels[#modelLabels + 1] = MODELS[i].name
-    end
-    modelLabels[#modelLabels + 1] = T("parallel")
-    modelLabels[#modelLabels + 1] = T("sequential")
-    local modelBtnFontSize = _ubfs
-
-    local modelY = contentTop + S(20)
-    local modelDescKeys = {
-        htdemucs = "model_fast_desc",
-        htdemucs_ft = "model_quality_desc",
-        htdemucs_6s = "model_6stem_desc",
-    }
-    local modelShortcutKeys = {
-        htdemucs = "F",
-        htdemucs_ft = "Q",
-        htdemucs_6s = "S",
-    }
-    for _, model in ipairs(MODELS) do
-        local modelAvailable = isModelAvailableInCurrentMode(model.id)
-        local modelColor = modelAvailable and nil or {120, 120, 120}
-        local modelDisplayName = model.name
-        if dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT or dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT then
-            if model.id == "htdemucs" then
-                modelDisplayName = trSafe("model_label_fast", "Fast")
-            elseif model.id == "htdemucs_ft" then
-                modelDisplayName = trSafe("model_label_quality", "Quality")
-            elseif model.id == "htdemucs_6s" then
-                modelDisplayName = trSafe("model_label_expanded", "Expanded")
+    -- Column 3: model / drum stage-1 choice, model details and processing.
+    if L.model then
+        local col3X, modelBoxW = L.model.x, L.model.w
+        local headerKey, headerFallback, tipText
+        if wfId == "kit_split" then
+            headerKey, headerFallback = "kit_split_stage1_header", "Drum extract:"
+            tipText = trSafe("tooltip_kit_split_stage1",
+                "Kit Split first extracts the drums from the mix with this model, then splits the kit with DrumSep.")
+        else
+            headerKey, headerFallback = "model", "Model:"
+            tipText = T("tooltip_section_model") or "Choose speed/quality and stem model."
+        end
+        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
+        drawColumnHeader(trSafe(headerKey, headerFallback), col3X, modelBoxW, mainHeaderFont, contentTop)
+        setTooltip(col3X, contentTop, modelBoxW, S(16), tipText)
+        local modelY = contentTop + S(20)
+        local modelBtnFontSize = _ubfs
+        if ctl.modelInfo then
+            local infoRows = {}
+            if wfId == "direct_kit" then
+                infoRows[1] = { label = "DrumSep", tip = table.concat({
+                    "DrumSep (MDX23C)",
+                    trSafe("main_direct_kit_model_desc", "Splits a drum signal into kick, snare, toms, hi-hat, ride and crash."),
+                    trSafe("model_detail_architecture", "Architecture") .. ": MDX23C",
+                    trSafe("model_detail_author", "Author") .. ": aufr33, jarredou",
+                    trSafe("model_detail_checkpoint", "Checkpoint") .. ": aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt",
+                    trSafe("main_direct_kit_model_note", "Fast, Quality and 6-Stem are drum extraction choices for Kit Split."),
+                }, "\n") }
+            elseif plusSpec then
+                for _, model in ipairs(plusSpec.models) do
+                    local detail = MAIN_CONTEXT.PLUS_MODEL_DETAILS[model.detail or ""]
+                    if detail then
+                        infoRows[#infoRows + 1] = { label = trSafe(detail.labelKey, detail.label),
+                            tip = MAIN_CONTEXT.plusModelTooltip(detail, trSafe) }
+                    else
+                        infoRows[#infoRows + 1] = { label = model.name, tip = model.name }
+                    end
+                end
+            end
+            local infoLabels = {}
+            for i, row in ipairs(infoRows) do infoLabels[i] = row.label end
+            local infoFont = mainColumnFont(infoLabels, modelBoxW, modelBtnFontSize)
+            for _, row in ipairs(infoRows) do
+                drawRadio(col3X, modelY, true, row.label, nil, modelBoxW, nil, nil, infoFont, true)
+                setTooltip(col3X, modelY, modelBoxW, btnH, row.tip)
+                modelY = modelY + S(22)
             end
         end
-        if utilityMode then
-            local mk = modelShortcutKeys[model.id]
-            if mk then modelDisplayName = modelDisplayName .. " (" .. mk .. ")" end
+        if ctl.modelChoice then
+            local modelDescKeys = { htdemucs = "model_fast_desc", htdemucs_ft = "model_quality_desc", htdemucs_6s = "model_6stem_desc" }
+            local modelShortcutKeys = { htdemucs = "F", htdemucs_ft = "Q", htdemucs_6s = "S" }
+            for _, model in ipairs(MODELS) do
+                local modelAvailable = isModelAvailableInCurrentMode(model.id)
+                local modelDisplayName = model.name
+                -- Fast/Quality use the same localized labels in every workflow.
+                if model.id == "htdemucs" then
+                    modelDisplayName = trSafe("model_label_fast", model.name)
+                elseif model.id == "htdemucs_ft" then
+                    modelDisplayName = trSafe("model_label_quality", model.name)
+                end
+                if drumModeActive then
+                    if model.id == "htdemucs" then
+                        modelDisplayName = trSafe("model_label_fast", "Fast")
+                    elseif model.id == "htdemucs_ft" then
+                        modelDisplayName = trSafe("model_label_quality", "Quality")
+                    elseif model.id == "htdemucs_6s" then
+                        modelDisplayName = trSafe("main_kit_six_stem", "6-Stem")
+                    end
+                end
+                if utilityMode then
+                    local mk = modelShortcutKeys[model.id]
+                    if mk then modelDisplayName = modelDisplayName .. " (" .. mk .. ")" end
+                end
+                if drawRadio(col3X, modelY, SETTINGS.model == model.id, modelDisplayName, nil, modelBoxW, nil, nil, modelBtnFontSize) and modelAvailable then
+                    setModelPreservingStemIntent(model.id)
+                end
+                local descKey = modelDescKeys[model.id] or "model_fast_desc"
+                if drumModeActive and model.id == "htdemucs_6s" then
+                    descKey = "tooltip_main_kit_six_stem"
+                end
+                local tip = trSafe(descKey, modelDisplayName)
+                if not modelAvailable then
+                    tip = tostring(tip or "") .. "\n\n" .. unavailableModelTooltipSuffix()
+                end
+                setTooltipWithShortcut(col3X, modelY, modelBoxW, btnH, tip, modelShortcutKeys[model.id] or "?", {255, 200, 100})
+                modelY = modelY + S(22)
+            end
         end
-        if drawRadio(col3X, modelY, SETTINGS.model == model.id, modelDisplayName, nil, modelBoxW, nil, nil, modelBtnFontSize) and modelAvailable then
-            setModelPreservingStemIntent(model.id)
+        if ctl.processing then
+            ctx.proc = { x = col3X, y = modelY, w = modelBoxW, btnH = btnH, headerFont = mainHeaderFont, btnFont = processingBtnFontSize }
+            renderProcessingHeader(ctx)
+            ctx.proc = nil
         end
-        local descKey = modelDescKeys[model.id] or "model_fast_desc"
-        if (dialogWorkflowSource == DKS_WORKFLOW.SOURCE_DIRECT or dialogWorkflowSource == DKS_WORKFLOW.SOURCE_EXTRACT) and model.id == "htdemucs_6s" then
-            descKey = "model_expanded_drumkit_desc"
-        end
-        local tip = trSafe(descKey, modelDisplayName)
-        if not modelAvailable then
-            tip = tostring(tip or "") .. "\n\n" .. unavailableModelTooltipSuffix()
-        end
-        setTooltipWithShortcut(col3X, modelY, modelBoxW, btnH, tip, modelShortcutKeys[model.id] or "?", {255, 200, 100})
-        modelY = modelY + S(22)
     end
 
-    ctx.proc = {
-        x = col3X,
-        y = modelY,
-        w = modelBoxW,
-        btnH = btnH,
-        headerFont = mainHeaderFont,
-        btnFont = processingBtnFontSize,
-    }
-    renderProcessingHeader(ctx)
-    ctx.proc = nil
+    -- Column 4: device (Stage I1 Auto contract unchanged).
+    drawDeviceColumn(L.device.x, L.device.w, contentTop, btnH, _ubfs, mainHeaderFont)
 
-    drawDeviceColumn(col4X, deviceColW, contentTop, btnH, modelBtnFontSize, mainHeaderFont)
+    -- Simple: the effective output and shared item-mute control.
+    if L.summary then
+        renderOutputSummary(ctx, L.summary.x, contentTop, L.summary.w, wfId)
+        return
+    end
 
-    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    drawColumnHeader(T("output"), col5X, outputColW, mainHeaderFont, contentTop)
-    setTooltip(col5X, contentTop, outputColW, S(16), T("tooltip_section_output") or "Choose where STEMwerk imports the results in REAPER.")
-    gfx.setfont(1, "Arial", S(13))
-
-    local outBoxW = outputColW
-
+    -- Column 5: output.
+    local col5X, outBoxW = L.output.x, L.output.w
     local stemCount = 0
     for _, stem in ipairs(STEMS) do
         if stem.selected and (not stem.sixStemOnly or is6Stem) then
             stemCount = stemCount + 1
         end
     end
-    local stemPlural = stemCount ~= 1
-    local newTracksLabel = stemPlural and T("new_tracks") or T("new_track")
-    local inPlaceLabel = T("in_place")
-
-    local outputBtnFontSize = _ubfs
-    local afterBtnFontSize = _ubfs
-
-    local outY = contentTop + S(20)
-    if drawRadio(col5X, outY, SETTINGS.createNewTracks, newTracksLabel, nil, outBoxW, nil, nil, outputBtnFontSize) then
-        SETTINGS.createNewTracks = true
-        SETTINGS.postProcessTakes = "none"
-    end
-    setTooltip(col5X, outY, outBoxW, btnH, T("tooltip_new_tracks"))
-    outY = outY + S(22)
-    if drawRadio(col5X, outY, not SETTINGS.createNewTracks, inPlaceLabel, nil, outBoxW, nil, nil, outputBtnFontSize) then
-        SETTINGS.createNewTracks = false
-    end
-    setTooltip(col5X, outY, outBoxW, btnH, T("tooltip_in_place"))
-
-    outY = outY + S(28)
-    local groupingEnabled = SETTINGS.createNewTracks == true
-    local groupingTooltipBlocked = T("tooltip_grouping_new_tracks_only") or "Grouping only applies to New Tracks output."
-    local groupingHeaderCol = groupingEnabled and THEME.textDim or THEME.textHint
-    gfx.set(groupingHeaderCol[1], groupingHeaderCol[2], groupingHeaderCol[3], 1)
-    drawColumnHeader(T("grouping_label"), col5X, outBoxW, mainHeaderFont, outY)
-    gfx.setfont(1, "Arial", S(13))
-    local groupingHeaderTip = T("tooltip_section_grouping") or "Choose whether selected items get separate output groups or share one group per source track."
-    if groupingEnabled then
-        setTooltip(col5X, outY, outBoxW, S(16), groupingHeaderTip)
-    else
-        setTooltip(col5X, outY, outBoxW, S(16), groupingTooltipBlocked)
-    end
-
-    SETTINGS.outputGrouping = normalizeOutputGrouping(SETTINGS.outputGrouping)
-    outY = outY + S(20)
-    local groupingBtnColor = groupingEnabled
-        and { THEME.accent[1] * 255, THEME.accent[2] * 255, THEME.accent[3] * 255 }
-        or {130, 130, 130}
-    local clickedPerItem = drawRadio(col5X, outY, SETTINGS.outputGrouping == "per_item", T("grouping_per_item"), groupingBtnColor, outBoxW, nil, nil, outputBtnFontSize)
-    if groupingEnabled and clickedPerItem then
-        SETTINGS.outputGrouping = "per_item"
-    end
-    setTooltip(col5X, outY, outBoxW, btnH, groupingEnabled and T("tooltip_grouping_per_item") or groupingTooltipBlocked)
-
-    outY = outY + S(22)
-    local clickedPerSourceTrack = drawRadio(col5X, outY, SETTINGS.outputGrouping == "source_track", T("grouping_per_source_track"), groupingBtnColor, outBoxW, nil, nil, outputBtnFontSize)
-    if groupingEnabled and clickedPerSourceTrack then
-        SETTINGS.outputGrouping = "source_track"
-    end
-    setTooltip(col5X, outY, outBoxW, btnH, groupingEnabled and T("tooltip_grouping_per_source_track") or groupingTooltipBlocked)
-
-    outY = outY + S(28)
+    local newTracksLabel = (stemCount ~= 1) and T("new_tracks") or T("new_track")
+    local outputBtnFontSize = mainColumnFont({ newTracksLabel, T("in_place"), T("grouping_per_item"),
+        T("grouping_per_source_track"), T("main_temp_folder"), HELPERS.getStemFileProjectLabel(), HELPERS.getStemFileCustomLabel() },
+        outBoxW, _ubfs)
+    local colorLabels = {
+        both = T("main_color_all"), no_track = T("main_color_items"),
+        no_media = T("main_color_tracks"), off = T("main_color_off"),
+    }
+    local colorLabel = colorLabels[HELPERS.getColorMode()]
+    local afterBtnFontSize = mainColumnFont({ colorLabels.both, colorLabels.no_track, colorLabels.no_media, colorLabels.off, T("create_folder"), T("mute_original"),
+        T("delete_original"), T("delete_track"), T("mute_track"), T("mute_selection"), T("delete_selection"),
+        T("keep_takes") }, L.after.w, _ubfs)
     gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    drawColumnHeader(HELPERS.getStemFilesHeaderLabel(), col5X, outBoxW, mainHeaderFont, outY)
-    setTooltip(col5X, outY, outBoxW, S(16), T("tooltip_section_storage") or "Choose where generated stem files are stored.")
-    gfx.setfont(1, "Arial", S(13))
-
-    outY = outY + S(20)
-    if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "temp", "Temp", nil, outBoxW, nil, nil, outputBtnFontSize) then
-        SETTINGS.stemFileDestination = "temp"
-    end
-    setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesTempTooltip())
-
-    outY = outY + S(22)
-    if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "project_media", HELPERS.getStemFileProjectLabel(), nil, outBoxW, nil, nil, outputBtnFontSize) then
-        SETTINGS.stemFileDestination = "project_media"
-    end
-    setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesProjectTooltip())
-
-    outY = outY + S(22)
-    if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "custom", HELPERS.getStemFileCustomLabel(), nil, outBoxW, nil, nil, outputBtnFontSize) then
-        SETTINGS.stemFileDestination = "custom"
-    end
-    setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesCustomTooltip())
-
-    if SETTINGS.stemFileDestination == "custom" then
+    drawColumnHeader(T("output"), col5X, outBoxW, mainHeaderFont, contentTop)
+    local outY = contentTop + S(20)
+    if ctl.fixedOutput then
+        local fixedTip = trSafe("main_plus_output_fixed",
+            "Vocals HQ and Vocals De-Reverb always create new tracks.")
+        setTooltip(col5X, contentTop, outBoxW, S(16), fixedTip)
+        gfx.setfont(1, "Arial", S(13))
+        drawRadio(col5X, outY, true, newTracksLabel, nil, outBoxW, nil, nil, outputBtnFontSize, true)
+        setTooltip(col5X, outY, outBoxW, btnH, fixedTip)
+        outY = outY + S(28)
+    elseif ctl.outputMode then
+        setTooltip(col5X, contentTop, outBoxW, S(16), T("tooltip_section_output") or "Choose where STEMwerk imports the results in REAPER.")
+        gfx.setfont(1, "Arial", S(13))
+        if drawRadio(col5X, outY, SETTINGS.createNewTracks, newTracksLabel, nil, outBoxW, nil, nil, outputBtnFontSize) then
+            SETTINGS.createNewTracks = true
+            SETTINGS.postProcessTakes = "none"
+        end
+        setTooltip(col5X, outY, outBoxW, btnH, T("tooltip_new_tracks"))
         outY = outY + S(22)
-        local customPathLabel = HELPERS.trimString(SETTINGS.customStemDir)
-        if customPathLabel == "" then
-            customPathLabel = HELPERS.getSetCustomPathLabel()
-        elseif #customPathLabel > 24 then
-            customPathLabel = "..." .. customPathLabel:sub(-21)
+        if drawRadio(col5X, outY, not SETTINGS.createNewTracks, T("in_place"), nil, outBoxW, nil, nil, outputBtnFontSize) then
+            SETTINGS.createNewTracks = false
         end
-        if UI_PATH_INPUT.hasBrowse() then
-            if drawButton(col5X, outY, outBoxW, btnH, customPathLabel, false, {80, 80, 90}, outputBtnFontSize) then
-                openCustomFolderDialog()
+        setTooltip(col5X, outY, outBoxW, btnH, T("tooltip_in_place"))
+
+        outY = outY + S(28)
+        local groupingEnabled = SETTINGS.createNewTracks == true
+        local groupingTooltipBlocked = T("tooltip_grouping_new_tracks_only") or "Grouping only applies to New Tracks output."
+        local groupingHeaderCol = groupingEnabled and THEME.textDim or THEME.textHint
+        gfx.set(groupingHeaderCol[1], groupingHeaderCol[2], groupingHeaderCol[3], 1)
+        drawColumnHeader(T("grouping_label"), col5X, outBoxW, mainHeaderFont, outY)
+        gfx.setfont(1, "Arial", S(13))
+        local groupingHeaderTip = T("tooltip_section_grouping") or "Choose whether selected items get separate output groups or share one group per source track."
+        setTooltip(col5X, outY, outBoxW, S(16), groupingEnabled and groupingHeaderTip or groupingTooltipBlocked)
+        SETTINGS.outputGrouping = normalizeOutputGrouping(SETTINGS.outputGrouping)
+        outY = outY + S(20)
+        local groupingBtnColor = groupingEnabled
+            and { THEME.accent[1] * 255, THEME.accent[2] * 255, THEME.accent[3] * 255 }
+            or {130, 130, 130}
+        local clickedPerItem = drawRadio(col5X, outY, SETTINGS.outputGrouping == "per_item", T("grouping_per_item"), groupingBtnColor, outBoxW, nil, nil, outputBtnFontSize)
+        if groupingEnabled and clickedPerItem then
+            SETTINGS.outputGrouping = "per_item"
+        end
+        setTooltip(col5X, outY, outBoxW, btnH, groupingEnabled and T("tooltip_grouping_per_item") or groupingTooltipBlocked)
+        outY = outY + S(22)
+        local clickedPerSourceTrack = drawRadio(col5X, outY, SETTINGS.outputGrouping == "source_track", T("grouping_per_source_track"), groupingBtnColor, outBoxW, nil, nil, outputBtnFontSize)
+        if groupingEnabled and clickedPerSourceTrack then
+            SETTINGS.outputGrouping = "source_track"
+        end
+        setTooltip(col5X, outY, outBoxW, btnH, groupingEnabled and T("tooltip_grouping_per_source_track") or groupingTooltipBlocked)
+        outY = outY + S(28)
+    end
+    if ctl.storage then
+        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
+        drawColumnHeader(HELPERS.getStemFilesHeaderLabel(), col5X, outBoxW, mainHeaderFont, outY)
+        setTooltip(col5X, outY, outBoxW, S(16), T("tooltip_section_storage") or "Choose where generated stem files are stored.")
+        gfx.setfont(1, "Arial", S(13))
+        outY = outY + S(20)
+        if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "temp", T("main_temp_folder"), nil, outBoxW, nil, nil, outputBtnFontSize) then
+            SETTINGS.stemFileDestination = "temp"
+            HELPERS.markStorageChoiceMade()
+        end
+        setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesTempTooltip())
+        outY = outY + S(22)
+        if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "project_media", HELPERS.getStemFileProjectLabel(), nil, outBoxW, nil, nil, outputBtnFontSize) then
+            SETTINGS.stemFileDestination = "project_media"
+            HELPERS.markStorageChoiceMade()
+        end
+        setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesProjectTooltip())
+        outY = outY + S(22)
+        if SETTINGS.stemFileDestination == "project_media" and not HELPERS.isProjectSaved() then
+            gfx.setfont(1, "Arial", S(9))
+            local top = outY
+            HELPERS.setNoticeColor()
+            for _, line in ipairs(_wrapTextToWidth(T("stem_storage_unsaved_short"), outBoxW)) do
+                gfx.x, gfx.y = col5X, outY
+                gfx.drawstr(line)
+                outY = outY + gfx.texth + S(1)
             end
-            if ctx.rightMouseDown and ctx.mx >= col5X and ctx.mx <= col5X + outBoxW and ctx.my >= outY and ctx.my <= outY + btnH then
-                openCustomFolderDialogManual()
+            setTooltip(col5X, top, outBoxW, outY - top, T("stem_storage_unsaved_before"))
+            outY = outY + S(3)
+        end
+        if drawRadio(col5X, outY, SETTINGS.stemFileDestination == "custom", HELPERS.getStemFileCustomLabel(), nil, outBoxW, nil, nil, outputBtnFontSize) then
+            SETTINGS.stemFileDestination = "custom"
+            HELPERS.markStorageChoiceMade()
+        end
+        setTooltip(col5X, outY, outBoxW, btnH, HELPERS.getStemFilesCustomTooltip())
+        if SETTINGS.stemFileDestination == "custom" then
+            outY = outY + S(22)
+            local customPathLabel = HELPERS.trimString(SETTINGS.customStemDir)
+            if customPathLabel == "" then
+                customPathLabel = HELPERS.getSetCustomPathLabel()
+            elseif #customPathLabel > 24 then
+                customPathLabel = "..." .. customPathLabel:sub(-21)
             end
-            local _bHint = T("path_browse_folder_hint") or "Browse for custom stem folder."
-            local _curDir = HELPERS.trimString(SETTINGS.customStemDir)
-            local _curLbl = T("path_current_label") or "Current:"
-            local _curVal = (_curDir ~= "") and _curDir or (T("path_not_set") or "not set")
-            local _rcHint = T("path_rightclick_manual_hint") or "Right-click: type or paste path manually."
-            setTooltip(col5X, outY, outBoxW, btnH, _bHint .. "\n" .. _curLbl .. " " .. _curVal .. "\n" .. _rcHint)
-        else
-            if drawButton(col5X, outY, outBoxW, btnH, customPathLabel, false, {80, 80, 90}, outputBtnFontSize) then
-                openCustomFolderDialogManual()
+            if UI_PATH_INPUT.hasBrowse() then
+                if drawButton(col5X, outY, outBoxW, btnH, customPathLabel, false, {80, 80, 90}, outputBtnFontSize) then
+                    openCustomFolderDialog()
+                end
+                if ctx.rightMouseDown and ctx.mx >= col5X and ctx.mx <= col5X + outBoxW and ctx.my >= outY and ctx.my <= outY + btnH then
+                    openCustomFolderDialogManual()
+                end
+                local _bHint = T("path_browse_folder_hint") or "Browse for custom stem folder."
+                local _curDir = HELPERS.trimString(SETTINGS.customStemDir)
+                local _curLbl = T("path_current_label") or "Current:"
+                local _curVal = (_curDir ~= "") and _curDir or (T("path_not_set") or "not set")
+                local _rcHint = T("path_rightclick_manual_hint") or "Right-click: type or paste path manually."
+                setTooltip(col5X, outY, outBoxW, btnH, _bHint .. "\n" .. _curLbl .. " " .. _curVal .. "\n" .. _rcHint)
+            else
+                if drawButton(col5X, outY, outBoxW, btnH, customPathLabel, false, {80, 80, 90}, outputBtnFontSize) then
+                    openCustomFolderDialogManual()
+                end
+                setTooltip(col5X, outY, outBoxW, btnH, HELPERS.trimString(SETTINGS.customStemDir) ~= "" and SETTINGS.customStemDir or HELPERS.getStemFilesCustomPathTooltip())
             end
-            setTooltip(col5X, outY, outBoxW, btnH, HELPERS.trimString(SETTINGS.customStemDir) ~= "" and SETTINGS.customStemDir or HELPERS.getStemFilesCustomPathTooltip())
         end
     end
 
-    if SETTINGS.createNewTracks then
+    -- Column 6: after-processing actions (effective output mode decides).
+    local col6X, afterBoxW = L.after.x, L.after.w
+    if effS.createNewTracks then
         local posR = THEME.accent[1] * 255
         local posG = THEME.accent[2] * 255
         local posB = THEME.accent[3] * 255
         local afterY = contentTop + S(20)
-        local afterBoxW = afterColW
-
         gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
         drawColumnHeader(T("after"), col6X, afterBoxW, mainHeaderFont, contentTop)
         setTooltip(col6X, contentTop, afterBoxW, S(16), T("tooltip_section_after") or "Optional actions to apply after processing.")
         gfx.setfont(1, "Arial", S(13))
 
-        if drawRadio(col6X, afterY, true, HELPERS.getColorModeButtonLabel(), HELPERS.getColorModeButtonColor(), afterBoxW, nil, nil, afterBtnFontSize) then
+        if drawRadio(col6X, afterY, true, colorLabel, HELPERS.getColorModeButtonColor(), afterBoxW, nil, nil, afterBtnFontSize) then
             HELPERS.cycleColorMode()
         end
         setTooltip(col6X, afterY, afterBoxW, btnH, HELPERS.getColorModeTooltip())
-        afterY = afterY + S(22)
 
-        if drawCheckbox(col6X, afterY, SETTINGS.createFolder, T("create_folder"), posR, posG, posB, afterBoxW, afterBtnFontSize) then
-            SETTINGS.createFolder = not SETTINGS.createFolder
+        -- Stage H1 / J1: the Plus importer supports only reversible after-actions
+        -- and no folder; unsupported rows are not drawn for Plus.
+        if ctl.folder then
+            afterY = afterY + S(22)
+            if drawCheckbox(col6X, afterY, SETTINGS.createFolder, T("create_folder"), posR, posG, posB, afterBoxW, afterBtnFontSize) then
+                SETTINGS.createFolder = not SETTINGS.createFolder
+            end
+            setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_create_folder"))
         end
-        setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_create_folder"))
 
         afterY = afterY + S(22)
         if drawCheckbox(col6X, afterY, SETTINGS.muteOriginal, T("mute_original"), posR, posG, posB, afterBoxW, afterBtnFontSize) then
-            SETTINGS.muteOriginal = not SETTINGS.muteOriginal
-            if SETTINGS.muteOriginal then
-                SETTINGS.deleteOriginal = false; SETTINGS.deleteOriginalTrack = false; SETTINGS.muteOriginalTrack = false
-                SETTINGS.muteSelection = false; SETTINGS.deleteSelection = false
-            end
+            muteOriginalFromMain(false)
         end
         setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_mute_original"))
 
-        afterY = afterY + S(22)
-        local delItemColor = SETTINGS.deleteOriginal and _utilDanger or {160, 160, 160}
-        if drawCheckbox(col6X, afterY, SETTINGS.deleteOriginal, T("delete_original"), delItemColor[1], delItemColor[2], delItemColor[3], afterBoxW, afterBtnFontSize) then
-            SETTINGS.deleteOriginal = not SETTINGS.deleteOriginal
-            if SETTINGS.deleteOriginal then
-                SETTINGS.muteOriginal = false; SETTINGS.muteOriginalTrack = false
-                SETTINGS.muteSelection = false; SETTINGS.deleteSelection = false
+        if ctl.afterDestructive then
+            afterY = afterY + S(22)
+            local delItemColor = SETTINGS.deleteOriginal and _utilDanger or {160, 160, 160}
+            if drawCheckbox(col6X, afterY, SETTINGS.deleteOriginal, T("delete_original"), delItemColor[1], delItemColor[2], delItemColor[3], afterBoxW, afterBtnFontSize) then
+                SETTINGS.deleteOriginal = not SETTINGS.deleteOriginal
+                if SETTINGS.deleteOriginal then
+                    SETTINGS.muteOriginal = false; SETTINGS.muteOriginalTrack = false
+                    SETTINGS.muteSelection = false; SETTINGS.deleteSelection = false
+                end
             end
-        end
-        setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_delete_original"))
+            setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_delete_original"))
 
-        afterY = afterY + S(22)
-        local delTrackColor = SETTINGS.deleteOriginalTrack and _utilDanger or {160, 160, 160}
-        if drawCheckbox(col6X, afterY, SETTINGS.deleteOriginalTrack, T("delete_track"), delTrackColor[1], delTrackColor[2], delTrackColor[3], afterBoxW, afterBtnFontSize) then
-            SETTINGS.deleteOriginalTrack = not SETTINGS.deleteOriginalTrack
-            if SETTINGS.deleteOriginalTrack then
-                SETTINGS.deleteOriginal = true; SETTINGS.muteOriginal = false; SETTINGS.muteOriginalTrack = false
-                SETTINGS.muteSelection = false; SETTINGS.deleteSelection = false
+            afterY = afterY + S(22)
+            local delTrackColor = SETTINGS.deleteOriginalTrack and _utilDanger or {160, 160, 160}
+            if drawCheckbox(col6X, afterY, SETTINGS.deleteOriginalTrack, T("delete_track"), delTrackColor[1], delTrackColor[2], delTrackColor[3], afterBoxW, afterBtnFontSize) then
+                SETTINGS.deleteOriginalTrack = not SETTINGS.deleteOriginalTrack
+                if SETTINGS.deleteOriginalTrack then
+                    SETTINGS.deleteOriginal = true; SETTINGS.muteOriginal = false; SETTINGS.muteOriginalTrack = false
+                    SETTINGS.muteSelection = false; SETTINGS.deleteSelection = false
+                end
             end
+            setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_delete_track"))
         end
-        setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_delete_track"))
 
         afterY = afterY + S(22)
         local muteTrackColor = SETTINGS.muteOriginalTrack and {posR, posG, posB} or {160, 160, 160}
@@ -13115,8 +13291,7 @@ function renderMainColumns(ctx)
         end
         setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_mute_track"))
 
-        local hasTimeSel = hasTimeSelection()
-        if hasTimeSel then
+        if hasTimeSelection() and ctl.afterDestructive then
             afterY = afterY + S(22)
             if drawCheckbox(col6X, afterY, SETTINGS.muteSelection, T("mute_selection"), posR, posG, posB, afterBoxW, afterBtnFontSize) then
                 SETTINGS.muteSelection = not SETTINGS.muteSelection
@@ -13138,10 +13313,8 @@ function renderMainColumns(ctx)
             end
             setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_delete_selection"))
         end
-
     else
         local afterY = contentTop + S(20)
-        local afterBoxW = afterColW
         gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
         drawColumnHeader(T("after"), col6X, afterBoxW, mainHeaderFont, contentTop)
         setTooltip(col6X, contentTop, afterBoxW, S(16), T("tooltip_section_after") or "Optional actions to apply after processing.")
@@ -13153,42 +13326,36 @@ function renderMainColumns(ctx)
             local t = os.clock() or 0
             pulseMult = 0.85 + 0.25 * (0.5 + 0.5 * math.sin(t * 6.0))
         end
-
         local mode = tostring(SETTINGS.postProcessTakes or "none")
-
-        if drawRadio(col6X, afterY, true, HELPERS.getColorModeButtonLabel(), HELPERS.getColorModeButtonColor(), afterBoxW, nil, nil, afterBtnFontSize) then
+        if drawRadio(col6X, afterY, true, colorLabel, HELPERS.getColorModeButtonColor(), afterBoxW, nil, nil, afterBtnFontSize) then
             HELPERS.cycleColorMode()
         end
         setTooltip(col6X, afterY, afterBoxW, btnH, HELPERS.getColorModeTooltip())
-
         afterY = afterY + S(22)
         if drawRadio(col6X, afterY, mode == "none", T("keep_takes"), nil, afterBoxW, nil, nil, afterBtnFontSize) then
             SETTINGS.postProcessTakes = "none"
             mode = "none"
         end
         setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_keep_takes"))
-
         afterY = afterY + S(22)
         if drawRadio(col6X, afterY, mode == "explode_new_tracks", stripExplodePrefix(T("explode_to_new_tracks")), nil, afterBoxW, pulseMult, "explode", afterBtnFontSize) then
             SETTINGS.postProcessTakes = "explode_new_tracks"
             mode = "explode_new_tracks"
-            applyPostProcessToSelectedCandidates(mode)
+            WORKFLOW.requestImmediateExplode(mode, true)
         end
         setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_explode_to_new_tracks"))
-
         afterY = afterY + S(22)
         if drawRadio(col6X, afterY, mode == "explode_in_place", stripExplodePrefix(T("explode_in_place")), nil, afterBoxW, pulseMult, "explode", afterBtnFontSize) then
             SETTINGS.postProcessTakes = "explode_in_place"
             mode = "explode_in_place"
-            applyPostProcessToSelectedCandidates(mode)
+            WORKFLOW.requestImmediateExplode(mode, true)
         end
         setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_explode_in_place"))
-
         afterY = afterY + S(22)
         if drawRadio(col6X, afterY, mode == "explode_in_order", stripExplodePrefix(T("explode_in_order")), nil, afterBoxW, pulseMult, "explode", afterBtnFontSize) then
             SETTINGS.postProcessTakes = "explode_in_order"
             mode = "explode_in_order"
-            applyPostProcessToSelectedCandidates(mode)
+            WORKFLOW.requestImmediateExplode(mode, true)
         end
         setTooltip(col6X, afterY, afterBoxW, btnH, T("tooltip_explode_in_order"))
     end
@@ -13213,7 +13380,32 @@ function renderFooter(ctx)
     local statusLineH = gfx.texth
     gfx.setfont(1, "Arial", statusSubFontSize)
     local statusSubLineH = gfx.texth
-    local statusBlockH = statusLineH + statusSubLineH + statusBlockPadY * 2 + statusRowGap
+    -- One line that explains the chosen workflow, above the selection information.
+    local explainName, explainText
+    do
+        local info = ({
+            normal_fast = { "workflow_normal_short_label", "Stem Split", "workflow_explain_stem_split",
+                "Splits a mix into vocals, drums, bass and other." },
+            normal_quality = { "workflow_normal_short_label", "Stem Split", "workflow_explain_stem_split",
+                "Splits a mix into vocals, drums, bass and other." },
+            normal_6stem = { "workflow_normal_short_label", "Stem Split", "workflow_explain_stem_split_6",
+                "Splits a mix into vocals, drums, bass, guitar, piano and other." },
+            kit_split = { "workflow_edks_short_label", "Kit Split", "workflow_explain_kit_split",
+                "Takes the drums out of a mix and splits them into six parts." },
+            direct_kit = { "workflow_drumkit_short_label", "Direct Kit", "workflow_explain_direct_kit",
+                "Splits a drum track you already have into six parts." },
+            vocals_hq = { "workflow_vocals_hq_label", "Vocals HQ", "workflow_explain_vocals_hq",
+                "Vocals and instrumental in the best quality. Takes longer." },
+            vocal_dereverb = { "workflow_vocal_dereverb_label", "Vocals De-Reverb", "workflow_explain_vocal_dereverb",
+                "Separates the dry vocal from its reverb, and keeps the instrumental." },
+        })[tostring(ctx.workflowId or "")]
+        if info then
+            explainName = trSafeValue(info[1], info[2])
+            explainText = trSafeValue(info[3], info[4])
+        end
+    end
+    local explainH = explainText and (statusLineH + statusRowGap) or 0
+    local statusBlockH = explainH + statusLineH + statusSubLineH + statusBlockPadY * 2 + statusRowGap
     local statusBarH = statusBlockH
     local statusBarY = h - statusBarH
     local footerTooltipText = nil
@@ -13252,8 +13444,24 @@ function renderFooter(ctx)
     local splitGap = S(16)
     local leftW = math.max(S(180), math.floor((availableW - splitGap) * 0.48))
     local rightW = math.max(S(180), availableW - leftW - splitGap)
-    local row1Y = statusBarY + statusBlockPadY
+    local row1Y = statusBarY + statusBlockPadY + explainH
     local row2Y = row1Y + statusLineH + statusRowGap
+
+    if explainText then
+        local explainY = statusBarY + statusBlockPadY
+        gfx.setfont(1, "Arial", statusFontSize, string.byte('b'))
+        local nameW = gfx.measurestr(explainName)
+        gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
+        gfx.x = statusPadX
+        gfx.y = explainY
+        gfx.drawstr(explainName)
+        local restW = availableW - nameW - S(8)
+        local explainLabel = fitTextToBox(explainText, restW, statusFontSize, S(7))
+        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
+        gfx.x = statusPadX + nameW + S(8)
+        gfx.y = explainY
+        gfx.drawstr(explainLabel)
+    end
 
     gfx.setfont(1, "Arial", statusFontSize)
     local selLabel = fitTextToBox(selLine, leftW, statusFontSize, statusFontSize)
@@ -13344,8 +13552,11 @@ function renderFooter(ctx)
         end
     end
 
+    gfx.setfont(1, "Arial", _fbf, string.byte('b'))
+    local closeText = T("close_stemwerk")
+    local closeTextW = gfx.measurestr(closeText)
     local closeBtnX = footerMarginX
-    local closeBtnW = stemBtnW
+    local closeBtnW = math.max(stemBtnW, math.ceil(closeTextW) + S(12) * 2)
     local closeBtnHover = mx >= closeBtnX and mx <= closeBtnX + closeBtnW and my >= footerRow4Y and my <= footerRow4Y + btnH
 
     if utilityMode then
@@ -13360,9 +13571,6 @@ function renderFooter(ctx)
         drawGlossyPill(closeBtnX, footerRow4Y, closeBtnW, btnH, closeR, closeG, closeB)
     end
 
-    gfx.setfont(1, "Arial", _fbf, string.byte('b'))
-    local closeText = T("close") or "Close"
-    local closeTextW = gfx.measurestr(closeText)
     local closeTextX = closeBtnX + (closeBtnW - closeTextW) / 2
     local closeTextY = footerRow4Y + (btnH - gfx.texth) / 2
     if utilityMode then
@@ -13404,16 +13612,29 @@ openDialogWarning = function(title, message)
     GUI.modalWasMouseDown = false
 end
 
-openCustomFolderDialogManual = function()
+-- The stored custom folder, when this run could not use it; nil when it can.
+function HELPERS.unusableCustomFolder(settings)
+    if tostring(settings.stemFileDestination) ~= "custom" then return nil end
+    local dir = HELPERS.trimString(SETTINGS.customStemDir)
+    if dir == "" or UI_PATH_INPUT.isUsableFolder(dir) then return nil end
+    return dir
+end
+
+openCustomFolderDialogManual = function(notice, typed)
     GUI.modal = {
         mode = "path_input",
         title = HELPERS.getCustomFolderPromptTitle(),
-        message = HELPERS.getStemFilesCustomPathTooltip(),
+        message = notice or HELPERS.getStemFilesCustomPathTooltip(),
         inputLabel = HELPERS.getCustomFolderPromptLabel(),
-        inputValue = tostring(SETTINGS.customStemDir or ""),
-        icon = "info",
+        inputValue = tostring(typed or SETTINGS.customStemDir or ""),
+        icon = notice and "warning" or "info",
         onSubmit = function(value)
-            SETTINGS.customStemDir = HELPERS.trimString(value)
+            value = UI_PATH_INPUT.cleanPathText(value)
+            if value ~= "" and not UI_PATH_INPUT.acceptTypedFolder(value) then
+                openCustomFolderDialogManual(T("custom_folder_invalid"), value)
+                return
+            end
+            SETTINGS.customStemDir = value
             saveSettings()
         end,
     }
@@ -13422,10 +13643,12 @@ end
 
 openCustomFolderDialog = function()
     if UI_PATH_INPUT.hasBrowse() then
-        local dir = UI_PATH_INPUT.browseForFolder(SETTINGS.customStemDir or "")
-        if dir and dir ~= "" then
-            SETTINGS.customStemDir = HELPERS.trimString(dir)
+        local dir, why = UI_PATH_INPUT.browseForFolder(SETTINGS.customStemDir or "")
+        if dir then
+            SETTINGS.customStemDir = dir
             saveSettings()
+        elseif why == "failed" then
+            openCustomFolderDialogManual(T("custom_folder_picker_failed"))
         end
         return
     end
@@ -13438,7 +13661,17 @@ canStartProcessingFromDialog = function()
         openDialogWarning(promptTitle, promptMessage)
         return false
     end
-    if not isModelAvailableInCurrentMode(tostring(SETTINGS.model or "")) then
+    local mode = SETTINGS.workflowMode
+    local startWorkflowId = MAIN_CONTEXT.workflowId(SETTINGS)
+    local startSettings = MAIN_CONTEXT.effectiveSettings(SETTINGS, startWorkflowId)
+    if DEREVERB_WORKFLOW.plusSpec(mode) then
+        local selection = DEREVERB_WORKFLOW.getDeviceSelection(mode)
+        if not DEREVERB_WORKFLOW.findPlusDevice(mode, selection, RUNTIME_PLUS_DEVICES) then
+            openDialogWarning(T("plus_device_unavailable_short"), DEREVERB_WORKFLOW.deviceUnavailableMessage(selection))
+            return false
+        end
+    elseif startWorkflowId ~= "direct_kit" and not isModelAvailableInCurrentMode(tostring(SETTINGS.model or "")) then
+        -- Direct Kit always runs the DrumSep checkpoint; the Normal model is not used.
         local unavailableTitle = T("model_unavailable_title") or "Model unavailable"
         local unavailableMessage = T("model_unavailable_message") or "The selected model is not available in this installer variant."
         openDialogWarning(
@@ -13463,21 +13696,33 @@ canStartProcessingFromDialog = function()
     if not validSelected then
         openDialogWarning(
             T("no_stems_selected") or "No Stems Selected",
-            T("please_select_stem") or "Please select at least one stem."
+            DEREVERB_WORKFLOW.plusSpec(mode) and T("plus_select_stem")
+                or T("please_select_stem") or "Please select at least one stem."
         )
         return false
     end
 
-    if tostring(SETTINGS.stemFileDestination or "temp") == "custom" and HELPERS.trimString(SETTINGS.customStemDir) == "" then
+    if tostring(startSettings.stemFileDestination or "temp") == "custom" and HELPERS.trimString(SETTINGS.customStemDir) == "" then
         openDialogWarning(HELPERS.getStemFilesWarningTitle(), HELPERS.getStemFilesMissingCustomWarning())
         return false
     end
-
-    if tostring(SETTINGS.stemFileDestination or "temp") == "project_media" and not HELPERS.getProjectMediaDir() then
-        openDialogWarning(HELPERS.getStemFilesWarningTitle(), HELPERS.getStemFilesProjectUnavailableWarning())
+    if HELPERS.unusableCustomFolder(startSettings) then
+        openCustomFolderDialogManual(T("custom_folder_invalid"))
         return false
     end
 
+    return true
+end
+
+-- Resize only the floating Main window. Opening a fresh gfx window is
+-- required on SWELL when the existing window ignores new gfx.init dimensions.
+function resizeMainWindow(w, h)
+    local dock, x, y = gfx.dock(-1, 0, 0, 0, 0)
+    if not dock or (dock & 1) ~= 0 then return false end
+    gfx.quit()
+    gfx.init(SCRIPT_NAME, w, h, 0, x, y)
+    windowResizableSet = false
+    GUI.windowOpenedAt = uiNow()
     return true
 end
 
@@ -13497,12 +13742,19 @@ function handleDialogKeyboard(ctx)
     elseif char == 50 then toggleStemSelection(2)
     elseif char == 51 then toggleStemSelection(3)
     elseif char == 52 then toggleStemSelection(4)
-    elseif char == 53 and SETTINGS.model == "htdemucs_6s" then toggleStemSelection(5)
-    elseif char == 54 and SETTINGS.model == "htdemucs_6s" then toggleStemSelection(6)
+    -- 5/6 toggle whatever stem the active workflow shows there (Guitar/Piano
+    -- for 6-Stem, Ride/Crash for the drum workflows); toggleStemSelection
+    -- refuses stems that are not selectable.
+    elseif char == 53 then toggleStemSelection(5)
+    elseif char == 54 then toggleStemSelection(6)
     elseif char == 122 or char == 90 then
-        selectDirectDrumKitWorkflow()
+        if not selectDirectDrumKitWorkflow() and not intelMacDksPolicyBlocked() then
+            openDialogWarning(T("components_title"), T("components_workflow_unavailable"))
+        end
     elseif char == 120 or char == 88 then
-        selectExtractDrumKitWorkflow()
+        if not selectExtractDrumKitWorkflow() and not intelMacDksPolicyBlocked() then
+            openDialogWarning(T("components_title"), T("components_workflow_unavailable"))
+        end
     elseif char == 118 or char == 86 then clearDialogWorkflowSelection(); applyPresetVocalsOnly()
     elseif char == 100 or char == 68 then clearDialogWorkflowSelection(); applyPresetDrumsOnly()
     elseif char == 98 or char == 66 then clearDialogWorkflowSelection(); applyPresetBassOnly()
@@ -13512,6 +13764,10 @@ function handleDialogKeyboard(ctx)
     elseif char == 107 or char == 75 then clearDialogWorkflowSelection(); applyPresetKaraoke()
     elseif char == 105 or char == 73 then clearDialogWorkflowSelection(); applyPresetKaraoke()
     elseif char == 97 or char == 65 then clearDialogWorkflowSelection(); applyPresetAll()
+    elseif (char == 102 or char == 70 or char == 113 or char == 81 or char == 115 or char == 83)
+        and not MAIN_CONTEXT.modelChoiceApplies(MAIN_CONTEXT.workflowId(SETTINGS)) then
+        -- F/Q/S choose the Normal model or Kit Split stage 1. Direct Kit and
+        -- Plus do not use that model, so the keys must not change it invisibly.
     elseif char == 102 or char == 70 then
         if isModelAvailableInCurrentMode("htdemucs") then
             setModelPreservingStemIntent("htdemucs")
@@ -13527,11 +13783,11 @@ function handleDialogKeyboard(ctx)
     elseif char == 43 or char == 61 then
         local newW = math.min(GUI.maxW, gfx.w + 76)
         local newH = math.min(GUI.maxH, gfx.h + 68)
-        gfx.init(SCRIPT_NAME, newW, newH)
+        resizeMainWindow(newW, newH)
     elseif char == 45 then
         local newW = math.max(GUI.minW, gfx.w - 76)
         local newH = math.max(GUI.minH, gfx.h - 68)
-        gfx.init(SCRIPT_NAME, newW, newH)
+        resizeMainWindow(newW, newH)
     end
 end
 
@@ -13669,6 +13925,19 @@ function dialogLoop()
         updateTheme()
     end
 
+    -- Refresh WYSIWYI workflow availability after Setup changes
+    local lastCompRefresh = reaper.GetExtState("STEMwerk", "COMPONENTS_REFRESH")
+    if lastCompRefresh ~= "" and lastCompRefresh ~= GUI._lastComponentsRefresh then
+        GUI._lastComponentsRefresh = lastCompRefresh
+        if SW_SETUP.invalidateComponentReadinessCache then
+            SW_SETUP.invalidateComponentReadinessCache()
+        end
+        restoreDialogWorkflowSelection()
+        if DEVICE_RUNTIME and DEVICE_RUNTIME.refreshDevicesAfterSetup then
+            DEVICE_RUNTIME.refreshDevicesAfterSetup(lastCompRefresh)
+        end
+    end
+
     if OS ~= "Windows" or (loopNow - (GUI.windowOpenedAt or 0)) >= 0.35 then
         makeWindowResizable()
     end
@@ -13682,15 +13951,21 @@ function dialogLoop()
     if GUI._updateDialogPosition then GUI._updateDialogPosition() end
     if GUI._throttleSaveSettings then GUI._throttleSaveSettings() end
 
+    if gfx.w > 0 and gfx.h > 0 and (gfx.w < GUI.minW or gfx.h < GUI.minH)
+        and resizeMainWindow(math.max(gfx.w, GUI.minW), math.max(gfx.h, GUI.minH)) then
+        reaper.defer(dialogLoop)
+        return
+    end
+
     updateScale()
+    -- Keep proportional columns within the available width (also when docked).
+    GUI.scale = math.max(0.7, math.min(GUI.scale, gfx.w / MAIN_CONTEXT.LAYOUT_W))
 
     if GUI.modal then
         local modalResult = drawMainDialogModalOverlay()
         if modalResult == "close" then
-            captureWindowGeometry(SCRIPT_NAME)
-            saveSettings()
-            gfx.quit()
             GUI.result = false
+            finalizeDialogLoop({char = -1})
             return
         end
         reaper.defer(dialogLoop)
@@ -13712,7 +13987,10 @@ function dialogLoop()
         mouseWheel = gfx.mouse_wheel,
         time = loopNow,
     }
-    ctx.is6Stem = (tostring(SETTINGS.model or "") == "htdemucs_6s")
+    -- Guitar/Piano only exist for the Normal 6-Stem workflow, not for a
+    -- persisted 6-Stem model while Direct Kit, Kit Split or Plus is active.
+    ctx.workflowId = MAIN_CONTEXT.workflowId(SETTINGS)
+    ctx.is6Stem = MAIN_CONTEXT.isSixStem(ctx.workflowId)
 
     handleDialogKeyboard(ctx)
 
@@ -13726,6 +14004,7 @@ function dialogLoop()
 
     renderDialogBackground(ctx)
     renderHelpTabs(ctx)
+    renderUiModeToggle(ctx)
     renderMainColumns(ctx)
     renderFooter(ctx)
     renderFlarkLogo(ctx)
@@ -13750,9 +14029,11 @@ end
 showStemSelectionDialog = function()
     ACTIVE_RUN_CONFIG = nil
     loadSettings()
-    restoreDialogWorkflowSelection()
     PROCESS_AUDIBILITY_SOLO_ACTIVE = nil
     perfMark("showStemSelectionDialog(): loadSettings done")
+    if not GUI.modal then
+        GUI.modal, GUI.modalWasMouseDown = HELPERS.storagePromptModal(), false
+    end
     GUI.result = nil
     GUI.wasMouseDown = false
     GUI._nextFrameAt = 0
@@ -13773,14 +14054,23 @@ showStemSelectionDialog = function()
     local liveProbeCacheApplied, liveProbeCacheReason = applyFreshDeviceProbeCache(cacheOpts)
     local cachedDevicesApplied = false
     if not liveProbeCacheApplied then
+        cachedDevicesApplied = DEVICE_RUNTIME.applyLastKnownDevices()
+    end
+    if not liveProbeCacheApplied and not cachedDevicesApplied then
         cachedDevicesApplied = applyCachedRuntimeDevices(cacheOpts)
     end
     if not cachedDevicesApplied and not RUNTIME_DEVICES then
         RUNTIME_DEVICES = runtimeDeviceSafeList()
         RUNTIME_DEVICE_UI_SEED_SOURCE = "fallback"
     end
+    -- After the device list: Vocals HQ and De-Reverb start a check of their own when it is empty.
+    restoreDialogWorkflowSelection()
 
     local dialogW, dialogH, posX, posY = GUI.applyLiveGeometry(840, 600)
+    if dialogW < GUI.minW or dialogH < GUI.minH then
+        dialogW, dialogH = math.max(dialogW, GUI.minW), math.max(dialogH, GUI.minH)
+        posX, posY = clampToScreen(posX, posY, dialogW, dialogH, posX, posY)
+    end
     windowResizableSet = false
     GUI.windowOpenedAt = uiNow()
     gfx.init(SCRIPT_NAME, dialogW, dialogH, 0, posX, posY)
@@ -13931,13 +14221,67 @@ B0_MODEL_BLOCK_MESSAGE = (OS == "Windows")
     and "The required model for this workflow is not installed. Re-run the STEMwerk installer to install the required models before processing."
     or "The required model for this workflow is not installed. Open STEMwerk Setup and run Repair to install the required models before processing."
 
+-- Runtime contract §5, "Model deleted after Setup": a required model asset that is absent at the
+-- stage preflight is reported as `model_asset_missing:<model>:<file>`, where <model> is the model
+-- registry identity that owns the asset -- the same namespace as `component_dependency_missing:<group>:<dist>`
+-- and the model inspection. PRIMARY_ASSET_IDENTITY is that registry's logical-id projection: every
+-- pair is a `primary_asset` -> `logical_id` relationship from stemwerk_core_models.json and
+-- stemwerk_model_catalog.py, and tests/test_li03_4_ms4_model_asset_missing.py asserts each pair, plus
+-- the component ownership in stemwerk_components.json, against those files, so the preflight cannot
+-- name an identity the registry does not have. The registry is not read, and nothing is downloaded or
+-- substituted here: the absence is reported before the stage starts and the loader is unchanged.
+B0_MODEL_REGISTRY_PRIMARY_ASSET = {
+    ["htdemucs.yaml"] = "normal.fast",
+    ["htdemucs_ft.yaml"] = "normal.quality",
+    ["htdemucs_6s.yaml"] = "normal.sixstem",
+    ["aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt"] = "drumsep",
+    ["Reverb_HQ_By_FoxJoy.onnx"] = "dereverb",
+}
+
+function B0_registryModelIdentity(primaryAsset)
+    return B0_MODEL_REGISTRY_PRIMARY_ASSET[tostring(primaryAsset or "")] or ""
+end
+
+-- Only the presentation of the reason is localized: the code itself is language-independent. The
+-- user-visible copy is the i18n key `components_model_asset_missing` read through T(); the English
+-- constants are byte-identical to those keys' English values and are the copy used when i18n has not
+-- resolved the key. They are indexed by the key spelling the platform rule resolves, so an unresolved
+-- key still says the right thing for the platform that is running: on Windows the copy names the
+-- installer, because Repair does not exist inside REAPER there. `<model>`/`<file>` are filled by the
+-- i18n module's single fill implementation, which the Setup reason mapping also uses through
+-- OptionalModels.fill.
+B0_MODEL_ASSET_MISSING_CODE = "model_asset_missing"
+B0_MODEL_ASSET_MISSING_KEY = "components_model_asset_missing"
+B0_MODEL_ASSET_MISSING_EN = {
+    [B0_MODEL_ASSET_MISSING_KEY] = "The required model file <file> for <model> is missing. Run Setup Repair to install it again.",
+    [B0_MODEL_ASSET_MISSING_KEY .. "_windows"] = "The required model file <file> for <model> is missing. Re-run the STEMwerk installer to install it again.",
+}
+
+function B0_modelAssetMissingText(model, file)
+    local key = B0_MODEL_ASSET_MISSING_KEY
+    if type(I18N) == "table" and type(I18N.platformKey) == "function" then
+        key = I18N.platformKey(B0_MODEL_ASSET_MISSING_KEY, OS)
+    end
+    local template = (type(T) == "function" and T(key)) or B0_MODEL_ASSET_MISSING_EN[key]
+    local fill = (type(I18N) == "table" and I18N.fill) or nil
+    if not fill then return template end
+    return fill(template, { model = tostring(model or ""), file = tostring(file or "") })
+end
+
 function B0_readSimpleEnvFile(path)
     local out = {}
     if not path or path == "" then return out end
     local f = io.open(path, "r")
     if not f then return out end
+    local firstLine = true
     for line in f:lines() do
-        local k, v = tostring(line or ""):match("^([A-Z0-9_]+)=(.*)$")
+        local content = line
+        if firstLine then
+            content = content:gsub("^\239\187\191", "") -- UTF-8 BOM from older state writers
+            firstLine = false
+        end
+        content = content:gsub("\r$", "") -- accept CRLF as well as LF
+        local k, v = content:match("^([A-Z0-9_]+)=(.*)$")
         if k then out[k] = v or "" end
     end
     f:close()
@@ -13959,11 +14303,17 @@ function B0_getDefaultModelCacheDir()
     local home = (type(getHome) == "function" and getHome()) or os.getenv("HOME") or ""
     if OS == "Windows" then
         local localAppData = os.getenv("LOCALAPPDATA") or ""
-        if localAppData ~= "" then
-            return localAppData .. "\\STEMwerk\\models"
+        if localAppData == "" then
+            localAppData = (os.getenv("USERPROFILE") or home) .. "\\AppData\\Local"
         end
-        local userProfile = os.getenv("USERPROFILE") or home
-        return userProfile .. "\\AppData\\Local\\STEMwerk\\models"
+        -- A model folder chosen in Windows Setup is recorded here.
+        local f = io.open(localAppData .. "\\STEMwerk\\state\\model_dir.txt", "rb")
+        if f then
+            local saved = (f:read(4096) or ""):gsub("^\239\187\191", ""):gsub("^%s+", ""):gsub("%s+$", "")
+            f:close()
+            if saved ~= "" then return saved end
+        end
+        return localAppData .. "\\STEMwerk\\models"
     end
     if OS == "macOS" then
         return home .. "/Library/Application Support/STEMwerk/models"
@@ -14002,7 +14352,7 @@ function B0_requiredNormalModelAssets(modelId)
             { name = "5c90dfd2-34c22ccb.th", minBytes = 1024 },
         }
     end
-    return "Normal Stems", {
+    return "Stem Split", {
         { name = "htdemucs.yaml", minBytes = 1 },
         { name = "955717e8-8726e21a.th", minBytes = 1024 },
     }
@@ -14192,25 +14542,59 @@ function B0_collectProcessingRequiredAssets(runOptions)
     local workflowMode = tostring((runOptions and runOptions.workflowMode) or "")
     local workflowSource = tostring((runOptions and runOptions.workflowSource) or "")
     local requirements = {}
+    -- Each requirement carries the registry model that owns its assets. The registry lists
+    -- primary_asset first in a model's own asset list, so a requirement's first asset is that
+    -- model's primary asset; tests/test_li03_4_ms4_model_asset_missing.py asserts that ordering for
+    -- every registry entry, so the identity below is the registry's, not a name invented here.
+    local function addRequirement(route, assets)
+        requirements[#requirements + 1] = {
+            route = route,
+            model = B0_registryModelIdentity(assets[1] and assets[1].name),
+            assets = assets,
+        }
+    end
+    if workflowMode == "dereverb" then
+        addRequirement("De-Reverb", DEREVERB_WORKFLOW.dereverbAssets())
+        return requirements
+    end
     if workflowMode == "drumkit" and workflowSource == DKS_WORKFLOW.SOURCE_DIRECT then
-        requirements[#requirements + 1] = { route = "Direct Kit", assets = B0_directKitAssets() }
+        addRequirement("Direct Kit", B0_directKitAssets())
         return requirements
     end
     if workflowMode == "drumkit" and workflowSource == DKS_WORKFLOW.SOURCE_EXTRACT then
         local normalRoute, normalAssets = B0_requiredNormalModelAssets(effectiveRunModel and effectiveRunModel() or SETTINGS.model)
-        requirements[#requirements + 1] = { route = normalRoute, assets = normalAssets }
-        requirements[#requirements + 1] = { route = "Kit Split", assets = B0_directKitAssets() }
+        addRequirement(normalRoute, normalAssets)
+        addRequirement("Kit Split", B0_directKitAssets())
         return requirements
     end
     local route, assets = B0_requiredNormalModelAssets(effectiveRunModel and effectiveRunModel() or SETTINGS.model)
-    requirements[#requirements + 1] = { route = route, assets = assets }
+    addRequirement(route, assets)
     return requirements
 end
 
 function verifyProcessingAssetsReady(runOptions)
+    if runOptions and DEREVERB_WORKFLOW and DEREVERB_WORKFLOW.plusSpec(runOptions.workflowMode) then
+        refreshPythonPathFromExtState()
+        -- Use one synchronous REAPER call for this run, including under Flatpak.
+        local function exec(cmd, timeout)
+            return SYSTEM.parseExecProcessResult(reaper.ExecProcess(cmd, timeout))
+        end
+        local quote = OS == "Windows" and quoteArg or shellQuoteSingle
+        local started = uiNow()
+        local ok, key, detail = DEREVERB_WORKFLOW.verifyPlusRun(PYTHON_PATH, SEPARATOR_SCRIPT, runOptions, quote, exec)
+        local runId = progressState.runContext and progressState.runContext.run_id or ""
+        local timing = string.format("workflow=%s run_id=%s elapsed_s=%.3f", runOptions.workflowMode, runId, uiNow() - started)
+        if ok then
+            SW_LOG.logExecResult("plus_preflight_ready", 0, timing)
+        else
+            SW_LOG.logExecResult("plus_preflight_failed", 2, timing .. " " .. tostring(key) .. " " .. tostring(detail or ""))
+        end
+        return ok, key, detail
+    end
     local modelDir = B0_getDefaultModelCacheDir()
     local requirements = B0_collectProcessingRequiredAssets(runOptions)
     local missing = {}
+    local missingText = {}
     local routes = {}
     for _, req in ipairs(requirements) do
         routes[#routes + 1] = tostring(req.route or "")
@@ -14229,8 +14613,15 @@ function verifyProcessingAssetsReady(runOptions)
                 end
             end
             if not ready then
+                local code = tostring(reason or "asset_invalid")
+                -- Only the absent-asset case is the L6 contract reason; a present-but-too-small file
+                -- and every descriptor_* case keep their existing codes.
+                if reason == "asset_missing" then
+                    code = B0_MODEL_ASSET_MISSING_CODE .. ":" .. tostring(req.model or "") .. ":" .. tostring(asset.name or "")
+                    missingText[#missingText + 1] = B0_modelAssetMissingText(req.model, asset.name)
+                end
                 missing[#missing + 1] = tostring(req.route or "workflow") .. ":" .. path
-                    .. "[" .. tostring(reason or "asset_invalid") .. "]"
+                    .. "[" .. code .. "]"
             end
         end
     end
@@ -14245,7 +14636,13 @@ function verifyProcessingAssetsReady(runOptions)
         -1,
         detail
     )
-    showMessage("Model Not Installed", B0_MODEL_BLOCK_MESSAGE, "warning", false)
+    -- The pinned block message is the shown copy; the localized line for each missing asset is
+    -- appended to it, never substituted for it.
+    local shown = B0_MODEL_BLOCK_MESSAGE
+    if #missingText > 0 then
+        shown = shown .. "\n" .. table.concat(missingText, "\n")
+    end
+    showMessage("Model Not Installed", shown, "warning", false)
     return false
 end
 
@@ -14288,9 +14685,18 @@ local function writeTimingEvent(target, eventName, jobIndex, fields)
         return '"' .. jsonEscape(value) .. '"'
     end
 
+    local context, jobId
+    if type(target) == "table" then
+        context, jobId = target.runContext, target.jobId
+    elseif jobIndex == "single" and progressState then
+        context, jobId = progressState.runContext, "single"
+    end
+    if context and not jobId then jobId = "item_" .. tostring(jobIndex) end
     local values = {
         time = nowSeconds(),
         event = eventName,
+        run_id = context and context.run_id,
+        job_id = context and jobId,
         job_index = jobIndex,
         job_dir = jobDir,
     }
@@ -14324,18 +14730,29 @@ end
 
 -- Run ffmpeg extraction and capture stdout+stderr to a log file for debugging.
 -- Returns: ok(bool), ffmpegLogPath(string), exitCode(number|nil)
-local function runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath)
+local function runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath, audioFilter, strict)
     local logPath = tostring(outputPath) .. ".ffmpeg.log"
+    local strictArg = strict and " -xerror" or ""
     local ffmpegBin = FFMPEG_PATH or "ffmpeg"
 
     local exitCode = nil
     if OS == "Windows" then
+        if not (quoteArg(ffmpegBin) and quoteArg(sourceFile) and quoteArg(outputPath)) then
+            return false, logPath, nil
+        end
+        local filterArg = ""
+        if type(audioFilter) == "string" and audioFilter ~= "" then
+            if not quoteArg(audioFilter) then return false, logPath, nil end
+            filterArg = " -af " .. quoteArg(audioFilter)
+        end
         local cmd = string.format(
-            '%s -y -hide_banner -nostats -loglevel error -i %s -ss %.6f -t %.6f -ar 44100 -ac 2 %s',
+            '%s -y -hide_banner -nostats -loglevel error%s -i %s -ss %.6f -t %.6f%s -ar 44100 -ac 2 -c:a pcm_f32le %s',
             quoteArg(ffmpegBin),
+            strictArg,
             quoteArg(sourceFile),
             offsetSec,
             durationSec,
+            filterArg,
             quoteArg(outputPath)
         )
         local rc, out = exec_capture(cmd, 0)
@@ -14346,25 +14763,56 @@ local function runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath)
             logFile:close()
         end
     else
+        -- This command is intentionally interpreted by /bin/sh, not ExecProcess.
+        local shellArg = WORKFLOW.quotePosixShellArg
+        local filterArg = (type(audioFilter) == "string" and audioFilter ~= "")
+            and (" -af " .. shellArg(audioFilter)) or ""
         local cmd = string.format(
-            '%s -y -hide_banner -nostats -loglevel error -i "%s" -ss %.6f -t %.6f -ar 44100 -ac 2 "%s"',
-            quoteArg(ffmpegBin), sourceFile, offsetSec, durationSec, outputPath
+            '%s -y -hide_banner -nostats -loglevel error%s -i %s -ss %.6f -t %.6f%s -ar 44100 -ac 2 -c:a pcm_f32le %s',
+            shellArg(ffmpegBin), strictArg, shellArg(sourceFile), offsetSec, durationSec, filterArg, shellArg(outputPath)
         )
-        -- On Unix, os.execute uses /bin/sh so redirection works.
-        local ok, _, code = os.execute(cmd .. ' >"' .. logPath .. '" 2>&1')
-        if ok == true then exitCode = 0
+        local ok, _, code = os.execute(cmd .. ' >' .. shellArg(logPath) .. ' 2>&1')
+        if ok == true or ok == 0 then exitCode = 0
         elseif type(code) == "number" then exitCode = code
+        elseif type(ok) == "number" then exitCode = ok >= 256 and math.floor(ok / 256) or -1
         end
     end
 
     local sz = fileSizeBytes(outputPath)
-    local ok = (sz and sz > 1024)
+    -- POSIX needs a clean exit status (a stale output file is not success); Windows keeps its original gate.
+    local ok = ((OS == "Windows" or exitCode == 0) and sz and sz > 1024)
     return ok, logPath, exitCode
+end
+
+-- Extract the source range of a take. A range inside the source is the plain
+-- ffmpeg extraction. When the item reaches past its source, the input is
+-- completed the way REAPER plays it: silence, or the repeated source with
+-- "Loop source" on. When audio is missing for another reason, the plain result
+-- stays as it is, so the import reports it.
+function extractTakeSourceRange(take, sourceFile, offsetSec, durationSec, outputPath, audioFilter)
+    local ok, logPath, exitCode = runFfmpegExtract(sourceFile, offsetSec, durationSec, outputPath, audioFilter)
+    local plan = SOURCE_STATE.planSourceRange(reaper, take, offsetSec, durationSec)
+    if not plan then return ok, logPath, exitCode end
+    local info = ok and SOURCE_STATE.floatWavInfo(outputPath)
+    if ok and not plan.repeats and (not info or info.frames >= plan.frames - 1.5) then
+        return ok, logPath, exitCode
+    end
+    local completePath = tostring(outputPath) .. ".range.wav"
+    local built, reason = SOURCE_STATE.buildSourceRange(plan, completePath, function(from, len, path, strict)
+        return runFfmpegExtract(sourceFile, from, len, path, audioFilter, strict)
+    end)
+    SW_LOG.logExecResult(built and "source_range_completed" or "source_range_not_completed", nil, string.format(
+        "offset=%.6f duration=%.6f source_length=%.6f loop=%s decoded_frames=%d needed_frames=%d reason=%s",
+        offsetSec, durationSec, plan.length, tostring(plan.loop), info and info.frames or 0, plan.frames,
+        built and (plan.repeats and "loop" or "silence") or tostring(reason)))
+    if not built then return ok, logPath, exitCode end
+    os.remove(outputPath)
+    return os.rename(completePath, outputPath) and true or false, logPath, 0
 end
 
 -- Fallback extractor: render audio from REAPER itself (no ffmpeg dependency).
 -- Returns: ok(bool), err(string|nil)
-local function renderTakeAccessorToWav(take, startTime, endTime, outputPath)
+local function renderTakeAccessorToWav(take, startTime, endTime, outputPath, exactFloat)
     local function isFiniteNumber(v)
         return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
     end
@@ -14457,18 +14905,29 @@ local function renderTakeAccessorToWav(take, startTime, endTime, outputPath)
             return fitsAccessor(localStart, localEnd), localStart, localEnd
         end
 
-        if not fitsAccessor(sampleStart, sampleEnd) then
-            local localFits, localStart, localEnd = fitsAsItemLocal()
-            if localFits then
-                sampleStart = localStart
-                sampleEnd = localEnd
-                sampleMode = "item-local"
-            else
-                sampleStart = math.max(accStart, sampleStart)
-                sampleEnd = math.min(accEnd, sampleEnd)
-                sampleMode = "clamped-project"
-            end
+        -- Take accessors use take-local time [0, item length] (Stage H REAPER
+        -- probe, v7.84). Arrange-time requests are therefore always mapped to
+        -- item-local time; a project-time read would return the wrong region
+        -- whenever it numerically fits the accessor range.
+        local localFits, localStart, localEnd = fitsAsItemLocal()
+        if localFits then
+            sampleStart = localStart
+            sampleEnd = localEnd
+            sampleMode = "item-local"
+        elseif not ownerPos and fitsAccessor(sampleStart, sampleEnd) then
+            sampleMode = "project" -- owning item unknown: legacy behavior
+        else
+            -- Outside the owning item: never treat it as project time. Exact
+            -- callers fail below; legacy callers keep the clamped behavior.
+            sampleStart = math.max(accStart, sampleStart)
+            sampleEnd = math.min(accEnd, sampleEnd)
+            sampleMode = "clamped-project"
         end
+    end
+
+    if exactFloat and sampleMode == "clamped-project" then
+        reaper.DestroyAudioAccessor(acc)
+        return false, "AudioAccessor cannot cover the full item bounds"
     end
 
     -- Accessor bounds are read-only via GetAudioAccessorStartTime/EndTime.
@@ -14531,6 +14990,7 @@ local function renderTakeAccessorToWav(take, startTime, endTime, outputPath)
 
     local blockFrames = 8192
     local buf = reaper.new_array(blockFrames * ch)
+    local packSize, packFormat = 0, ""
     local framesWritten = 0
     local curTime = sampleStart
 
@@ -14540,21 +15000,48 @@ local function renderTakeAccessorToWav(take, startTime, endTime, outputPath)
         if need ~= blockFrames then
             buf = reaper.new_array(need * ch)
         end
+        -- Past the end of the source REAPER can report audio and leave the buffer as it was.
+        if type(buf.clear) == "function" then buf.clear() end
         local ok = reaper.GetAudioAccessorSamples(acc, sr, ch, curTime, need, buf)
-        if not ok or ok == 0 then
+        if not ok or ok == 0 or (exactFloat and ok ~= 1 and ok ~= true) then
             break
         end
-        -- Write interleaved float32 samples
-        local parts = {}
-        for i = 1, need * ch do
-            parts[i] = string.pack("<f", clampSampleFloat(buf[i] or 0.0))
+        -- Write interleaved float32 samples. A whole block is read into a Lua table and packed
+        -- in groups: one reaper.array access and one string.pack per sample took seconds per song.
+        local count = need * ch
+        local values = type(buf.table) == "function" and buf.table(1, count) or buf
+        for i = 1, count do
+            local sample = values[i] or 0.0
+            if exactFloat then
+                -- Also false for NaN and the infinities.
+                if not (sample >= -3.4028234663852886e38 and sample <= 3.4028234663852886e38) then
+                    return closeWithError(f, acc, "non-finite float32 sample")
+                end
+            elseif not (sample >= -1.0 and sample <= 1.0) then
+                sample = clampSampleFloat(sample)
+            end
+            values[i] = sample
         end
-        f:write(table.concat(parts))
+        local parts = {}
+        for first = 1, count, 1024 do
+            local last = math.min(first + 1023, count)
+            if last - first + 1 ~= packSize then
+                packSize = last - first + 1
+                packFormat = "<" .. string.rep("f", packSize)
+            end
+            parts[#parts + 1] = string.pack(packFormat, table.unpack(values, first, last))
+        end
+        if not f:write(table.concat(parts)) and exactFloat then
+            return closeWithError(f, acc, "sample write failed")
+        end
         framesWritten = framesWritten + need
         curTime = curTime + (need / sr)
     end
 
     reaper.DestroyAudioAccessor(acc)
+    if exactFloat and framesWritten ~= totalFrames then
+        return closeWithError(f, nil, "incomplete item render")
+    end
 
     -- Finalize header sizes
     local dataBytes = framesWritten * ch * bytesPerSample
@@ -14600,12 +15087,46 @@ local function renderTakeAccessorToWav(take, startTime, endTime, outputPath)
     return true, nil
 end
 
+-- Stage H2a: a take AudioAccessor delivers the same signal as the ffmpeg
+-- source extraction only for default playback. The isolated REAPER 7.84
+-- probe measured it bit-identical to the source at playrate 1, pitch 0 and
+-- normal channel mode; it bakes playrate, pitch and channel mode otherwise.
+-- It never includes item/take gain, pan, fades, envelopes or Take FX.
+function accessorEquivalentToExtraction(take)
+    if not take then return false, "no_take" end
+    local rate = tonumber(reaper.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE")) or 1
+    local pitch = tonumber(reaper.GetMediaItemTakeInfo_Value(take, "D_PITCH")) or 0
+    local chanmode = tonumber(reaper.GetMediaItemTakeInfo_Value(take, "I_CHANMODE")) or 0
+    if math.abs(rate - 1) > 1e-9 then return false, "playrate" end
+    if math.abs(pitch) > 1e-9 then return false, "pitch" end
+    if chanmode ~= 0 then return false, "channel_mode" end
+    return true, nil
+end
+
+-- AudioAccessor extraction with the source-extraction semantics: exact FLOAT32
+-- (no clamping, complete coverage) and refused when not equivalent, so a
+-- materially different signal is never substituted silently.
+function renderEquivalentAccessorToWav(take, startTime, endTime, outputPath)
+    local same, why = accessorEquivalentToExtraction(take)
+    if not same then
+        return false, "AudioAccessor is not equivalent to the source extraction for this take (" .. tostring(why) .. ")"
+    end
+    return renderTakeAccessorToWav(take, startTime, endTime, outputPath, true)
+end
 
 -- Render selected item to a temporary WAV file
 -- If time selection exists and overlaps item, only render that portion
 local function renderItemToWav(item, outputPath, explicitRenderStart, explicitRenderEnd)
     local take = reaper.GetActiveTake(item)
     if not take then return nil, "No active take" end
+    local issue = sourcePreparationIssue(take)
+    if issue then return nil, T(issue) end
+    local chanFilter, _, _, _, chanIssue = SOURCE_STATE.ffmpegChanModeFilter(reaper, take)
+    if chanIssue then return nil, T(chanIssue) end
+    if (SETTINGS.createNewTracks or SETTINGS.postProcessTakes == "explode_new_tracks")
+        and not approveSourceTrackForStems(reaper.GetMediaItem_Track(item)) then
+        return nil, T("fidelity_cancelled")
+    end
 
     local source = reaper.GetMediaItemTake_Source(take)
     if not source then return nil, "No source" end
@@ -14680,11 +15201,11 @@ local function renderItemToWav(item, outputPath, explicitRenderStart, explicitRe
     -- For default playback, prefer AudioAccessor to better reflect split context/arrangement.
     if isPartialSlice then
         if hasPlaybackTransform then
-            local ok, ffmpegLog = runFfmpegExtract(sourceFile, renderOffset, renderDuration, outputPath)
+            local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, renderOffset, renderDuration, outputPath, chanFilter)
             if ok then
                 return outputPath, nil, renderStart, renderEnd - renderStart
             end
-            local accOk, accErr = renderTakeAccessorToWav(take, renderStart, renderEnd, outputPath)
+            local accOk, accErr = renderEquivalentAccessorToWav(take, renderStart, renderEnd, outputPath)
             if accOk and fileSizeBytes(outputPath) > 1024 then
                 return outputPath, nil, renderStart, renderEnd - renderStart
             end
@@ -14703,7 +15224,7 @@ local function renderItemToWav(item, outputPath, explicitRenderStart, explicitRe
             end
             return nil, "Failed to extract partial audio slice. ffmpeg log: " .. tostring(ffmpegLog) .. "; AudioAccessor: " .. tostring(accErr), nil
         else
-            local accOk, accErr = renderTakeAccessorToWav(take, renderStart, renderEnd, outputPath)
+            local accOk, accErr = renderEquivalentAccessorToWav(take, renderStart, renderEnd, outputPath)
             if accOk and fileSizeBytes(outputPath) > 1024 then
                 return outputPath, nil, renderStart, renderEnd - renderStart
             end
@@ -14720,7 +15241,7 @@ local function renderItemToWav(item, outputPath, explicitRenderStart, explicitRe
             if fileSizeBytes(outputPath) > -1 and fileSizeBytes(outputPath) <= 1024 then
                 os.remove(outputPath)
             end
-            local ok, ffmpegLog = runFfmpegExtract(sourceFile, renderOffset, renderDuration, outputPath)
+            local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, renderOffset, renderDuration, outputPath, chanFilter)
             if ok then
                 return outputPath, nil, renderStart, renderEnd - renderStart
             end
@@ -14729,11 +15250,11 @@ local function renderItemToWav(item, outputPath, explicitRenderStart, explicitRe
     end
 
     -- Prefer ffmpeg (fast). If it fails, fall back to REAPER AudioAccessor (robust).
-    local ok, ffmpegLog = runFfmpegExtract(sourceFile, renderOffset, renderDuration, outputPath)
+    local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, renderOffset, renderDuration, outputPath, chanFilter)
     if ok then
         return outputPath, nil, renderStart, renderEnd - renderStart
     end
-    local accOk, accErr = renderTakeAccessorToWav(take, renderStart, renderEnd, outputPath)
+    local accOk, accErr = renderEquivalentAccessorToWav(take, renderStart, renderEnd, outputPath)
     if accOk and fileSizeBytes(outputPath) > 1024 then
         return outputPath, nil, renderStart, renderEnd - renderStart
     end
@@ -14779,6 +15300,16 @@ local function renderTimeSelectionToWav(outputPath)
         return nil, "No items overlap the time selection"
     end
 
+    for _, entry in ipairs(selectedItems) do
+        local item = entry.item
+        local issue = sourcePreparationIssue(reaper.GetActiveTake(item))
+        if issue then return nil, T(issue) end
+        if (SETTINGS.createNewTracks or SETTINGS.postProcessTakes == "explode_new_tracks")
+            and not approveSourceTrackForStems(reaper.GetMediaItem_Track(item)) then
+            return nil, T("fidelity_cancelled")
+        end
+    end
+
     timeSelectionResolvedItems = {}
     for _, entry in ipairs(selectedItems) do
         if entry.item then
@@ -14790,6 +15321,10 @@ local function renderTimeSelectionToWav(outputPath)
     if #selectedItems == 1 then
         local take = reaper.GetActiveTake(selectedItems[1].item)
         if not take then return nil, "No active take" end
+        local issue = sourcePreparationIssue(take)
+        if issue then return nil, T(issue) end
+        local chanFilter, _, _, _, chanIssue = SOURCE_STATE.ffmpegChanModeFilter(reaper, take)
+        if chanIssue then return nil, T(chanIssue) end
 
         local source = reaper.GetMediaItemTake_Source(take)
         if not source then return nil, "No source" end
@@ -14815,11 +15350,11 @@ local function renderTimeSelectionToWav(outputPath)
 
         local renderStart = itemPos + selStartInItem
         local renderEnd = itemPos + selEndInItem
-        local ok, ffmpegLog = runFfmpegExtract(sourceFile, sourceOffset, duration, outputPath)
+        local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, sourceOffset, duration, outputPath, chanFilter)
         if ok then
             return outputPath, nil, foundItem
         end
-        local accOk, accErr = renderTakeAccessorToWav(take, renderStart, renderEnd, outputPath)
+        local accOk, accErr = renderEquivalentAccessorToWav(take, renderStart, renderEnd, outputPath)
         if accOk then
             return outputPath, nil, foundItem
         end
@@ -14856,6 +15391,10 @@ local function renderTimeSelectionToWav(outputPath)
     -- All items are on the same track - use the first one
     local take = reaper.GetActiveTake(foundItem)
     if not take then return nil, "No active take" end
+    local issue = sourcePreparationIssue(take)
+    if issue then return nil, T(issue) end
+    local chanFilter, _, _, _, chanIssue = SOURCE_STATE.ffmpegChanModeFilter(reaper, take)
+    if chanIssue then return nil, T(chanIssue) end
 
     local source = reaper.GetMediaItemTake_Source(take)
     if not source then return nil, "No source" end
@@ -14881,11 +15420,11 @@ local function renderTimeSelectionToWav(outputPath)
 
     local renderStart = itemPos + selStartInItem
     local renderEnd = itemPos + selEndInItem
-    local ok, ffmpegLog = runFfmpegExtract(sourceFile, sourceOffset, duration, outputPath)
+    local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, sourceOffset, duration, outputPath, chanFilter)
     if ok then
         return outputPath, nil, foundItem
     end
-    local accOk, accErr = renderTakeAccessorToWav(take, renderStart, renderEnd, outputPath)
+    local accOk, accErr = renderEquivalentAccessorToWav(take, renderStart, renderEnd, outputPath)
     if accOk then
         return outputPath, nil, foundItem
     end
@@ -15028,6 +15567,10 @@ function renderSingleItemToWav(item, outputPath)
 
     local take = reaper.GetActiveTake(item)
     if not take then return nil, "No active take" end
+    local issue = sourcePreparationIssue(take)
+    if issue then return nil, T(issue) end
+    local chanFilter, _, _, _, chanIssue = SOURCE_STATE.ffmpegChanModeFilter(reaper, take)
+    if chanIssue then return nil, T(chanIssue) end
 
     local source = reaper.GetMediaItemTake_Source(take)
     if not source then return nil, "No source" end
@@ -15051,12 +15594,12 @@ function renderSingleItemToWav(item, outputPath)
         return nil, "Item length is 0s"
     end
 
-    local ok, ffmpegLog = runFfmpegExtract(sourceFile, sourceOffset, duration, outputPath)
+    local ok, ffmpegLog = extractTakeSourceRange(take, sourceFile, sourceOffset, duration, outputPath, chanFilter)
     if ok then
         return outputPath, nil
     end
     local itemPos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
-    local accOk, accErr = renderTakeAccessorToWav(take, itemPos, itemPos + itemLen, outputPath)
+    local accOk, accErr = renderEquivalentAccessorToWav(take, itemPos, itemPos + itemLen, outputPath)
     if accOk then
         return outputPath, nil
     end
@@ -15089,6 +15632,14 @@ progressState = {
     workflowSource = "",
 }
 
+function executionBackendToken(value)
+    local token = tostring(value or ""):lower()
+    if token:match("^cuda:%d+$") then return "cuda" end
+    if token == "cpu" or token == "cuda" or token == "rocm" or token == "directml" or token == "mps" or token == "gpu" then
+        return token
+    end
+end
+
 function parseRuntimeMetadataFromLogFile(logFile, maxLines)
     local info = {}
     local f = io.open(logFile or "", "r")
@@ -15102,69 +15653,59 @@ function parseRuntimeMetadataFromLogFile(logFile, maxLines)
             info.devId = id
             info.devName = name
         end
-        local preferredId, preferredName = line:match("auto_selected_preferred=([%w%-%_:%.]+)%s*%((.+)%)")
-        if preferredId then
-            info.devId = preferredId
-            info.devName = preferredName
-        end
         local previewDeviceId = line:match("normal_workflow_backend_preview_device=([%w%-%_:%.]+)")
         if previewDeviceId and (not info.devId or info.devId == "") then
             info.devId = previewDeviceId
         end
-        local previewDeviceName = line:match("normal_workflow_backend_preview_name=([^\r\n]+)")
-        if previewDeviceName and previewDeviceName ~= "" and (not info.devName or info.devName == "") then
-            info.devName = previewDeviceName
-        end
+        local previewRuntime, previewName = line:match("^normal_workflow_device_in_use=([%w_]+)|([^\r\n]*)")
+        if previewRuntime then info.previewRuntime, info.previewDeviceName = previewRuntime, previewName end
         local backend = line:match("^backend=([%w_:%-]+)")
         if backend and backend ~= "" then
             info.backendRuntime = backend
             if (not info.runtimeSelected or info.runtimeSelected == "") and backend ~= "gpu" then
                 info.runtimeSelected = backend
             end
+            -- A run on a card announces its device; for the CPU this line is the announcement.
+            if backend == "cpu" and not info.previewRuntime then info.previewRuntime = "cpu" end
         end
         local effectiveDevice = line:match("effective_device=([%w_:%-]+)")
         if effectiveDevice then
             info.effectiveDevice = effectiveDevice
         end
-        local torchVersion = line:match("torch_version=([^%s]+)")
-        if torchVersion and tostring(torchVersion):lower():find("rocm", 1, true) then
-            -- torch_version proves the Python/Torch BUILD is ROCm-capable,
-            -- not that this job actually executed on the GPU (a ROCm build
-            -- can run device=cpu, e.g. .venv-drumsep-rocm serving explicit
-            -- CPU). Only fill runtimeSelected from this capability signal if
-            -- nothing has already reported an actual execution device/backend
-            -- (e.g. backend=cpu, drumsep_runtime_selected=cpu) -- mirroring
-            -- the existing backendRuntime guard just below, which already
-            -- gets this right.
-            info.torchVersion = torchVersion
-            if not info.runtimeSelected or info.runtimeSelected == "" then
-                info.runtimeSelected = "rocm"
-            end
-            if not info.backendRuntime or info.backendRuntime == "" then
-                info.backendRuntime = "rocm"
-            end
+        local actualRuntime = line:match("^runtime_selected=([%w_:%-]+)")
+        if actualRuntime then info.runtimeSelected = actualRuntime end
+        local actualDevice = line:match("^selected_device=([%w_:%-]+)")
+        if actualDevice then info.effectiveDevice = actualDevice end
+        local actualName = line:match("^selected_device_name=([^\r\n]+)")
+        if actualName and actualName ~= "" then info.devName = actualName end
+        local cpuDevName = line:match("^cpu_device_name=([^\r\n]+)")
+        if cpuDevName and cpuDevName ~= "" and cpuDevName:lower() ~= "unknown" then
+            info.cpuDeviceName = cpuDevName
         end
-        local drumsepTorchHip = line:match("drumsep_torch_hip=([^\r\n]+)")
-        if drumsepTorchHip and drumsepTorchHip ~= "" then
-            -- Same reasoning as torch_version above: torch.version.hip
-            -- being non-empty proves ROCm/HIP capability, not that this
-            -- specific run executed on the GPU.
-            info.drumsepTorchHip = drumsepTorchHip
-            if not info.runtimeSelected or info.runtimeSelected == "" then
-                info.runtimeSelected = "rocm"
-            end
-            if not info.backendRuntime or info.backendRuntime == "" then
-                info.backendRuntime = "rocm"
-            end
+        local gpuDevName = line:match("^gpu_device_name=([^\r\n]+)")
+        if gpuDevName and gpuDevName ~= "" and tostring(info.runtimeSelected or ""):lower() ~= "cpu" then
+            info.devName = gpuDevName
+            info.stage2DeviceName = gpuDevName
         end
+        local drumsepProbeStatus = line:match("^drumsep_helper_gpu_probe_status=([%w_]+)")
+        if drumsepProbeStatus then info.drumsepProbeStatus = drumsepProbeStatus end
+        local drumsepProbeName = line:match("^drumsep_helper_gpu_probe_device_name=([^\r\n]+)")
+        if info.drumsepProbeStatus == "ok" and drumsepProbeName and drumsepProbeName ~= "" then
+            info.devName = drumsepProbeName
+            info.stage2DeviceName = drumsepProbeName
+        end
+        info.torchVersion = line:match("torch_version=([^%s]+)") or info.torchVersion
+        info.drumsepTorchHip = line:match("^drumsep_torch_hip=([^%s]+)") or info.drumsepTorchHip
         local idx, name2 = line:match("^STEMWERK:%s*torch%.cuda%.set_device%((%d+)%)%s*%-%>%s*current_device=%d+%s*%((.+)%)")
         if idx then
             info.devId = "cuda:" .. idx
             info.devName = name2
         end
-        local selected = line:match("drumsep_runtime_selected=([%w_:%-]+)")
-        if selected then
-            info.runtimeSelected = selected
+        local selected = line:match("^drumsep_runtime_selected=([%w_:%-]+)")
+        if selected then info.drumsepRuntimeSelected = selected end
+        local modelDev = line:match("^model_device=([%w_:%-]+)")
+        if modelDev then
+            info.modelDevice = modelDev
         end
         local drumsepSelectionPolicy = line:match("drumsep_runtime_selection_policy=([%w_:%-]+)")
         if drumsepSelectionPolicy then
@@ -15204,23 +15745,68 @@ function parseRuntimeMetadataFromLogFile(logFile, maxLines)
             info.runtimeDeviceNames = names
         end
         local s1r = line:match("dks_extract_stage1_runtime=([%w_:%-]+)")
-        if s1r then
+        if s1r and (not info.stage1Runtime or info.stage1Runtime == "") then
             info.stage1Runtime = s1r
+        end
+        local s1er = line:match("dks_extract_stage1_effective_runtime=([%w_:%-]+)")
+        if s1er and s1er ~= "" then
+            info.stage1Runtime = s1er
         end
         local s1d = line:match("dks_extract_stage1_device=([%w_:%-]+)")
         if s1d then
             info.stage1Device = s1d
         end
+        local s1ed = line:match("dks_extract_stage1_effective_device=([%w_:%-]+)")
+        if s1ed and s1ed ~= "" then
+            info.stage1Device = s1ed
+        end
+        local s1dn = line:match("dks_extract_stage1_device_name=([^\r\n]+)")
+        if s1dn and s1dn ~= "" and s1dn:lower() ~= "unknown" then
+            info.stage1DeviceName = s1dn
+        end
+        local s1edn = line:match("dks_extract_stage1_effective_device_name=([^\r\n]+)")
+        if s1edn and s1edn ~= "" and s1edn:lower() ~= "unknown" then
+            info.stage1DeviceName = s1edn
+        end
         local s2r = line:match("dks_extract_stage2_runtime=([%w_:%-]+)")
-        if s2r then
+        if s2r and (s2r ~= "drumsep" or not info.stage2Runtime or info.stage2Runtime == "") then
             info.stage2Runtime = s2r
         end
         local s2d = line:match("dks_extract_stage2_device=([%w_:%-]+)")
         if s2d then
             info.stage2Device = s2d
         end
-        local backendRuntime = line:match("backend_runtime=([%w_:%-]+)")
+        local vd1r = line:match("vocal_dereverb_stage1_runtime=([%w_:%-]+)")
+        if vd1r and vd1r ~= "" then
+            info.stage1Runtime = vd1r
+            if info.devName and info.devName ~= "" and (not info.stage1DeviceName or info.stage1DeviceName == "") then
+                info.stage1DeviceName = info.devName
+            end
+        end
+        local vd1d = line:match("vocal_dereverb_stage1_device=([%w_:%-]+)")
+        if vd1d and vd1d ~= "" then
+            info.stage1Device = vd1d
+        end
+        local vd2r = line:match("vocal_dereverb_stage2_runtime=([%w_:%-]+)")
+        if vd2r and vd2r ~= "" then
+            if vd2r == "skipped_digital_silence" then
+                info.stage2Status = vd2r
+            else
+                info.stage2Runtime = vd2r
+            end
+        end
+        local vd2d = line:match("vocal_dereverb_stage2_device=([%w_:%-]+)")
+        if vd2d and vd2d ~= "" then
+            info.stage2Device = vd2d
+        end
+        local vd2dn = line:match("vocal_dereverb_stage2_device_name=([^\r\n]+)")
+        if vd2dn and vd2dn ~= "" then
+            info.stage2DeviceName = vd2dn
+        end
+        local backendRuntime = line:match("^backend_runtime=([%w_:%-]+)")
+            or line:match("^drumsep_helper_backend_runtime=([%w_:%-]+)")
         if backendRuntime then
+            info.effectiveBackend = backendRuntime
             info.backendRuntime = backendRuntime
         end
         local drumsepSchedulerBackend = line:match("drumsep_scheduler_backend=([%w_:%-]+)")
@@ -15235,9 +15821,62 @@ function parseRuntimeMetadataFromLogFile(logFile, maxLines)
         if drumsepSchedulerUsesCpuFallback then
             info.drumsepSchedulerUsesCpuFallback = drumsepSchedulerUsesCpuFallback
         end
+        local logModelId = line:match("^model_id=([^\r\n]+)")
+        if logModelId and logModelId ~= "" then
+            info.modelId = logModelId
+        end
+        local logModelName = line:match("^model_name=([^\r\n]+)")
+        if logModelName and logModelName ~= "" then
+            info.modelName = logModelName
+        end
         if lineCap > 0 and n >= lineCap then break end
     end
     f:close()
+    info.selectedBackend = executionBackendToken(info.drumsepRuntimeSelected or info.runtimeSelected)
+    local selectedDevice = executionBackendToken(info.directDemixDevice or info.effectiveDevice)
+    local reportedBackend = executionBackendToken(info.effectiveBackend)
+    info.observedBackend = (reportedBackend and selectedDevice == "cpu" and "cpu")
+        or reportedBackend or executionBackendToken(info.directDemixDevice)
+    if info.drumsepRuntimeSelected then
+        local stage2 = info.observedBackend
+        if info.stage2Runtime and info.stage2Runtime ~= "drumsep" then
+            stage2 = executionBackendToken(info.stage2Runtime) or stage2
+        end
+        info.stage2Runtime = stage2
+        info.stage2DeviceName = stage2 == "cpu" and (info.cpuDeviceName or "CPU") or info.stage2DeviceName
+    end
+    if info.observedBackend == "cpu" then
+        info.devName = info.cpuDeviceName or "CPU"
+    end
+    info.runtimeSelected = info.observedBackend or info.runtimeSelected
+    if tostring(info.runtimeSelected or ""):lower() ~= "cpu"
+        and tostring(info.stage2Runtime or ""):lower() ~= "cpu"
+        and tostring(info.effectiveDevice or ""):lower() ~= "cpu"
+        and tostring(info.gpuCapable or ""):lower() == "yes"
+        and (not info.devName or info.devName == "" or info.devName == "CPU")
+        and info.runtimeDeviceNames and info.runtimeDeviceNames ~= "" then
+        local idxStr = tostring(info.modelDevice or info.effectiveDevice or info.stage2Device or ""):match("cuda:(%d+)")
+        local targetIdx = (tonumber(idxStr) or 0) + 1
+        local list = {}
+        for part in tostring(info.runtimeDeviceNames):gmatch("[^|;]+") do
+            local trimmed = part:gsub("^%s+", ""):gsub("%s+$", "")
+            if trimmed ~= "" then list[#list + 1] = trimmed end
+        end
+        local chosen = list[targetIdx] or list[1]
+        if chosen and chosen ~= "" then
+            info.devName = chosen
+            if not info.stage2DeviceName or info.stage2DeviceName == "" then
+                info.stage2DeviceName = chosen
+            end
+        end
+    end
+    if (not info.devName or info.devName == "" or info.devName == "CPU")
+        and info.stage1DeviceName and info.stage1DeviceName ~= "" and info.stage1DeviceName:upper() ~= "CPU" then
+        local s1r = tostring(info.stage1Runtime or ""):lower()
+        if s1r == "rocm" or s1r == "cuda" or s1r == "directml" or s1r == "mps" or s1r:match("^cuda:%d+") then
+            info.devName = info.stage1DeviceName
+        end
+    end
     return info
 end
 
@@ -15255,16 +15894,22 @@ function refreshProgressRuntimeMetadataFromLogFile(force)
     local info = parseRuntimeMetadataFromLogFile(progressState.logFile, force and 0 or 400)
     progressState._deviceId = info.devId or progressState._deviceId
     progressState._deviceName = info.devName or progressState._deviceName
+    progressState._cpuDeviceName = info.cpuDeviceName or progressState._cpuDeviceName
     progressState._runtimeSelected = info.runtimeSelected or progressState._runtimeSelected
     progressState._normalizedDeviceRequest = info.normalizedRequest or progressState._normalizedDeviceRequest
     progressState._backendRuntime = info.backendRuntime or progressState._backendRuntime
+    progressState._previewRuntime = info.previewRuntime or progressState._previewRuntime
+    progressState._previewDeviceName = info.previewDeviceName or progressState._previewDeviceName
     progressState._effectiveDevice = info.effectiveDevice or progressState._effectiveDevice
     progressState._runtimeGpuCapable = info.gpuCapable or progressState._runtimeGpuCapable
     progressState._runtimeDeviceNames = info.runtimeDeviceNames or progressState._runtimeDeviceNames
     progressState._stage1Runtime = info.stage1Runtime or progressState._stage1Runtime
     progressState._stage1Device = info.stage1Device or progressState._stage1Device
+    progressState._stage1DeviceName = info.stage1DeviceName or progressState._stage1DeviceName
     progressState._stage2Runtime = info.stage2Runtime or progressState._stage2Runtime
     progressState._stage2Device = info.stage2Device or progressState._stage2Device
+    progressState._stage2DeviceName = info.stage2DeviceName or progressState._stage2DeviceName
+    progressState._stage2Status = info.stage2Status or progressState._stage2Status
     progressState._drumsepRuntimeSelectionPolicy = info.drumsepRuntimeSelectionPolicy or progressState._drumsepRuntimeSelectionPolicy
     progressState._drumsepSubprocessEnvProfile = info.drumsepSubprocessEnvProfile or progressState._drumsepSubprocessEnvProfile
     progressState._drumsepHelperDeviceArg = info.drumsepHelperDeviceArg or progressState._drumsepHelperDeviceArg
@@ -15272,6 +15917,7 @@ function refreshProgressRuntimeMetadataFromLogFile(force)
     progressState._drumsepSchedulerBackend = info.drumsepSchedulerBackend or progressState._drumsepSchedulerBackend
     progressState._drumsepSchedulerPolicy = info.drumsepSchedulerPolicy or progressState._drumsepSchedulerPolicy
     progressState._drumsepSchedulerUsesCpuFallback = info.drumsepSchedulerUsesCpuFallback or progressState._drumsepSchedulerUsesCpuFallback
+    progressState._observedModel = info.modelId or info.modelName or progressState._observedModel
     return true
 end
 
@@ -15291,7 +15937,7 @@ function activeDrumKitWorkflowTitle()
 end
 
 function activeDrumKitFolderSuffix()
-    if isExtractDrumKitWorkflowActive() then
+    if tostring(progressState.workflowSource or "") == DKS_WORKFLOW.SOURCE_EXTRACT then
         return trSafeValue("drum_kit_split_folder_suffix", "Kit Split")
     end
     return trSafeValue("direct_drum_kit_folder_suffix", "Direct Kit")
@@ -15311,15 +15957,23 @@ function activeProcessingRouteBadge()
     if isDrumKitWorkflowActive() then
         return trSafeValue("workflow_drumkit_short_label", "Direct Kit")
     end
-    return trSafeValue("route_badge_normal", "Normal STEMwerk")
+    return trSafeValue("route_badge_normal", "Stem Split")
 end
 
 function inferProgressStageIndex(stageText)
+    if UI_PROGRESS and type(UI_PROGRESS.inferDrumKitStageIndex) == "function" then
+        return UI_PROGRESS.inferDrumKitStageIndex(stageText)
+    end
     local lower = tostring(stageText or ""):lower()
-    if lower:find("stage 1", 1, true) or lower:find("extracting drums", 1, true) then
+    if lower:find("stage 1", 1, true)
+        or lower:find("extracting drums", 1, true)
+        or lower:find("demucs segments", 1, true)
+    then
         return 1
     end
-    if lower:find("stage 2", 1, true)
+    if (lower:find("stage 2", 1, true) and not lower:find("preparing kit split stage 2", 1, true))
+        or lower:find("drumsep batches", 1, true)
+        or lower:find("loading drum model", 1, true)
         or lower:find("queued for drumsep", 1, true)
         or lower:find("starting drum kit runtime", 1, true)
         or lower:find("splitting drum kit", 1, true)
@@ -15372,7 +16026,7 @@ function compactProgressDeviceToken(rawDevice, friendlyDetail)
     if lower == "mps" then return trSafeValue("device_mps_label", "Apple MPS") end
     if lower == "normal" then return trSafeValue("progress_runtime_normal", "normal runtime") end
     if lower == "drumsep" then return trSafeValue("progress_drumkit_engine", "Drum Kit") end
-    local friendly = tostring(friendlyDetail or "")
+    local friendly = hardwareDisplayLabel(friendlyDetail or "")
     if friendly ~= "" and not friendly:lower():match("^cuda:%d+") then
         return friendly
     end
@@ -15815,6 +16469,11 @@ function activeDrumsepCpuFallbackLabel()
         return trSafeValue("progress_drumsep_helper_cpu", "CPU")
     end
     if helperCpu or selectionPolicy == "fallback_cpu" or schedulerFallback == "yes" then
+        -- Auto on a computer without a usable card chooses the CPU; nothing falls back there.
+        if requested == "auto" and not (hasRuntimeSchedulerDeviceType("cuda") or hasRuntimeSchedulerDeviceType("rocm")
+            or hasRuntimeSchedulerDeviceType("directml") or hasRuntimeSchedulerDeviceType("mps")) then
+            return ""
+        end
         return trSafeValue("progress_drumsep_cpu_fallback", "CPU fallback")
     end
     return ""
@@ -15822,13 +16481,18 @@ end
 
 function buildDksFooterDeviceIntent(deviceDetail)
     local req = tostring(progressState._normalizedDeviceRequest or SETTINGS.device or "auto"):lower()
-    local runtimeSel = preferredRuntimeSelection(
-        progressState._runtimeSelected,
-        progressState._stage2Runtime,
-        progressState._stage1Runtime,
-        progressState._backendRuntime,
-        progressState._stage2Device or progressState._stage1Device
-    )
+    local dStage = progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage)
+    local runtimeSel = (dStage == 1 and progressState._stage1Runtime and progressState._stage1Runtime ~= "normal")
+        and progressState._stage1Runtime
+        or ((dStage == 2 and progressState._stage2Runtime and progressState._stage2Runtime ~= "drumsep")
+            and progressState._stage2Runtime
+            or preferredRuntimeSelection(
+                progressState._runtimeSelected,
+                progressState._stage2Runtime,
+                progressState._stage1Runtime,
+                progressState._backendRuntime,
+                progressState._stage2Device or progressState._stage1Device
+            ))
     local gpuCap = tostring(progressState._runtimeGpuCapable or ""):lower()
     local detail = tostring(deviceDetail or ""):lower()
 
@@ -15867,17 +16531,13 @@ end
 function buildProgressRouteSummary(deviceDetail)
     local helperLabel = activeDrumsepCpuFallbackLabel()
     if isExtractDrumKitWorkflowActive() then
-        local stageIdx = inferProgressStageIndex(progressState.stage)
-        local stageBadge = stageIdx == 1
-            and trSafeValue("progress_stage_label_1_of_2", "Stage 1/2")
-            or trSafeValue("progress_stage_label_2_of_2", "Stage 2/2")
         local routeSummary = trSafeValue("progress_dks_extract_route_summary", "Drums extract → Kit Split")
-        local routeLeft = activeProcessingRouteBadge() .. " · " .. stageBadge
+        local routeLeft = activeProcessingRouteBadge()
         local deviceIntent = buildDksFooterDeviceIntent(deviceDetail)
         if deviceIntent ~= "" then
             routeLeft = routeLeft .. " · " .. deviceIntent
         end
-        if helperLabel ~= "" then
+        if helperLabel ~= "" and helperLabel ~= deviceIntent then
             routeLeft = routeLeft .. " · " .. helperLabel
         end
         if deviceDetail and deviceDetail ~= "" then
@@ -15892,7 +16552,7 @@ function buildProgressRouteSummary(deviceDetail)
         if deviceIntent ~= "" then
             directSummary = directSummary .. " · " .. deviceIntent
         end
-        if helperLabel ~= "" then
+        if helperLabel ~= "" and helperLabel ~= deviceIntent then
             directSummary = directSummary .. " · " .. helperLabel
         end
         return directSummary, compactProgressDeviceToken(deviceDetail, deviceDetail)
@@ -15902,13 +16562,21 @@ end
 
 function deriveResolvedRuntimeFooter(footerDeviceDetail)
     local rawDetail = tostring(footerDeviceDetail or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    local rawDeviceName = progressState._deviceName
+    local activeStageIdx = progressState.plusRun
+        and UI_PROGRESS.inferPlusStageIndex(progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent)
+        or (progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage))
+    local rawDeviceName = (activeStageIdx == 1 and progressState._stage1DeviceName)
+        or (activeStageIdx == 2 and progressState._stage2DeviceName)
+        or progressState._deviceName
     if rawDeviceName then
         rawDeviceName = tostring(rawDeviceName):gsub("^%s+", ""):gsub("%s+$", "")
     end
     if not isDrumKitWorkflowActive() then
+        local activeRt = (activeStageIdx == 1 and progressState._stage1Runtime)
+            or (activeStageIdx == 2 and progressState._stage2Runtime)
+            or progressState._runtimeSelected
         return formatUserFacingProcessingDeviceLabel(
-            progressState._runtimeSelected,
+            activeRt,
             progressState._backendRuntime,
             rawDetail,
             rawDeviceName,
@@ -15916,16 +16584,20 @@ function deriveResolvedRuntimeFooter(footerDeviceDetail)
         )
     end
     local req = tostring(progressState._normalizedDeviceRequest or SETTINGS.device or "auto"):lower()
-    local runtimeSel = preferredRuntimeSelection(
-        progressState._runtimeSelected,
-        progressState._stage2Runtime,
-        progressState._stage1Runtime,
-        progressState._backendRuntime,
-        progressState._stage2Device or progressState._stage1Device
-    )
+    local runtimeSel = (activeStageIdx == 1 and progressState._stage1Runtime and progressState._stage1Runtime ~= "normal")
+        and progressState._stage1Runtime
+        or ((activeStageIdx == 2 and progressState._stage2Runtime and progressState._stage2Runtime ~= "drumsep")
+            and progressState._stage2Runtime
+            or preferredRuntimeSelection(
+                progressState._runtimeSelected,
+                progressState._stage2Runtime,
+                progressState._stage1Runtime,
+                progressState._backendRuntime,
+                progressState._stage2Device or progressState._stage1Device
+            ))
     local gpuCap = tostring(progressState._runtimeGpuCapable or ""):lower()
-    local deviceName = progressState._deviceName
-    if (not deviceName or deviceName == "") and progressState._runtimeDeviceNames and progressState._runtimeDeviceNames ~= "" then
+    local deviceName = rawDeviceName
+    if (not deviceName or deviceName == "") and runtimeSel ~= "cpu" and progressState._runtimeDeviceNames and progressState._runtimeDeviceNames ~= "" then
         deviceName = tostring(progressState._runtimeDeviceNames):match("([^,;]+)")
     end
     if deviceName then
@@ -15943,51 +16615,28 @@ function deriveResolvedRuntimeFooter(footerDeviceDetail)
 end
 
 function deriveMultiTrackRuntimeFooter(job)
-    local jobStage = job and tostring(job.stage or "") or ""
-    local footerDeviceDetail = jobStage:match("%[([^%]]+)%]") or ""
-    local compactDetail = compactProgressDeviceToken(footerDeviceDetail, footerDeviceDetail)
-    local backend = tostring((multiTrackQueue and multiTrackQueue.schedulerPolicyBackend) or ""):lower()
-    local predictedDrumsepBackend = tostring((multiTrackQueue and multiTrackQueue.drumsepSchedulerBackend) or ""):lower()
-    local requestedDevice = tostring(effectiveRunDevice() or ""):lower()
-    local runtimeConfirmed = (job and job.runtimeMetadataConfirmed)
-        or (multiTrackQueue and multiTrackQueue.runtimeMetadataConfirmed)
-    if requestedDevice == "auto" and predictedDrumsepBackend ~= "" and not runtimeConfirmed then
-        if predictedDrumsepBackend == "cpu" then
-            return trSafeValue("footer_device_auto_cpu_intent", "Auto [CPU]")
-        end
-        return trSafeValue("footer_device_auto_gpu_intent", "Auto [GPU]")
+    if not job then return "", "" end
+    local stage
+    if job.workflowSource == "dks_extract" then
+        stage = job.stageIndex or UI_PROGRESS.inferDrumKitStageIndex(job.rawStage or job.stage, job.counter)
+    elseif job.workflowMode == "vocal_dereverb" then
+        stage = job.stageIndex or UI_PROGRESS.inferPlusStageIndex(job.workflowMode, job.rawStage or job.stage, job.rawPercent)
     end
-    local runtimeSel = preferredRuntimeSelection(
-        job and job.runtimeSelected,
-        multiTrackQueue and multiTrackQueue.runtimeSelected,
-        job and job.backendRuntime,
-        multiTrackQueue and multiTrackQueue.backendRuntime,
-        job and (job.drumsepHelperDeviceArg or job.effectiveDevice)
-            or (multiTrackQueue and (multiTrackQueue.drumsepHelperDeviceArg or multiTrackQueue.effectiveDevice))
-            or footerDeviceDetail
-    )
-
-    local preferred = formatUserFacingProcessingDeviceLabel(
-        runtimeSel,
-        job and job.drumsepHelperDeviceArg,
-        multiTrackQueue and multiTrackQueue.drumsepHelperDeviceArg,
-        job and job.effectiveDevice,
-        multiTrackQueue and multiTrackQueue.effectiveDevice,
-        compactDetail,
-        progressState._deviceName
-    )
-    if preferred ~= "" then
-        return preferred
+    local backend, deviceName = job.runtimeSelected or job.previewRuntime, job.deviceName or job.previewDeviceName
+    if stage == 1 then
+        backend, deviceName = job.stage1Runtime, job.stage1DeviceName
+    elseif stage == 2 then
+        backend, deviceName = job.stage2Runtime, job.stage2DeviceName
     end
-
-    return formatUserFacingProcessingDeviceLabel(
-        predictedDrumsepBackend,
-        runtimeSel,
-        requestedDevice,
-        compactDetail,
-        progressState._deviceName,
-        backend
-    )
+    return UI_PROGRESS.formatProcessingHardwareSummary({
+        runtimeSelected = backend,
+        deviceName = deviceName,
+        cpuDeviceName = job.cpuDeviceName,
+        cpuLabel = trSafeValue("footer_device_cpu_label", "CPU"),
+        sanitizeMethodFn = sanitizeUserFacingMethodLabel,
+        resolveDeviceFn = resolveResultDeviceName,
+        formatHardwareNameFn = hardwareDisplayLabel,
+    })
 end
 
 function setWorkflowContextForRun(runOptions)
@@ -15995,12 +16644,18 @@ function setWorkflowContextForRun(runOptions)
     progressState.workflowMode = tostring(runOptions.workflowMode or "")
     progressState.workflowSource = tostring(runOptions.workflowSource or "")
     progressState.requestedStage2Model = tostring(runOptions.requestedStage2Model or "")
+    progressState.plusRun = DEREVERB_WORKFLOW.plusSpec(progressState.workflowMode) and runOptions or nil
 end
 
 UI_PROGRESS.configure({
     progressState               = progressState,
     getProcessingWindowTitle    = getProcessingWindowTitle,
     warnMissingJsWindowStyleApi = warnMissingJsWindowStyleApi,
+    models                      = MODELS,
+    dksModel                    = DKS_WORKFLOW.DIRECT_DKS_MODEL,
+    plusSpecFn                  = DEREVERB_WORKFLOW.plusSpec,
+    plusModelDetails            = MAIN_CONTEXT.PLUS_MODEL_DETAILS,
+    truncateUtf8ToWidth         = UI_DRAW.truncateUtf8ToWidth,
 })
 
 function getProcessingWindowGeometry()
@@ -16029,6 +16684,7 @@ function ensureProcessingWindowOpen()
     progressState.nextFrameAt = 0
     progressState.nextPollAt = 0
     progressState.doneDetected = false
+    progressState.cancelRect, progressState.tickWasMouseDown = nil, nil
 end
 
 function showProcessingPlaceholderWindow(stage)
@@ -16135,31 +16791,69 @@ multiTrackQueue = {
     nextPollAt = 0,
 }
 
-function updateMultiTrackJobRuntimeMetadata(job)
-    if not job or not job.logFile or job.logFile == "" then return end
-    local info = parseRuntimeMetadataFromLogFile(job.logFile, 400)
-    local observed = preferredRuntimeSelection(
-        info.runtimeSelected,
-        info.backendRuntime,
-        info.directDemixDevice,
-        info.drumsepHelperDeviceArg,
-        info.effectiveDevice
-    )
-    if observed == "" then return end
+function resetMultiTrackRuntimeMetadata(queue)
+    queue.runtimeSelected = nil
+    queue.backendRuntime = nil
+    queue.effectiveDevice = nil
+    queue.drumsepHelperDeviceArg = nil
+    queue.runtimeMetadataConfirmed = nil
+    queue.deviceName = nil
+    queue.cpuDeviceName = nil
+    queue.stage1Runtime = nil
+    queue.stage1DeviceName = nil
+    queue.stage2Runtime = nil
+    queue.stage2DeviceName = nil
+    queue.stage2Status = nil
+end
 
-    job.runtimeMetadataConfirmed = true
-    job.runtimeSelected = observed
-    job.backendRuntime = info.backendRuntime ~= "" and info.backendRuntime or observed
-    job.effectiveDevice = info.directDemixDevice ~= "" and info.directDemixDevice
-        or (info.effectiveDevice ~= "" and info.effectiveDevice or info.drumsepHelperDeviceArg)
-    job.drumsepHelperDeviceArg = info.drumsepHelperDeviceArg
-    job.deviceName = info.devName or job.deviceName
-    multiTrackQueue.runtimeSelected = job.runtimeSelected
-    multiTrackQueue.backendRuntime = job.backendRuntime
-    multiTrackQueue.effectiveDevice = job.effectiveDevice
-    multiTrackQueue.drumsepHelperDeviceArg = job.drumsepHelperDeviceArg
-    multiTrackQueue.deviceName = job.deviceName
-    multiTrackQueue.runtimeMetadataConfirmed = true
+function updateMultiTrackJobRuntimeMetadata(job, finished)
+    if not job or not job.logFile or job.logFile == "" then return end
+    local info = parseRuntimeMetadataFromLogFile(job.logFile, finished and 0 or 400)
+    job.runtimeMetadataConfirmed = info.observedBackend ~= nil
+    job.runtimeSelected = info.observedBackend
+    job.previewRuntime, job.previewDeviceName = info.previewRuntime, info.previewDeviceName
+    job.backendRuntime = info.observedBackend
+    job.selectedBackend = info.selectedBackend
+    job.selectedDevice = info.effectiveDevice or info.drumsepHelperDeviceArg
+    job.effectiveDevice = info.observedBackend and (info.directDemixDevice or info.effectiveDevice
+        or (info.observedBackend == "cpu" and "cpu") or nil)
+    job.deviceName = info.observedBackend and info.devName
+    job.cpuDeviceName = info.cpuDeviceName
+    job.stage1Runtime = executionBackendToken(info.stage1Runtime)
+    job.stage1DeviceName = info.stage1DeviceName
+    local twoStage = job.workflowSource == "dks_extract" or job.workflowMode == "vocal_dereverb"
+    job.stage2Runtime = twoStage and executionBackendToken(info.stage2Runtime) or nil
+    job.stage2DeviceName = twoStage and info.stage2DeviceName or nil
+    job.stage2Status = twoStage and info.stage2Status or nil
+    job.observedModel = info.modelId or info.modelName or job.observedModel
+end
+
+function applyMultiTrackResultRuntime(data, queue)
+    local function common(field)
+        local requireEveryJob = field:match("^stage%d") ~= nil
+        local value
+        for _, job in ipairs(queue.jobs or {}) do
+            local current = job[field]
+            if current and current ~= "" then
+                if value and value ~= current then return nil end
+                value = current
+            elseif requireEveryJob then
+                return nil
+            end
+        end
+        return value
+    end
+    data.observedBackends = {}
+    for _, job in ipairs(queue.jobs or {}) do
+        for _, backend in pairs({ job.runtimeSelected, job.stage1Runtime, job.stage2Runtime }) do
+            data.observedBackends[backend] = true
+        end
+    end
+    for _, field in ipairs({ "runtimeSelected", "backendRuntime", "effectiveDevice", "deviceName",
+        "cpuDeviceName", "stage1Runtime", "stage1DeviceName", "stage2Runtime", "stage2DeviceName", "stage2Status" }) do
+        data[field] = common(field)
+    end
+    if data.stage2Runtime then data.stage2Status = nil end
 end
 
 -- Internal/dev-only parallel worker limiter (no UI yet).
@@ -16368,7 +17062,9 @@ function drawProgressWindow()
     local selectedStems = {}
     local runModel = effectiveRunModel()
     local runIs6Stem = (runModel == "htdemucs_6s")
-    for _, stem in ipairs(STEMS) do
+    local progressStems = progressState.plusRun and progressState.plusRun.entries
+        or (isDrumKitWorkflowActive() and DRUMKIT_STEMS or STEMS)
+    for _, stem in ipairs(progressStems) do
         if stem.selected and (not stem.sixStemOnly or runIs6Stem) then
             table.insert(selectedStems, stem)
         end
@@ -16379,21 +17075,6 @@ function drawProgressWindow()
     local barY = PS(102)
     local barW = w - (barX * 2)
     local barH = PS(24)
-
-    -- Model badge (align with progress bar at right side)
-    local modelText = runModel
-    gfx.setfont(1, "Arial", PS(11))
-    local modelW = gfx.measurestr(modelText) + PS(16)
-    local badgeX = barX + barW - modelW
-    local badgeY = barY + math.floor((barH - PS(18)) / 2)
-    local badgeH = PS(18)
-    local badgeRadius = getThemeRadius(PS, 8, math.floor(badgeH / 2))
-    local badgeBorderWeight = getThemeBorderWeight(PS, 1)
-    drawThemeSurfaceBox(badgeX, badgeY, modelW, badgeH, THEME.inputBg, THEME.border, 1, 1, badgeRadius, badgeBorderWeight, 0.55, "process")
-    gfx.set(THEME.accent[1], THEME.accent[2], THEME.accent[3], 1)
-    gfx.x = badgeX + PS(8)
-    gfx.y = badgeY + PS(2)
-    gfx.drawstr(modelText)
 
     -- Title / branding
     gfx.setfont(1, "Arial", PS(18), string.byte('b'))
@@ -16442,42 +17123,15 @@ function drawProgressWindow()
     local stemY = PS(63)
     local stemBoxSize = PS(14)
     gfx.setfont(1, "Arial", PS(11))
-    if drumKitMode then
-        local kitLabels = DKS_WORKFLOW.KIT_STEMS or {}
-        for _, stemLabel in ipairs(kitLabels) do
-            if utilityMode then
-                local ur, ug, ub = utilityProgressMutedColor()
-                gfx.set(ur, ug, ub, 1)
-            else
-                gfx.set((THEME.accent[1] or 0.5), (THEME.accent[2] or 0.5), (THEME.accent[3] or 0.5), 1)
-            end
-            gfx.rect(stemX, stemY, stemBoxSize, stemBoxSize, 1)
-            gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-            gfx.x = stemX + stemBoxSize + PS(6)
-            gfx.y = stemY + PS(1)
-            gfx.drawstr(stemLabel)
-            stemX = stemX + stemBoxSize + gfx.measurestr(stemLabel) + PS(20)
-        end
-    else
-        for _, stem in ipairs(STEMS) do
-            if stem.selected and (not stem.sixStemOnly or runIs6Stem) then
-                -- Stem marker box. REAPER Native keeps processing windows neutral.
-                if utilityMode then
-                    local ur, ug, ub = utilityProgressMutedColor()
-                    gfx.set(ur, ug, ub, 1)
-                else
-                    gfx.set(stem.color[1]/255, stem.color[2]/255, stem.color[3]/255, 1)
-                end
-                gfx.rect(stemX, stemY, stemBoxSize, stemBoxSize, 1)
-                -- Stem name
-                gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-                gfx.x = stemX + stemBoxSize + PS(6)
-                gfx.y = stemY + PS(1)
-                local stemLabel = getStemDisplayName(stem)
-                gfx.drawstr(stemLabel)
-                stemX = stemX + stemBoxSize + gfx.measurestr(stemLabel) + PS(20)
-            end
-        end
+    for _, stem in ipairs(selectedStems) do
+        gfx.set(stem.color[1]/255, stem.color[2]/255, stem.color[3]/255, 1)
+        gfx.rect(stemX, stemY, stemBoxSize, stemBoxSize, 1)
+        gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
+        gfx.x = stemX + stemBoxSize + PS(6)
+        gfx.y = stemY + PS(1)
+        local stemLabel = stem.labelKey and T(stem.labelKey) or getStemDisplayName(stem)
+        gfx.drawstr(stemLabel)
+        stemX = stemX + stemBoxSize + gfx.measurestr(stemLabel) + PS(20)
     end
 
     -- Progress bar background
@@ -16489,9 +17143,14 @@ function drawProgressWindow()
     gfx.rect(barX, barY, barW, barH, 0)
     drawLightSurfaceFinish(barX + 1, barY + 1, math.max(1, barW - 2), math.max(1, barH - 2), math.max(0, mainBarRadius - 1), "process", 1)
 
-    -- Progress bar fill. Native utility mode uses a single muted REAPER-ish
-    -- blue/green fill instead of the decorative stem gradient.
-    local fillWidth = math.floor(barW * progressState.percent / 100)
+    -- Progress bar fill. Only measured counter progress is determinate;
+    -- unmeasured initialization/Normal inference uses an indeterminate sweep.
+    local detPct = UI_PROGRESS.counterPercent(progressState.counter)
+    local fillWidth = 0
+    if detPct ~= nil then
+        fillWidth = math.floor(barW * detPct / 100)
+        if detPct > 0 then fillWidth = math.max(2, fillWidth) end
+    end
     if fillWidth > 0 and #selectedStems > 0 then
         if utilityMode then
             local ur, ug, ub = utilityProgressColor()
@@ -16515,6 +17174,23 @@ function drawProgressWindow()
                 gfx.rect(barX + x, barY + 1, 1, barH - 2, 1)
             end
         end
+    elseif detPct == nil and (progressState.running ~= false) then
+        local spanW = math.max(1, barW - 2)
+        local indW = math.max(PS(22), math.floor(spanW * 0.18))
+        local travel = math.max(1, spanW - indW)
+        local phase = ((uiNow() * 0.55) % 2)
+        local frac = (phase <= 1) and phase or (2 - phase)
+        local indX = barX + 1 + math.floor(travel * frac)
+        if utilityMode then
+            local ur, ug, ub = utilityProgressColor()
+            gfx.set(ur, ug, ub, 0.50)
+        elseif #selectedStems > 0 then
+            local sc = selectedStems[1].color
+            gfx.set(sc[1]/255, sc[2]/255, sc[3]/255, 0.45)
+        else
+            gfx.set(THEME.accent[1], THEME.accent[2], THEME.accent[3], 0.45)
+        end
+        gfx.rect(indX, barY + 2, indW, math.max(1, barH - 4), 1)
     end
 
     local function drawProgressText(text, x, y, alpha)
@@ -16535,9 +17211,16 @@ function drawProgressWindow()
         gfx.drawstr(text)
     end
 
-    -- Progress percentage in center of bar
+    -- Stage-local percentage when measured counter is active; indeterminate "…" otherwise.
     gfx.setfont(1, "Arial", PS(14), string.byte('b'))
-    local percentText = string.format("%d%%", progressState.percent)
+    local percentText = "…"
+    if detPct ~= nil then
+        if isExtractDrumKitWorkflowActive() or progressState.plusRun then
+            percentText = string.format("%d%%", detPct)
+        else
+            percentText = string.format(trSafeValue("progress_stage_pct", "Stage %d%%"), detPct)
+        end
+    end
     local tw = gfx.measurestr(percentText)
     local px = barX + (barW - tw) / 2
     local py = barY + (barH - PS(14)) / 2
@@ -16550,12 +17233,24 @@ function drawProgressWindow()
     elseif itemLen and itemLen > 0 then
         footerProcessedAudioDur = itemLen
     end
-    local footerRealtimeFactor = (footerProcessedAudioDur > 0 and footerElapsed > 0) and (footerProcessedAudioDur / footerElapsed) or 0
+    local footerRealtimeFactor = 0 -- Planned audio duration is not live throughput.
+    if progressState.plusRun and PLUS_QUEUE and (PLUS_QUEUE.completedJobs or 0) > 0
+        and (PLUS_QUEUE.successfulAudioDuration or 0) > 0 then
+        local qElapsed = math.max(1, os.time() - (PLUS_QUEUE.startedAt or progressState.startTime or os.time()))
+        footerRealtimeFactor = PLUS_QUEUE.successfulAudioDuration / qElapsed
+    end
     local footerDeviceDetail = (progressState.stage or ""):match("%[([^%]]+)%]") or nil
     footerDeviceDetail = deriveResolvedRuntimeFooter(footerDeviceDetail)
 
-    -- Stage text inside the main progress bar, like the multi-track job bars.
-    local stageDisplay = UI_PROGRESS.normalizeProgressStage(progressState.stage or (T("starting") or "Starting..."))
+    -- Stage text inside the main progress bar, clamped strictly left of centered percentText.
+    local stageInput = progressState.plusRun and (progressState.stage or (T("starting") or "Starting..."))
+        or (progressState.rawStage or progressState.stage or (T("starting") or "Starting..."))
+    local stageDisplay = UI_PROGRESS.normalizeProgressStage(stageInput, {
+        workflowSource = progressState.workflowSource,
+        stageIndex = progressState.stageIndex,
+        rawStage = progressState.rawStage,
+        counter = progressState.counter,
+    })
     local baseStageText = tostring(stageDisplay or "")
         :gsub("%s*%([^%)]*%)", "")
         :gsub("%s*%[[^%]]*%]", "")
@@ -16563,35 +17258,56 @@ function drawProgressWindow()
     local elapsedMins = math.floor(math.max(0, footerElapsed) / 60)
     local elapsedSecs = math.max(0, footerElapsed) % 60
     local elapsedText = string.format("%d:%02d", elapsedMins, elapsedSecs)
-    local stageStr = progressState.stage or ""
-    local barEta = stageStr:match("ETA%s+([%d]+:%s*%d+)")
-    if barEta then barEta = barEta:gsub("%s+", "") end
-    local richParts = { elapsedText }
-    if barEta and barEta ~= "" then
-        local etaLabel = T("eta_label") or "ETA:"
-        richParts[#richParts + 1] = tostring(etaLabel) .. " " .. tostring(barEta)
-    end
+    local loadingNoteActive = (progressState.counter == nil) and isModelLoadingStage(progressState.rawStage or progressState.stage)
     local inlineStageText = baseStageText
     if inlineStageText == "" then
         inlineStageText = T("processing_label") or "Processing"
     end
-    if #richParts > 0 then
-        inlineStageText = inlineStageText .. " (" .. table.concat(richParts, " | ") .. ")"
+    if loadingNoteActive then
+        inlineStageText = inlineStageText .. " (" .. elapsedText .. ")"
     end
-    -- Keep device/runtime detail in the footer; the bar label shares space with
-    -- the centered percentage and must stay compact.
     if inlineStageText ~= "" then
         gfx.setfont(1, "Arial", PS(11))
-        local stageTextW = math.max(PS(110), barW - PS(170))
-        local fittedStageText = fitTextToBox(inlineStageText, stageTextW, PS(11), PS(11))
+        local stageTextW = math.max(PS(60), px - (barX + PS(10)) - PS(8))
+        local fittedStageText = fitTextToBox(inlineStageText, stageTextW, PS(11), PS(9))
         drawProgressText(fittedStageText, barX + PS(10), barY + PS(4), 0.95)
     end
+
+    -- Active model label beneath the progress bar, right-aligned (F-1/model identity)
+    tooltipText, tooltipX, tooltipY = UI_PROGRESS.drawRightAlignedModelLabel({
+        info = UI_PROGRESS.resolveActiveModelInfo({
+            workflowMode = progressState.plusRun and progressState.plusRun.workflowMode or progressState.workflowMode,
+            workflowSource = progressState.workflowSource,
+            configuredModel = runModel,
+            requestedStage2Model = DKS_WORKFLOW.DIRECT_DKS_MODEL,
+            stageIndex = progressState.stageIndex,
+            rawStage = progressState.rawStage,
+            stage = progressState.stage,
+            counter = progressState.counter,
+            rawPercent = progressState.rawPercent or progressState.percent,
+            observedModel = progressState._observedModel,
+            done = progressState.running == false,
+            started = true,
+            trFn = trSafeValue,
+        }),
+        xRight = barX + barW,
+        y = barY + barH + PS(3),
+        maxW = barW,
+        fontSize = PS(10),
+        mx = mx,
+        my = my,
+        tooltipText = tooltipText,
+        tooltipX = tooltipX,
+        tooltipY = tooltipY,
+        tooltipPad = PS(10),
+        tooltipPadY = PS(15),
+    })
 
     -- === NERD TERMINAL TOGGLE BUTTON ===
     local nerdBtnW = PS(22)
     local nerdBtnH = PS(18)
     local nerdBtnX = PS(25)
-    local nerdBtnY = math.min(barY + barH + PS(8), h - PS(85))
+    local nerdBtnY = math.max(barY + barH + PS(18), math.min(barY + barH + PS(20), h - PS(85)))
     local nerdHover = mx >= nerdBtnX and mx <= nerdBtnX + nerdBtnW and my >= nerdBtnY and my <= nerdBtnY + nerdBtnH
 
     -- Draw nerd button (terminal icon: >_)
@@ -16623,7 +17339,33 @@ function drawProgressWindow()
         end
     end
 
-    if isModelLoadingStage(progressState.stage)
+    local activity = nil
+    if not loadingNoteActive then
+        activity = UI_PROGRESS.buildSingleActivityText({
+            counter = progressState.counter,
+            counterEta = progressState.counterEta,
+            elapsed = elapsedText,
+            stage = progressState.stage,
+            rawStage = progressState.rawStage,
+            rawPercent = progressState.rawPercent or progressState.percent,
+            plusRun = progressState.plusRun,
+            plusActivityText = DEREVERB_WORKFLOW.plusActivityText,
+            etaFormatter = function(sec)
+                return string.format("%d:%02d", math.floor(sec / 60), sec % 60)
+            end,
+        })
+    end
+    if activity then
+        local activityX = nerdBtnX + nerdBtnW + PS(8)
+        local dot = math.floor(uiNow() * 4) % 3
+        for i = 0, 2 do
+            gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], i == dot and 1 or 0.35)
+            gfx.circle(activityX + i * PS(5), nerdBtnY + nerdBtnH / 2, PS(1.4), 1, 1)
+        end
+        local textX = activityX + PS(17)
+        local label = fitTextToBox(activity, math.max(1, w - textX - PS(15)), PS(11), PS(9))
+        drawProgressText(label, textX, nerdBtnY + (nerdBtnH - gfx.texth) / 2, 1)
+    elseif loadingNoteActive
         and drawModelLoadNoteBox(
             nerdBtnX + nerdBtnW + PS(8),
             nerdBtnY,
@@ -16638,9 +17380,7 @@ function drawProgressWindow()
             tooltipX, tooltipY = mx + PS(10), my + PS(15)
     end
 
-    local footerSummaryActive = (not progressState.showTerminal) and (
-        footerRealtimeFactor > 0 or (footerDeviceDetail and footerDeviceDetail ~= "")
-    )
+    local footerSummaryActive = (not progressState.showTerminal)
     local previewStatusFontSize = PS(10)
     local previewStatusPadY = PS(10)
     gfx.setfont(1, "Arial", previewStatusFontSize)
@@ -16806,7 +17546,7 @@ function drawProgressWindow()
                 if lineY < displayY + displayH - PS(5) then
                     local line = progressState.terminalLines[i] or ""
                     -- Truncate long lines
-                    if #line > 80 then line = line:sub(1, 77) .. ".." end
+                    line = UI_DRAW.truncateUtf8Chars(line, 80, "..")
 
                     -- Color based on content
                     if line:match("error") or line:match("Error") or line:match("ERROR") then
@@ -16868,30 +17608,31 @@ function drawProgressWindow()
     end
 
     -- Bottom footer (aligned with the multi-track Processing footer)
-    local stageStr = progressState.stage or ""
-    local bottomEta = stageStr:match("ETA%s+([%d]+:%s*%d+)")
-    if bottomEta then bottomEta = bottomEta:gsub("%s+", "") end
     local deviceDetail = footerDeviceDetail
 
     local elapsed = footerElapsed
     local elapsedMins = math.floor(elapsed / 60)
     local elapsedSecs = elapsed % 60
     local etaText = ""
-    if bottomEta and bottomEta ~= "" then
-        local etaLabel = T("eta_label") or "ETA:"
-        etaText = " | " .. tostring(etaLabel) .. " " .. tostring(bottomEta)
+    if progressState.counterEta and progressState.counterEta > 0 then
+        local eSec = math.floor(progressState.counterEta)
+        etaText = string.format(" | %s %d:%02d", trSafeValue("progress_stage_eta", "Stage ETA:"), math.floor(eSec / 60), eSec % 60)
     end
 
-    local footerModel = effectiveRunModel()
-    local modelDisplay
-    if isDrumKitWorkflowActive() then
-        modelDisplay = (footerModel == "htdemucs_ft")
-            and (T("model_label_quality") or "Quality")
-            or ((footerModel == "htdemucs_6s") and trSafeValue("model_label_expanded", "Expanded") or trSafeValue("model_label_fast", "Fast"))
-    else
-        modelDisplay = (footerModel == "htdemucs_ft")
-            and (T("model_label_quality") or "Quality")
-            or ((footerModel == "htdemucs_6s") and (T("model_label_6stem") or "6-Stem") or (T("model_label_fast") or "Fast"))
+    local modelDisplay = progressState.plusRun and DEREVERB_WORKFLOW.plusRunTitle(progressState.plusRun, T)
+    if not modelDisplay then
+        local footerModel = effectiveRunModel()
+        if isDrumKitWorkflowActive() then
+            if isExtractDrumKitWorkflowActive() then
+                modelDisplay = trSafeValue("workflow_edks_label", "Kit Split")
+            else
+                modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit")
+            end
+        else
+            modelDisplay = (footerModel == "htdemucs_ft")
+                and (T("model_label_quality") or "Quality")
+                or ((footerModel == "htdemucs_6s") and (T("model_label_6stem") or "6-Stem") or (T("model_label_fast") or "Fast"))
+        end
     end
     local mtTime = T("mt_time") or "Time"
     local mtCancel = T("mt_cancel") or "ESC=cancel"
@@ -16933,52 +17674,79 @@ function drawProgressWindow()
 
     local summaryLeft = nil
     if (not progressState.showTerminal) and realtimeFactor > 0 then
-        local speedFmt = T("mt_footer_speed_line") or "Speed %.2fx realtime"
+        local speedFmt = trSafeValue("mt_footer_est_speed_line", "Est. speed %.2fx realtime")
         summaryLeft = string.format(speedFmt, realtimeFactor)
     end
-    local summaryRight = nil
-    if not progressState.showTerminal and isDrumKitWorkflowActive() then
-        summaryRight = deviceDetail
-    end
-    if isDrumKitWorkflowActive() then
-        local routeSummaryLeft, routeSummaryRight = buildProgressRouteSummary(deviceDetail)
-        if routeSummaryLeft and routeSummaryLeft ~= "" then
-            summaryLeft = routeSummaryLeft
+    local summaryRight, hwSummary, hwTooltip = nil, nil, nil
+    if not progressState.showTerminal then
+        local activeStageIdx = progressState.plusRun
+            and UI_PROGRESS.inferPlusStageIndex(progressState.plusRun.workflowMode, progressState.rawStage or progressState.stage, progressState.rawPercent or progressState.percent)
+            or (isExtractDrumKitWorkflowActive() and (progressState.stageIndex or inferProgressStageIndex(progressState.rawStage or progressState.stage)) or nil)
+        if UI_PROGRESS and type(UI_PROGRESS.formatProcessingHardwareSummary) == "function" then
+            hwSummary, hwTooltip = UI_PROGRESS.formatProcessingHardwareSummary({
+                stageIdx = activeStageIdx,
+                runtimeSelected = progressState._runtimeSelected or progressState._previewRuntime,
+                backendRuntime = progressState._backendRuntime,
+                effectiveDevice = progressState._effectiveDevice,
+                stage1Runtime = progressState._stage1Runtime,
+                stage2Runtime = progressState._stage2Runtime,
+                deviceName = progressState._deviceName or progressState._previewDeviceName,
+                stage1DeviceName = progressState._stage1DeviceName,
+                stage2DeviceName = progressState._stage2DeviceName,
+                cpuDeviceName = progressState._cpuDeviceName,
+                drumsepCpuFallback = isDrumKitWorkflowActive() and activeDrumsepCpuFallbackLabel() or "",
+                normalizedDeviceRequest = progressState._normalizedDeviceRequest,
+                footerDeviceDetail = deviceDetail,
+                sanitizeMethodFn = sanitizeUserFacingMethodLabel,
+                resolveDeviceFn = resolveResultDeviceName,
+                formatHardwareNameFn = hardwareDisplayLabel,
+                cpuLabel = trSafeValue("footer_device_cpu_label", "CPU"),
+            })
+        else
+            hwSummary = deviceDetail
         end
-        if routeSummaryRight and routeSummaryRight ~= "" then
-            summaryRight = routeSummaryRight
+        summaryRight = hwSummary
+        if isDrumKitWorkflowActive() then
+            local routeSummaryLeft, routeSummaryRight = buildProgressRouteSummary(deviceDetail)
+            if routeSummaryLeft and routeSummaryLeft ~= "" then
+                summaryLeft = routeSummaryLeft
+            end
+            if hwSummary and hwSummary ~= "" then
+                summaryRight = hwSummary
+            elseif routeSummaryRight and routeSummaryRight ~= "" then
+                summaryRight = routeSummaryRight
+            end
         end
     end
 
-    local statusFontSize = PS(10)
-    local statusPadX = PS(10)
-    local statusBlockPadY = PS(10)
-    local statusBlockAlpha = progressState.showTerminal and 0.8 or 0.96
-    local statusBlockBorderAlpha = progressState.showTerminal and 0.85 or 0.92
+    local statusFontSize = math.max(12, PS(11))
+    local statusPadX, statusBlockPadY = PS(10), PS(8)
+    local availableW = math.max(1, w - statusPadX * 2)
+    local gap = PS(12)
     gfx.setfont(1, "Arial", statusFontSize)
-    local statusLineH = gfx.texth
-    local hasSummaryFooter = (summaryLeft and summaryLeft ~= "") or (summaryRight and summaryRight ~= "")
-    local statusRowGap = hasSummaryFooter and PS(4) or 0
-    local statusBlockH = statusLineH * (hasSummaryFooter and 2 or 1) + statusBlockPadY * 2 + statusRowGap
+    local context = UI_DRAW.measureFooterRow(table.concat(leftParts, " | "), table.concat(rightParts, " | "), availableW, gap)
+    local summaryRightArg = (hwTooltip and hwTooltip ~= "" and summaryRight == hwSummary and summaryRight and summaryRight ~= "")
+        and { { text = summaryRight, tip = hwTooltip } }
+        or summaryRight
+    local execution = UI_DRAW.measureFooterRow(summaryLeft, summaryRightArg, availableW, gap)
+    local rowGap = execution.height > 0 and PS(3) or 0
+    local statusBlockH = context.height + execution.height + rowGap + statusBlockPadY * 2
     local statusBlockY = h - statusBlockH
-    local function setFooterTooltip(x, y, ww, hh, text)
-        if SETTINGS and SETTINGS.tooltips == false then return end
-        if not text or text == "" then return end
-        if mx >= x and mx <= x + ww and my >= y and my <= y + hh then
-            tooltipText = text
-            tooltipX, tooltipY = mx + PS(10), my + PS(15)
-        end
-    end
-    gfx.set(THEME.inputBg[1], THEME.inputBg[2], THEME.inputBg[3], statusBlockAlpha)
+    gfx.set(THEME.inputBg[1], THEME.inputBg[2], THEME.inputBg[3], 1)
     gfx.rect(0, statusBlockY, w, statusBlockH, 1)
-    gfx.set(THEME.border[1], THEME.border[2], THEME.border[3], statusBlockBorderAlpha)
+    gfx.set(THEME.border[1], THEME.border[2], THEME.border[3], 1)
     gfx.rect(0, statusBlockY, w, statusBlockH, 0)
+
+    gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
+    UI_DRAW.drawFooterRow(context, statusPadX, statusBlockY + statusBlockPadY, availableW)
+    tooltipText, tooltipX, tooltipY = UI_DRAW.drawFooterRow(execution, statusPadX, statusBlockY + statusBlockPadY + context.height + rowGap, availableW, tooltipText, tooltipX, tooltipY)
 
     -- Explicit cancel button in processing window (same behavior as ESC / window close).
     local cancelBtnH = PS(28)
     local cancelBtnW = math.max(PS(96), gfx.measurestr(cancelBtnText) + PS(26))
     local cancelBtnX = w - PS(12) - cancelBtnW
     local cancelBtnY = statusBlockY - cancelBtnH - PS(10)
+    progressState.cancelRect = {cancelBtnX, cancelBtnY, cancelBtnW, cancelBtnH}
     local cancelHover = mx >= cancelBtnX and mx <= cancelBtnX + cancelBtnW and my >= cancelBtnY and my <= cancelBtnY + cancelBtnH
     local cancelFill = cancelHover and {0.85, 0.24, 0.24} or {0.72, 0.20, 0.20}
     drawThemeSurfaceBox(cancelBtnX, cancelBtnY, cancelBtnW, cancelBtnH, cancelFill, THEME.border, 1, 0.98, getThemeRadius(PS, math.floor(cancelBtnH / 2), math.floor(cancelBtnH / 2)), getThemeBorderWeight(PS, 1), 0.35, "button")
@@ -16995,44 +17763,6 @@ function drawProgressWindow()
         if mouseDown and not progressState.wasMouseDown then
             cancelClicked = true
             progressState.cancelRequested = true
-        end
-    end
-
-    local availableW = w - statusPadX * 2
-    local splitGap = PS(16)
-    local leftW = math.max(PS(180), math.floor((availableW - splitGap) * 0.48))
-    local rightW = math.max(PS(180), availableW - leftW - splitGap)
-    local row1Y = statusBlockY + statusBlockPadY
-    local row2Y = row1Y + statusLineH + statusRowGap
-
-    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    local leftLabel, _ = fitTextToBox(table.concat(leftParts, " | "), leftW, statusFontSize, statusFontSize)
-    local rightLabel, rightTw = fitTextToBox(table.concat(rightParts, " | "), rightW, statusFontSize, statusFontSize)
-    gfx.x = statusPadX
-    gfx.y = row1Y
-    gfx.drawstr(leftLabel)
-    setFooterTooltip(statusPadX, row1Y, leftW, statusLineH, T("tooltip_footer_selected") or "Shows the current processing selection/time context.")
-    gfx.x = w - statusPadX - rightTw
-    gfx.y = row1Y
-    gfx.drawstr(rightLabel)
-    setFooterTooltip(w - statusPadX - rightW, row1Y, rightW, statusLineH, T("tooltip_footer_output") or "Shows current processing target and completion hint.")
-
-    if hasSummaryFooter then
-        local summaryFontSize = PS(9)
-        gfx.setfont(1, "Arial", summaryFontSize)
-        local summaryLeftLabel = fitTextToBox(summaryLeft or "", leftW, summaryFontSize, summaryFontSize)
-        local summaryRightLabel, summaryRightTw = fitTextToBox(summaryRight or "", rightW, summaryFontSize, summaryFontSize)
-        gfx.set(THEME.textHint[1], THEME.textHint[2], THEME.textHint[3], 0.78)
-        gfx.x = statusPadX
-        gfx.y = row2Y
-        gfx.drawstr(summaryLeftLabel)
-        setFooterTooltip(statusPadX, row2Y, leftW, statusLineH, T("tooltip_footer_location") or "Shows runtime details and progress summary.")
-        if summaryRight and summaryRight ~= "" then
-            gfx.set(THEME.textHint[1], THEME.textHint[2], THEME.textHint[3], 0.68)
-            gfx.x = w - statusPadX - summaryRightTw
-            gfx.y = row2Y
-            gfx.drawstr(summaryRightLabel)
-            setFooterTooltip(w - statusPadX - rightW, row2Y, rightW, statusLineH, T("tooltip_footer_location") or "Shows runtime details and progress summary.")
         end
     end
 
@@ -17079,12 +17809,48 @@ HELPERS = HELPERS or {}
 UI = UI or {}
 
 dofile(script_path .. "_internal/STEMwerk_Helpers.lua")
-HELPERS.configure({ makeDir = makeDir, adjustTrackLayout = UI_Window.adjustTrackLayout })
+HELPERS.configure({
+    makeDir = makeDir,
+    adjustTrackLayout = UI_Window.adjustTrackLayout,
+    isProjectStillOpen = function(project) return PROJECT_CONTEXT.isProjectStillOpen(reaper, project) end,
+})
+
+DEREVERB_IMPORT.configure({
+    rgbToReaperColor = rgbToReaperColor,
+    applyTrackColor = HELPERS.applyTrackColorIfEnabled,
+    applyItemColor = HELPERS.applyItemColorIfEnabled,
+    deferImportedPeakBuild = HELPERS.deferImportedPeakBuild,
+    stemOutputNames = function(item, stemName)
+        if not (item and reaper.ValidatePtr(item, "MediaItem*") and reaper.GetMediaItem_Track(item)) then
+            return nil
+        end
+        local trackName, sourceName = HELPERS.stemSourceNames(item)
+        return HELPERS.buildStemOutputNames(trackName, sourceName, stemName)
+    end,
+    validationToken = function()
+        return reaper.genGuid and reaper.genGuid():gsub("[{}]", "")
+    end,
+    dispatchValidation = function(cmd)
+        if OS == "Windows" then
+            return reaper.ExecProcess and reaper.ExecProcess(cmd, -2) ~= nil
+        end
+        -- Same background shell transport as the POSIX job launcher.
+        local ok = os.execute(cmd .. " </dev/null >/dev/null 2>&1 &")
+        return ok == true or ok == 0
+    end,
+})
 
 dofile(script_path .. "_internal/STEMwerk_Workflow.lua")
 WORKFLOW.configure({
+    captureSourceState = function(item, range) return captureSourceStateForStems(item, range) end,
+    applySourceState = function(item, take, state) return applySourceStateToStem(item, take, state) end,
+    onPlusRunFinished = function(status) onPlusRunFinished(status) end,
     progressState                 = progressState,
     normalizeProgressPercent      = UI_PROGRESS.normalizeMultiTrackProgress,
+    parseWorkCounter              = UI_PROGRESS.parseWorkCounter,
+    counterPercent                = UI_PROGRESS.counterPercent,
+    observeCounterEta             = UI_PROGRESS.observeCounterEta,
+    resolveStageIndex             = UI_PROGRESS.resolveStageIndex,
     GUI                           = GUI,
     T                             = T,
     showMessage                   = showMessage,
@@ -17096,6 +17862,17 @@ WORKFLOW.configure({
     getExtStateValue              = getExtStateValue,
     isAbsolutePath                = isAbsolutePath,
     quoteArg                      = quoteArg,
+    writeWindowsProcessLauncher   = SYSTEM.writeWindowsProcessLauncher,
+    endRunThatNeverStarted        = SYSTEM.endRunThatNeverStarted,
+    shellQuoteSingle              = shellQuoteSingle,
+    execProcess                   = execProcess,
+    directExecProcess             = function(cmd, timeout)
+        return SYSTEM.parseExecProcessResult(reaper.ExecProcess(cmd, timeout))
+    end,
+    validatorWindowsQuote         = function(value)
+        return quoteArg(value)
+    end,
+    validatorScript               = script_path .. "_internal/stemwerk_wav_validation.py",
     canRunPython                  = canRunPython,
     handleArtAdvance              = UI_Window.handleArtAdvance,
     updateTheme                   = updateTheme,
@@ -17103,12 +17880,15 @@ WORKFLOW.configure({
     rgbToReaperColor              = rgbToReaperColor,
     suppressStderr                = suppressStderr,
     cleanupTempWorkDir            = cleanupTempWorkDir,
+    discardCancelledRun           = function(dir) HELPERS.discardCancelledRun(dir, getTempDir(), PATH_SEP) end,
     drawProgressWindow            = drawProgressWindow,
+    cancelPressed                 = UI_PROGRESS.cancelPressed,
     refreshPythonPathFromExtState = refreshPythonPathFromExtState,
-    refreshRuntimeDevices         = refreshRuntimeDevices,
+    refreshRuntimeDevicesForRun   = DEVICE_RUNTIME.refreshRuntimeDevicesForRun,
     recordTimingEvent             = writeTimingEvent,
     effectiveRunDevice            = effectiveRunDevice,
     verifyProcessingAssetsReady   = verifyProcessingAssetsReady,
+    releaseActiveRunConfig        = function() ACTIVE_RUN_CONFIG = nil end,
     resolveStemSetForPaths        = resolveStemSetForPaths,
 })
 
@@ -17175,15 +17955,39 @@ explodeTakesFromItem = function(item, mode, skipUndo, nameBase)
         reaper.Undo_BeginBlock()
     end
 
+    local createdTracks = {}
+    local createdItems = {}
+    local function rollbackExplode()
+        for i = #createdItems, 1, -1 do
+            local ci = createdItems[i]
+            if ci and reaper.ValidatePtr(ci, "MediaItem*") then
+                local tr = reaper.GetMediaItem_Track(ci)
+                if tr and reaper.ValidatePtr(tr, "MediaTrack*") then
+                    reaper.DeleteTrackMediaItem(tr, ci)
+                end
+            end
+        end
+        for i = #createdTracks, 1, -1 do
+            local ct = createdTracks[i]
+            if ct and reaper.ValidatePtr(ct, "MediaTrack*") then
+                reaper.DeleteTrack(ct)
+            end
+        end
+        if not skipUndo then
+            reaper.Undo_EndBlock("STEMwerk: Explode takes failed", -1)
+        end
+        return 0
+    end
+
     local function extractStemNameFromTakeLabel(takeName)
         if not takeName or takeName == "" then return nil end
-        local stem = takeName:match("^Take%s+%d+/%d+:%s+.+%s%-%s+(.+)$")
+        local stem = takeName:match("^Take%s+%d+/%d+:%s+(.-)%s%-%s+.+$")
         return stem or takeName
     end
 
     local function extractBaseNameFromTakeLabel(takeName)
         if not takeName or takeName == "" then return nil end
-        return takeName:match("^Take%s+%d+/%d+:%s+(.+)%s%-%s+.+$")
+        return takeName:match("^Take%s+%d+/%d+:%s+.-%s%-%s+(.+)$")
     end
 
     local baseName = nameBase
@@ -17204,112 +18008,104 @@ explodeTakesFromItem = function(item, mode, skipUndo, nameBase)
         baseName = getItemDisplayNameForTakes(item)
     end
 
-    local function copyTakePlaybackState(srcTake, dstTake)
-        if not srcTake or not dstTake then return end
-        if not reaper.ValidatePtr(srcTake, "MediaItem_Take*") or not reaper.ValidatePtr(dstTake, "MediaItem_Take*") then return end
-
-        local playrate = tonumber(reaper.GetMediaItemTakeInfo_Value(srcTake, "D_PLAYRATE")) or 1.0
-        if playrate < 0.0001 then playrate = 1.0 end
-        local pitch = tonumber(reaper.GetMediaItemTakeInfo_Value(srcTake, "D_PITCH")) or 0.0
-        local preservePitch = tonumber(reaper.GetMediaItemTakeInfo_Value(srcTake, "B_PPITCH")) or 0
-        preservePitch = (preservePitch ~= 0) and 1 or 0
-        local startOffset = tonumber(reaper.GetMediaItemTakeInfo_Value(srcTake, "D_STARTOFFS")) or 0.0
-
-        reaper.SetMediaItemTakeInfo_Value(dstTake, "D_PLAYRATE", playrate)
-        reaper.SetMediaItemTakeInfo_Value(dstTake, "D_PITCH", pitch)
-        reaper.SetMediaItemTakeInfo_Value(dstTake, "B_PPITCH", preservePitch)
-        reaper.SetMediaItemTakeInfo_Value(dstTake, "D_STARTOFFS", startOffset)
-    end
-
     if mode == "explode_new_tracks" then
-        -- Insert tracks after the source track
-        local insertIdx = math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER"))
+        local trackState = SOURCE_STATE.captureTrack(reaper, track)
+        if trackState then
+            sourceFidelityNotes().add(trackState.limitations)
+        end
+        local insertIdx = sourceStemInsertIndex(track)
         for t = 0, takeCount - 1 do
             local take = reaper.GetTake(item, t)
-            if take then
-                local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
-                if not takeName or takeName == "" then takeName = "Take " .. tostring(t + 1) end
-                local takeColor = reaper.GetMediaItemTakeInfo_Value(take, "I_CUSTOMCOLOR")
+            if not take then return rollbackExplode() end
+            local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
+            if not takeName or takeName == "" then takeName = "Take " .. tostring(t + 1) end
+            local takeColor = reaper.GetMediaItemTakeInfo_Value(take, "I_CUSTOMCOLOR")
 
-                reaper.InsertTrackAtIndex(insertIdx, true)
-                local newTrack = reaper.GetTrack(0, insertIdx)
-                UI_Window.ensureTrackHeight(newTrack)
-                insertIdx = insertIdx + 1
-                if newTrack then
-                    reaper.GetSetMediaTrackInfo_String(newTrack, "P_NAME", takeName, true)
-                    if takeColor and takeColor ~= 0 then
-                        HELPERS.applyTrackColorIfEnabled(newTrack, takeColor)
-                    end
-
-                    local newItem = reaper.AddMediaItemToTrack(newTrack)
-                    if newItem then
-                        reaper.SetMediaItemInfo_Value(newItem, "D_POSITION", itemPos)
-                        reaper.SetMediaItemInfo_Value(newItem, "D_LENGTH", itemLen)
-
-                        local newTake = reaper.AddTakeToMediaItem(newItem)
-                        if newTake then
-                            reaper.SetMediaItemTake_Source(newTake, reaper.GetMediaItemTake_Source(take))
-                            copyTakePlaybackState(take, newTake)
-                            reaper.GetSetMediaItemTakeInfo_String(newTake, "P_NAME", takeName, true)
-                            if takeColor and takeColor ~= 0 then
-                                HELPERS.applyTakeColorIfEnabled(newTake, takeColor)
-                                HELPERS.applyItemColorIfEnabled(newItem, takeColor)
-                            end
-                            created = created + 1
-                        end
-                    end
-                end
+            reaper.InsertTrackAtIndex(insertIdx, true)
+            local newTrack = reaper.GetTrack(0, insertIdx)
+            if not newTrack then return rollbackExplode() end
+            createdTracks[#createdTracks + 1] = newTrack
+            UI_Window.ensureTrackHeight(newTrack)
+            insertIdx = insertIdx + 1
+            reaper.GetSetMediaTrackInfo_String(newTrack, "P_NAME", takeName, true)
+            if takeColor and takeColor ~= 0 then
+                HELPERS.applyTrackColorIfEnabled(newTrack, takeColor)
             end
+            if trackState then
+                local trackNotes, trackOk = SOURCE_STATE.applyToTrack(reaper, newTrack, trackState)
+                sourceFidelityNotes().add(trackNotes)
+                if trackOk == false then return rollbackExplode() end
+            end
+
+            local newItem = reaper.AddMediaItemToTrack(newTrack)
+            if not newItem then return rollbackExplode() end
+            createdItems[#createdItems + 1] = newItem
+            reaper.SetMediaItemInfo_Value(newItem, "D_POSITION", itemPos)
+            reaper.SetMediaItemInfo_Value(newItem, "D_LENGTH", itemLen)
+
+            local newTake = reaper.AddTakeToMediaItem(newItem)
+            if not newTake then return rollbackExplode() end
+            reaper.SetMediaItemTake_Source(newTake, reaper.GetMediaItemTake_Source(take))
+            reaper.GetSetMediaItemTakeInfo_String(newTake, "P_NAME", takeName, true)
+            local copiedOk, copyErr = SOURCE_STATE.copyExplodedItemAndTakeState(reaper, item, take, newItem, newTake)
+            if not copiedOk then
+                SW_LOG.logExecResult("explode_takes_failed", nil, tostring(copyErr))
+                return rollbackExplode()
+            end
+            if takeColor and takeColor ~= 0 then
+                HELPERS.applyTakeColorIfEnabled(newTake, takeColor)
+                HELPERS.applyItemColorIfEnabled(newItem, takeColor)
+            end
+            created = created + 1
         end
 
-        -- Remove the original multi-take item
+        if created ~= takeCount then return rollbackExplode() end
         reaper.DeleteTrackMediaItem(track, item)
 
     elseif mode == "explode_in_place" or mode == "explode_in_order" then
-        -- Collect original stem names so we can create a combined "Exploded A + B + C" label
         local explodedNames = {}
         local newTakes = {}
         local newItems = {}
         for t = 0, takeCount - 1 do
             local take = reaper.GetTake(item, t)
-            if take then
-                local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
-                if not takeName or takeName == "" then takeName = "Take " .. tostring(t + 1) end
-                local stemName = extractStemNameFromTakeLabel(takeName)
-                table.insert(explodedNames, stemName)
-                local takeColor = reaper.GetMediaItemTakeInfo_Value(take, "I_CUSTOMCOLOR")
+            if not take then return rollbackExplode() end
+            local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
+            if not takeName or takeName == "" then takeName = "Take " .. tostring(t + 1) end
+            local stemName = extractStemNameFromTakeLabel(takeName)
+            table.insert(explodedNames, stemName)
+            local takeColor = reaper.GetMediaItemTakeInfo_Value(take, "I_CUSTOMCOLOR")
 
-                local newItem = reaper.AddMediaItemToTrack(track)
-                if newItem then
-                    local pos = itemPos
-                    if mode == "explode_in_order" then
-                        -- Lay out sequentially in time, preserving take order
-                        pos = itemPos + (t * itemLen)
-                    end
-                    reaper.SetMediaItemInfo_Value(newItem, "D_POSITION", pos)
-                    reaper.SetMediaItemInfo_Value(newItem, "D_LENGTH", itemLen)
-
-                    local newTake = reaper.AddTakeToMediaItem(newItem)
-                    if newTake then
-                        reaper.SetMediaItemTake_Source(newTake, reaper.GetMediaItemTake_Source(take))
-                        copyTakePlaybackState(take, newTake)
-                        -- Use the original take name for each new take (temporary)
-                        reaper.GetSetMediaItemTakeInfo_String(newTake, "P_NAME", takeName, true)
-                        if takeColor and takeColor ~= 0 then
-                            HELPERS.applyTakeColorIfEnabled(newTake, takeColor)
-                            HELPERS.applyItemColorIfEnabled(newItem, takeColor)
-                        end
-                        table.insert(newTakes, newTake)
-                        table.insert(newItems, newItem)
-                        created = created + 1
-                    end
-                end
+            local newItem = reaper.AddMediaItemToTrack(track)
+            if not newItem then return rollbackExplode() end
+            createdItems[#createdItems + 1] = newItem
+            local pos = itemPos
+            if mode == "explode_in_order" then
+                pos = itemPos + (t * itemLen)
             end
+            reaper.SetMediaItemInfo_Value(newItem, "D_POSITION", pos)
+            reaper.SetMediaItemInfo_Value(newItem, "D_LENGTH", itemLen)
+
+            local newTake = reaper.AddTakeToMediaItem(newItem)
+            if not newTake then return rollbackExplode() end
+            reaper.SetMediaItemTake_Source(newTake, reaper.GetMediaItemTake_Source(take))
+            reaper.GetSetMediaItemTakeInfo_String(newTake, "P_NAME", takeName, true)
+            local copiedOk, copyErr = SOURCE_STATE.copyExplodedItemAndTakeState(reaper, item, take, newItem, newTake)
+            if not copiedOk then
+                SW_LOG.logExecResult("explode_takes_failed", nil, tostring(copyErr))
+                return rollbackExplode()
+            end
+            if takeColor and takeColor ~= 0 then
+                HELPERS.applyTakeColorIfEnabled(newTake, takeColor)
+                HELPERS.applyItemColorIfEnabled(newItem, takeColor)
+            end
+            table.insert(newTakes, newTake)
+            table.insert(newItems, newItem)
+            created = created + 1
         end
-        -- Name all created takes/items with a combined exploded label so Arrange shows it
+        if created ~= takeCount then return rollbackExplode() end
         if #newTakes > 0 and #explodedNames > 0 then
-        local combined = table.concat(explodedNames, " + ")
-        local combinedName = baseName .. " - Exploded " .. combined
+            local combined = table.concat(explodedNames, " + ")
+            local combinedName = baseName .. " - Exploded " .. combined
             for idx, nt in ipairs(newTakes) do
                 if reaper.GetSetMediaItemTakeInfo_String then
                     reaper.GetSetMediaItemTakeInfo_String(nt, "P_NAME", combinedName, true)
@@ -17326,7 +18122,6 @@ explodeTakesFromItem = function(item, mode, skipUndo, nameBase)
             reaper.UpdateArrange()
         end
 
-        -- Remove the original multi-take item
         reaper.DeleteTrackMediaItem(track, item)
     end
 
@@ -17337,30 +18132,206 @@ explodeTakesFromItem = function(item, mode, skipUndo, nameBase)
 end
 
 -- Create new tracks for each selected stem
-function createStemTracks(item, stemPaths, itemPos, itemLen, options)
-    local track = reaper.GetMediaItem_Track(item)
-    local trackIdx = math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER"))
-    local _, trackName = reaper.GetSetMediaTrackInfo_String(track, "P_NAME", "", false)
-    if trackName == "" then trackName = "Track " .. math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER")) end
+-- ---------------------------------------------------------------------------
+-- Stage H2b: source-state ownership for every importer. The separation input
+-- is the raw source section; all other audible item, take and source-track
+-- state is retained as editable REAPER state (see STEMwerk_Source_State.lua).
+-- Unsupported processing is collected and shown with the result.
+-- ---------------------------------------------------------------------------
+SOURCE_FIDELITY_NOTES = nil
 
+function sourceFidelityNotes()
+    if not SOURCE_FIDELITY_NOTES then SOURCE_FIDELITY_NOTES = SOURCE_STATE.newNotes() end
+    return SOURCE_FIDELITY_NOTES
+end
+
+function captureSourceStateForStems(item, range, renders)
+    if not (item and reaper.ValidatePtr(item, "MediaItem*")) then return nil end
+    local optRenders = {
+        playback = renders and renders.playback or false,
+        chanmode = renders and renders.chanmode or false,
+    }
     local take = reaper.GetActiveTake(item)
-    local sourceTrackName = trackName
-    local sourceItemName = trackName
-    if take then
-        local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
-        if takeName and takeName ~= "" then
-            sourceItemName = takeName:match("([^/\\]+)%.[^.]*$") or takeName
-        else
-            local source = reaper.GetMediaItemTake_Source(take)
-            if source then
-                local sourcePath = reaper.GetMediaSourceFileName(source, "")
-                if sourcePath and sourcePath ~= "" then
-                    sourceItemName = sourcePath:match("([^/\\]+)%.[^.]*$") or sourcePath
-                end
-            end
+    if take and not optRenders.chanmode then
+        local cm, srcCh = SOURCE_STATE.activeTakeChannelMode(reaper, take)
+        if cm ~= 0 or srcCh == 1 then
+            optRenders.chanmode = true
         end
     end
-    local sourcePlaybackState = GLUE_HELPERS.snapshotTakePlaybackState(take)
+    return SOURCE_STATE.captureItem(reaper, item, range, { renders = optRenders })
+end
+
+function applySourceStateToStem(stemItem, stemTake, sourceState)
+    if not sourceState then return end
+    local notes, restored = SOURCE_STATE.applyToStemItem(reaper, stemItem, stemTake, sourceState)
+    sourceFidelityNotes().add(notes)
+    return restored ~= false
+end
+
+function applySourceTrackStateToStemTrack(sourceTrack, stemTrack)
+    if not (sourceTrack and reaper.ValidatePtr(sourceTrack, "MediaTrack*")) then return end
+    local trackState = SOURCE_STATE.captureTrack(reaper, sourceTrack)
+    if not trackState then return end
+    sourceFidelityNotes().add(trackState.limitations)
+    local notes, restored = SOURCE_STATE.applyToTrack(reaper, stemTrack, trackState)
+    sourceFidelityNotes().add(notes)
+    return restored ~= false
+end
+
+function sourceStemInsertIndex(sourceTrack)
+    return (SOURCE_STATE.insertIndexForSource(reaper, sourceTrack))
+end
+
+-- Localized lines for the limitations collected during the last import.
+function sourceFidelityNoteLines()
+    local notes = SOURCE_FIDELITY_NOTES
+    SOURCE_FIDELITY_NOTES = nil
+    local lines = HELPERS.takeStorageNoteLines()
+    if not notes then return lines end
+    local keys = {
+        track_fx = "fidelity_track_fx",
+        track_sends = "fidelity_track_sends",
+        track_receives = "fidelity_track_receives",
+        track_hw_outputs = "fidelity_track_hw_outputs",
+        track_no_parent_send = "fidelity_track_no_parent_send",
+        track_automation_items = "fidelity_track_automation_items",
+        folder_track_delete_blocked = "fidelity_folder_track_delete_blocked",
+        range_starts_inside_fade_in = "fidelity_range_inside_fade",
+        range_ends_inside_fade_out = "fidelity_range_inside_fade",
+        stretch_markers_not_reproduced = "fidelity_stretch_markers",
+        envelope_curve_approximated = "fidelity_envelope_curve",
+        playback_state_length_mismatch = "fidelity_playback_mismatch",
+        playback_transform_retained = "fidelity_playback_transform",
+        take_envelopes_not_copied = "fidelity_envelopes_not_copied",
+        track_envelopes_not_copied = "fidelity_envelopes_not_copied",
+        channel_mode_rendered_unverified = "fidelity_channel_mode",
+    }
+    local seen = {}
+    for _, code in ipairs(notes.list) do
+        local key = keys[code] or "fidelity_generic"
+        if not seen[key] then
+            seen[key] = true
+            lines[#lines + 1] = HELPERS.noteLine(key)
+        end
+        SW_LOG.logExecResult("source_fidelity_note=" .. tostring(code), nil, "")
+    end
+    return lines
+end
+
+-- Active Take FX are not part of the separation input and take gain comes
+-- before them, so no retained-state path is correct (Stage H2b probe). Until
+-- the H3 render choice exists, extraction stops with a specific message.
+-- Plus input comes from the take AudioAccessor, which renders playrate,
+-- pitch and channel mode; everything else is retained state (Stage H2b).
+function buildPlusFidelity(run)
+    local item = run and run.sourceItem
+    if not (item and reaper.ValidatePtr(item, "MediaItem*")) then return nil end
+    local track = reaper.GetMediaItem_Track(item)
+    local state = run.sourceState or captureSourceStateForStems(item, { start = run.itemPos, len = run.itemLen },
+        { playback = true, chanmode = true })
+    if not state or state.take ~= reaper.GetActiveTake(item) or state.track ~= track
+        or (run.after and run.after.muteTrack and run.after.muteTrack ~= track)
+        or sourcePreparationIssue(state.take) then
+        return nil
+    end
+    return {
+        insertIndex = sourceStemInsertIndex(track),
+        applyTrack = function(stemTrack)
+            assert(applySourceTrackStateToStemTrack(track, stemTrack) ~= false, "restore stem track state failed")
+        end,
+        applyItem = function(stemItem, stemTake)
+            assert(applySourceStateToStem(stemItem, stemTake, state) ~= false, "restore stem take state failed")
+        end,
+    }
+end
+
+function buildDereverbFidelity(item, itemPos, itemLen)
+    if not (item and reaper.ValidatePtr(item, "MediaItem*")) then return nil end
+    local track = reaper.GetMediaItem_Track(item)
+    local state = captureSourceStateForStems(item, { start = itemPos, len = itemLen })
+    if not state or not state.take or sourcePreparationIssue(state.take) then
+        return nil
+    end
+    return {
+        insertIndex = sourceStemInsertIndex(track),
+        applyTrack = function(stemTrack)
+            assert(applySourceTrackStateToStemTrack(track, stemTrack) ~= false, "restore dereverb track state failed")
+        end,
+        applyItem = function(stemItem, stemTake)
+            assert(applySourceStateToStem(stemItem, stemTake, state) ~= false, "restore dereverb item state failed")
+        end,
+    }
+end
+
+-- Ask before processing when New Tracks cannot carry source-track routing
+-- or FX. Approval is scoped to the source track and the current run.
+SOURCE_TRACK_APPROVAL = {}
+function approveSourceTrackForStems(track)
+    if not track or SOURCE_TRACK_APPROVAL[track] then return true end
+    local state = SOURCE_STATE.captureTrack(reaper, track)
+    local warnings = {
+        track_fx = "fidelity_track_fx",
+        track_sends = "fidelity_track_sends",
+        track_receives = "fidelity_track_receives",
+        track_hw_outputs = "fidelity_track_hw_outputs",
+        track_automation_items = "fidelity_track_automation_items",
+    }
+    local lines = {}
+    for _, code in ipairs(state.limitations) do
+        local key = warnings[code]
+        if key then lines[#lines + 1] = T(key) end
+    end
+    if #lines > 0 then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = T("fidelity_continue")
+        if reaper.ShowMessageBox(table.concat(lines, "\n"), SCRIPT_NAME, 4) ~= 6 then return false end
+    end
+    SOURCE_TRACK_APPROVAL[track] = true
+    return true
+end
+
+function sourcePreparationIssue(take)
+    return SOURCE_STATE.sourcePreparationIssue(reaper, take)
+end
+
+-- Check selected sources before inserting tracks or applying After actions.
+function stemFilesAvailable(stemSet, paths)
+    local count = 0
+    for _, stem in ipairs(stemSet) do
+        local path = stem.selected and paths[normalizeStemPathKey(stem.name)]
+        if path then
+            if not fileExists(path) then return false end
+            count = count + 1
+        end
+    end
+    return count > 0
+end
+
+-- A destination item is published only after the source and retained
+-- properties have been attached. Rollback never touches pre-existing items.
+function addImportedStemItem(track, path, pos, len, name, state)
+    local item = reaper.AddMediaItemToTrack(track)
+    if not item then return nil end
+    local ok, err = pcall(function()
+        local take = assert(reaper.AddTakeToMediaItem(item), "add stem take failed")
+        local source = assert(reaper.PCM_Source_CreateFromFile(path), "open stem source failed")
+        reaper.SetMediaItemTake_Source(take, source)
+        assert(reaper.SetMediaItemInfo_Value(item, "D_POSITION", pos), "set stem position failed")
+        assert(reaper.SetMediaItemInfo_Value(item, "D_LENGTH", len), "set stem length failed")
+        reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", name, true)
+        assert(applySourceStateToStem(item, take, state) ~= false, "restore stem item state failed")
+    end)
+    if ok then return item end
+    reaper.DeleteTrackMediaItem(track, item)
+    SW_LOG.logExecResult("stem_import_failed", nil, tostring(err))
+    return nil
+end
+
+function createStemTracks(item, stemPaths, itemPos, itemLen, options)
+    local track = reaper.GetMediaItem_Track(item)
+    local trackIdx = sourceStemInsertIndex(track)
+    local sourceTrackName, sourceItemName = HELPERS.stemSourceNames(item)
+    local sourceState = captureSourceStateForStems(item, { start = itemPos, len = itemLen })
     local normalizedStemPaths = normalizeStemPathMap(stemPaths)
     local stemSet, drumKitOutput = resolveStemSetForPaths(normalizedStemPaths)
     if type(options) == "table" and options.stemSet then
@@ -17368,6 +18339,8 @@ function createStemTracks(item, stemPaths, itemPos, itemLen, options)
         drumKitOutput = stemSet == DRUMKIT_STEMS
     end
     local isExtractDrumKitImport = drumKitOutput and tostring(progressState.workflowSource or "") == DKS_WORKFLOW.SOURCE_EXTRACT
+
+    if not stemFilesAvailable(stemSet, normalizedStemPaths) then return 0 end
 
     reaper.Undo_BeginBlock()
 
@@ -17384,14 +18357,25 @@ function createStemTracks(item, stemPaths, itemPos, itemLen, options)
     local importedItems = {}
     local importedPaths = {}
 
+    local tracks = {}
+    local function rollback()
+        for i = #tracks, 1, -1 do reaper.DeleteTrack(tracks[i]) end
+        reaper.Undo_EndBlock("STEMwerk: Stem import failed", -1)
+        return 0
+    end
+
     local folderTrack = nil
     if SETTINGS.createFolder then
-        reaper.InsertTrackAtIndex(trackIdx, true)
+        reaper.InsertTrackAtIndex(trackIdx, false)
         folderTrack = reaper.GetTrack(0, trackIdx)
+        if not folderTrack then return rollback() end
+        tracks[#tracks + 1] = folderTrack
         reaper.GetSetMediaTrackInfo_String(folderTrack, "P_NAME", folderNames.folderBase .. " - " .. folderKind, true)
         reaper.SetMediaTrackInfo_Value(folderTrack, "I_FOLDERDEPTH", 1)
         HELPERS.applyTrackColorIfEnabled(folderTrack, rgbToReaperColor(180, 140, 200))
         UI_Window.ensureTrackHeight(folderTrack)
+        -- Folder output: source-track gain and pan act once on the stem sum.
+        if applySourceTrackStateToStemTrack(track, folderTrack) == false then return rollback() end
         trackIdx = trackIdx + 1
     end
 
@@ -17413,8 +18397,10 @@ function createStemTracks(item, stemPaths, itemPos, itemLen, options)
                 )
             end
             if stemPath then
-                reaper.InsertTrackAtIndex(trackIdx + importedCount, true)
+                reaper.InsertTrackAtIndex(trackIdx + importedCount, false)
                 local newTrack = reaper.GetTrack(0, trackIdx + importedCount)
+                if not newTrack then return rollback() end
+                tracks[#tracks + 1] = newTrack
                 UI_Window.ensureTrackHeight(newTrack)
 
                 local outputNames = HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, stem.name)
@@ -17422,15 +18408,11 @@ function createStemTracks(item, stemPaths, itemPos, itemLen, options)
 
                 local color = rgbToReaperColor(stem.color[1], stem.color[2], stem.color[3])
                 HELPERS.applyTrackColorIfEnabled(newTrack, color)
-
-                local newItem = reaper.AddMediaItemToTrack(newTrack)
-                reaper.SetMediaItemInfo_Value(newItem, "D_POSITION", itemPos)
-                reaper.SetMediaItemInfo_Value(newItem, "D_LENGTH", itemLen)
-
-                local newTake = reaper.AddTakeToMediaItem(newItem)
-                reaper.SetMediaItemTake_Source(newTake, reaper.PCM_Source_CreateFromFile(stemPath))
-                reaper.GetSetMediaItemTakeInfo_String(newTake, "P_NAME", outputNames.takeName, true)
-                GLUE_HELPERS.applyTakePlaybackState(newTake, sourcePlaybackState, itemLen)
+                if not folderTrack and applySourceTrackStateToStemTrack(track, newTrack) == false then
+                    return rollback()
+                end
+                local newItem = addImportedStemItem(newTrack, stemPath, itemPos, itemLen, outputNames.takeName, sourceState)
+                if not newItem then return rollback() end
                 HELPERS.applyItemColorIfEnabled(newItem, color)
 
                 importedItems[#importedItems + 1] = newItem
@@ -17448,87 +18430,33 @@ function createStemTracks(item, stemPaths, itemPos, itemLen, options)
         reaper.SetMediaTrackInfo_Value(reaper.GetTrack(0, trackIdx + importedCount - 1), "I_FOLDERDEPTH", -1)
     end
 
+    progressState._folderDeleteBlocked = false
     if SETTINGS.deleteOriginalTrack then
-        reaper.DeleteTrack(track)
+        local isBoundary, depth = SOURCE_STATE.isFolderBoundaryTrack(reaper, track)
+        if isBoundary then
+            reaper.SetMediaItemInfo_Value(item, "B_MUTE", 1)
+            sourceFidelityNotes().add({ "folder_track_delete_blocked" })
+            SW_LOG.logExecResult("folder_track_delete_blocked", nil, "single_depth=" .. tostring(depth))
+            progressState._folderDeleteBlocked = true
+        else
+            reaper.DeleteTrack(track)
+        end
     elseif SETTINGS.muteOriginalTrack then
         reaper.SetMediaTrackInfo_Value(track, "B_MUTE", 1)
     elseif SETTINGS.deleteOriginal then
         reaper.DeleteTrackMediaItem(track, item)
     elseif SETTINGS.muteOriginal then
         reaper.SetMediaItemInfo_Value(item, "B_MUTE", 1)
-    elseif SETTINGS.muteSelection then
-        -- Mute only the selection portion by splitting and muting that part
-        -- Use the ORIGINAL time selection (stored when separation started), not current selection
+    elseif SETTINGS.muteSelection or SETTINGS.deleteSelection then
         local selStart, selEnd = timeSelectionStart, timeSelectionEnd
-        -- Fallback to current selection if no stored selection (shouldn't happen, but safety)
-        if selEnd <= selStart then
-            selStart, selEnd = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
-        end
-        local origItemPos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
-        local origItemEnd = origItemPos + reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
-
-        -- Check if there's a valid time selection overlapping the item
-        if selEnd > selStart and selStart < origItemEnd and selEnd > origItemPos then
-            -- Clamp selection to item bounds
-            local muteStart = math.max(selStart, origItemPos)
-            local muteEnd = math.min(selEnd, origItemEnd)
-
-            -- Split at selection start (if inside item)
-            local middleItem = item
-            if muteStart > origItemPos then
-                middleItem = reaper.SplitMediaItem(item, muteStart)
-            end
-
-            -- Split at selection end (if inside remaining item)
-            if middleItem then
-                local midPos = reaper.GetMediaItemInfo_Value(middleItem, "D_POSITION")
-                local midEnd = midPos + reaper.GetMediaItemInfo_Value(middleItem, "D_LENGTH")
-                if muteEnd < midEnd then
-                    reaper.SplitMediaItem(middleItem, muteEnd)
-                end
-                -- Mute the middle section
-                reaper.SetMediaItemInfo_Value(middleItem, "B_MUTE", 1)
-            end
+        if selEnd <= selStart then selStart, selEnd = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false) end
+        local pos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
+        local finish = pos + reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+        if selEnd <= selStart or selEnd <= pos or selStart >= finish then selStart, selEnd = pos, finish end
+        if SETTINGS.muteSelection then
+            muteSelectionInItemsFromList({ item }, selStart, selEnd)
         else
-            -- No valid selection, mute entire item
-            reaper.SetMediaItemInfo_Value(item, "B_MUTE", 1)
-        end
-    elseif SETTINGS.deleteSelection then
-        -- Delete only the selection portion by splitting and deleting that part
-        -- Use the ORIGINAL time selection (stored when separation started), not current selection
-        local selStart, selEnd = timeSelectionStart, timeSelectionEnd
-        -- Fallback to current selection if no stored selection (shouldn't happen, but safety)
-        if selEnd <= selStart then
-            selStart, selEnd = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
-        end
-        local origItemPos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
-        local origItemEnd = origItemPos + reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
-
-        -- Check if there's a valid time selection overlapping the item
-        if selEnd > selStart and selStart < origItemEnd and selEnd > origItemPos then
-            -- Clamp selection to item bounds
-            local delStart = math.max(selStart, origItemPos)
-            local delEnd = math.min(selEnd, origItemEnd)
-
-            -- Split at selection start (if inside item)
-            local middleItem = item
-            if delStart > origItemPos then
-                middleItem = reaper.SplitMediaItem(item, delStart)
-            end
-
-            -- Split at selection end (if inside remaining item)
-            if middleItem then
-                local midPos = reaper.GetMediaItemInfo_Value(middleItem, "D_POSITION")
-                local midEnd = midPos + reaper.GetMediaItemInfo_Value(middleItem, "D_LENGTH")
-                if delEnd < midEnd then
-                    reaper.SplitMediaItem(middleItem, delEnd)
-                end
-                -- Delete the middle section
-                reaper.DeleteTrackMediaItem(track, middleItem)
-            end
-        else
-            -- No valid selection, delete entire item
-            reaper.DeleteTrackMediaItem(track, item)
+            deleteSelectionInItemsFromList({ item }, selStart, selEnd)
         end
     end
     -- If none of the above, leave item as-is
@@ -17665,69 +18593,63 @@ function getItemsInTimeRangeAuto(startTime, endTime, sourceTrack)
     return getItemsInTimeRange(startTime, endTime, false)
 end
 
-function muteSelectionInItemsFromList(items, startTime, endTime)
-    for _, item in ipairs(items) do
-        local track = reaper.GetMediaItem_Track(item)
-        local origItemPos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
-        local origItemEnd = origItemPos + reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
-        local muteStart = math.max(startTime, origItemPos)
-        local muteEnd = math.min(endTime, origItemEnd)
-
-        local middleItem = item
-        if muteStart > origItemPos then
-            middleItem = reaper.SplitMediaItem(item, muteStart)
-        end
-        if middleItem then
-            local midEnd = reaper.GetMediaItemInfo_Value(middleItem, "D_POSITION") + reaper.GetMediaItemInfo_Value(middleItem, "D_LENGTH")
-            if muteEnd < midEnd then
-                reaper.SplitMediaItem(middleItem, muteEnd)
-            end
-            reaper.SetMediaItemInfo_Value(middleItem, "B_MUTE", 1)
-        end
+-- Split only the affected interval and retain the original item's outer fades.
+function splitSourceSelection(item, startTime, endTime)
+    if not reaper.ValidatePtr(item, "MediaItem*") then return nil end
+    local pos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
+    local finish = pos + reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+    local start, stop = math.max(pos, startTime), math.min(finish, endTime)
+    if stop <= start then return nil end
+    if start == pos and stop == finish then return item end
+    local ok, original = reaper.GetItemStateChunk(item, "", false)
+    if not ok then return nil end
+    local middle = item
+    if start > pos then
+        middle = reaper.SplitMediaItem(item, start)
+        if not middle then return nil end
+        reaper.SetMediaItemInfo_Value(item, "D_FADEOUTLEN", 0)
+        reaper.SetMediaItemInfo_Value(item, "D_FADEOUTLEN_AUTO", -1)
     end
-    return #items
+    if stop < finish then
+        local right = reaper.SplitMediaItem(middle, stop)
+        if not right then
+            if middle ~= item then reaper.DeleteTrackMediaItem(reaper.GetMediaItem_Track(item), middle) end
+            if not reaper.SetItemStateChunk(item, original, false) then
+                SW_LOG.logExecResult("source_split_rollback_failed", nil, "")
+            end
+            return nil
+        end
+        reaper.SetMediaItemInfo_Value(right, "D_FADEINLEN", 0)
+        reaper.SetMediaItemInfo_Value(right, "D_FADEINLEN_AUTO", -1)
+    end
+    return middle
+end
+
+function muteSelectionInItemsFromList(items, startTime, endTime)
+    local count = 0
+    for _, item in ipairs(items) do
+        local middle = splitSourceSelection(item, startTime, endTime)
+        if middle and reaper.SetMediaItemInfo_Value(middle, "B_MUTE", 1) then count = count + 1 end
+    end
+    return count
 end
 
 -- Mute the selection portion of items within a time range (selected-only by default via auto helper at call site)
 function muteSelectionInItems(startTime, endTime)
-    local items = getItemsInTimeRange(startTime, endTime, true)  -- legacy behavior
+    local items = getItemsInTimeRange(startTime, endTime, true)
     return muteSelectionInItemsFromList(items, startTime, endTime)
 end
 
 function deleteSelectionInItemsFromList(items, startTime, endTime)
-    -- Process in reverse order to avoid index shifting issues
+    local count = 0
     for i = #items, 1, -1 do
-        local item = items[i]
-        local track = reaper.GetMediaItem_Track(item)
-        local origItemPos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
-        local origItemEnd = origItemPos + reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
-        local delStart = math.max(startTime, origItemPos)
-        local delEnd = math.min(endTime, origItemEnd)
-
-        local middleItem = item
-        if delStart > origItemPos then
-            middleItem = reaper.SplitMediaItem(item, delStart)
-        end
-        if middleItem then
-            local midEnd = reaper.GetMediaItemInfo_Value(middleItem, "D_POSITION") + reaper.GetMediaItemInfo_Value(middleItem, "D_LENGTH")
-            if delEnd < midEnd then
-                reaper.SplitMediaItem(middleItem, delEnd)
-            end
-            reaper.DeleteTrackMediaItem(track, middleItem)
-        end
+        local middle = splitSourceSelection(items[i], startTime, endTime)
+        if middle and reaper.DeleteTrackMediaItem(reaper.GetMediaItem_Track(middle), middle) then count = count + 1 end
     end
-    return #items
+    return count
 end
 
--- Delete the selection portion of selected items within a time range (legacy default)
-function deleteSelectionInItems(startTime, endTime)
-    local items = getItemsInTimeRange(startTime, endTime, true)  -- legacy behavior
-    return deleteSelectionInItemsFromList(items, startTime, endTime)
-end
-
--- Create new tracks for stems from time selection (no original item)
 function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, itemsOverride, useItemNameForTrack, preferredInsertIndex, options)
-    reaper.Undo_BeginBlock()
     lastNoAudibleOverlap = false
     local normalizedStemPaths = normalizeStemPathMap(stemPaths)
     local stemSet, drumKitOutput = resolveStemSetForPaths(normalizedStemPaths)
@@ -17735,8 +18657,22 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
         stemSet = options.stemSet
         drumKitOutput = stemSet == DRUMKIT_STEMS
     end
+    if not stemFilesAvailable(stemSet, normalizedStemPaths) then return 0, 0 end
+    reaper.Undo_BeginBlock()
+    reaper.PreventUIRefresh(1)
     local importedItems = {}
     local importedPaths = {}
+    local insertedTracks = {}
+    local function rollback()
+        for i = #importedItems, 1, -1 do
+            local item = importedItems[i]
+            reaper.DeleteTrackMediaItem(reaper.GetMediaItem_Track(item), item)
+        end
+        for i = #insertedTracks, 1, -1 do reaper.DeleteTrack(insertedTracks[i]) end
+        reaper.PreventUIRefresh(-1)
+        reaper.Undo_EndBlock("STEMwerk: Stem import failed", -1)
+        return 0, 0
+    end
     local shouldReturnTrackTargets = type(options) == "table" and options.returnTrackTargets == true
     local createdTrackTargets = shouldReturnTrackTargets and { contexts = {} } or nil
     local isExtractDrumKitImport = drumKitOutput and tostring(progressState.workflowSource or "") == DKS_WORKFLOW.SOURCE_EXTRACT
@@ -17753,33 +18689,20 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
     -- later jobs appear above earlier ones. Keep a per-call insertion cursor so
     -- per-item outputs are appended in timeline/import order. The multi-job
     -- importer can seed this cursor with preferredInsertIndex.
-    local insertCursorByTrack = {}
-    local function getTrackKey(track)
-        return tostring(track or "")
-    end
+    local insertedBelowByTrack = {}
+    local preferredBase = sourceTrack and sourceStemInsertIndex(sourceTrack)
     local function getInsertIndexForTrack(track)
         if not track or not reaper.ValidatePtr(track, "MediaTrack*") then
             return preferredInsertIndex or 0
         end
-        local key = getTrackKey(track)
-        if insertCursorByTrack[key] == nil then
-            if preferredInsertIndex and sourceTrack and track == sourceTrack then
-                insertCursorByTrack[key] = preferredInsertIndex
-            else
-                insertCursorByTrack[key] = math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER"))
-            end
-        end
-        return insertCursorByTrack[key]
+        local index, where = SOURCE_STATE.insertIndexForSource(reaper, track)
+        if where == "above" then return index end
+        local offset = preferredBase and preferredInsertIndex and track == sourceTrack
+            and (preferredInsertIndex - preferredBase) or 0
+        return index + offset + (insertedBelowByTrack[track] or 0)
     end
-    local function advanceInsertIndexForTrack(track, insertedTrackCount)
-        insertedTrackCount = tonumber(insertedTrackCount) or 0
-        if insertedTrackCount <= 0 or not track or not reaper.ValidatePtr(track, "MediaTrack*") then
-            return
-        end
-        local key = getTrackKey(track)
-        if insertCursorByTrack[key] ~= nil then
-            insertCursorByTrack[key] = insertCursorByTrack[key] + insertedTrackCount
-        end
+    local function advanceInsertIndexForTrack(track, count)
+        if track then insertedBelowByTrack[track] = (insertedBelowByTrack[track] or 0) + count end
     end
     local function isValidTrack(track)
         return track and reaper.ValidatePtr(track, "MediaTrack*")
@@ -17862,6 +18785,7 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
         end
         if #itemsToProcess == 0 and rawAnyOverlap > 0 then
             lastNoAudibleOverlap = true
+            reaper.PreventUIRefresh(-1)
             reaper.Undo_EndBlock("STEMwerk: Create stem tracks from selection", -1)
             return 0
         end
@@ -17869,6 +18793,7 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
     elseif sourceTrack and reaper.ValidatePtr(sourceTrack, "MediaTrack*") then
         if not trackAudible(sourceTrack) then
             lastNoAudibleOverlap = true
+            reaper.PreventUIRefresh(-1)
             reaper.Undo_EndBlock("STEMwerk: Create stem tracks from selection", -1)
             return 0
         end
@@ -17921,6 +18846,7 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
         end
         if #itemsToProcess == 0 and rawAnyOverlap > 0 then
             lastNoAudibleOverlap = true
+            reaper.PreventUIRefresh(-1)
             reaper.Undo_EndBlock("STEMwerk: Create stem tracks from selection", -1)
             return 0
         end
@@ -17944,6 +18870,7 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
         end
         if #itemsToProcess == 0 and rawSelectedOverlap > 0 then
             lastNoAudibleOverlap = true
+            reaper.PreventUIRefresh(-1)
             reaper.Undo_EndBlock("STEMwerk: Create stem tracks from selection", -1)
             return 0
         end
@@ -17955,6 +18882,7 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
         local refTrack = sourceTrack or reaper.GetSelectedTrack(0, 0) or reaper.GetTrack(0, 0)
         if refTrack and not trackAudible(refTrack) then
             reaper.UpdateArrange()
+            reaper.PreventUIRefresh(-1)
             reaper.Undo_EndBlock("STEMwerk: Create stem tracks from selection", -1)
             return 0
         end
@@ -17989,9 +18917,11 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
             if isValidTrack(plannedFolderTrack) then
                 folderTrack = plannedFolderTrack
             else
-                reaper.InsertTrackAtIndex(trackIdx, true)
+                reaper.InsertTrackAtIndex(trackIdx, false)
                 insertedTrackCount = insertedTrackCount + 1
                 folderTrack = reaper.GetTrack(0, trackIdx)
+                if not folderTrack then return rollback() end
+                insertedTracks[#insertedTracks + 1] = folderTrack
             end
             if not (isValidTrack(plannedFolderTrack) and shouldKeepPlannedFolderName(plannedTargets)) then
                 local folderLabel = drumKitOutput and activeDrumKitFolderSuffix() or "Stems"
@@ -18002,9 +18932,12 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
             end
             if not (isValidTrack(plannedFolderTrack) and shouldKeepPlannedFolderName(plannedTargets)) then
                 HELPERS.applyTrackColorIfEnabled(folderTrack, rgbToReaperColor(180, 140, 200))
-                ensureTrackHeight(folderTrack)
+                UI_Window.ensureTrackHeight(folderTrack)
             end
             if not isValidTrack(plannedFolderTrack) then
+                if refTrack and applySourceTrackStateToStemTrack(refTrack, folderTrack) == false then
+                    return rollback()
+                end
                 trackIdx = trackIdx + 1
             end
         end
@@ -18031,26 +18964,27 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
                     if isValidTrack(plannedStemTrack) then
                         newTrack = plannedStemTrack
                     else
-                        reaper.InsertTrackAtIndex(trackIdx + importedCount, true)
+                        reaper.InsertTrackAtIndex(trackIdx + importedCount, false)
                         insertedTrackCount = insertedTrackCount + 1
                         newTrack = reaper.GetTrack(0, trackIdx + importedCount)
+                        if not newTrack then return rollback() end
+                        insertedTracks[#insertedTracks + 1] = newTrack
                     end
                     UI_Window.ensureTrackHeight(newTrack)
                     if not (isValidTrack(plannedStemTrack) and shouldKeepPlannedStemTrackNames(plannedTargets)) then
-                        local newTrackName = selectedCount == 1 and (stem.name .. " - " .. sourceTrackName) or (sourceTrackName .. " - " .. stem.name)
+                        local newTrackName = stem.name .. " - " .. sourceTrackName
                         reaper.GetSetMediaTrackInfo_String(newTrack, "P_NAME", newTrackName, true)
                     end
                     local color = rgbToReaperColor(stem.color[1], stem.color[2], stem.color[3])
                     if not (isValidTrack(plannedStemTrack) and shouldKeepPlannedStemTrackNames(plannedTargets)) then
                         HELPERS.applyTrackColorIfEnabled(newTrack, color)
                     end
-                    local newItem = reaper.AddMediaItemToTrack(newTrack)
-                    reaper.SetMediaItemInfo_Value(newItem, "D_POSITION", selPos)
-                    reaper.SetMediaItemInfo_Value(newItem, "D_LENGTH", selLen)
-                    local newTake = reaper.AddTakeToMediaItem(newItem)
-                    reaper.SetMediaItemTake_Source(newTake, reaper.PCM_Source_CreateFromFile(stemPath))
-                    local newTakeName = sourceItemName .. " - " .. stem.name
-                reaper.GetSetMediaItemTakeInfo_String(newTake, "P_NAME", newTakeName, true)
+                    if not folderTrack and not isValidTrack(plannedStemTrack) and refTrack
+                        and applySourceTrackStateToStemTrack(refTrack, newTrack) == false then
+                        return rollback()
+                    end
+                    local newItem = addImportedStemItem(newTrack, stemPath, selPos, selLen, stem.name .. " - " .. sourceItemName)
+                    if not newItem then return rollback() end
                     HELPERS.applyItemColorIfEnabled(newItem, color)
                     importedItems[#importedItems + 1] = newItem
                     importedPaths[#importedPaths + 1] = stemPath
@@ -18107,18 +19041,18 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
         if tn and tn ~= "" then sourceTrackName = tn end
 
         local sourceItemName = info.sourceItemName or sourceTrackName
-        local sourcePlaybackState = GLUE_HELPERS.snapshotItemPlaybackState(item)
+        local sourceState = captureSourceStateForStems(item, { start = ipos, len = ilen })
         local take = reaper.GetActiveTake(item)
         if take and not info.sourceItemName then
             local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
             if takeName and takeName ~= "" then
-                sourceItemName = takeName:match("([^/\\]+)%.[^.]*$") or takeName
+                sourceItemName = HELPERS.stripAudioExtension(takeName)
             else
                 local source = reaper.GetMediaItemTake_Source(take)
                 if source then
                     local sourcePath = reaper.GetMediaSourceFileName(source, "")
                     if sourcePath and sourcePath ~= "" then
-                        sourceItemName = sourcePath:match("([^/\\]+)%.[^.]*$") or sourcePath
+                        sourceItemName = HELPERS.stripAudioExtension(sourcePath:match("([^/\\]+)$") or sourcePath)
                     end
                 end
             end
@@ -18143,9 +19077,11 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
             if isValidTrack(plannedFolderTrack) then
                 folderTrack = plannedFolderTrack
             else
-                reaper.InsertTrackAtIndex(trackIdx, true)
+                reaper.InsertTrackAtIndex(trackIdx, false)
                 insertedForThisItem = insertedForThisItem + 1
                 folderTrack = reaper.GetTrack(0, trackIdx)
+                if not folderTrack then return rollback() end
+                insertedTracks[#insertedTracks + 1] = folderTrack
             end
             if not (isValidTrack(plannedFolderTrack) and shouldKeepPlannedFolderName(plannedTargets)) then
                 reaper.GetSetMediaTrackInfo_String(folderTrack, "P_NAME", folderNames.folderBase .. " - " .. folderKind, true)
@@ -18158,6 +19094,7 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
                 UI_Window.ensureTrackHeight(folderTrack)
             end
             if not isValidTrack(plannedFolderTrack) then
+                if applySourceTrackStateToStemTrack(track, folderTrack) == false then return rollback() end
                 trackIdx = trackIdx + 1
             end
         end
@@ -18192,9 +19129,14 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
                     if isValidTrack(plannedStemTrack) then
                         newTrack = plannedStemTrack
                     else
-                        reaper.InsertTrackAtIndex(trackIdx + createdForThisItem, true)
+                        reaper.InsertTrackAtIndex(trackIdx + createdForThisItem, false)
                         insertedForThisItem = insertedForThisItem + 1
                         newTrack = reaper.GetTrack(0, trackIdx + createdForThisItem)
+                        if not newTrack then return rollback() end
+                        insertedTracks[#insertedTracks + 1] = newTrack
+                        if not folderTrack and applySourceTrackStateToStemTrack(track, newTrack) == false then
+                            return rollback()
+                        end
                     end
                     UI_Window.ensureTrackHeight(newTrack)
                     local outputNames = HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, stem.name)
@@ -18206,13 +19148,8 @@ function createStemTracksForSelection(stemPaths, selPos, selLen, sourceTrack, it
                         HELPERS.applyTrackColorIfEnabled(newTrack, color)
                     end
 
-                    local newItem = reaper.AddMediaItemToTrack(newTrack)
-                    reaper.SetMediaItemInfo_Value(newItem, "D_POSITION", ipos)
-                    reaper.SetMediaItemInfo_Value(newItem, "D_LENGTH", ilen)
-                    local newTake = reaper.AddTakeToMediaItem(newItem)
-                    reaper.SetMediaItemTake_Source(newTake, reaper.PCM_Source_CreateFromFile(stemPath))
-                    reaper.GetSetMediaItemTakeInfo_String(newTake, "P_NAME", outputNames.takeName, true)
-                    GLUE_HELPERS.applyTakePlaybackState(newTake, sourcePlaybackState, ilen)
+                    local newItem = addImportedStemItem(newTrack, stemPath, ipos, ilen, outputNames.takeName, sourceState)
+                    if not newItem then return rollback() end
                     HELPERS.applyItemColorIfEnabled(newItem, color)
 
                     importedItems[#importedItems + 1] = newItem
@@ -18281,7 +19218,187 @@ function dksDescribeStemSet(tag, set)
 end
 
 -- Process stems after separation completes (called from progress UI)
+function showSourceImportFailure()
+    SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=no_stems_imported")
+    if progressState.runContext then SW_LOG.writeCurrentProcessingState(progressState.runContext, "failed") end
+    local lines = sourceFidelityNoteLines()
+    table.insert(lines, 1, T("fidelity_import_failed"))
+    showMessage(SCRIPT_NAME, table.concat(lines, "\n"), "error", false)
+    return false, "no_stems_imported"
+end
+
 function processStemsResult(stems)
+    if progressState.plusRun then
+        local run = progressState.plusRun
+        local queue = PLUS_QUEUE
+        local ok, reason, count = false, "plus_source_item_invalid", 0
+        if run.sourceItem and reaper.ValidatePtr(run.sourceItem, "MediaItem*") then
+            run.fidelity = buildPlusFidelity(run)
+            if run.fidelity then
+                HELPERS.relocateValidatedStems(stems, run.sourceItem, run.entries)
+                local job = { plusRunOptions = run, resolvedStems = stems }
+                local peaks
+                ok, reason, peaks = DEREVERB_IMPORT.importPlusOperation(reaper, 0, { job },
+                    "STEMwerk " .. run.title, true)
+                count = job.importedCount
+                if ok then HELPERS.deferImportedPeakBuild(peaks) end
+            end
+        end
+        if not ok or count ~= run.selectedCount then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=" .. tostring(reason))
+            WORKFLOW.finishPlusRun("failed")
+            local detail = T("plus_import_failed") .. "\n\n" .. tostring(reason)
+            if queue and (queue.completedJobs or 0) > 0 then
+                detail = detail .. "\n\n" .. string.format(T("plus_queue_partial"), queue.completedJobs, #queue.jobs)
+            end
+            showMessage(run.title, detail, "error", false)
+            return false, reason
+        end
+        SW_LOG.logExecResult("workflow_success=yes", nil, "plus_imported_track_count=" .. tostring(count))
+        writeTimingEvent(WORKFLOW_TEMP_DIR, "import_end", "single", { mode = "new_tracks", created = count })
+        SW_TIMING.mark("single", "import_end")
+        local jobGenerated = 0
+        for _, p in pairs(stems or {}) do
+            if type(p) == "string" and p ~= "" then jobGenerated = jobGenerated + 1 end
+        end
+        if queue then
+            queue.completedJobs = (queue.completedJobs or 0) + 1
+            queue.importedTracks = (queue.importedTracks or 0) + count
+            queue.generatedOutputs = (queue.generatedOutputs or 0) + jobGenerated
+            queue.successfulAudioDuration = (queue.successfulAudioDuration or 0) + (tonumber(run.itemLen) or 0)
+        end
+        if queue and queue.nextIndex < #queue.jobs then
+            -- Sequential continuation: one job at a time, each with its own
+            -- validated publication, import transaction and undo block.
+            queue.nextIndex = queue.nextIndex + 1
+            queue.pendingMode = run.workflowMode
+            WORKFLOW.finishPlusRun("completed", "success")
+            reaper.SetExtState(EXT_SECTION, "active_workflow_mode", run.workflowMode, false)
+            reaper.SetExtState(EXT_SECTION, "active_workflow_source", DEREVERB_WORKFLOW.SOURCE_NORMAL, false)
+            SW_LOG.logExecResult("plus_queue_next", nil, string.format("job=%d/%d", queue.nextIndex, #queue.jobs))
+            -- Keep the processor reserved across the defer gap so a new
+            -- Process click cannot start in between and consume this job.
+            isProcessingActive = true
+            reaper.defer(function()
+                isProcessingActive = false
+                runSeparationWorkflow(queue.origin)
+            end)
+            return true, count
+        end
+        PLUS_QUEUE = nil
+        WORKFLOW.finishPlusRun("completed", "success")
+        local imported = {}
+        for _, stem in ipairs(run.entries) do
+            if stem.selected then imported[#imported + 1] = stem end
+        end
+        local totalTracks = queue and queue.importedTracks or count
+        local totalGenerated = (queue and queue.generatedOutputs and queue.generatedOutputs > 0) and queue.generatedOutputs or jobGenerated
+        local totalJobsCount = queue and #queue.jobs or 1
+        local succeededJobsCount = queue and (queue.completedJobs or 1) or 1
+        local actual = parseRuntimeMetadataFromLogFile(progressState.logFile, 0)
+        local spec = DEREVERB_WORKFLOW.plusSpec(run.workflowMode)
+        local workflowLabel = spec and trSafeValue(spec.labelKey, run.title) or run.title
+        local modelLabel = (run.workflowMode == "vocal_dereverb") and "ViperX + FoxJoy" or "ViperX RoFormer"
+        local sourceHandlingKey = "result_source_kept"
+        local plusActionKey = nil
+        if queue and queue.contract then
+            if queue.contract.muteTrack then
+                sourceHandlingKey = "result_track_muted"
+                plusActionKey = "result_track_muted"
+            elseif queue.contract.muteItems then
+                sourceHandlingKey = "result_item_muted"
+                plusActionKey = "result_item_muted"
+            end
+        end
+        local plusNotes = sourceFidelityNoteLines()
+        if queue and queue.contract and #queue.contract.suppressed > 0 then
+            plusNotes[#plusNotes + 1] = HELPERS.noteLine("plus_destructive_options_skipped")
+        end
+        local elapsed = math.max(0, os.time() - ((queue and queue.startedAt) or progressState.startTime or os.time()))
+        local audioDuration = queue and queue.successfulAudioDuration or (tonumber(run.itemLen) or 0)
+        showResultWindow(imported, {
+            kind = "single",
+            stemsCreated = totalTracks,
+            sourceCount = totalJobsCount,
+            sourceKind = "items",
+            generatedOutputs = totalGenerated,
+            sourceJobsSucceeded = succeededJobsCount,
+            sourceJobsTotal = totalJobsCount,
+            workflowMode = run.workflowMode,
+            workflowLabel = workflowLabel,
+            workflowModel = modelLabel,
+            outputModeKey = "result_output_mode_new_tracks",
+            sourceHandlingKey = sourceHandlingKey,
+            actionKey = plusActionKey,
+            fidelityNotes = plusNotes,
+            totalTimeSec = elapsed,
+            realtimeFactor = (elapsed > 0 and audioDuration > 0) and audioDuration / elapsed or 0,
+            deviceRequest = tostring(run.device or ""),
+            runtimeSelected = tostring(actual.runtimeSelected or ""),
+            backendRuntime = tostring(actual.backendRuntime or ""),
+            effectiveDevice = tostring(actual.effectiveDevice or ""),
+            deviceName = tostring(actual.devName or ""),
+            cpuDeviceName = tostring(actual.cpuDeviceName or ""),
+            stage1Runtime = tostring(actual.stage1Runtime or ""),
+            stage1DeviceName = tostring(actual.stage1DeviceName or ""),
+            stage2Runtime = tostring(actual.stage2Runtime or ""),
+            stage2DeviceName = tostring(actual.stage2DeviceName or ""),
+            stage2Status = tostring(actual.stage2Status or ""),
+            stage2Status = tostring(actual.stage2Status or ""),
+        })
+        return true, totalTracks
+    end
+    if tostring(progressState.workflowMode or "") == "dereverb" then
+        -- De-Reverb is a COMPLETE handler: it imports via the dedicated
+        -- transaction-safe importer and RETURNS here, never reaching the
+        -- generic finalizeStemFiles / resolveStemSetForPaths / createStemTracks
+        -- body below.
+        if timeSelectionMode or timeSelectionSourceItem then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dereverb_time_selection_unsupported")
+            showMessage("De-Reverb", "De-Reverb requires one full selected audio item.", "error", false)
+            return false, "dereverb_time_selection_unsupported"
+        end
+        local newTracksOk, newTracksReason = DEREVERB_IMPORT.assertNewTracksOnly(SETTINGS)
+        if not newTracksOk then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=" .. tostring(newTracksReason))
+            showMessage(
+                "De-Reverb",
+                T("dereverb_new_tracks_only") or "De-Reverb imports to new tracks only in this release.",
+                "warning", false
+            )
+            return false, newTracksReason
+        end
+        local sourceItem = selectedItem
+        if not sourceItem or not reaper.ValidatePtr(sourceItem, "MediaItem*") then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dereverb_source_item_missing")
+            showMessage("De-Reverb", "De-Reverb requires a valid selected item.", "error", false)
+            return false, "dereverb_source_item_missing"
+        end
+        local itemPos = reaper.GetMediaItemInfo_Value(sourceItem, "D_POSITION") or 0
+        local itemLen = reaper.GetMediaItemInfo_Value(sourceItem, "D_LENGTH") or 0
+        if not (itemLen and itemLen > 0) then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dereverb_source_item_invalid_length")
+            showMessage("De-Reverb", "De-Reverb requires a valid selected item.", "error", false)
+            return false, "dereverb_source_item_invalid_length"
+        end
+        HELPERS.relocateValidatedStems(stems, sourceItem,
+            { { id = "dry", name = "Dry" }, { id = "reverb", name = "Reverb" } })
+        local dereverbFidelity = buildDereverbFidelity(sourceItem, itemPos, itemLen)
+        DEREVERB_IMPORT.setNextDereverbFidelity(dereverbFidelity)
+        local ok, reason, count = DEREVERB_IMPORT.importDereverbStems(reaper, stems, itemPos, itemLen)
+        if not ok or count ~= 2 then
+            SOURCE_FIDELITY_NOTES = nil
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=" .. tostring(reason or "dereverb_import_count_mismatch"))
+            showMessage("De-Reverb Import Failed", "De-Reverb import failed: " .. tostring(reason or "incomplete import"), "error", false)
+            return false, reason or "dereverb_import_count_mismatch"
+        end
+        local dereverbNotes = sourceFidelityNoteLines()
+        if #dereverbNotes > 0 then
+            showMessage("De-Reverb", table.concat(dereverbNotes, "\n"), "warning", false)
+        end
+        SW_LOG.logExecResult("dereverb_imported_track_count=" .. tostring(count), nil, "")
+        return true, count
+    end
     SW_LOG.logExecResult("timing:finalize_start single", nil, "")
     refreshProgressRuntimeMetadataFromLogFile(true)
     local count
@@ -18312,6 +19429,14 @@ function processStemsResult(stems)
         dksDescribeStemSet("dks_resolved_stemset", stemSet)
     end
 
+    local available = normalizeStemPathMap(stems)
+    for _, stem in ipairs(stemSet) do
+        if stem.selected and (not stem.sixStemOnly or isEffectiveRun6Stem())
+            and not available[normalizeStemPathKey(stem.name)] then
+            return showSourceImportFailure()
+        end
+    end
+
     -- Hard success invariant for drum kit routes: the number of validated
     -- output stems is what the import must deliver. Any mismatch is a
     -- workflow failure (handled below), never a silent green success.
@@ -18338,14 +19463,19 @@ function processStemsResult(stems)
 
             local itemsOverride = timeSelectionResolvedItems
             -- Create stems first so the selection-based cleanup doesn't disturb placement
+            reaper.Undo_BeginBlock()
             SW_LOG.logExecResult("timing:import_start mode=new_tracks single=time_selection", nil, "")
             count = createStemTracksForSelection(stems, itemPos, itemLen, sourceTrack, itemsOverride, false, nil, {
                 stemSet = stemSet,
             })
             SW_LOG.logExecResult("timing:import_end mode=new_tracks single=time_selection created=" .. tostring(count), nil, "")
-            if lastNoAudibleOverlap and count == 0 then
-                showMessage(HELPERS.getNoAudibleTargetsTitle(), noAudibleOverlapMsg, "info", true)
-                return
+            if count == 0 then
+                reaper.Undo_EndBlock("STEMwerk: Stem import failed", -1)
+                if lastNoAudibleOverlap then
+                    showMessage(HELPERS.getNoAudibleTargetsTitle(), noAudibleOverlapMsg, "info", true)
+                    return false
+                end
+                return showSourceImportFailure()
             end
 
             local hasCleanupTimeSel = (timeSelectionStart and timeSelectionEnd and timeSelectionEnd > timeSelectionStart) or false
@@ -18406,6 +19536,7 @@ function processStemsResult(stems)
                 local itemWord = itemCount == 1 and "item" or "items"
                 actionMsg = "\nSelection deleted from " .. itemCount .. " " .. itemWord .. "."
             end
+            reaper.Undo_EndBlock("STEMwerk: Create stems from time selection", -1)
             local trackWord = drumKitOutput
                 and ((count == 1) and "drumtrack" or "drumtracks")
                 or ((count == 1) and "track" or "tracks")
@@ -18490,7 +19621,8 @@ function processStemsResult(stems)
         SW_LOG.logExecResult("timing:import_start mode=new_tracks single=items", nil, "")
         count = createStemTracks(selectedItem, stems, itemPos, itemLen, { stemSet = stemSet })
         SW_LOG.logExecResult("timing:import_end mode=new_tracks single=items created=" .. tostring(count), nil, "")
-        local actionKey = SETTINGS.deleteOriginalTrack and "result_track_deleted" or
+        local actionKey = (SETTINGS.deleteOriginalTrack and progressState._folderDeleteBlocked and "result_item_muted") or
+                          (SETTINGS.deleteOriginalTrack and "result_track_deleted") or
                           (SETTINGS.muteOriginalTrack and "result_track_muted" or
                           (SETTINGS.deleteOriginal and "result_item_deleted" or
                           (SETTINGS.deleteSelection and "result_selection_deleted" or
@@ -18577,6 +19709,10 @@ function processStemsResult(stems)
         end
     end
 
+    if (not count or count == 0) and not (drumKitOutput and SETTINGS.createNewTracks) then
+        return showSourceImportFailure()
+    end
+
     local selectedNames = {}
     local selectedStemData = {}
     local is6Stem = isEffectiveRun6Stem()
@@ -18621,7 +19757,63 @@ function processStemsResult(stems)
         resultData.stage1Runtime = tostring(progressState._stage1Runtime or resultData.stage1Runtime or "")
         resultData.backendRuntime = tostring(progressState._backendRuntime or resultData.backendRuntime or "")
         resultData.deviceName = tostring(progressState._deviceName or resultData.deviceName or "")
+        resultData.cpuDeviceName = tostring(progressState._cpuDeviceName or resultData.cpuDeviceName or "")
         resultData.effectiveDevice = tostring(progressState._stage2Device or progressState._stage1Device or progressState._effectiveDevice or resultData.effectiveDevice or "")
+        local generatedCount = 0
+        for _, p in pairs(normalizedStems or {}) do
+            if type(p) == "string" and p ~= "" then generatedCount = generatedCount + 1 end
+        end
+        local runModel = (type(effectiveRunModel) == "function") and effectiveRunModel() or tostring((SETTINGS and SETTINGS.model) or "htdemucs")
+        if drumKitOutput then
+            resultData.workflowSource = tostring(progressState.workflowSource or "")
+            local isExtract = (type(isExtractDrumKitWorkflowActive) == "function" and isExtractDrumKitWorkflowActive())
+                or tostring((progressState and progressState.workflowSource) or "") == (DKS_WORKFLOW and DKS_WORKFLOW.SOURCE_EXTRACT or "dks_extract")
+            if isExtract then
+                resultData.workflowLabel = trSafeValue("workflow_edks_label", "Kit Split")
+                resultData.workflowModel = runModel .. " + DrumSep"
+            else
+                resultData.workflowLabel = trSafeValue("workflow_drumkit_label", "Direct Kit")
+                resultData.workflowModel = "DrumSep"
+            end
+        else
+            resultData.workflowLabel = (runModel == "htdemucs_ft")
+                and (T("model_label_quality") or "Quality")
+                or ((runModel == "htdemucs_6s") and (T("model_label_6stem") or "6-Stem") or (T("model_label_fast") or "Fast"))
+            resultData.workflowModel = runModel
+        end
+        resultData.generatedOutputs = generatedCount
+        resultData.stemsCreated = resultData.stemsCreated or tonumber(count or 0) or 0
+        if resultData.resultStatus ~= "partial" then
+            resultData.sourceJobsSucceeded = 1
+            resultData.sourceJobsTotal = 1
+        else
+            resultData.sourceJobsSucceeded = 0
+            resultData.sourceJobsTotal = 1
+        end
+        if timeSelectionMode and SETTINGS.createNewTracks then
+            resultData.outputModeKey = "result_output_mode_time_selection"
+        elseif SETTINGS.createNewTracks then
+            resultData.outputModeKey = "result_output_mode_new_tracks"
+        elseif SETTINGS.postProcessTakes then
+            resultData.outputModeKey = "result_output_mode_in_place_exploded"
+        else
+            resultData.outputModeKey = "result_output_mode_in_place_takes"
+        end
+        if resultData.actionKey and resultData.actionKey ~= "" then
+            resultData.sourceHandlingKey = resultData.actionKey
+        elseif timeSelectionMode and SETTINGS.createNewTracks then
+            resultData.sourceHandlingKey = SETTINGS.muteOriginalTrack and "result_track_muted"
+                or (SETTINGS.muteOriginal and "result_item_muted"
+                or (SETTINGS.muteSelection and "result_selection_muted"
+                or (SETTINGS.deleteOriginal and "result_item_deleted"
+                or (SETTINGS.deleteSelection and "result_selection_deleted" or "result_source_kept"))))
+        else
+            resultData.sourceHandlingKey = "result_source_kept"
+        end
+        resultData.stage1DeviceName = tostring(progressState._stage1DeviceName or resultData.stage1DeviceName or "")
+        resultData.stage2DeviceName = tostring(progressState._stage2DeviceName or resultData.stage2DeviceName or "")
+        resultData.stage2Status = tostring(progressState._stage2Status or resultData.stage2Status or "")
+        resultData.fidelityNotes = (type(sourceFidelityNoteLines) == "function") and sourceFidelityNoteLines() or {}
         resultData.methodLabel = tostring(resolveResultMethodLabel(resultData) or resultData.methodLabel or "")
         logNormalFinalMethodDiagnostics("normal_final", resultData, resultData.methodLabel)
     end
@@ -18665,6 +19857,7 @@ function processStemsResult(stems)
     -- Show custom result window
     writeTimingEvent(WORKFLOW_TEMP_DIR, "import_end", "single", {
         mode = SETTINGS.createNewTracks and "new_tracks" or "in_place",
+        created = type(resultData) == "table" and resultData.stemsCreated or tonumber(count),
     })
     if SW_TIMING then
         SW_TIMING.mark("single", "import_end")
@@ -18784,51 +19977,56 @@ function drawResultWindow()
     tooltipX = controlsCtx.tooltipX
     tooltipY = controlsCtx.tooltipY
 
+    local char = gfx.getchar()
+    do
+        -- Up/Down one line, PageUp/PageDown one viewport, Home/End (renderResultMessageBox clamps again)
+        local keyScroll = UI_DRAW.keyboardScroll(char, resultWindowState.messageScroll or 0, resultWindowState.msgMax or 0,
+            1, math.max(1, (resultWindowState.msgVisible or 1) - 1))
+        if keyScroll then resultWindowState.messageScroll = keyScroll end
+    end
     renderResultTitleArea({ w = w, PS = PS })
-    renderResultMessageBox({ w = w, h = h, PS = PS })
+    renderResultMessageBox(controlsCtx)
+    tooltipText = controlsCtx.tooltipText
+    tooltipX = controlsCtx.tooltipX
+    tooltipY = controlsCtx.tooltipY
 
-    -- OK button (rounded pill style like main app)
-    local btnW = PS(button.width or 70)
+    local buttons = {
+        { label = T("complete_back_to_main"), action = "back", fill = THEME.buttonPrimary },
+        { label = T("close_stemwerk"), action = "dismiss", fill = THEME.button },
+    }
+    if char == -1 or char == 27 then return "dismiss" end
+    if char == 9 then resultWindowState.focus = 3 - (resultWindowState.focus or 1) end
+    local focus = resultWindowState.focus or 1
     local btnH = PS(button.height or 20)
-    local btnX = (w - btnW) / 2
     local btnY = h - PS(button.bottomOffset or 40)
-
-    local hover = mx >= btnX and mx <= btnX + btnW and my >= btnY and my <= btnY + btnH
-
-    -- Button background
-    local okR, okG, okB = THEME.buttonPrimary[1], THEME.buttonPrimary[2], THEME.buttonPrimary[3]
-    if hover then
-        okR, okG, okB = THEME.buttonPrimaryHover[1], THEME.buttonPrimaryHover[2], THEME.buttonPrimaryHover[3]
-    end
-    drawGlossyPill(btnX, btnY, btnW, btnH, okR, okG, okB)
-
-    -- Button text
+    local gap = PS(8)
     gfx.setfont(1, "Arial", PS(fonts.okButton or 13), string.byte('b'))
-    local okText = T("ok") or "OK"
-    local okW = gfx.measurestr(okText)
-    local okX = btnX + (btnW - okW) / 2
-    local okY = btnY + (btnH - gfx.texth) / 2
-    if type(isThemeUtilityMode) == "function" and isThemeUtilityMode() then
-        gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
-    else
-        gfx.set(0, 0, 0, 0.4)
-        gfx.x, gfx.y = okX + 2, okY + 2; gfx.drawstr(okText)
-        gfx.set(0, 0, 0, 0.6)
-        gfx.x, gfx.y = okX + 1, okY + 1; gfx.drawstr(okText)
-        gfx.x, gfx.y = okX - 1, okY + 1; gfx.drawstr(okText)
-        gfx.x, gfx.y = okX + 1, okY - 1; gfx.drawstr(okText)
-        gfx.x, gfx.y = okX - 1, okY - 1; gfx.drawstr(okText)
-        gfx.set(1, 1, 1, 1)
+    local btnW = math.max(gfx.measurestr(buttons[1].label), (gfx.measurestr(buttons[2].label))) + PS(18)
+    local btnX = (w - btnW * 2 - gap) / 2
+    for i, option in ipairs(buttons) do
+        local hover = mx >= btnX and mx <= btnX + btnW and my >= btnY and my <= btnY + btnH
+        local fill = hover and THEME.buttonHover or option.fill
+        local outline = i == focus and THEME.text or THEME.border
+        local radius = getThemeRadius(PS, math.floor(btnH / 2), math.floor(btnH / 2))
+        drawThemeSurfaceBox(btnX, btnY, btnW, btnH, fill, outline, 1, 1, radius, i == focus and PS(2) or 1, 0.5, "button")
+        UI_DRAW.setContrastingText(fill[1], fill[2], fill[3])
+        gfx.x = btnX + (btnW - gfx.measurestr(option.label)) / 2
+        gfx.y = btnY + (btnH - gfx.texth) / 2
+        gfx.drawstr(option.label)
+        if hover and mouseDown and not resultWindowState.wasMouseDown then
+            return option.action
+        end
+        btnX = btnX + btnW + gap
     end
-    gfx.x, gfx.y = okX, okY
-    gfx.drawstr(okText)
+    if char == 13 then
+        if focus == 1 then return "back" end
+        return "dismiss"
+    end
 
-    -- Hint at very bottom edge
-    gfx.set(THEME.textHint[1], THEME.textHint[2], THEME.textHint[3], 1)
+    gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
     gfx.setfont(1, "Arial", PS(fonts.hint or 9))
-    local hint = T("complete_hint_keys") or "Enter / ESC"
-    local hintW = gfx.measurestr(hint)
-    gfx.x = (w - hintW) / 2
+    local hint = T("complete_hint_keys")
+    gfx.x = (w - gfx.measurestr(hint)) / 2
     gfx.y = h - PS(spacing.hintBottom or 12)
     gfx.drawstr(hint)
 
@@ -18855,24 +20053,11 @@ function drawResultWindow()
 
     gfx.update()
 
-    -- Check for click on OK button
-    if hover and mouseDown and not resultWindowState.wasMouseDown then
-        return true  -- Close
-    end
-    if hover then
-        tooltipText = T("complete_ok_tooltip") or "Close (Enter / ESC)"
-        tooltipX, tooltipY = mx + PS(spacing.tooltipOffsetX or 10), my + PS(spacing.tooltipOffsetY or 15)
-    end
-
     resultWindowState.wasMouseDown = mouseDown
     resultWindowState.wasRightMouseDown = (gfx.mouse_cap & 2 == 2)
-
-    local char = gfx.getchar()
-    if not (type(isThemeUtilityMode) == "function" and isThemeUtilityMode()) then
+    if not (type(isThemeUtilityMode) == "function" and isThemeUtilityMode())
+        and not (resultWindowState.msgScrollDrag and resultWindowState.msgScrollDrag.dragging) then
         UI_Window.handleArtAdvance(resultWindowState, mouseDown, char)
-    end
-    if char == -1 or char == 27 or char == 13 then  -- Window closed, ESC, Enter
-        return true  -- Close
     end
 
     -- Tooltip draw (match main style: stem-color bar + wrapping)
@@ -18910,19 +20095,31 @@ function resultWindowLoop()
         updateTheme()
     end
 
-    if drawResultWindow() then
+    -- Refresh WYSIWYI workflow availability after Setup changes
+    local lastCompRefresh = reaper.GetExtState("STEMwerk", "COMPONENTS_REFRESH")
+    if lastCompRefresh ~= "" and lastCompRefresh ~= GUI._lastComponentsRefresh then
+        GUI._lastComponentsRefresh = lastCompRefresh
+        if SW_SETUP.invalidateComponentReadinessCache then
+            SW_SETUP.invalidateComponentReadinessCache()
+        end
+        restoreDialogWorkflowSelection()
+        if DEVICE_RUNTIME and DEVICE_RUNTIME.refreshDevicesAfterSetup then
+            DEVICE_RUNTIME.refreshDevicesAfterSetup(lastCompRefresh)
+        end
+    end
+
+    local action = drawResultWindow()
+    if action then
         -- Remember any size/position changes made in the complete window
         captureWindowGeometry(resultWindowState.windowTitle or getCompleteWindowTitle())
         saveSettings()
         gfx.quit()
-        -- Ensure the user immediately sees what was created/changed in REAPER (no extra click required).
-        -- Some systems don't redraw the arrange view until the next interaction.
-        HELPERS.forceArrangeRefresh()
-        -- Reopen the main dialog directly to avoid retriggering startup checks and shell flashes.
-        reaper.defer(function()
-            skipExistingWindowCheckOnce = true
-            showStemSelectionDialog()
-        end)
+        if action == "back" then
+            reaper.defer(function()
+                skipExistingWindowCheckOnce = true
+                showStemSelectionDialog()
+            end)
+        end
         return
     end
     reaper.defer(resultWindowLoop)
@@ -18930,12 +20127,19 @@ end
 
 -- Show result window
 function showResultWindow(selectedStems, message)
+    local fidelityLines = (type(sourceFidelityNoteLines) == "function") and sourceFidelityNoteLines() or {}
+    if #fidelityLines > 0 then
+        if type(message) == "table" then
+            message.fidelityNotes = fidelityLines
+        else
+            message = tostring(message or "") .. "\n" .. table.concat(fidelityLines, "\n")
+        end
+    end
     -- Keep run choices stable until the workflow is complete.
     updateTheme()
 
-    -- Ensure newly created/changed tracks/items are visible in REAPER *before* showing the Complete window.
-    -- Some systems won't repaint the arrange view until focus changes, so we also do a best-effort focus nudge below.
-    HELPERS.forceArrangeRefresh()
+    local plus = type(message) == "table" and DEREVERB_WORKFLOW.plusSpec(message.workflowMode)
+    if not plus then HELPERS.forceArrangeRefresh() end
 
     resultWindowState.selectedStems = selectedStems
     if type(message) == "table" then
@@ -18948,7 +20152,11 @@ function showResultWindow(selectedStems, message)
         resultWindowState.messageData = nil
         resultWindowState.message = message
     end
-    resultWindowState.wasMouseDown = false
+    resultWindowState.wasMouseDown = (gfx.mouse_cap & 1) == 1
+    resultWindowState.msgBoxWasDown = resultWindowState.wasMouseDown
+    resultWindowState.msgScrollDrag = { dragging = false, dragOffset = 0 }
+    resultWindowState.focus = 1
+    resultWindowState.messageScroll = 0
 
     -- Initialize celebration effects
     initCelebration()
@@ -18959,9 +20167,6 @@ function showResultWindow(selectedStems, message)
     resultWindowState.windowTitle = getCompleteWindowTitle()
     gfx.init(resultWindowState.windowTitle, winW, winH, 0, winX, winY)
 
-    -- Best-effort: force an arrange repaint while the Complete window is open.
-    -- This makes the processing result visible immediately (without needing to close the window).
-    HELPERS.scheduleResultWindowRefresh()
     if OS == "Windows" then
         resultWindowLoop()  -- Paint first frame immediately so Windows does not show a blank client area.
     else
@@ -18972,7 +20177,7 @@ end
 -- Helper: normalize item name for display/file
 function normalizeItemName(name)
     if not name or name == "" then return nil end
-    return name:match("([^/\\]+)%.[^.]*$") or name
+    return HELPERS.stripAudioExtension(name)
 end
 
 -- Helper: get item name fields
@@ -19097,12 +20302,37 @@ _sep.buildSourceItemPlan = function(trackList, hasTimeSel, perItemMap, noTimeSel
             end
         else
             -- Case 3: Default (One job per track)
+            local combinedItems = {}
+            if hasTimeSel then
+                local tsStart, tsEnd = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+                local numItems = reaper.CountTrackMediaItems(track)
+                local selectedOverlap = {}
+                local anyOverlap = {}
+                for itemIdx = 0, numItems - 1 do
+                    local it = reaper.GetTrackMediaItem(track, itemIdx)
+                    if it and reaper.ValidatePtr(it, "MediaItem*") then
+                        local iPos = reaper.GetMediaItemInfo_Value(it, "D_POSITION")
+                        local iEnd = iPos + reaper.GetMediaItemInfo_Value(it, "D_LENGTH")
+                        if iPos < tsEnd and iEnd > tsStart and AUDIBILITY.isItemAudible(it, soloActive) then
+                            anyOverlap[#anyOverlap + 1] = it
+                            if reaper.IsMediaItemSelected(it) then
+                                selectedOverlap[#selectedOverlap + 1] = it
+                            end
+                        end
+                    end
+                end
+                combinedItems = (#selectedOverlap > 0) and selectedOverlap or anyOverlap
+            else
+                combinedItems = selectedTrackItems or getSelectedAudibleItemsOnTrack(track, soloActive) or {}
+            end
             original_selection_order = original_selection_order + 1
             table.insert(plan, {
                 source_track = track,
                 source_track_guid = trackGUID,
                 source_track_index = trackIdx,
                 source_track_name = trackName,
+                source_item = combinedItems[1],
+                source_items = combinedItems,
                 original_selection_order = original_selection_order,
                 isPerItem = false,
                 isTimeSelection = hasTimeSel,
@@ -19329,6 +20559,12 @@ _sep.resolveSchedulerConcurrencyPolicy = function(opts)
                 policy.cap = 1
                 policy.reason = "scheduler_dks_direct_mps_low_memory_sequential"
             end
+        elseif route == "vocals_hq" or route == "vocal_dereverb" or route == "dereverb" then
+            -- On Apple Silicon (especially 8 GB unified memory), keep the heavier
+            -- optional RoFormer / FoxJoy workflows sequential at cap=1.
+            policy.sequentialMode = true
+            policy.cap = 1
+            policy.reason = "scheduler_" .. route .. "_mps_sequential_cap1"
         else
             policy.sequentialMode = true
             policy.cap = _sep.SCHEDULER_POLICY.NORMAL_MPS_MAX_PARALLEL
@@ -20007,8 +21243,37 @@ _sep.runSingleTrackSeparation = function(trackList)
     -- Build SourceItemPlan to decide what to process
     local sourcePlan, planStats = _sep.buildSourceItemPlan(trackList, hasTimeSel, perItemMap, noTimeSelectionItemMap)
 
+    for _, entry in ipairs(sourcePlan) do
+        local planItems = (entry.source_items and #entry.source_items > 0)
+            and entry.source_items
+            or (entry.source_item and { entry.source_item } or {})
+        for _, item in ipairs(planItems) do
+            local issue = sourcePreparationIssue(reaper.GetActiveTake(item))
+            if issue then
+                SOURCE_FIDELITY_NOTES = nil
+                isProcessingActive = false
+                showMessage(SCRIPT_NAME, T(issue), "warning", false)
+                return
+            end
+        end
+        if (not entry.isPerItem) and #planItems > 1 then
+            SOURCE_FIDELITY_NOTES = nil
+            isProcessingActive = false
+            showMessage(SCRIPT_NAME, T("source_combined_multiple_items"), "warning", false)
+            return
+        end
+        if (SETTINGS.createNewTracks or SETTINGS.postProcessTakes == "explode_new_tracks")
+            and not approveSourceTrackForStems(entry.source_track) then
+            SOURCE_FIDELITY_NOTES = nil
+            isProcessingActive = false
+            return
+        end
+    end
+
     -- Prepare all tracks: extract audio
     local trackJobs = {}
+    local extractionFailures = {}
+    local lastExtractErr = nil
     local jobIndex = 0
     local perItemCandidates = planStats.perItemCandidates
     local perItemEligible = planStats.perItemEligible
@@ -20075,7 +21340,12 @@ _sep.runSingleTrackSeparation = function(trackList)
                 if not planEntry.isTimeSelection then
                     -- Restore original Case 2 naming: Track Name [1/2]
                     local selectedItems = (noTimeSelectionItemMap and noTimeSelectionItemMap[track]) or getSelectedAudibleItemsOnTrack(track, soloActive)
-                    displayTrackName = trackName .. " [" .. planEntry.original_selection_order .. "/" .. #selectedItems .. "]"
+                    -- original_selection_order counts over all tracks; this is the place on its own track.
+                    local place = 1
+                    for i, candidate in ipairs(selectedItems) do
+                        if candidate == item then place = i break end
+                    end
+                    displayTrackName = trackName .. " [" .. place .. "/" .. #selectedItems .. "]"
                 end
 
                 table.insert(trackJobs, {
@@ -20108,6 +21378,7 @@ _sep.runSingleTrackSeparation = function(trackList)
                     ef:write("Error: " .. tostring(err) .. "\n")
                     ef:close()
                 end
+                extractionFailures[track] = true
                 debugLog("Per-item extract failed: " .. tostring(err))
             end
         else
@@ -20187,6 +21458,16 @@ _sep.runSingleTrackSeparation = function(trackList)
                     index = jobIndex,
                     audioDuration = audioDuration,  -- Duration in seconds
                 })
+            else
+                local ef = io.open(trackDir .. PATH_SEP .. "extract_error.txt", "w")
+                if ef then
+                    ef:write("Track: " .. tostring(trackName) .. "\n")
+                    ef:write("Error: " .. tostring(err) .. "\n")
+                    ef:close()
+                end
+                extractionFailures[track] = true
+                lastExtractErr = err
+                debugLog("Combined track extract failed: " .. tostring(err))
             end
         end
     end
@@ -20199,8 +21480,10 @@ _sep.runSingleTrackSeparation = function(trackList)
 
     if #trackJobs == 0 then
         -- Nothing started; unlock workflow so user can try again
+        SOURCE_FIDELITY_NOTES = nil
         isProcessingActive = false
-        showMessage("Error", "Failed to extract audio from any tracks.", "error")
+        local errDetail = lastExtractErr and tostring(lastExtractErr) or "Failed to extract audio from any tracks."
+        showMessage("Error", errDetail, "error")
         return
     end
 
@@ -20213,6 +21496,7 @@ _sep.runSingleTrackSeparation = function(trackList)
 
     -- Store jobs in queue for progress tracking
     multiTrackQueue.jobs = trackJobs
+    multiTrackQueue.extractionFailures = extractionFailures
     multiTrackQueue.totalTracks = #trackJobs
     multiTrackQueue.completedCount = 0
     multiTrackQueue.baseTempDir = baseTempDir
@@ -20221,6 +21505,9 @@ _sep.runSingleTrackSeparation = function(trackList)
     multiTrackQueue.workflowSource = workflowSourceArg
     multiTrackQueue.requestedStage2Model = requestedStage2ModelArg
     multiTrackQueue.isDrumKitWorkflow = isDrumKitMultiRun
+    multiTrackQueue.isPlusRun = false
+    multiTrackQueue.plusMode = nil
+    multiTrackQueue.plusContract = nil
     multiTrackQueue.active = true
     multiTrackQueue.selectedStemCount = selectedStemCount
     local expectedItemsTotal = 0
@@ -20255,11 +21542,7 @@ _sep.runSingleTrackSeparation = function(trackList)
     multiTrackQueue.forceSequentialReason = nil
     multiTrackQueue.parallelJobLimit = nil
     multiTrackQueue.executionModeReason = requestedParallel and "user_parallel" or "user_sequential"
-    multiTrackQueue.runtimeSelected = nil
-    multiTrackQueue.backendRuntime = nil
-    multiTrackQueue.effectiveDevice = nil
-    multiTrackQueue.drumsepHelperDeviceArg = nil
-    multiTrackQueue.runtimeMetadataConfirmed = nil
+    resetMultiTrackRuntimeMetadata(multiTrackQueue)
     local hasPerItemJobs = false
     for _, job in ipairs(trackJobs) do
         if job.perItem then
@@ -20917,7 +22200,361 @@ end
 
 -- Start a separation process for one job (no window, just background process)
 -- segmentSize: optional, defaults to 25 for parallel, 40 for sequential
+-- Plus multi-item operations share the Normal multi-track queue: one unified
+-- queue window, stable run/job identity, per-job telemetry, cumulative
+-- elapsed time, one coordinated import and one logical Undo transaction.
+-- Plus jobs always run sequentially (cap=1): parallel Plus inference is not
+-- qualified, so no scheduler cap applies here regardless of workflow.
+-- Returns true when the queue took over; otherwise (false, reasonKey, detail)
+-- and nothing was launched.
+function plusQueueItemState(project, item)
+    if not item or not reaper.ValidatePtr2(project, item, "MediaItem*") then return nil end
+    local ok, chunk = reaper.GetItemStateChunk(item, "", false)
+    if ok then return (chunk:gsub("\n%s*SEL [^\n]*", "")) end
+end
+
+_sep.releasePlusMultiTrackRun = function()
+    multiTrackQueue.active = false
+    multiTrackQueue.isPlusRun = false
+    multiTrackQueue.jobs, multiTrackQueue.tracks = {}, {}
+    multiTrackQueue.runContext, multiTrackQueue.plusContract, multiTrackQueue.plusMode = nil, nil, nil
+    ACTIVE_RUN_CONFIG, PROCESS_SELECTION_SNAPSHOT, PLUS_QUEUE = nil, nil, nil
+    SOURCE_FIDELITY_NOTES, SOURCE_TRACK_APPROVAL = nil, {}
+    isProcessingActive = false
+end
+
+_sep.startPlusMultiTrackRun = function(plan, contract, workflowMode, originProjectContext)
+    local mode = tostring(workflowMode or "")
+    local spec = DEREVERB_WORKFLOW.plusSpec(mode)
+    if not (spec and plan and plan.jobs and #plan.jobs >= 2 and contract) then
+        return false, "plus_nothing_selected"
+    end
+    local selection = DEREVERB_WORKFLOW.getDeviceSelection(mode)
+    local device = DEREVERB_WORKFLOW.findPlusDevice(mode, selection, RUNTIME_PLUS_DEVICES)
+    if not device then
+        return false, "plus_device_unavailable", DEREVERB_WORKFLOW.deviceUnavailableMessage(selection)
+    end
+
+    -- Plus readiness applies once per operation: same mode, model and device
+    -- for every job in the queue.
+    local probeOptions = { workflowMode = mode, device = device.id, deviceIdentity = device.identity }
+    local exec = function(cmd, timeout) return SYSTEM.parseExecProcessResult(reaper.ExecProcess(cmd, timeout)) end
+    local quote = OS == "Windows" and quoteArg or shellQuoteSingle
+    local started = uiNow()
+    local startedAt = os.time()
+    local ok, key, detail = DEREVERB_WORKFLOW.verifyPlusRun(PYTHON_PATH, SEPARATOR_SCRIPT, probeOptions, quote, exec)
+    local preflightTiming = string.format("workflow=%s jobs=%d elapsed_s=%.3f", mode, #plan.jobs, uiNow() - started)
+    if not ok then
+        SW_LOG.logExecResult("plus_preflight_failed", 2, preflightTiming .. " " .. tostring(key) .. " " .. tostring(detail or ""))
+        return false, key or "plus_preflight_error", detail
+    end
+    SW_LOG.logExecResult("plus_preflight_ready", 0, preflightTiming)
+
+    HELPERS.sweepCancelledRuns(getTempDir(), PATH_SEP)
+    local baseTempDir = makeUniqueTempSubdir("STEMwerk")
+    makeDir(baseTempDir)
+
+    local project = originProjectContext.ref
+    local trackJobs = {}
+    local trackChunks = {}
+    for index, planned in ipairs(plan.jobs) do
+        local itemDir = baseTempDir .. PATH_SEP .. "item_" .. index
+        makeDir(itemDir)
+        local inputFile = itemDir .. PATH_SEP .. "input.wav"
+        local runOptions, reason = DEREVERB_WORKFLOW.buildPlusRunOptions(mode, STEMS, device,
+            planned.item, planned.start, planned.len, T)
+        if not runOptions then return false, reason end
+        runOptions.after = DEREVERB_WORKFLOW.plusAfterActions(contract, planned, plan.jobs, index)
+        runOptions.jobIndex, runOptions.jobCount = index, #plan.jobs
+        -- Read arrange-time samples to preserve duration at non-default take
+        -- playrates, exactly like the single-item Plus path.
+        local sourceState = captureSourceStateForStems(planned.item,
+            { start = planned.start, len = planned.len }, { playback = true, chanmode = true })
+        if not sourceState or not sourceState.take then
+            SW_LOG.logExecResult("plus_render_failed", -1, "job=" .. tostring(index) .. " plus_queue_source_missing")
+            return false, "plus_queue_source_missing"
+        end
+        local itemChunk = plusQueueItemState(project, planned.item)
+        if not trackChunks[planned.track] then
+            local captured, chunk = reaper.GetTrackStateChunk(planned.track, "", false)
+            if captured then trackChunks[planned.track] = chunk:gsub("\n%s*SEL [^\n]*", "") end
+        end
+        if not itemChunk or not trackChunks[planned.track] then return false, "plus_multi_source_changed" end
+        runOptions.sourceState = sourceState
+        runOptions.itemChunk = itemChunk
+        runOptions.trackChunk = trackChunks[planned.track]
+        writeTimingEvent(itemDir, "lua_extract_start", index)
+        local rendered, renderDetail = renderTakeAccessorToWav(sourceState.take,
+            planned.start, planned.start + planned.len, inputFile, true)
+        writeTimingEvent(itemDir, "lua_extract_end", index, { ok = rendered and true or false })
+        if not rendered then
+            SW_LOG.logExecResult("plus_render_failed", -1, "job=" .. tostring(index) .. " " .. tostring(renderDetail or ""))
+            return false, "plus_render_failed", renderDetail
+        end
+        local trackName = "Item " .. index
+        if planned.track and reaper.ValidatePtr(planned.track, "MediaTrack*") then
+            local _, name = reaper.GetTrackName(planned.track)
+            if name and name ~= "" then trackName = name end
+        end
+        trackJobs[#trackJobs + 1] = {
+            index = index, perItem = true,
+            item = planned.item, track = planned.track,
+            trackName = trackName, sourceTrackName = trackName,
+            sourceItemDisplayName = getItemNameFields(planned.item, trackName),
+            audioDuration = tonumber(planned.len) or 0,
+            trackDir = itemDir, inputFile = inputFile,
+            jobId = "item_" .. index,
+            workflowMode = mode, workflowSource = DEREVERB_WORKFLOW.SOURCE_NORMAL,
+            plusRunOptions = runOptions,
+            expectedStemCount = runOptions.selectedCount,
+        }
+    end
+
+    -- One operation run context: stable identity for every job and for the
+    -- support bundle's operation grouping (issue #91 origin project kept).
+    local runContext = {
+        schema = 1,
+        run_id = (reaper and reaper.genGuid and reaper.genGuid()) or ("norunid_" .. tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))),
+        run_dir_name = baseTempDir:match("([^/\\]+)$") or baseTempDir,
+        started_utc = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        project = originProjectContext,
+        job_count = #trackJobs,
+    }
+    SW_LOG.writeCurrentProcessingState(runContext, "running")
+
+    local expectedOutputs = 0
+    for _, job in ipairs(trackJobs) do
+        expectedOutputs = expectedOutputs + (tonumber(job.expectedStemCount) or 0)
+    end
+    resetMultiTrackRuntimeMetadata(multiTrackQueue)
+    multiTrackQueue.jobs = trackJobs
+    multiTrackQueue.tracks = trackJobs
+    multiTrackQueue.currentIndex = 0
+    multiTrackQueue.totalTracks = #trackJobs
+    multiTrackQueue.completedCount = 0
+    multiTrackQueue.baseTempDir = baseTempDir
+    multiTrackQueue.runContext = runContext
+    multiTrackQueue.workflowMode = mode
+    multiTrackQueue.workflowSource = DEREVERB_WORKFLOW.SOURCE_NORMAL
+    multiTrackQueue.requestedStage2Model = ""
+    multiTrackQueue.isDrumKitWorkflow = false
+    multiTrackQueue.isPlusRun = true
+    multiTrackQueue.plusMode = mode
+    multiTrackQueue.plusContract = contract
+    multiTrackQueue.active = true
+    multiTrackQueue.selectedStemCount = 0
+    multiTrackQueue.expectedItemCount = #trackJobs
+    multiTrackQueue.expectedStemCount = expectedOutputs
+    multiTrackQueue.detectedItemCount = #trackJobs
+    multiTrackQueue.queuedItemCount = #trackJobs
+    multiTrackQueue.requestedParallel = false
+    multiTrackQueue.sequentialMode = true
+    multiTrackQueue.forceSequentialReason = nil
+    multiTrackQueue.parallelJobLimit = nil
+    multiTrackQueue.executionModeReason = "plus_sequential_policy"
+    multiTrackQueue.schedulerPolicyBackend = _sep.classifySchedulerBackend(device.id, false)
+    multiTrackQueue.drumsepSchedulerBackend = nil
+    multiTrackQueue.terminalLines = {}
+    multiTrackQueue.lastTerminalUpdate = 0
+    multiTrackQueue.wasMouseDown = false
+    multiTrackQueue.wasRightMouseDown = false
+    multiTrackQueue.listScrollDragging = false
+    multiTrackQueue.lastOverallProgress = 0
+    multiTrackQueue.globalStartTime = startedAt
+    multiTrackQueue.plusValidationIndex = nil
+    multiTrackQueue.elapsedStartedAt = started
+    SW_TIMING.beginRun({ mode = "sequential", job_count = #trackJobs, model = trackJobs[1].plusRunOptions.model, device = device.id })
+    SW_LOG.logExecResult(
+        "timing:workers_launched count=" .. tostring(#trackJobs)
+            .. " mode=sequential cap=1 reason=plus_sequential_policy",
+        nil,
+        ""
+    )
+    _sep.startSeparationProcessForJob(trackJobs[1], 40)
+    multiTrackQueue.currentJobIndex = 1
+    _sep.showMultiTrackProgressWindow()
+    return true
+end
+
+_sep.validatePlusQueueJob = function(job, context)
+    local run = job.plusRunOptions
+    local exitCode = SW_LOG.readExitCode(job.exitCodeFile)
+    job.workerExitCode = exitCode
+    local approved, reason, stems
+    if job.plusValidation then
+        approved, reason, stems = DEREVERB_IMPORT.pollPlusValidation(job.plusValidation, uiNow())
+        if approved == nil then return false end
+        job.plusValidation = nil
+    elseif not job.launchError and exitCode == 0 then
+        job.plusValidation, reason = DEREVERB_IMPORT.startPlusValidation({
+            outputDir = job.trackDir,
+            stdoutFile = job.stdoutFile,
+            exitCodeFile = job.exitCodeFile,
+            doneFile = job.doneFile,
+            inputFile = job.inputFile,
+            runId = context.run_id,
+            jobId = job.jobId,
+            pythonPath = PYTHON_PATH,
+            validatorScript = script_path .. "_internal/stemwerk_wav_validation.py",
+            plusRun = { workflowMode = run.workflowMode, entries = run.entries },
+            quoteArg = OS == "Windows" and quoteArg or shellQuoteSingle,
+        }, uiNow())
+        if job.plusValidation then return false end
+    end
+    if approved then
+        job.resolvedStems, job.generatedCount = stems, 0
+        for _ in pairs(stems) do job.generatedCount = job.generatedCount + 1 end
+        writeTimingEvent(job, "output_detected", job.index, { found = job.generatedCount })
+    else
+        job.workerFailed = true
+        SW_LOG.logExecResult("plus_queue_job_failed job=" .. tostring(job.index), exitCode,
+            tostring(reason or job.launchError or "worker_exit"))
+    end
+    return true
+end
+
+-- Worker failures leave the successful jobs eligible for import. A partial
+-- operation keeps every original source audible according to its existing state.
+_sep.processAllPlusStemsResult = function()
+    local queue = multiTrackQueue
+    local jobs, context = queue.jobs, queue.runContext
+    local project, mode = context.project.ref, queue.plusMode
+    local workflowLabel = T(DEREVERB_WORKFLOW.plusSpec(mode).labelKey)
+    local successful, failures = {}, {}
+    local generated, audioDuration = 0, 0
+    for _, job in ipairs(jobs) do
+        if job.resolvedStems then
+            generated = generated + job.generatedCount
+            audioDuration = audioDuration + job.audioDuration
+            successful[#successful + 1] = job
+        else
+            failures[#failures + 1] = tostring(job.index)
+        end
+    end
+
+    local imported = 0
+    local function finish(status, reason)
+        local elapsed = math.max(0, uiNow() - queue.elapsedStartedAt)
+        for _, job in ipairs(jobs) do
+            if not job.hadImportedStems and reason ~= "plus_multi_rollback_failed" then
+                writeTimingEvent(job, "import_end", job.index, { mode = "new_tracks", created = 0 })
+            end
+            SW_LOG.persistRunDiagnostics(job.trackDir)
+            SW_TIMING.endJob(job.index, job.hadImportedStems and "success" or "failed")
+        end
+        local rtf = elapsed > 0 and audioDuration / elapsed or 0
+        SW_TIMING.endRun(status, { total_audio = audioDuration, rtf = rtf })
+        SW_LOG.writeCurrentProcessingState(context, status == "success" and "completed" or status, elapsed,
+            reason ~= "plus_multi_rollback_failed" and imported or nil)
+        SW_LOG.logExecResult("workflow_success=" .. (imported > 0 and "yes" or "no"), nil,
+            "operation_status=" .. status .. " generated=" .. generated .. " plus_imported_track_count=" .. imported
+                .. (reason and (" reason=" .. reason) or ""))
+        SW_LOG.logExecResult("timing:finalize_end multi", nil, "")
+        return math.floor(elapsed), rtf
+    end
+
+    local function fail(reason)
+        finish("failed", reason)
+        _sep.releasePlusMultiTrackRun()
+        local detail = T("plus_import_failed")
+        if reason == "plus_multi_source_changed" or reason == "plus_multi_rollback_failed" then
+            detail = T(reason) .. "\n\n" .. detail
+        end
+        if #failures > 0 then detail = detail .. "\n\n" .. failedJobsLine(table.concat(failures, ",")) end
+        showMessage(workflowLabel, detail, "error", false)
+        return false, reason
+    end
+
+    if #successful == 0 then return fail("no_validated_outputs") end
+    if not PROJECT_CONTEXT.validateOriginProjectContext(reaper, context) then return fail("plus_multi_source_changed") end
+    for _, job in ipairs(successful) do
+        local run = job.plusRunOptions
+        if plusQueueItemState(project, run.sourceItem) ~= run.itemChunk
+            or reaper.GetMediaItem_Track(run.sourceItem) ~= job.track
+            or reaper.GetActiveTake(run.sourceItem) ~= run.sourceState.take then
+            return fail("plus_multi_source_changed")
+        end
+        local ok, trackChunk = reaper.GetTrackStateChunk(job.track, "", false)
+        if not ok or trackChunk:gsub("\n%s*SEL [^\n]*", "") ~= run.trackChunk then
+            return fail("plus_multi_source_changed")
+        end
+    end
+
+    local partial = #successful < #jobs
+    for _, job in ipairs(successful) do
+        local run = job.plusRunOptions
+        run.fidelity = buildPlusFidelity(run)
+        if not run.fidelity then return fail("plus_multi_source_changed") end
+    end
+    for _, job in ipairs(successful) do
+        local run = job.plusRunOptions
+        HELPERS.relocateValidatedStems(job.resolvedStems, run.sourceItem, run.entries)
+    end
+    local ok, reason, peaks = DEREVERB_IMPORT.importPlusOperation(reaper, project, successful,
+        "STEMwerk " .. workflowLabel, not partial, function(job)
+            job.plusRunOptions.fidelity.insertIndex = sourceStemInsertIndex(job.track)
+            SW_TIMING.mark(job.index, "import_start")
+            writeTimingEvent(job, "import_start", job.index, { mode = "new_tracks" })
+        end)
+    if not ok then return fail(reason) end
+
+    for _, job in ipairs(successful) do
+        imported = imported + job.importedCount
+        job.hadImportedStems = true
+        job.importedStemPaths = job.resolvedStems
+        writeTimingEvent(job, "import_end", job.index, { mode = "new_tracks", created = job.importedCount })
+        SW_TIMING.mark(job.index, "import_end")
+    end
+    local status = partial and "partial" or "success"
+    local elapsed, rtf = finish(status)
+    UI_Window.adjustTrackLayout()
+    HELPERS.deferImportedPeakBuild(peaks)
+    for _, job in ipairs(successful) do
+        cleanupTempWorkDir(job.trackDir, { success = true, keepStemPaths = job.importedStemPaths })
+    end
+
+    local contract = queue.plusContract
+    local notes = sourceFidelityNoteLines()
+    if #contract.suppressed > 0 then notes[#notes + 1] = T("plus_destructive_options_skipped") end
+    if partial then
+        notes[#notes + 1] = failedJobsLine(table.concat(failures, ","))
+    end
+    local stems = {}
+    for _, stem in ipairs(successful[1].plusRunOptions.entries) do
+        if stem.selected then stems[#stems + 1] = stem end
+    end
+    local resultData = {
+        kind = "multi_new_tracks",
+        drumKitCopy = false,
+        resultStatus = status,
+        sequentialMode = true,
+        requestedParallel = false,
+        stemsCreated = imported,
+        sourceCount = #successful,
+        sourceKind = "items",
+        generatedOutputs = generated,
+        sourceJobsSucceeded = #successful,
+        sourceJobsTotal = #jobs,
+        workflowMode = mode,
+        workflowLabel = workflowLabel,
+        workflowModel = mode == "vocal_dereverb" and "ViperX + FoxJoy" or "ViperX RoFormer",
+        outputModeKey = "result_output_mode_new_tracks",
+        sourceHandlingKey = not partial and contract.muteTrack and "result_track_muted"
+            or not partial and contract.muteItems and "result_item_muted" or "result_source_kept",
+        fidelityNotes = notes,
+        totalTimeSec = elapsed,
+        realtimeFactor = rtf,
+        deviceRequest = successful[1].plusRunOptions.device,
+    }
+    applyMultiTrackResultRuntime(resultData, queue)
+    _sep.releasePlusMultiTrackRun()
+    showResultWindow(stems, resultData)
+    return true, imported
+end
+
 _sep.startSeparationProcessForJob = function(job, segmentSize)
+    -- This local binding is confined to this launcher; Windows keeps its existing parser.
+    local quoteArg = OS == "Windows" and quoteArg or WORKFLOW.quotePosixShellArg
     local trustedWindowsRuntime = nil
     if OS == "Windows" then
         trustedWindowsRuntime = getTrustedWindowsRuntimeState()
@@ -20939,17 +22576,22 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
     local execLogPath = job.execLogPath or SW_LOG.getLogPath()
     local jobTag = "item_" .. tostring(job.index or 0)
     local runCtx = multiTrackQueue.runContext or progressState.runContext
+    job.runContext = runCtx
     local runIdArg = (runCtx and runCtx.run_id) or ""
     local jobIdArg = job.jobId or jobTag
     local runDirNameArg = (runCtx and runCtx.run_dir_name) or ""
     local runStartedUtcArg = (runCtx and runCtx.started_utc) or ""
     job.rawPercent = 0
     job.percent = 0
-    job.stage = isDrumKitWorkflowActive()
-        and trSafeValue("progress_stage_starting_drum_kit_runtime", "Preparing drum kit...")
-        or (T("progress_starting_backend") or "Starting backend...")
+    job.rawStage = nil
+    job.stageIndex = nil
+    job.observedModel = nil
+    job.stage = T("progress_starting_backend") or "Starting backend..."
     job.startTime = os.time()
-    SW_TIMING.beginJob(job.index, { track = job.trackName, audio_dur = job.audioDuration, model = SETTINGS and SETTINGS.model or "", device = SETTINGS and SETTINGS.device or "", mode = multiTrackQueue.sequentialMode and "sequential" or "parallel" })
+    SW_TIMING.beginJob(job.index, { track = job.trackName, audio_dur = job.audioDuration,
+        model = (job.plusRunOptions and job.plusRunOptions.model) or (SETTINGS and SETTINGS.model or ""),
+        device = (job.plusRunOptions and job.plusRunOptions.device) or (SETTINGS and SETTINGS.device or ""),
+        mode = multiTrackQueue.sequentialMode and "sequential" or "parallel" })
     multiTrackQueue.currentIndex = tonumber(job.index) or 0
     multiTrackQueue.currentTrackName = job.sourceTrackName or job.trackName or ""
     multiTrackQueue.currentSourceTrack = job.track or nil
@@ -21024,6 +22666,17 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
     if lf then lf:close() end
     appendBenchmarkGpuCapDiagnostics(logFile)
 
+    if job.plusRunOptions then
+        writeTimingEvent(job, "python_launch", job.index, { mode = "sequential", audio_dur = job.audioDuration })
+        local called, launched, detail = pcall(WORKFLOW.startSeparationProcess,
+            job.inputFile, job.trackDir, job.plusRunOptions.model, job.plusRunOptions, job)
+        if not called or launched ~= true then
+            job.launchError = tostring(called and detail or launched)
+            SW_LOG.logExecResult("plus_worker_start_failed job=" .. job.jobId, -1, job.launchError)
+        end
+        return
+    end
+
     local requestedDeviceArg = effectiveRunDevice()
     local deviceArg = normalizeRequestedDeviceForRuntime(requestedDeviceArg)
     local modelArg = effectiveRunModel()
@@ -21034,6 +22687,19 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
         and DKS_WORKFLOW.isDrumKitSource(workflowSourceArg)
     if isDrumKitJob and workflowSourceArg == DKS_WORKFLOW.SOURCE_DIRECT and requestedStage2ModelArg ~= "" then
         modelArg = requestedStage2ModelArg
+    end
+    local commandValues = {
+        PYTHON_PATH, SEPARATOR_SCRIPT, job.inputFile, job.trackDir, modelArg, deviceArg,
+        workflowModeArg, workflowSourceArg, requestedStage2ModelArg,
+    }
+    for _, value in ipairs(commandValues) do
+        if not quoteArg(value) then
+            debugLog("Invalid Windows process argument; job was not started")
+            SW_LOG.writeExitCode(exitCodeFile, -1)
+            local df = io.open(doneFile, "w")
+            if df then df:write("ERROR\n"); df:close() end
+            return false
+        end
     end
     local pythonCmd = string.format(
         '%s -u %s %s %s --model %s --device %s',
@@ -21065,114 +22731,58 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
                 .. " requested_stage2_model=" .. tostring(requestedStage2ModelArg)
         )
     end
-    writeTimingEvent(job, "python_launch", job.index, { mode = multiTrackQueue.sequentialMode and "sequential" or "parallel" })
+    writeTimingEvent(job, "python_launch", job.index, {
+        mode = multiTrackQueue.sequentialMode and "sequential" or "parallel", audio_dur = job.audioDuration,
+    })
     if tostring(deviceArg) ~= tostring(requestedDeviceArg) then
         debugLog("Job " .. tostring(job.index) .. " device=" .. tostring(requestedDeviceArg) .. " -> normalized to " .. tostring(deviceArg))
     end
 
     if OS == "Windows" then
-        -- Windows: hidden PowerShell runner (async) that also writes pid.txt and done.txt.
-        local vbsPath = job.trackDir .. PATH_SEP .. ("run_hidden_job_" .. tostring(job.index or 0) .. ".vbs")
-        local vbsFile = io.open(vbsPath, "w")
-        if vbsFile then
-            local function escPS(s)
-                s = tostring(s or "")
-                s = s:gsub("'", "''")
-                return s
-            end
-            local python = escPS(PYTHON_PATH)
-            local sep = escPS(SEPARATOR_SCRIPT)
-            local inF = escPS(job.inputFile)
-            local outD = escPS(job.trackDir)
-            local m = escPS(modelArg)
-            local dev = escPS(deviceArg)
-            local workflowMode = escPS(workflowModeArg)
-            local workflowSource = escPS(workflowSourceArg)
-            local requestedStage2Model = escPS(requestedStage2ModelArg)
-            local stdoutF = escPS(stdoutFile)
-            local stderrF = escPS(logFile)
-            local pidF = escPS(pidFile)
-            local doneF = escPS(doneFile)
-            local exitF = escPS(exitCodeFile)
-            local logPath = escPS(execLogPath)
-            local jobTagEsc = escPS(jobTag)
-            local runIdEsc = escPS(runIdArg)
-            local jobIdEsc = escPS(jobIdArg)
-            local runDirNameEsc = escPS(runDirNameArg)
-            local runStartedUtcEsc = escPS(runStartedUtcArg)
-
-            local psInner =
-                "$py='" .. python .. "';" ..
-                "$sep='" .. sep .. "';" ..
-                "$in='" .. inF .. "';" ..
-                "$out='" .. outD .. "';" ..
-                "$model='" .. m .. "';" ..
-                "$dev='" .. dev .. "';" ..
-                "$logPath='" .. logPath .. "';" ..
-                "$jobTag='" .. jobTagEsc .. "';" ..
-                "$env:STEMWERK_LOG_PATH=$logPath;" ..
-                "$env:STEMWERK_JOB_TAG=$jobTag;" ..
-                "$env:STEMWERK_PROCESSING_MAY_DOWNLOAD='no';" ..
-                "$env:STEMWERK_RUN_ID='" .. runIdEsc .. "';" ..
-                "$env:STEMWERK_JOB_ID='" .. jobIdEsc .. "';" ..
-                "$env:STEMWERK_RUN_DIR_NAME='" .. runDirNameEsc .. "';" ..
-                "$env:STEMWERK_RUN_STARTED_UTC='" .. runStartedUtcEsc .. "';" ..
-                "Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue;" ..
-                "Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue;" ..
-                "$dq=[char]34;" ..
-                "$sepq=$dq + $sep + $dq;" ..
-                "$inq=$dq + $in + $dq;" ..
-                "$outq=$dq + $out + $dq;" ..
-                "$modelq=$dq + $model + $dq;" ..
-                "$devq=$dq + $dev + $dq;" ..
-                "$wm='" .. workflowMode .. "';" ..
-                "$ws='" .. workflowSource .. "';" ..
-                "$s2='" .. requestedStage2Model .. "';" ..
-                "$args=@('-u',$sepq,$inq,$outq,'--model',$modelq,'--device',$devq);" ..
-                "if ($wm -ne '') { $args += @('--workflow-mode',($dq + $wm + $dq)) };" ..
-                "if ($ws -ne '') { $args += @('--workflow-source',($dq + $ws + $dq)) };" ..
-                "if ($s2 -ne '') { $args += @('--requested-stage2-model',($dq + $s2 + $dq)) };" ..
-                "$p = Start-Process -FilePath $py -ArgumentList $args -WorkingDirectory '" .. outD .. "' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput '" .. stdoutF .. "' -RedirectStandardError '" .. stderrF .. "';" ..
-                " Set-Content -Path '" .. pidF .. "' -Value $p.Id -Encoding ascii;" ..
-                " $ec=$p.ExitCode; Set-Content -Path '" .. exitF .. "' -Value $ec -Encoding ascii;" ..
-                " if ($ec -eq 0) { Set-Content -Path '" .. doneF .. "' -Value 'DONE' -Encoding ascii } else { Set-Content -Path '" .. doneF .. "' -Value 'ERROR' -Encoding ascii }"
-
-            vbsFile:write('Set sh = CreateObject("WScript.Shell")\n')
-            vbsFile:write('cmd = "powershell -NoProfile -ExecutionPolicy Bypass -Command ""' .. psInner .. '"""\n')
-            vbsFile:write('sh.Run cmd, 0, False\n')
-            vbsFile:close()
-
-            local wscriptCmd = 'wscript "' .. vbsPath .. '"'
-            debugLog('Starting job ' .. tostring(job.index) .. ' (async): ' .. wscriptCmd)
-            if reaper.ExecProcess then
-                reaper.ExecProcess(wscriptCmd, -1)
-            else
-                local handle = io.popen(wscriptCmd)
-                if handle then handle:close() end
-            end
+        local launcherName = "run_hidden_job_" .. tostring(job.index or 0)
+        local launcher, err = SYSTEM.writeWindowsProcessLauncher({
+            pythonPath = PYTHON_PATH,
+            runIdVariable = "STEMWERK_RUN_ID",
+            pythonPathCleanup = "Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue;",
+            processStart = "Start-Process -FilePath $py -ArgumentList $args",
+            separatorScript = SEPARATOR_SCRIPT,
+            inputFile = job.inputFile,
+            outputDir = job.trackDir,
+            model = modelArg,
+            device = deviceArg,
+            workflowMode = workflowModeArg,
+            workflowSource = workflowSourceArg,
+            requestedStage2Model = requestedStage2ModelArg,
+            stdoutFile = stdoutFile,
+            stderrFile = logFile,
+            pidFile = pidFile,
+            doneFile = doneFile,
+            exitCodeFile = exitCodeFile,
+            execLogPath = execLogPath,
+            jobTag = jobTag,
+            runId = runIdArg,
+            jobId = jobIdArg,
+            runDirName = runDirNameArg,
+            runStartedUtc = runStartedUtcArg,
+            psPath = job.trackDir .. PATH_SEP .. launcherName .. ".ps1",
+            vbsPath = job.trackDir .. PATH_SEP .. launcherName .. ".vbs",
+        })
+        if not launcher then
+            debugLog("Windows launcher creation failed: " .. tostring(err))
+            SW_LOG.writeExitCode(exitCodeFile, -1)
+            local df = io.open(doneFile, "w")
+            if df then df:write("ERROR\n"); df:close() end
+            return false
+        end
+        debugLog('Starting job ' .. tostring(job.index) .. ' (async): ' .. launcher.command)
+        if reaper.ExecProcess then
+            reaper.ExecProcess(launcher.command, -1)
         else
-            -- Fallback: run in foreground (old behavior)
-            local cmd = string.format(
-                'set STEMWERK_PROCESSING_MAY_DOWNLOAD=no && set STEMWERK_RUN_ID=%s && set STEMWERK_JOB_ID=%s && set STEMWERK_RUN_DIR_NAME=%s && set STEMWERK_RUN_STARTED_UTC=%s && %s -u %s %s %s --model %s --device %s%s >%s 2>%s && echo DONE >%s',
-                runIdArg,
-                jobIdArg,
-                runDirNameArg,
-                runStartedUtcArg,
-                quoteArg(PYTHON_PATH),
-                quoteArg(SEPARATOR_SCRIPT),
-                quoteArg(job.inputFile),
-                quoteArg(job.trackDir),
-                quoteArg(modelArg),
-                quoteArg(deviceArg),
-                (workflowModeArg ~= "" and (" --workflow-mode " .. quoteArg(workflowModeArg)) or "")
-                    .. (workflowSourceArg ~= "" and (" --workflow-source " .. quoteArg(workflowSourceArg)) or "")
-                    .. (requestedStage2ModelArg ~= "" and (" --requested-stage2-model " .. quoteArg(requestedStage2ModelArg)) or ""),
-                quoteArg(stdoutFile),
-                quoteArg(logFile),
-                quoteArg(doneFile)
-            )
-            debugLog('Job ' .. tostring(job.index) .. ' launcher write failed; executing (foreground): ' .. tostring(cmd))
-            os.execute(cmd)
+            debugLog("Windows launcher dispatch unavailable")
+            SW_LOG.writeExitCode(exitCodeFile, -1)
+            local df = io.open(doneFile, "w")
+            if df then df:write("ERROR\n"); df:close() end
+            return false
         end
     else
         -- Unix: background sh launcher that writes pid.txt and done.txt.
@@ -21181,7 +22791,7 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
         -- show which detection route ran and why no override was applied.
         local gfx1031ExportSource = gfx1031OverrideSource ~= "not_linux" and gfx1031OverrideSource ~= "not_applicable"
         local launcherPath = job.trackDir .. PATH_SEP .. "run_bg.sh"
-        local script = io.open(launcherPath, "w")
+        local script = WORKFLOW.openPosixLauncher(launcherPath)
           if script then
               script:write("#!/bin/sh\n")
               script:write("PY=" .. quoteArg(PYTHON_PATH) .. "\n")
@@ -21256,9 +22866,12 @@ _sep.startSeparationProcessForJob = function(job, segmentSize)
             script:write('    echo ERROR > "$DONE"\n')
             script:write('  fi\n')
             script:write(") &\n")
-            script:close()
+            local closed, closeError = script:close()
+            if not closed then
+                return WORKFLOW.failPosixLaunch(doneFile, exitCodeFile, closeError)
+            end
 
-            local cmd = "sh " .. quoteArg(launcherPath) .. suppressStderr()
+            local cmd = "/bin/sh " .. quoteArg(launcherPath) .. suppressStderr()
             debugLog("Starting job " .. tostring(job.index) .. " (async): " .. cmd)
             os.execute(cmd)
         else
@@ -21315,13 +22928,13 @@ end
 _sep.updateAllJobsProgress = function()
     for _, job in ipairs(multiTrackQueue.jobs) do
         -- Only check progress for jobs that have been started
-        if job.startTime then
+        if job.startTime and not job.done then
             local f = io.open(job.stdoutFile, "r")
             if f then
                 local lastProgress = nil
                 for line in f:lines() do
-                    local percent, stage = line:match("PROGRESS:(%d+):(.+)")
-                    if percent then
+                    local percent, stage = line:match("^PROGRESS:(%d+):(.+)$")
+                    if percent and not stage:find("PROGRESS:", 1, true) then
                         local progressPercent = tonumber(percent)
                         lastProgress = { percent = progressPercent, stage = stage }
                         job.timingSeen = job.timingSeen or {}
@@ -21352,20 +22965,42 @@ _sep.updateAllJobsProgress = function()
                 if lastProgress then
                     job.rawPercent = lastProgress.percent
                     job.percent = _sep.normalizeJobProgress(job, lastProgress.percent, lastProgress.stage)
+                    job.rawStage = lastProgress.stage
                     job.stage = lastProgress.stage
+                    job.counter = UI_PROGRESS.parseWorkCounter(lastProgress.stage)
+                    job.stageIndex = UI_PROGRESS.resolveStageIndex({
+                        workflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or ""),
+                        workflowMode = job.workflowMode,
+                        rawStage = lastProgress.stage,
+                        counter = job.counter,
+                        rawPercent = lastProgress.percent,
+                    })
+                    job.counterPercent = UI_PROGRESS.counterPercent(job.counter)
+                    job.counterEta = UI_PROGRESS.observeCounterEta(job, job.counter, uiNow())
                 end
             end
-            updateMultiTrackJobRuntimeMetadata(job)
+            if not job.done then updateMultiTrackJobRuntimeMetadata(job) end
 
+            SYSTEM.endRunThatNeverStarted(job)
             -- Check if done
             local doneFile = io.open(job.doneFile, "r")
-            if doneFile then
-                doneFile:close()
+            local terminal = doneFile and doneFile:read("*l")
+            if doneFile then doneFile:close() end
+            local plusExit = job.plusRunOptions and SW_LOG.readExitCode(job.exitCodeFile)
+            local plusTerminal = job.plusRunOptions and (terminal == "DONE" or terminal == "ERROR")
+            if plusTerminal and not job.terminalSeenAt then job.terminalSeenAt = uiNow() end
+            local plusFinished = plusTerminal and (tonumber(plusExit) ~= nil or uiNow() - job.terminalSeenAt >= 2)
+            if (not job.plusRunOptions and doneFile)
+                or job.launchError or plusFinished then
                 if not job.done then
+                    updateMultiTrackJobRuntimeMetadata(job, true)
                     _sep.ensureBenchmarkGpuCapDiagnosticsPersisted(job.logFile)
                     SW_LOG.persistRunDiagnostics(job.trackDir)
                     job.done = true
                     job.percent = 100
+                    job.workerFailed = job.plusRunOptions and (job.launchError ~= nil or plusExit ~= 0 or terminal ~= "DONE") or false
+                    job.rawStage = nil
+                    job.stageIndex = nil
                     job.stage = "Waiting for import"
                     writeTimingEvent(job, "done_seen", job.index)
                     SW_TIMING.mark(job.index, "output_detected")
@@ -21375,7 +23010,7 @@ _sep.updateAllJobsProgress = function()
                         ""
                     )
                     -- In sequential mode, start the next job when this one completes
-                    if multiTrackQueue.sequentialMode then
+                    if multiTrackQueue.sequentialMode and not multiTrackQueue.isPlusRun then
                         local nextIndex = multiTrackQueue.currentJobIndex + 1
                         if nextIndex <= #multiTrackQueue.jobs then
                             local nextJob = multiTrackQueue.jobs[nextIndex]
@@ -21385,15 +23020,17 @@ _sep.updateAllJobsProgress = function()
                     end
                 end
             end
-        else
+        elseif not job.done then
             -- Job not yet started (sequential mode)
             job.rawPercent = 0
             job.percent = 0
+            job.rawStage = nil
+            job.stageIndex = nil
             job.stage = T("progress_queued") or "Queued"
         end
     end
 
-    if multiTrackQueue.sequentialMode then
+    if multiTrackQueue.sequentialMode and not multiTrackQueue.isPlusRun then
         local runningJob = false
         local nextWaitingIndex = nil
         for idx, job in ipairs(multiTrackQueue.jobs) do
@@ -21485,6 +23122,7 @@ function drawMultiTrackProgressWindow()
     local tooltipX, tooltipY = 0, 0
     local cancelClicked = false
     GUI.uiClickedThisFrame = false
+    multiTrackQueue._maxScroll, multiTrackQueue._visibleRows = 0, 1
 
     -- === PROCEDURAL ART AS FULL BACKGROUND LAYER ===
     -- Pure black/white background first
@@ -21686,7 +23324,9 @@ function drawMultiTrackProgressWindow()
     -- Stem indicators (simple colored boxes, like single-track)
     local selectedStems = {}
     local runIs6Stem = isEffectiveRun6Stem()
-    for _, stem in ipairs(STEMS) do
+    local plusRun = multiTrackQueue.isPlusRun and multiTrackQueue.jobs[1].plusRunOptions
+    local progressStemSet = plusRun and plusRun.entries or (isDrumKitWorkflowActive() and DRUMKIT_STEMS or STEMS)
+    for _, stem in ipairs(progressStemSet) do
         if stem.selected and (not stem.sixStemOnly or runIs6Stem) then
             table.insert(selectedStems, stem)
         end
@@ -21698,12 +23338,7 @@ function drawMultiTrackProgressWindow()
     if #selectedStems > 0 then
         gfx.setfont(1, "Arial", PS(10))
         for _, stem in ipairs(selectedStems) do
-            if utilityMode then
-                local ur, ug, ub = utilityProgressMutedColor()
-                gfx.set(ur, ug, ub, 1)
-            else
-                gfx.set(stem.color[1]/255, stem.color[2]/255, stem.color[3]/255, 1)
-            end
+            gfx.set(stem.color[1]/255, stem.color[2]/255, stem.color[3]/255, 1)
             gfx.rect(stemX, stemRowY, stemBoxSize, stemBoxSize, 1)
             gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
             gfx.x = stemX + stemBoxSize + PS(5)
@@ -21734,7 +23369,12 @@ function drawMultiTrackProgressWindow()
     end
     local barW = w - PS(40)
     local barH = PS(20)
-    local overallProgress = _sep.getOverallProgress()
+    local overallCompletedJobs = 0
+    local overallTotalJobs = #(multiTrackQueue.jobs or {})
+    for _, job in ipairs(multiTrackQueue.jobs or {}) do
+        if job.done then overallCompletedJobs = overallCompletedJobs + 1 end
+    end
+    local overallProgress = (overallTotalJobs > 0) and math.floor((overallCompletedJobs * 100) / overallTotalJobs) or 0
     local animTime = proceduralArt.time or 0
 
     -- Progress bar background with subtle gradient
@@ -21805,9 +23445,14 @@ function drawMultiTrackProgressWindow()
         gfx.drawstr(text)
     end
 
-    -- Progress text
+    -- Progress text: source-job count & percentage (never invented stage weight)
     gfx.setfont(1, "Arial", PS(11))
-    local progText = string.format("%d%%", overallProgress)
+    local progText = string.format(
+        trSafeValue("progress_overall_jobs_pct", "Overall: %d/%d jobs (%d%%)"),
+        overallCompletedJobs,
+        overallTotalJobs,
+        overallProgress
+    )
     local progW = gfx.measurestr(progText)
     local progX = barX + (barW - progW) / 2
     local progY = barY + PS(3)
@@ -21833,6 +23478,14 @@ function drawMultiTrackProgressWindow()
     gfx.x = nerdBtnX + PS(3)
     gfx.y = nerdBtnY + PS(3)
     gfx.drawstr(">_")
+
+    local sourceJobText = UI_PROGRESS.composeMultiTrackQueueSummary(
+        multiTrackQueue.jobs, multiTrackQueue.workflowSource, trSafeValue)
+    gfx.setfont(1, "Arial", PS(10))
+    gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
+    gfx.x = nerdBtnX + nerdBtnW + PS(8)
+    gfx.y = nerdBtnY + PS(2)
+    gfx.drawstr(fitTextToBox(sourceJobText, w - gfx.x - PS(15), PS(10), PS(9)))
 
     if nerdHover then
         if utilityMode then
@@ -21883,10 +23536,180 @@ function drawMultiTrackProgressWindow()
 
     -- Individual track progress (only when not in terminal view)
     local numJobs = #multiTrackQueue.jobs
+    -- Stage K-R3.09: the footer/status block is measured BEFORE the job list so the list viewport can be derived from
+    -- the space that really remains above the Cancel button (header, controls, info and footer are reserved first).
+    do
+    local globalElapsed = multiTrackQueue.isPlusRun and math.floor(uiNow() - multiTrackQueue.elapsedStartedAt)
+        or os.time() - (multiTrackQueue.globalStartTime or os.time())
+    local completedJobs, totalAudioDur, completedAudioDur = 0, 0, 0
+    for _, job in ipairs(multiTrackQueue.jobs) do
+        totalAudioDur = totalAudioDur + (job.audioDuration or 0)
+        if job.done then
+            completedJobs = completedJobs + 1
+            if not job.workerFailed then completedAudioDur = completedAudioDur + (job.audioDuration or 0) end
+        end
+    end
+    local realtimeFactor = globalElapsed > 0 and completedAudioDur / globalElapsed or 0
+    local eta = estimateQueueEta(multiTrackQueue.jobs)
+
+    -- Keep the UI minimal in terminal view (like the single-track Processing window).
+    local summaryLine1, summaryLine2 = nil, nil
+    if not terminalViewActive then
+        local function trSafeProgress(key, fallback)
+            local v = T(key)
+            if not v or v == "" or v == key or v == key:gsub("_", " ") then
+                return fallback
+            end
+            return v
+        end
+
+        -- Count expected stems
+        local selectedStemCount = 0
+        local countSet = (multiTrackQueue.isDrumKitWorkflow or isDrumKitWorkflowActive()) and DRUMKIT_STEMS or STEMS
+        local mtIs6Stem = isEffectiveRun6Stem()
+        for _, stem in ipairs(countSet) do
+            if stem.selected and (not stem.sixStemOnly or mtIs6Stem) then
+                selectedStemCount = selectedStemCount + 1
+            end
+        end
+        local expectedStems = multiTrackQueue.expectedStemCount
+        if not expectedStems or expectedStems <= 0 then
+            expectedStems = numJobs * selectedStemCount
+        end
+
+        local processedItemTotal = anyPerItem and ((multiTrackQueue.detectedItemCount or 0) > 0 and multiTrackQueue.detectedItemCount or numJobs) or numJobs
+        local itemUnit = (processedItemTotal == 1) and (T("footer_item") or "item") or (T("footer_items") or "items")
+        local trackUnit = (numJobs == 1) and (T("footer_track") or "track") or (T("footer_tracks") or "tracks")
+        local stemUnit = (expectedStems == 1) and (T("stem") or "stem") or (T("stems") or "stems")
+
+        local activeJobs = 0
+        local waitingJobs = 0
+        for _, job in ipairs(multiTrackQueue.jobs or {}) do
+            if job.done then
+                -- completedJobs already tracked elsewhere
+            elseif job.startTime then
+                activeJobs = activeJobs + 1
+            else
+                waitingJobs = waitingJobs + 1
+            end
+        end
+
+        local summaryDoneCount = anyPerItem and processedItemTotal or numJobs
+        local summaryUnit = anyPerItem and itemUnit or trackUnit
+        local tpl = trSafeProgress("mt_footer_summary_concurrency", "%d/%d %s | Active %d | Waiting %d | Audio %.1fs/%.1fs | %d %s")
+        summaryLine1 = string.format(
+            tpl,
+            completedJobs,
+            summaryDoneCount,
+            summaryUnit,
+            activeJobs,
+            waitingJobs,
+            completedAudioDur,
+            totalAudioDur,
+            expectedStems,
+            stemUnit
+        )
+
+        if realtimeFactor > 0 then
+            local speedFmt = trSafeProgress("mt_footer_est_speed_line", "Est. speed %.2fx realtime")
+            summaryLine2 = string.format(speedFmt, realtimeFactor)
+        else
+            summaryLine2 = T("mt_speed_calc") or "Speed calculating.."
+        end
+        if eta > 0 then
+            local etaMins = math.floor(eta / 60)
+            local etaSecs = math.floor(eta % 60)
+            summaryLine2 = summaryLine2 .. string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
+        end
+    end
+
+    -- (Terminal rendering moved into the shared display area above, so it works in both Seq and Par)
+
+    local totalMins = math.floor(globalElapsed / 60)
+    local totalSecs = math.floor(globalElapsed % 60)
+    local mtTime = T("mt_time") or "Time"
+    local mtCancel = T("mt_cancel") or "ESC=cancel"
+    local cancelBtnText = progressUiLabel("progress_cancel_button", T("cancel") or "Cancel")
+    -- Stage K-R3.02: Queue ETA shows once per footer. In the normal view the single
+    -- copy lives in the bottom-right execution row next to the estimated speed
+    -- (summaryLine2 above), so the left time segment stays plain here. In terminal
+    -- view the estimated-speed row is suppressed, so this gated copy remains the
+    -- footer's only ETA placement for that mode. Localization and the suppression
+    -- gate (eta > 0, backed by estimateQueueEta's reliability gate) are unchanged.
+    local etaText = ""
+    if terminalViewActive and eta and eta > 0 then
+        local etaMins = math.floor(eta / 60)
+        local etaSecs = math.floor(eta % 60)
+        etaText = string.format(" | %s %d:%02d", tostring(trSafeValue("progress_queue_eta", "Queue ETA:")), etaMins, etaSecs)
+    end
+
+    local runModel = effectiveRunModel()
+    local modelDisplay
+    if plusRun then
+        modelDisplay = T(DEREVERB_WORKFLOW.plusSpec(plusRun.workflowMode).labelKey)
+    elseif isDrumKitWorkflowActive() then
+        if isExtractDrumKitWorkflowActive() then
+            modelDisplay = trSafeValue("workflow_edks_label", "Kit Split")
+        else
+            modelDisplay = trSafeValue("workflow_drumkit_label", "Direct Kit")
+        end
+    else
+        modelDisplay = (runModel == "htdemucs_ft")
+            and (T("model_label_quality") or "Quality")
+            or ((runModel == "htdemucs_6s") and (T("model_label_6stem") or "6-Stem") or (T("model_label_fast") or "Fast"))
+    end
+    local modeDisplay = multiTrackQueue.sequentialMode and (T("sequential") or "Sequential") or (T("parallel") or "Parallel")
+    if (not multiTrackQueue.sequentialMode) and multiTrackQueue.parallelJobLimit then
+        local capLabel = T("mt_parallel_cap") or "Parallel cap %d"
+        modeDisplay = string.format(capLabel, multiTrackQueue.parallelJobLimit)
+    end
+    local leftParts = {
+        string.format("%s: %d:%02d%s", mtTime, totalMins, totalSecs, etaText),
+        modelDisplay,
+        modeDisplay,
+    }
+    local hardware, hardwareTooltip = deriveMultiTrackRuntimeFooter(activeJob)
+    if hardware ~= "" then
+        leftParts[#leftParts + 1] = (hardwareTooltip and hardwareTooltip ~= "")
+            and { text = hardware, tip = hardwareTooltip }
+            or hardware
+    end
+    local rightParts = {}
+    if activeJob then
+        local jobElapsed = os.time() - (activeJob.startTime or os.time())
+        local jobMins = math.floor(jobElapsed / 60)
+        local jobSecs = jobElapsed % 60
+        local currentLabel = activeJob.trackName or "?"
+        if activeJob.perItem and activeJob.sourceTrackName and activeJob.sourceItemDisplayName then
+            currentLabel = activeJob.sourceTrackName .. " - " .. activeJob.sourceItemDisplayName
+        end
+        local audioDurStr = activeJob.audioDuration and string.format("%.1fs", activeJob.audioDuration) or "?"
+        rightParts[#rightParts + 1] = string.format("%s (%s, %d:%02d)", currentLabel, audioDurStr, jobMins, jobSecs)
+    end
+    rightParts[#rightParts + 1] = mtCancel
+    local rightText = table.concat(rightParts, " | ")
+
+    local statusFontSize = math.max(12, PS(11))
+    local statusPadX, statusBlockPadY = PS(10), PS(8)
+    local availableW = math.max(1, w - statusPadX * 2)
+    local gap = PS(12)
+    gfx.setfont(1, "Arial", statusFontSize)
+    local context = UI_DRAW.measureFooterRow(leftParts, rightText, availableW, gap)
+    local execution = UI_DRAW.measureFooterRow(summaryLine1, summaryLine2, availableW, gap)
+    local rowGap = execution.height > 0 and PS(3) or 0
+    local statusBlockH = context.height + execution.height + rowGap + statusBlockPadY * 2
+    local statusBlockY = h - statusBlockH
+    multiTrackQueue._ft = { availableW = availableW, cancelBtnText = cancelBtnText, context = context, execution = execution,
+        rowGap = rowGap, statusBlockH = statusBlockH, statusBlockPadY = statusBlockPadY, statusBlockY = statusBlockY, statusPadX = statusPadX }
+    end
+    multiTrackQueue._ft.rowLabelH = select(3, UI_PROGRESS.readableRowPitch(PS))
     local infoBlockReserve = terminalViewActive and 0 or PS(34)
     local listGap = terminalViewActive and PS(8) or PS(4)
     local listAreaY = displayY
-    local listAreaH = terminalViewActive and displayH or math.max(PS(78), displayH - infoBlockReserve - listGap)
+    -- The viewport never extends below the Cancel button (top = statusBlockY - button height - gap); at least one bar
+    -- height is kept so an extremely small window still shows a clipped first row instead of nothing.
+    local listAreaH = terminalViewActive and displayH or math.max(PS(18), math.min(displayH - infoBlockReserve - listGap,
+        multiTrackQueue._ft.statusBlockY - PS(28) - PS(10) - PS(4) - listAreaY))
     local infoY = listAreaY + listAreaH + listGap
 
     if terminalViewActive then
@@ -22108,7 +23931,7 @@ function drawMultiTrackProgressWindow()
         for i = startLine, #(multiTrackQueue.terminalLines or {}) do
             if lineY < displayY + displayH - PS(5) then
                 local line = multiTrackQueue.terminalLines[i] or ""
-                if #line > 100 then line = line:sub(1, 97) .. ".." end
+                line = UI_DRAW.truncateUtf8Chars(line, 100, "..")
                 -- Per-track tint (line prefixes are like: [3] ...). Headers use the same track tint.
                 local lineTrackIdx = tonumber(line:match("^%[(%d+)%]"))
                 local lineAccent = (lineTrackIdx and jobBarColor(lineTrackIdx)) or nil
@@ -22174,23 +23997,23 @@ function drawMultiTrackProgressWindow()
             gfx.drawstr(msg)
         end
         local trackY = listAreaY
-        local defaultTrackSpacing = PS(30)
-        local minTrackSpacing = PS(22)
-        local trackSpacing = defaultTrackSpacing
-        if numJobs > 0 then
-            trackSpacing = math.max(minTrackSpacing, math.floor(listAreaH / numJobs))
-        end
+        -- Stage K-R3.08: one readable row pitch derived from the real font metrics and UI scale (identity text,
+        -- progress bar and the right-aligned model label beneath it). It never tightens with queue size: small
+        -- queues keep the compact pitch without stretching; larger queues overflow naturally and every job
+        -- stays reachable through the scrollbar, wheel and keyboard.
+        local trackSpacing = UI_PROGRESS.readableRowPitch(PS)
 
         local visibleStart = 1
         local visibleEnd = numJobs
         local scrollNeeded = false
         local visibleRows = numJobs
         local scrollTrackX, scrollTrackY, scrollTrackH, thumbY, thumbH
-        if (numJobs * trackSpacing) > listAreaH then
+        multiTrackQueue._scrollActive = false
+        if (numJobs * trackSpacing) > listAreaH and numJobs > math.max(1, math.floor(listAreaH / trackSpacing)) then
             scrollNeeded = true
-            trackSpacing = minTrackSpacing
             visibleRows = math.max(1, math.floor(listAreaH / trackSpacing))
             local maxScroll = math.max(0, numJobs - visibleRows)
+            multiTrackQueue._maxScroll, multiTrackQueue._visibleRows = maxScroll, visibleRows
             local listHover = mx >= displayX and mx <= displayX + displayW and my >= listAreaY and my <= listAreaY + listAreaH
             scrollTrackX = displayX + displayW - PS(5)
             scrollTrackY = listAreaY
@@ -22200,14 +24023,18 @@ function drawMultiTrackProgressWindow()
             thumbY = scrollTrackY + math.floor(thumbTravel * ((multiTrackQueue.listScroll or 0) / math.max(1, maxScroll)))
             local scrollHover = mx >= scrollTrackX - PS(6) and mx <= scrollTrackX + PS(8) and my >= scrollTrackY and my <= scrollTrackY + scrollTrackH
 
-            local wheelDelta = (tonumber(mouseWheel) or 0) - (tonumber(multiTrackQueue.lastMouseWheel) or 0)
-            if (listHover or scrollHover) and wheelDelta ~= 0 then
+            if multiTrackQueue.lastMouseWheel == nil then
+                multiTrackQueue.lastMouseWheel = tonumber((_G["gfx"] and _G["gfx"]["mouse_wheel"]) or mouseWheel) or 0
+            end
+            local wheelDelta = (tonumber((_G["gfx"] and _G["gfx"]["mouse_wheel"]) or mouseWheel) or 0) - (tonumber(multiTrackQueue.lastMouseWheel) or 0)
+            if (listHover or scrollHover) and wheelDelta ~= 0 and not multiTrackQueue.listScrollDragging then
                 local step = math.max(1, math.floor(math.abs(wheelDelta) / 120))
                 local delta = (wheelDelta > 0) and -step or step
                 multiTrackQueue.listScroll = math.max(0, math.min(maxScroll, (multiTrackQueue.listScroll or 0) + delta))
             end
 
             if scrollHover and mouseDown and not multiTrackQueue.wasMouseDown then
+                multiTrackQueue._scrollActive = true
                 if my >= thumbY and my <= thumbY + thumbH then
                     multiTrackQueue.listScrollDragging = true
                     multiTrackQueue.listScrollDragOffset = my - thumbY
@@ -22219,11 +24046,13 @@ function drawMultiTrackProgressWindow()
                     else
                         multiTrackQueue.listScroll = math.min(maxScroll, (multiTrackQueue.listScroll or 0) + page)
                     end
+                    thumbY = scrollTrackY + math.floor(thumbTravel * ((multiTrackQueue.listScroll or 0) / math.max(1, maxScroll)))
                 end
             end
 
             if multiTrackQueue.listScrollDragging then
                 if mouseDown then
+                    multiTrackQueue._scrollActive = true
                     local thumbTravelNow = math.max(0, scrollTrackH - thumbH)
                     local rel = my - scrollTrackY - (multiTrackQueue.listScrollDragOffset or 0)
                     local thumbPos = math.max(0, math.min(thumbTravelNow, rel))
@@ -22245,21 +24074,28 @@ function drawMultiTrackProgressWindow()
         end
 
         gfx.setfont(1, "Arial", PS(10))
+        if multiTrackQueue._scrollActive then GUI.uiClickedThisFrame = true end
         for i = visibleStart, visibleEnd do
             local job = multiTrackQueue.jobs[i]
             local rowIdx = i - visibleStart
             local yPos = trackY + rowIdx * trackSpacing
+            local tBarX = barX + PS(120)
 
-            -- Track name
+            -- Track name: row identity label (stable job number + actual selected
+            -- audio duration) so duplicate names stay distinguishable. Only the
+            -- name segment shortens to fit the label area; whenever it does, the
+            -- full label is kept as the row tooltip.
             gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
             gfx.x = barX
             gfx.y = yPos
-            local displayName = job.trackName
-            if #displayName > 20 then displayName = displayName:sub(1, 17) .. ".." end
+            local displayName, rowLabelTooltip = UI_PROGRESS.formatProgressJobLabel(job, tBarX - barX)
             gfx.drawstr(displayName)
+            if rowLabelTooltip and mx >= barX and mx <= tBarX and my >= yPos and my <= yPos + trackSpacing then
+                tooltipText = rowLabelTooltip
+                tooltipX, tooltipY = mx + PS(10), my + PS(15)
+            end
 
             -- Track progress bar
-            local tBarX = barX + PS(120)
             local tBarW = barW - PS(150)
             local tBarH = math.max(PS(14), math.min(PS(18), trackSpacing - PS(6)))
 
@@ -22272,8 +24108,14 @@ function drawMultiTrackProgressWindow()
             gfx.rect(tBarX, yPos, tBarW, tBarH, 0)
             drawLightSurfaceFinish(tBarX + 1, yPos + 1, math.max(1, tBarW - 2), math.max(1, tBarH - 2), math.max(0, trackBarRadius - 1), "process", 0.95)
 
-            -- Fill
-            local tFillW = math.floor(tBarW * (job.percent or 0) / 100)
+            -- Fill: determinate for completed jobs or measured counters; indeterminate sweep while running without counter
+            local rowDetPct = nil
+            if job.done then
+                rowDetPct = 100
+            elseif job.counter then
+                rowDetPct = UI_PROGRESS.counterPercent(job.counter)
+            end
+            local tFillW = (rowDetPct and math.floor(tBarW * rowDetPct / 100)) or 0
             if tFillW > 0 then
                 if utilityMode then
                     local ur, ug, ub = utilityProgressColor()
@@ -22284,27 +24126,56 @@ function drawMultiTrackProgressWindow()
                     local stemColor = STEMS[stemIdx].color
                     gfx.set(stemColor[1]/255, stemColor[2]/255, stemColor[3]/255, 0.85)
                 end
-                gfx.rect(tBarX + 1, yPos + 1, tFillW - 2, tBarH - 2, 1)
+                gfx.rect(tBarX + 1, yPos + 1, math.max(1, tFillW - 2), tBarH - 2, 1)
+            elseif rowDetPct == nil and job.startTime and not job.done then
+                local spanW = math.max(1, tBarW - 2)
+                local indW = math.max(PS(16), math.floor(spanW * 0.18))
+                local travel = math.max(1, spanW - indW)
+                local phase = ((uiNow() * 0.55 + i * 0.25) % 2)
+                local frac = (phase <= 1) and phase or (2 - phase)
+                local indX = tBarX + 1 + math.floor(travel * frac)
+                if utilityMode then
+                    local ur, ug, ub = utilityProgressColor()
+                    gfx.set(ur, ug, ub, 0.45)
+                else
+                    local stemIdx = (i - 1) % #STEMS + 1
+                    local stemColor = STEMS[stemIdx].color
+                    gfx.set(stemColor[1]/255, stemColor[2]/255, stemColor[3]/255, 0.40)
+                end
+                gfx.rect(indX, yPos + 2, indW, math.max(1, tBarH - 4), 1)
             end
 
             -- Stage/status text stays inside the progress bar; the right column
-            -- is reserved for the numeric percentage.
+            -- displays deterministic percentage or "…" when indeterminate.
             if job.done then
                 gfx.setfont(1, "Arial", PS(9))
-                local doneText = T("mt_done_label") or "Done"
-                drawProgressText(doneText, tBarX + PS(5), yPos + PS(3), 0.95)
+                local validating = multiTrackQueue.isPlusRun and multiTrackQueue.plusValidationIndex == job.index
+                local doneText = T(job.workerFailed and "progress_job_failed"
+                    or (validating and "plus_progress_validating" or "progress_waiting_for_import"))
+                drawProgressText(fitTextToBox(doneText, tBarW - PS(10), PS(9), PS(9)), tBarX + PS(5), yPos + PS(3), 0.95)
             elseif job.stage and job.stage ~= "" then
                 gfx.setfont(1, "Arial", PS(9))
-                local hasProgressActivity = (tonumber(job.rawPercent) or 0) > 0
-                    or (tonumber(job.percent) or 0) > 0
+                local lowerJobStage = tostring(job.stage or ""):lower()
+                local hasProgressActivity = job.counter ~= nil
+                    or (tonumber(job.rawPercent) or 0) > 0
+                    or lowerJobStage:find("processing", 1, true) ~= nil
+                    or lowerJobStage:find("writing", 1, true) ~= nil
+                    or lowerJobStage:find("extracting", 1, true) ~= nil
                 local workflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or "")
                 local isActiveDrumKitPrestart = job.startTime ~= nil
                     and not job.done
                     and not hasProgressActivity
                     and DKS_WORKFLOW.isDrumKitSource(workflowSource)
                 local stageText
-                if hasProgressActivity then
-                    stageText = normalizeProgressStage(job.stage)
+                if job.plusRunOptions and job.startTime then
+                    stageText = DEREVERB_WORKFLOW.plusProgressLabel(job.workflowMode, job.rawPercent, T, job.stage)
+                    local work = UI_PROGRESS.workCounterText(job.counter)
+                    if work then stageText = stageText .. " · " .. work end
+                elseif hasProgressActivity then
+                    stageText = UI_PROGRESS.workCounterText(job.counter) or normalizeProgressStage(job.stage)
+                    if job.counter then
+                        stageText = UI_PROGRESS.composeStageLabel(stageText, workflowSource, job.workflowMode, job.stage, job.rawPercent)
+                    end
                 elseif isActiveDrumKitPrestart then
                     stageText = T("progress_stage_loading_drum_model") or "Loading drum model..."
                 else
@@ -22323,13 +24194,46 @@ function drawMultiTrackProgressWindow()
                 drawProgressText(fittedStageText, stageX, stageY, 0.95)
             end
 
-            -- Numeric percentage for queued, active, and completed rows.
+            -- Determinate percentage for completed/counter rows; "…" when indeterminate.
             gfx.setfont(1, "Arial", PS(10))
             gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
             gfx.x = tBarX + tBarW + PS(8)
             gfx.y = yPos + PS(2)
-            local rowPercent = job.done and 100 or math.max(0, math.min(99, tonumber(job.percent) or 0))
-            gfx.drawstr(string.format("%d%%", rowPercent))
+            gfx.drawstr(rowDetPct ~= nil and string.format("%d%%", rowDetPct) or "…")
+
+            -- Active model label beneath each job's progress bar, right-aligned (or bar hover when compressed)
+            tooltipText, tooltipX, tooltipY = UI_PROGRESS.drawRightAlignedModelLabel({
+                info = UI_PROGRESS.resolveActiveModelInfo({
+                    workflowMode = job.workflowMode or (job.plusRunOptions and job.plusRunOptions.workflowMode) or multiTrackQueue.workflowMode,
+                    workflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or ""),
+                    configuredModel = (job.plusRunOptions and job.plusRunOptions.model) or job.model or effectiveRunModel(),
+                    requestedStage2Model = job.requestedStage2Model or multiTrackQueue.requestedStage2Model,
+                    stageIndex = job.stageIndex,
+                    rawStage = job.rawStage,
+                    stage = job.stage,
+                    counter = job.counter,
+                    rawPercent = job.rawPercent or job.percent,
+                    observedModel = job.observedModel,
+                    done = job.done == true,
+                    started = job.startTime ~= nil,
+                    trFn = trSafeValue,
+                }),
+                -- A label that would extend below the viewport (only when the viewport is shorter than one row) is not
+                -- drawn; the bar stays the hover target for the model tooltip (truthful fallback, never overlaps Cancel).
+                hideLabel = (yPos + tBarH + PS(1) + multiTrackQueue._ft.rowLabelH) > (listAreaY + listAreaH) + 0.5,
+                hitRect = { x = tBarX, y = yPos, w = tBarW, h = tBarH },
+                xRight = tBarX + tBarW,
+                y = yPos + tBarH + PS(1),
+                maxW = tBarW,
+                fontSize = PS(8),
+                mx = mx,
+                my = my,
+                tooltipText = tooltipText,
+                tooltipX = tooltipX,
+                tooltipY = tooltipY,
+                tooltipPad = PS(10),
+                tooltipPadY = PS(15),
+            })
         end
 
         if scrollNeeded then
@@ -22356,217 +24260,25 @@ function drawMultiTrackProgressWindow()
         infoY = listAreaY + listAreaH + listGap
     end
 
-    local globalElapsed = os.time() - (multiTrackQueue.globalStartTime or os.time())
+    local ft = multiTrackQueue._ft
+    local availableW, cancelBtnText, context, execution, rowGap, statusBlockH, statusBlockPadY, statusBlockY, statusPadX =
+        ft.availableW, ft.cancelBtnText, ft.context, ft.execution, ft.rowGap, ft.statusBlockH, ft.statusBlockPadY, ft.statusBlockY, ft.statusPadX
+    gfx.setfont(1, "Arial", math.max(12, PS(11)))  -- same font the footer rows were measured with
+    gfx.set(THEME.inputBg[1], THEME.inputBg[2], THEME.inputBg[3], 1)
+    gfx.rect(0, statusBlockY, w, statusBlockH, 1)
+    gfx.set(THEME.border[1], THEME.border[2], THEME.border[3], 1)
+    gfx.rect(0, statusBlockY, w, statusBlockH, 0)
 
-    -- Calculate stats (used for info block and bottom ETA)
-    local completedJobs = 0
-    local activeJobs = 0
-    local totalAudioDur = 0
-    local completedAudioDur = 0
-    local activeJob = nil
-    local firstJobStartTime = nil
-    local pendingUnknownDuration = false
-
-    for _, job in ipairs(multiTrackQueue.jobs) do
-        totalAudioDur = totalAudioDur + (job.audioDuration or 0)
-        if job.startTime and (not firstJobStartTime or job.startTime < firstJobStartTime) then
-            firstJobStartTime = job.startTime
-        end
-        if job.done then
-            completedJobs = completedJobs + 1
-            completedAudioDur = completedAudioDur + (job.audioDuration or 0)
-        elseif job.startTime then
-            activeJobs = activeJobs + 1
-            if not activeJob then activeJob = job end
-            -- Estimate completed audio based on progress %
-            completedAudioDur = completedAudioDur + (job.audioDuration or 0) * (job.percent or 0) / 100
-        end
-        -- A job whose length REAPER could not report makes the remaining-work
-        -- term meaningless, so no ETA is claimed at all while one is pending.
-        if not job.done and (tonumber(job.audioDuration or 0) or 0) <= 0 then
-            pendingUnknownDuration = true
-        end
-    end
-
-    -- Calculate processing speed (realtime factor)
-    local realtimeFactor = 0
-    if globalElapsed > 5 and completedAudioDur > 0 then
-        realtimeFactor = completedAudioDur / globalElapsed
-    end
-
-    -- Estimate ETA. Throughput is measured from the first job that actually
-    -- started, so queue setup and model load do not deflate it, and the estimate
-    -- is reseeded whenever a job finishes because the completed-audio term jumps
-    -- in one frame at that boundary.
-    if multiTrackQueue.etaCompletedJobs ~= completedJobs then
-        multiTrackQueue.etaCompletedJobs = completedJobs
-        multiTrackQueue.etaSmoothed = nil
-    end
-    local eta = estimateQueueEta({
-        totalAudioDur = totalAudioDur,
-        completedAudioDur = completedAudioDur,
-        elapsedSinceFirstJob = (firstJobStartTime and (os.time() - firstJobStartTime)) or 0,
-        overallProgress = overallProgress,
-        pendingUnknownDuration = pendingUnknownDuration,
-        previousEta = multiTrackQueue.etaSmoothed,
-    })
-    multiTrackQueue.etaSmoothed = (eta > 0) and eta or nil
-
-    -- Keep the UI minimal in terminal view (like the single-track Processing window).
-    local summaryLine1, summaryLine2 = nil, nil
-    if not terminalViewActive then
-        local function trSafeProgress(key, fallback)
-            local v = T(key)
-            if not v or v == "" or v == key or v == key:gsub("_", " ") then
-                return fallback
-            end
-            return v
-        end
-
-        -- Count expected stems
-        local selectedStemCount = 0
-        for _, stem in ipairs(STEMS) do
-            if stem.selected then selectedStemCount = selectedStemCount + 1 end
-        end
-        local expectedStems = multiTrackQueue.expectedStemCount
-        if not expectedStems or expectedStems <= 0 then
-            expectedStems = numJobs * selectedStemCount
-        end
-
-        -- Show the duration of the current/last selection as the reference point, not the cumulative batch time
-        local displayTotalDur = numJobs > 0 and (multiTrackQueue.jobs[1].audioDuration or 0) or totalAudioDur
-        local processedItemTotal = anyPerItem and ((multiTrackQueue.detectedItemCount or 0) > 0 and multiTrackQueue.detectedItemCount or numJobs) or numJobs
-        local queuedItemCount = anyPerItem and (multiTrackQueue.queuedItemCount or numJobs) or numJobs
-        local displayProcessedAudio = (totalAudioDur > 0 and displayTotalDur > 0) and (completedAudioDur / (totalAudioDur / displayTotalDur)) or 0
-        local itemUnit = (processedItemTotal == 1) and (T("footer_item") or "item") or (T("footer_items") or "items")
-        local trackUnit = (numJobs == 1) and (T("footer_track") or "track") or (T("footer_tracks") or "tracks")
-        local stemUnit = (expectedStems == 1) and (T("stem") or "stem") or (T("stems") or "stems")
-
-        local activeJobs = 0
-        local waitingJobs = 0
-        for _, job in ipairs(multiTrackQueue.jobs or {}) do
-            if job.done then
-                -- completedJobs already tracked elsewhere
-            elseif job.startTime then
-                activeJobs = activeJobs + 1
-            else
-                waitingJobs = waitingJobs + 1
-            end
-        end
-
-        local summaryDoneCount = anyPerItem and processedItemTotal or numJobs
-        local summaryUnit = anyPerItem and itemUnit or trackUnit
-        local tpl = trSafeProgress("mt_footer_summary_concurrency", "%d/%d %s | Active %d | Waiting %d | Audio %.1fs/%.1fs | %d %s")
-        summaryLine1 = string.format(
-            tpl,
-            completedJobs,
-            summaryDoneCount,
-            summaryUnit,
-            activeJobs,
-            waitingJobs,
-            displayProcessedAudio,
-            displayTotalDur,
-            expectedStems,
-            stemUnit
-        )
-
-        if realtimeFactor > 0 then
-            local speedFmt = trSafeProgress("mt_footer_speed_line", "Speed %.2fx realtime")
-            summaryLine2 = string.format(speedFmt, realtimeFactor)
-        else
-            summaryLine2 = T("mt_speed_calc") or "Speed calculating.."
-        end
-        if eta > 0 then
-            local etaMins = math.floor(eta / 60)
-            local etaSecs = math.floor(eta % 60)
-            summaryLine2 = summaryLine2 .. string.format(" | %s %d:%02d", tostring(T("eta_label") or "ETA:"), etaMins, etaSecs)
-        end
-    end
-
-    -- (Terminal rendering moved into the shared display area above, so it works in both Seq and Par)
-
-    -- Bottom line: Total elapsed, model, segment and cancel hint
-    local statusFontSize = PS(10)
-    local statusPadX = PS(10)
-    local statusBlockPadY = PS(10)
-    local statusBlockAlpha = 0.8
-    local statusBlockBorderAlpha = 0.85
-    gfx.setfont(1, "Arial", statusFontSize)
-    local statusLineH = gfx.texth
-    local hasSummaryFooter = (summaryLine1 and summaryLine1 ~= "") or (summaryLine2 and summaryLine2 ~= "")
-    local statusRowGap = hasSummaryFooter and PS(4) or 0
-    local statusBlockH = statusLineH * (hasSummaryFooter and 2 or 1) + statusBlockPadY * 2 + statusRowGap
-    local statusBlockY = h - statusBlockH
-    local function setFooterTooltip(x, y, ww, hh, text)
-        if SETTINGS and SETTINGS.tooltips == false then return end
-        if not text or text == "" then return end
-        if mx >= x and mx <= x + ww and my >= y and my <= y + hh then
-            tooltipText = text
-            tooltipX, tooltipY = mx + PS(10), my + PS(15)
-        end
-    end
-    local totalMins = math.floor(globalElapsed / 60)
-    local totalSecs = math.floor(globalElapsed % 60)
-    local mtTime = T("mt_time") or "Time"
-    local mtCancel = T("mt_cancel") or "ESC=cancel"
-    local cancelBtnText = progressUiLabel("progress_cancel_button", T("cancel") or "Cancel")
-    local etaText = ""
-    if eta and eta > 0 then
-        local etaMins = math.floor(eta / 60)
-        local etaSecs = math.floor(eta % 60)
-        etaText = string.format(" | %s %d:%02d", tostring(T("eta_label") or "ETA:"), etaMins, etaSecs)
-    end
-
-    local runModel = effectiveRunModel()
-    local modelDisplay
-    if isDrumKitWorkflowActive() then
-        modelDisplay = (runModel == "htdemucs_ft")
-            and (T("model_label_quality") or "Quality")
-            or ((runModel == "htdemucs_6s") and trSafeValue("model_label_expanded", "Expanded") or trSafeValue("model_label_fast", "Fast"))
-    else
-        modelDisplay = (runModel == "htdemucs_ft")
-            and (T("model_label_quality") or "Quality")
-            or ((runModel == "htdemucs_6s") and (T("model_label_6stem") or "6-Stem") or (T("model_label_fast") or "Fast"))
-    end
-    local modeDisplay = multiTrackQueue.sequentialMode and (T("sequential") or "Sequential") or (T("parallel") or "Parallel")
-    if (not multiTrackQueue.sequentialMode) and multiTrackQueue.parallelJobLimit then
-        local capLabel = T("mt_parallel_cap") or "Parallel cap %d"
-        modeDisplay = string.format(capLabel, multiTrackQueue.parallelJobLimit)
-    end
-    local leftParts = {
-        string.format("%s: %d:%02d%s", mtTime, totalMins, totalSecs, etaText),
-        modelDisplay,
-        modeDisplay,
-    }
-    if deriveMultiTrackRuntimeFooter(activeJob) ~= "" then
-        leftParts[#leftParts + 1] = deriveMultiTrackRuntimeFooter(activeJob)
-    end
-    local rightParts = {}
-    if activeJob then
-        local jobElapsed = os.time() - (activeJob.startTime or os.time())
-        local jobMins = math.floor(jobElapsed / 60)
-        local jobSecs = jobElapsed % 60
-        local currentLabel = activeJob.trackName or "?"
-        if activeJob.perItem and activeJob.sourceTrackName and activeJob.sourceItemDisplayName then
-            currentLabel = activeJob.sourceTrackName .. " - " .. activeJob.sourceItemDisplayName
-        end
-        local audioDurStr = activeJob.audioDuration and string.format("%.1fs", activeJob.audioDuration) or "?"
-        rightParts[#rightParts + 1] = string.format("%s (%s, %d:%02d)", currentLabel, audioDurStr, jobMins, jobSecs)
-    end
-    rightParts[#rightParts + 1] = mtCancel
-    local leftText = table.concat(leftParts, " | ")
-    local rightText = table.concat(rightParts, " | ")
-
-    gfx.set(THEME.inputBg[1], THEME.inputBg[2], THEME.inputBg[3], statusBlockAlpha)
-    gfx.rect(0, statusBlockY, gfx.w, statusBlockH, 1)
-    gfx.set(THEME.border[1], THEME.border[2], THEME.border[3], statusBlockBorderAlpha)
-    gfx.rect(0, statusBlockY, gfx.w, statusBlockH, 0)
+    gfx.set(THEME.text[1], THEME.text[2], THEME.text[3], 1)
+    tooltipText, tooltipX, tooltipY = UI_DRAW.drawFooterRow(context, statusPadX, statusBlockY + statusBlockPadY, availableW, tooltipText, tooltipX, tooltipY)
+    UI_DRAW.drawFooterRow(execution, statusPadX, statusBlockY + statusBlockPadY + context.height + rowGap, availableW)
 
     -- Explicit cancel button in multi-track processing window (same behavior as ESC / window close).
     local cancelBtnH = PS(28)
     local cancelBtnW = math.max(PS(96), gfx.measurestr(cancelBtnText) + PS(26))
     local cancelBtnX = w - PS(12) - cancelBtnW
     local cancelBtnY = statusBlockY - cancelBtnH - PS(10)
+    multiTrackQueue.cancelRect = {cancelBtnX, cancelBtnY, cancelBtnW, cancelBtnH}
     local cancelHover = mx >= cancelBtnX and mx <= cancelBtnX + cancelBtnW and my >= cancelBtnY and my <= cancelBtnY + cancelBtnH
     local cancelFill = cancelHover and {0.85, 0.24, 0.24} or {0.72, 0.20, 0.20}
     drawThemeSurfaceBox(cancelBtnX, cancelBtnY, cancelBtnW, cancelBtnH, cancelFill, THEME.border, 1, 0.98, getThemeRadius(PS, math.floor(cancelBtnH / 2), math.floor(cancelBtnH / 2)), getThemeBorderWeight(PS, 1), 0.35, "button")
@@ -22576,7 +24288,7 @@ function drawMultiTrackProgressWindow()
     gfx.x = cancelBtnX + (cancelBtnW - cancelTextW) / 2
     gfx.y = cancelBtnY + math.floor((cancelBtnH - gfx.texth) / 2)
     gfx.drawstr(cancelBtnText)
-    if cancelHover then
+    if cancelHover and not multiTrackQueue.listScrollDragging and not multiTrackQueue._scrollActive then
         GUI.uiClickedThisFrame = true
         tooltipText = progressUiLabel("progress_cancel_tooltip", progressUiLabel("tooltip_cancel_processing", "Cancel separation"))
         tooltipX, tooltipY = mx + PS(10), my + PS(15)
@@ -22584,47 +24296,6 @@ function drawMultiTrackProgressWindow()
             cancelClicked = true
         end
     end
-
-    local availableW = gfx.w - statusPadX * 2
-    local splitGap = PS(16)
-    local leftW = math.max(PS(180), math.floor((availableW - splitGap) * 0.48))
-    local rightW = math.max(PS(180), availableW - leftW - splitGap)
-    local row1Y = statusBlockY + statusBlockPadY
-    local row2Y = row1Y + statusLineH + statusRowGap
-
-    gfx.set(THEME.textDim[1], THEME.textDim[2], THEME.textDim[3], 1)
-    local leftLabel, _ = fitTextToBox(leftText, leftW, statusFontSize, statusFontSize)
-    local rightLabel, rightTw = fitTextToBox(rightText, rightW, statusFontSize, statusFontSize)
-    gfx.x = statusPadX
-    gfx.y = row1Y
-    gfx.drawstr(leftLabel)
-    setFooterTooltip(statusPadX, row1Y, leftW, statusLineH, T("tooltip_footer_selected") or "Shows aggregate batch processing state.")
-    gfx.x = gfx.w - statusPadX - rightTw
-    gfx.y = row1Y
-    gfx.drawstr(rightLabel)
-    setFooterTooltip(gfx.w - statusPadX - rightW, row1Y, rightW, statusLineH, T("tooltip_footer_output") or "Shows active batch target and control hint.")
-
-    if hasSummaryFooter then
-        local summaryFontSize = PS(9)
-        gfx.setfont(1, "Arial", summaryFontSize)
-        local summaryLeft = summaryLine1 or ""
-        local summaryRight = summaryLine2 or ""
-        local summaryLeftLabel = fitTextToBox(summaryLeft, leftW, summaryFontSize, summaryFontSize)
-        local summaryRightLabel, summaryRightTw = fitTextToBox(summaryRight, rightW, summaryFontSize, summaryFontSize)
-        gfx.set(THEME.textHint[1], THEME.textHint[2], THEME.textHint[3], 0.78)
-        gfx.x = statusPadX
-        gfx.y = row2Y
-        gfx.drawstr(summaryLeftLabel)
-        setFooterTooltip(statusPadX, row2Y, leftW, statusLineH, T("tooltip_footer_location") or "Shows batch summary and throughput.")
-        if summaryRight ~= "" then
-            gfx.set(THEME.textHint[1], THEME.textHint[2], THEME.textHint[3], 0.68)
-            gfx.x = gfx.w - statusPadX - summaryRightTw
-            gfx.y = row2Y
-            gfx.drawstr(summaryRightLabel)
-            setFooterTooltip(gfx.w - statusPadX - rightW, row2Y, rightW, statusLineH, T("tooltip_footer_location") or "Shows batch summary and throughput.")
-        end
-    end
-
 
     -- flarkAUDIO logo at top (translucent) - skipped in utility mode
     if not utilityMode then
@@ -22648,6 +24319,7 @@ function drawMultiTrackProgressWindow()
     end
 
     -- === DRAW TOOLTIP (on top of everything, with STEM colors) ===
+    if multiTrackQueue.listScrollDragging or multiTrackQueue._scrollActive then tooltipText = nil end
     if tooltipText then
         gfx.setfont(1, "Arial", PS(11))
         local padding = PS(8)
@@ -22659,7 +24331,7 @@ function drawMultiTrackProgressWindow()
     -- Track mouse state for next frame
     multiTrackQueue.wasMouseDown = mouseDown
     multiTrackQueue.wasRightMouseDown = rightMouseDown
-    multiTrackQueue.lastMouseWheel = tonumber(mouseWheel) or 0
+    multiTrackQueue.lastMouseWheel = tonumber(gfx.mouse_wheel) or 0
 
     gfx.update()
 
@@ -22668,6 +24340,12 @@ function drawMultiTrackProgressWindow()
     if not utilityMode then
         UI_Window.handleArtAdvance(multiTrackQueue, mouseDown, char)
     end
+
+    -- Keyboard scrolling of the job list (Up/Down row, PageUp/PageDown viewport, Home/End). Only scrolling keys are
+    -- consumed; Escape/window-close still cancel and no key activates Cancel.
+    local keyScroll = UI_DRAW.keyboardScroll(char, multiTrackQueue.listScroll or 0, multiTrackQueue._maxScroll or 0,
+        1, math.max(1, (multiTrackQueue._visibleRows or 1) - 1))
+    if keyScroll then multiTrackQueue.listScroll = keyScroll end
 
     -- Check for cancel
     if char == -1 or char == 27 or cancelClicked then
@@ -22691,8 +24369,11 @@ function multiTrackProgressLoop()
         multiTrackQueue.nextFrameAt = loopNow + pacingFrameInterval("multiTrackFrameInterval", "multiTrackFrameIntervalFx")
         result = drawMultiTrackProgressWindow()
     end
+    if UI_PROGRESS.cancelPressed(multiTrackQueue) then result = "cancel" end
 
     if result == "cancel" then
+        local validating = multiTrackQueue.jobs[multiTrackQueue.plusValidationIndex or 0]
+        if validating then DEREVERB_IMPORT.cancelPlusValidation(validating.plusValidation) end
         -- Remember any size/position changes made during processing
         captureWindowGeometry(multiTrackQueue.windowTitle or getMultiTrackWindowTitle())
         saveSettings()
@@ -22701,7 +24382,8 @@ function multiTrackProgressLoop()
         multiTrackQueue.active = false
         isProcessingActive = false  -- Reset guard so workflow can be restarted
         if multiTrackQueue.runContext then
-            SW_LOG.writeCurrentProcessingState(multiTrackQueue.runContext, "cancelled")
+            local elapsed = multiTrackQueue.isPlusRun and (uiNow() - multiTrackQueue.elapsedStartedAt) or nil
+            SW_LOG.writeCurrentProcessingState(multiTrackQueue.runContext, "cancelled", elapsed, 0)
         end
 
         -- Preserve best-effort diagnostics before stopping workers; files may be partial on cancel.
@@ -22716,22 +24398,62 @@ function multiTrackProgressLoop()
         -- Best-effort kill of all running workers so cancel is immediate and doesn't slow next run
         if multiTrackQueue.jobs then
             for _, job in ipairs(multiTrackQueue.jobs) do
-                HELPERS.killProcessFromPidFile(job.pidFile)
+                if job.startTime and not job.done then HELPERS.killProcessFromPidFile(job.pidFile) end
             end
         end
         if multiTrackQueue.jobs then
             for _, job in ipairs(multiTrackQueue.jobs) do
                 if job.trackDir and job.trackDir ~= "" then
                     SW_LOG.preserveDiagnosticsForRun(job.trackDir, { reason = "user_cancel" })
+                    HELPERS.discardCancelledRun(job.trackDir, getTempDir(), PATH_SEP)
                 end
             end
         end
 
+        if multiTrackQueue.isPlusRun then
+            SW_TIMING.endRun("cancelled")
+            _sep.releasePlusMultiTrackRun()
+        end
         showMessage("Cancelled", UI_PROGRESS.progressUiLabel("progress_cancelled_status", "Cancelled"), "info", true)
         return
     end
 
+    if multiTrackQueue.isPlusRun then
+        local current = multiTrackQueue.currentJobIndex
+        if multiTrackQueue.jobs[current].done and current < #multiTrackQueue.jobs then
+            multiTrackQueue.currentJobIndex = current + 1
+            _sep.startSeparationProcessForJob(multiTrackQueue.jobs[current + 1], 40)
+        end
+    end
+
     if _sep.allJobsDone() then
+        if multiTrackQueue.isPlusRun then
+            local index = multiTrackQueue.plusValidationIndex
+            if not index then
+                SW_LOG.logExecResult("timing:finalize_start multi", nil, "")
+                multiTrackQueue.plusValidationIndex = 1
+                reaper.defer(multiTrackProgressLoop)
+                return
+            elseif index <= #multiTrackQueue.jobs then
+                local job = multiTrackQueue.jobs[index]
+                local ok, finished = pcall(_sep.validatePlusQueueJob, job, multiTrackQueue.runContext)
+                if not ok then
+                    DEREVERB_IMPORT.cancelPlusValidation(job.plusValidation)
+                    job.plusValidation = nil
+                    job.workerFailed = true
+                    SW_LOG.logExecResult("plus_queue_gate_exception job=" .. job.jobId, nil, tostring(finished))
+                elseif not finished then
+                    reaper.defer(multiTrackProgressLoop)
+                    return
+                end
+                multiTrackQueue.plusValidationIndex = index + 1
+                -- Let the next frame consume cancel before another validator
+                -- starts or the project transaction begins.
+                multiTrackQueue.nextFrameAt = 0
+                reaper.defer(multiTrackProgressLoop)
+                return
+            end
+        end
         -- Remember any size/position changes made during processing
         captureWindowGeometry(multiTrackQueue.windowTitle or getMultiTrackWindowTitle())
         saveSettings()
@@ -22754,9 +24476,12 @@ _sep.showMultiTrackProgressWindow = function()
     GUI.snapshotMainGeometry()
     local winW, winH, winX, winY = GUI.applyLiveGeometry(840, 600)
     multiTrackQueue.listScroll = 0
-    multiTrackQueue.lastMouseWheel = 0
+    multiTrackQueue.listScrollDragging = false
+    multiTrackQueue.listScrollDragOffset = 0
+    multiTrackQueue.lastMouseWheel = gfx.mouse_wheel or 0
     multiTrackQueue.nextFrameAt = 0
     multiTrackQueue.nextPollAt = 0
+    multiTrackQueue.cancelRect, multiTrackQueue.tickWasMouseDown = nil, nil
     multiTrackQueue.windowTitle = getMultiTrackWindowTitle()
     gfx.init(multiTrackQueue.windowTitle, winW, winH, 0, winX, winY)
     if OS == "Windows" then
@@ -22777,7 +24502,16 @@ end
 -- scripts/reaper/_internal/STEMwerk_Project_Context.lua.
 _sep.importAllStemsRespectingOriginProject = function()
     local runCtx = multiTrackQueue.runContext
+    local function finishBlockedPlus(reason)
+        if not multiTrackQueue.isPlusRun then return false end
+        SW_TIMING.endRun("failed")
+        SW_LOG.writeCurrentProcessingState(runCtx, "failed")
+        SW_LOG.logExecResult("workflow_success=no", nil, "import_result=" .. tostring(reason))
+        _sep.releasePlusMultiTrackRun()
+        return true
+    end
     if not PROJECT_CONTEXT then
+        finishBlockedPlus("origin_project_context_unavailable")
         -- Defensive: the project-context module failed to load. Fail closed
         -- rather than import into an unvalidated/active project.
         isProcessingActive = false
@@ -22793,10 +24527,13 @@ _sep.importAllStemsRespectingOriginProject = function()
     local originOk, originReason = PROJECT_CONTEXT.validateOriginProjectContext(reaper, runCtx)
     if not originOk then
         debugLog("multiTrackProgressLoop: import blocked, origin project unavailable (" .. tostring(originReason) .. ")")
-        SW_LOG.logExecResult("workflow_success=yes", nil, "import_result=origin_project_unavailable reason=" .. tostring(originReason))
+        local plus = finishBlockedPlus(originReason)
+        if not plus then
+            SW_LOG.logExecResult("workflow_success=yes", nil, "import_result=origin_project_unavailable reason=" .. tostring(originReason))
+        end
         isProcessingActive = false  -- Reset guard so workflow can be restarted
         multiTrackQueue.active = false
-        if runCtx then
+        if runCtx and not plus then
             SW_LOG.writeCurrentProcessingState(runCtx, "completed")
         end
         showMessage(
@@ -22812,7 +24549,9 @@ _sep.importAllStemsRespectingOriginProject = function()
     end)
     if not pcallOk then
         debugLog("ERROR: multi-track import raised inside origin project scope: " .. tostring(err))
-        SW_LOG.logExecResult("workflow_success=yes", nil, "import_result=import_exception")
+        if not finishBlockedPlus("import_exception") then
+            SW_LOG.logExecResult("workflow_success=yes", nil, "import_result=import_exception")
+        end
         isProcessingActive = false
         multiTrackQueue.active = false
         showMessage(
@@ -22826,6 +24565,25 @@ end
 
 -- Process all stems after parallel jobs complete
 _sep.processAllStemsResult = function()
+    if multiTrackQueue.isPlusRun then
+        return _sep.processAllPlusStemsResult()
+    end
+    if tostring(multiTrackQueue.workflowMode or "") == "dereverb" then
+        SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dereverb_multi_item_unsupported")
+        showMessage("De-Reverb", "De-Reverb supports one full audio item only.", "error", false)
+        multiTrackQueue.active = false
+        isProcessingActive = false
+        return false
+    end
+    for _, job in ipairs(multiTrackQueue.jobs or {}) do
+        if tostring(job.workflowMode or "") == "dereverb" then
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=dereverb_multi_item_unsupported")
+            showMessage("De-Reverb", "De-Reverb supports one full audio item only.", "error", false)
+            multiTrackQueue.active = false
+            isProcessingActive = false
+            return false
+        end
+    end
     SW_LOG.logExecResult("timing:finalize_start multi", nil, "")
     reaper.Undo_BeginBlock()
     for _, job in ipairs(multiTrackQueue.jobs or {}) do
@@ -22844,25 +24602,6 @@ _sep.processAllStemsResult = function()
     local applyCleanup = SETTINGS.createNewTracks
     local skipSelectionProcessing = timeSelectionMode and not SETTINGS.createNewTracks
     local hasCleanupTimeSel = (timeSelectionStart and timeSelectionEnd and timeSelectionEnd > timeSelectionStart) or false
-
-    local function collectUniqueJobItems()
-        local items = {}
-        local seen = {}
-        for _, job in ipairs(multiTrackQueue.jobs or {}) do
-            local list = job.sourceItems or (job.sourceItem and { job.sourceItem }) or {}
-            for _, item in ipairs(list) do
-                if item and reaper.ValidatePtr(item, "MediaItem*") then
-                    local key = tostring(item)
-                    if not seen[key] then
-                        seen[key] = true
-                        items[#items + 1] = item
-                    end
-                end
-            end
-        end
-        return items
-    end
-    local allItems = collectUniqueJobItems()
 
     -- Now create stems for each job
     local totalStemsCreated = 0
@@ -22884,28 +24623,16 @@ _sep.processAllStemsResult = function()
     -- Track insertion cursor for multi-job imports. Without this, each per-item
     -- job inserts directly below the same source track, so later items push
     -- earlier outputs downward and the visible order becomes reversed.
-    local importInsertCursorByTrack = {}
+    local insertedBelowByTrack = {}
     local function getImportInsertIndexForJob(job)
-        local tr = job and job.track or nil
-        if not tr or not reaper.ValidatePtr(tr, "MediaTrack*") then
-            return nil
-        end
-        local key = tostring(tr)
-        if importInsertCursorByTrack[key] == nil then
-            importInsertCursorByTrack[key] = math.floor(reaper.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER"))
-        end
-        return importInsertCursorByTrack[key]
+        local tr = job and job.track
+        if not tr or not reaper.ValidatePtr(tr, "MediaTrack*") then return nil end
+        local index, where = SOURCE_STATE.insertIndexForSource(reaper, tr)
+        return index + (where == "below" and (insertedBelowByTrack[tr] or 0) or 0)
     end
-    local function advanceImportInsertCursorForJob(job, insertedTrackCount)
-        insertedTrackCount = tonumber(insertedTrackCount) or 0
-        local tr = job and job.track or nil
-        if insertedTrackCount <= 0 or not tr or not reaper.ValidatePtr(tr, "MediaTrack*") then
-            return
-        end
-        local key = tostring(tr)
-        if importInsertCursorByTrack[key] ~= nil then
-            importInsertCursorByTrack[key] = importInsertCursorByTrack[key] + insertedTrackCount
-        end
+    local function advanceImportInsertCursorForJob(job, count)
+        local tr = job and job.track
+        if tr then insertedBelowByTrack[tr] = (insertedBelowByTrack[tr] or 0) + (count or 0) end
     end
 
     -- Use a stable selection range for item placement (avoid any stale globals).
@@ -22940,6 +24667,8 @@ _sep.processAllStemsResult = function()
         local jobWorkflowSource = tostring(job.workflowSource or multiTrackQueue.workflowSource or "")
         local isDrumKitJob = jobWorkflowMode == DKS_WORKFLOW.WORKFLOW_DRUMKIT
             and DKS_WORKFLOW.isDrumKitSource(jobWorkflowSource)
+        local isDereverbJob = jobWorkflowMode == DEREVERB_WORKFLOW.WORKFLOW_DEREVERB
+            and DEREVERB_WORKFLOW.isDereverbSource(jobWorkflowSource)
         local stemSetForJob = isDrumKitJob and DRUMKIT_STEMS or STEMS
         local expectedOutputCount = 0
         for _, stem in ipairs(stemSetForJob) do
@@ -22967,23 +24696,44 @@ _sep.processAllStemsResult = function()
                 SW_LOG.logExecResult("lua_dks_multi_stdout_json_ok=no", nil, "")
             end
         end
-        for _, stem in ipairs(stemSetForJob) do
-            -- Skip 6-stem-only stems if not using 6-stem model
-            local stemApplies = stem.selected and (not stem.sixStemOnly or is6Stem)
-            if stemApplies then
-                selectedCount = selectedCount + 1
-                local stemPath = job.trackDir .. PATH_SEP .. stem.name:lower() .. ".wav"
-                local f = io.open(stemPath, "r")
-                if f then
-                    f:close()
-                    local stemKey = normalizeStemPathKey(stem.name)
-                    if not stems[stemKey] then
-                        stems[stemKey] = stemPath
-                        foundCount = foundCount + 1
+        if isDereverbJob then
+            local gateOk, gateReason, gateStems = DEREVERB_IMPORT.gateDereverbImport({
+                outputDir = job.trackDir,
+                stdoutFile = job.stdoutFile,
+                exitCodeFile = job.exitCodeFile,
+                doneFile = job.trackDir .. PATH_SEP .. "done.txt",
+            })
+            if gateOk and gateStems then
+                for key, path in pairs(gateStems) do
+                    stems[key] = path
+                    foundCount = foundCount + 1
+                end
+                job.outputDetected = true
+                job.workerExitCode = SW_LOG.readExitCode(job.exitCodeFile)
+            else
+                SW_LOG.logExecResult("lua_dereverb_multi_gate_failed", nil, "reason=" .. tostring(gateReason))
+                job.outputDetected = false
+            end
+        end
+        if not isDereverbJob then
+            for _, stem in ipairs(stemSetForJob) do
+                -- Skip 6-stem-only stems if not using 6-stem model
+                local stemApplies = stem.selected and (not stem.sixStemOnly or is6Stem)
+                if stemApplies then
+                    selectedCount = selectedCount + 1
+                    local stemPath = job.trackDir .. PATH_SEP .. stem.name:lower() .. ".wav"
+                    local f = io.open(stemPath, "r")
+                    if f then
+                        f:close()
+                        local stemKey = normalizeStemPathKey(stem.name)
+                        if not stems[stemKey] then
+                            stems[stemKey] = stemPath
+                            foundCount = foundCount + 1
+                        end
+                        debugLog("  Found stem: " .. stem.name:lower() .. " at " .. stemPath)
+                    else
+                        debugLog("  MISSING stem: " .. stem.name:lower() .. " at " .. stemPath)
                     end
-                    debugLog("  Found stem: " .. stem.name:lower() .. " at " .. stemPath)
-                else
-                    debugLog("  MISSING stem: " .. stem.name:lower() .. " at " .. stemPath)
                 end
             end
         end
@@ -23014,14 +24764,26 @@ _sep.processAllStemsResult = function()
             hasStems = false
         }
 
-        -- Create stems based on output mode
-        if next(stems) then
+        local complete = next(stems) ~= nil
+        if not isDereverbJob then
+            for _, stem in ipairs(stemSetForJob) do
+                if stem.selected and (not stem.sixStemOnly or is6Stem)
+                    and not stems[normalizeStemPathKey(stem.name)] then
+                    complete = false
+                    break
+                end
+            end
+        end
+
+        -- A partial worker map must not replace or mute the source.
+        if complete then
             local namingTrack = job.sourceTrackName or job.trackName or "Track"
             local namingItem = job.sourceItemName or job.sourceItemDisplayName or namingTrack
             stems = HELPERS.finalizeStemFiles(stems, namingTrack, namingItem, resolveStemSetForPaths(stems))
             job.importedStemPaths = stems
             importPlan.stems = stems
             importPlan.hasStems = true
+            job.hadCompleteOutputs = true
 
             if outputPlan.destination == "new_tracks" then
                 -- New tracks mode: create separate tracks for each stem
@@ -23104,7 +24866,7 @@ _sep.processAllStemsResult = function()
         if not (tr and reaper.ValidatePtr(tr, "MediaTrack*")) then return nil, 0 end
         local trackIdx = preferredInsertIndex
         if trackIdx == nil then
-            trackIdx = math.floor(reaper.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER"))
+            trackIdx = sourceStemInsertIndex(tr)
         end
 
         local insertedTrackCount = 0
@@ -23116,32 +24878,44 @@ _sep.processAllStemsResult = function()
             preserveFolderDepth = true,
         }
         local sourceTrackName = getTrackDisplayName(job)
+        local function discardTargets()
+            for _, stemTrack in pairs(targets.stemTracks) do reaper.DeleteTrack(stemTrack) end
+            if targets.folderTrack then reaper.DeleteTrack(targets.folderTrack) end
+            return nil, 0
+        end
 
         if SETTINGS.createFolder then
-            reaper.InsertTrackAtIndex(trackIdx, true)
+            reaper.InsertTrackAtIndex(trackIdx, false)
             insertedTrackCount = insertedTrackCount + 1
             local folderTrack = reaper.GetTrack(0, trackIdx)
             targets.folderTrack = folderTrack
-            local folderLabel = isDrumKitWorkflowActive() and activeDrumKitFolderSuffix() or "Stems"
+            local folderLabel = (multiTrackQueue.isDrumKitWorkflow or isDrumKitWorkflowActive()) and activeDrumKitFolderSuffix() or "Stems"
             reaper.GetSetMediaTrackInfo_String(folderTrack, "P_NAME", sourceTrackName .. " - " .. folderLabel, true)
             reaper.SetMediaTrackInfo_Value(folderTrack, "I_FOLDERDEPTH", 1)
             HELPERS.applyTrackColorIfEnabled(folderTrack, rgbToReaperColor(180, 140, 200))
             UI_Window.ensureTrackHeight(folderTrack)
+            if applySourceTrackStateToStemTrack(tr, folderTrack) == false then return discardTargets() end
             trackIdx = trackIdx + 1
         end
 
         local childCount = 0
-        for _, stem in ipairs(STEMS) do
-            if stem.selected and stems and stems[stem.name:lower()] then
-                reaper.InsertTrackAtIndex(trackIdx + childCount, true)
+        local sharedStemSet = (multiTrackQueue.isDrumKitWorkflow or isDrumKitWorkflowActive()) and DRUMKIT_STEMS or STEMS
+        local sharedIs6Stem = isEffectiveRun6Stem()
+        for _, stem in ipairs(sharedStemSet) do
+            if stem.selected and (not stem.sixStemOnly or sharedIs6Stem) and stems and stems[stem.name:lower()] then
+                reaper.InsertTrackAtIndex(trackIdx + childCount, false)
                 insertedTrackCount = insertedTrackCount + 1
                 local stemTrack = reaper.GetTrack(0, trackIdx + childCount)
                 targets.stemTracks[stem.name:lower()] = stemTrack
-                local stemTrackName = SETTINGS.createFolder and stem.name or (sourceTrackName .. " - " .. stem.name)
+                local stemTrackName = SETTINGS.createFolder and stem.name
+                    or HELPERS.buildStemOutputNames(sourceTrackName, sourceTrackName, stem.name).trackName
                 reaper.GetSetMediaTrackInfo_String(stemTrack, "P_NAME", stemTrackName, true)
                 local color = rgbToReaperColor(stem.color[1], stem.color[2], stem.color[3])
                 HELPERS.applyTrackColorIfEnabled(stemTrack, color)
                 UI_Window.ensureTrackHeight(stemTrack)
+                if not SETTINGS.createFolder and applySourceTrackStateToStemTrack(tr, stemTrack) == false then
+                    return discardTargets()
+                end
                 childCount = childCount + 1
             end
         end
@@ -23163,6 +24937,7 @@ _sep.processAllStemsResult = function()
         local job = importPlan.job
         local stems = importPlan.stems
 
+        local previousTotal = totalStemsCreated
         if importPlan.hasStems then
             writeTimingEvent(job, "import_start", job.index, {
                 mode = outputPlan.destination == "new_tracks" and "new_tracks" or "in_place",
@@ -23176,14 +24951,14 @@ _sep.processAllStemsResult = function()
                     ""
                 )
                 local preferredInsertIndex = getImportInsertIndexForJob(job)
-                local createOptions = nil
+                local createOptions, newSharedTargets, newSharedKey, newSharedCount
                 if outputPlan.grouping == "source_track" then
                     local trackKey = getJobTrackKey(job)
                     if trackKey and not sharedTargetsByTrack[trackKey] then
                         local plannedTargets, insertedForPlan = buildSharedTargetsForTrack(job, stems, preferredInsertIndex)
                         if plannedTargets then
                             sharedTargetsByTrack[trackKey] = plannedTargets
-                            advanceImportInsertCursorForJob(job, insertedForPlan)
+                            newSharedTargets, newSharedKey, newSharedCount = plannedTargets, trackKey, insertedForPlan
                         end
                     end
                     if trackKey and sharedTargetsByTrack[trackKey] then
@@ -23210,6 +24985,15 @@ _sep.processAllStemsResult = function()
                     preferredInsertIndex,
                     createOptions
                 )
+                if newSharedTargets then
+                    if count > 0 then
+                        advanceImportInsertCursorForJob(job, newSharedCount)
+                    else
+                        for _, track in pairs(newSharedTargets.stemTracks) do reaper.DeleteTrack(track) end
+                        if newSharedTargets.folderTrack then reaper.DeleteTrack(newSharedTargets.folderTrack) end
+                        sharedTargetsByTrack[newSharedKey] = nil
+                    end
+                end
                 advanceImportInsertCursorForJob(job, insertedTrackCount)
                 SW_LOG.logExecResult(
                     "timing:import_end job=" .. tostring(job.index) .. " created=" .. tostring(count),
@@ -23231,7 +25015,7 @@ _sep.processAllStemsResult = function()
                     local jobItems = job.sourceItems or (job.sourceItem and { job.sourceItem }) or {}
                     for _, item in ipairs(jobItems) do
                         if item and reaper.ValidatePtr(item, "MediaItem*") then
-                            sourceItemsWithStems[tostring(item)] = true
+                            sourceItemsWithStems[item] = true
                         end
                     end
                 end
@@ -23349,6 +25133,7 @@ _sep.processAllStemsResult = function()
             end
             writeTimingEvent(job, "import_end", job.index, {
                 mode = outputPlan.destination == "new_tracks" and "new_tracks" or "in_place",
+                created = totalStemsCreated - previousTotal,
             })
             if SW_TIMING then SW_TIMING.mark(job.index, "import_end") end
             table.insert(trackNames, job.trackName)
@@ -23402,12 +25187,20 @@ _sep.processAllStemsResult = function()
                 "lua_dks_multi_import_total_created=0"
             )
         end
+        -- Every separation finished: only the import into REAPER failed.
+        local importFailed = #(multiTrackQueue.jobs or {}) > 0
+        for _, job in ipairs(multiTrackQueue.jobs or {}) do
+            if not job.hadCompleteOutputs or tonumber(SW_LOG.readExitCode(job.exitCodeFile)) ~= 0 then
+                importFailed = false
+            end
+        end
         -- Preserve diagnostics for all jobs before surfacing the error.
         if multiTrackQueue.jobs then
             for _, job in ipairs(multiTrackQueue.jobs) do
                 if job.trackDir and job.trackDir ~= "" then
                     local ec = SW_LOG.readExitCode(job.exitCodeFile)
-                    SW_LOG.preserveDiagnosticsForRun(job.trackDir, { reason = "no_stems", exitCode = ec })
+                    SW_LOG.preserveDiagnosticsForRun(job.trackDir,
+                        { reason = importFailed and "stem_import_failed" or "no_stems", exitCode = ec })
                 end
             end
         end
@@ -23462,11 +25255,16 @@ _sep.processAllStemsResult = function()
                 .. "If pip refuses (no wheels for your Python version), recreate the venv with Python 3.11/3.12 and reinstall dependencies."
         end
 
-        -- Close and undo the block to revert any pre-stem actions (mute/delete).
-        reaper.Undo_EndBlock("STEMwerk: Separation failed (no stems created)", -1)
-        if reaper.Undo_DoUndo2 then
-            reaper.Undo_DoUndo2(0)
+        if importFailed then
+            local lines = sourceFidelityNoteLines()
+            table.insert(lines, 1, T("fidelity_import_failed"))
+            msg = table.concat(lines, "\n")
         end
+
+        -- Importers roll back their own writes before returning zero.
+        SOURCE_FIDELITY_NOTES = nil
+        reaper.Undo_EndBlock(importFailed and "STEMwerk: Stem import failed"
+            or "STEMwerk: Separation failed (no stems created)", -1)
         reaper.UpdateArrange()
 
         multiTrackQueue.active = false
@@ -23481,7 +25279,7 @@ _sep.processAllStemsResult = function()
         if multiTrackQueue.runContext then
             SW_LOG.writeCurrentProcessingState(multiTrackQueue.runContext, "failed")
         end
-        showMessage("Separation Failed", msg, "error", false)
+        showMessage(importFailed and SCRIPT_NAME or "Separation Failed", msg, "error", false)
         return
     end
 
@@ -23496,7 +25294,8 @@ _sep.processAllStemsResult = function()
                 SW_LOG.preserveDiagnosticsForRun(job.trackDir, {
                     reason = "partial_dks_multi",
                     exitCode = job.workerExitCode,
-                    errorClass = "drumsep_output_count_mismatch",
+                    errorClass = (expected > 0 and detected >= expected and exitCode == 0)
+                        and "stem_import_failed" or "drumsep_output_count_mismatch",
                     failedJobIndices = multiTrackQueue.dksFailedJobIndices,
                     expectedOutputs = multiTrackQueue.dksExpectedTotalOutputs,
                     createdOutputs = totalStemsCreated,
@@ -23505,129 +25304,75 @@ _sep.processAllStemsResult = function()
         end
     end
 
-    -- Handle delete/mute options AFTER stems are created (so placement isn't disturbed)
+    -- Failed jobs must never trigger After actions on their sources.
     if applyCleanup and not (SETTINGS.deleteOriginalTrack or SETTINGS.muteOriginalTrack) then
+        local items = {}
+        for item in pairs(sourceItemsWithStems) do items[#items + 1] = item end
         if SETTINGS.muteOriginal and not skipSelectionProcessing then
-            for _, item in ipairs(allItems) do
-                if reaper.ValidatePtr(item, "MediaItem*") then
-                    reaper.SetMediaItemInfo_Value(item, "B_MUTE", 1)
-                    actionCount = actionCount + 1
-                end
+            for _, item in ipairs(items) do
+                if reaper.SetMediaItemInfo_Value(item, "B_MUTE", 1) then actionCount = actionCount + 1 end
             end
             actionData = { kind = "items", key = "result_action_muted", count = actionCount }
         elseif SETTINGS.muteSelection and not skipSelectionProcessing and hasCleanupTimeSel then
-            for i = #allItems, 1, -1 do
-                local item = allItems[i]
-                if reaper.ValidatePtr(item, "MediaItem*") then
-                    local itemTrack = reaper.GetMediaItem_Track(item)
-                    if itemTrack then
-                        local itemPos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
-                        local itemLen = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
-                        local itemEnd = itemPos + itemLen
-                        if itemPos < timeSelectionEnd and itemEnd > timeSelectionStart then
-                            local splitStart = math.max(itemPos, timeSelectionStart)
-                            local splitEnd = math.min(itemEnd, timeSelectionEnd)
-                            local middleItem = item
-                            if splitStart > itemPos + 0.001 then
-                                middleItem = reaper.SplitMediaItem(item, splitStart)
-                            end
-                            if middleItem then
-                                local middlePos = reaper.GetMediaItemInfo_Value(middleItem, "D_POSITION")
-                                local middleLen = reaper.GetMediaItemInfo_Value(middleItem, "D_LENGTH")
-                                local middleEnd = middlePos + middleLen
-                                if splitEnd < middleEnd - 0.001 then
-                                    reaper.SplitMediaItem(middleItem, splitEnd)
-                                end
-                            end
-                            if middleItem then
-                                reaper.SetMediaItemInfo_Value(middleItem, "B_MUTE", 1)
-                                actionCount = actionCount + 1
-                            end
-                        end
-                    end
-                end
-            end
+            actionCount = muteSelectionInItemsFromList(items, timeSelectionStart, timeSelectionEnd)
             actionData = { kind = "items", key = "result_action_selection_muted", count = actionCount }
         elseif SETTINGS.deleteOriginal then
-            for i = #allItems, 1, -1 do
-                local item = allItems[i]
-                if reaper.ValidatePtr(item, "MediaItem*") then
-                    local itemTrack = reaper.GetMediaItem_Track(item)
-                    if itemTrack then
-                        reaper.DeleteTrackMediaItem(itemTrack, item)
-                        actionCount = actionCount + 1
-                    end
-                end
+            for _, item in ipairs(items) do
+                if reaper.DeleteTrackMediaItem(reaper.GetMediaItem_Track(item), item) then actionCount = actionCount + 1 end
             end
             actionData = { kind = "items", key = "result_action_deleted", count = actionCount }
         elseif SETTINGS.deleteSelection and not skipSelectionProcessing and hasCleanupTimeSel then
-            for i = #allItems, 1, -1 do
-                local item = allItems[i]
-                if reaper.ValidatePtr(item, "MediaItem*") then
-                    local itemTrack = reaper.GetMediaItem_Track(item)
-                    if itemTrack then
-                        local itemPos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
-                        local itemLen = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
-                        local itemEnd = itemPos + itemLen
-                        if itemPos < timeSelectionEnd and itemEnd > timeSelectionStart then
-                            local splitStart = math.max(itemPos, timeSelectionStart)
-                            local splitEnd = math.min(itemEnd, timeSelectionEnd)
-                            local middleItem = item
-                            if splitStart > itemPos + 0.001 then
-                                middleItem = reaper.SplitMediaItem(item, splitStart)
-                            end
-                            if middleItem then
-                                local middlePos = reaper.GetMediaItemInfo_Value(middleItem, "D_POSITION")
-                                local middleLen = reaper.GetMediaItemInfo_Value(middleItem, "D_LENGTH")
-                                local middleEnd = middlePos + middleLen
-                                if splitEnd < middleEnd - 0.001 then
-                                    reaper.SplitMediaItem(middleItem, splitEnd)
-                                end
-                            end
-                            if middleItem then
-                                local middleTrack = reaper.GetMediaItem_Track(middleItem)
-                                if middleTrack then
-                                    reaper.DeleteTrackMediaItem(middleTrack, middleItem)
-                                    actionCount = actionCount + 1
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+            actionCount = deleteSelectionInItemsFromList(items, timeSelectionStart, timeSelectionEnd)
             actionData = { kind = "items", key = "result_action_selection_deleted", count = actionCount }
         end
     end
 
     -- Handle track-level cleanup AFTER stems are created.
     if applyCleanup and (SETTINGS.deleteOriginalTrack or SETTINGS.muteOriginalTrack) then
-        -- Collect unique tracks from jobs.
-        local sourceTracks = {}
+        local failures = multiTrackQueue.extractionFailures or {}
         for _, job in ipairs(multiTrackQueue.jobs) do
-            if job.track and reaper.ValidatePtr(job.track, "MediaTrack*") then
-                -- Check if track is not already in list
-                local found = false
-                for _, t in ipairs(sourceTracks) do
-                    if t == job.track then found = true; break end
-                end
-                if not found then
-                    table.insert(sourceTracks, job.track)
-                end
+            if job.track and not job.hadImportedStems then failures[job.track] = true end
+        end
+        local sourceTracks = {}
+        for track in pairs(sourceTracksWithStems) do
+            if not failures[track] and reaper.ValidatePtr(track, "MediaTrack*") then
+                sourceTracks[#sourceTracks + 1] = track
             end
         end
+        table.sort(sourceTracks, function(a, b)
+            return reaper.GetMediaTrackInfo_Value(a, "IP_TRACKNUMBER")
+                < reaper.GetMediaTrackInfo_Value(b, "IP_TRACKNUMBER")
+        end)
 
         if SETTINGS.deleteOriginalTrack then
-            -- Delete tracks in reverse order (higher indices first).
+            -- Delete tracks in reverse order (higher indices first), keeping any
+            -- folder-opening or folder-closing track intact so hierarchy/routing stays valid.
             local trackDeleteCount = 0
+            local blockedMuteCount = 0
             for i = #sourceTracks, 1, -1 do
                 local track = sourceTracks[i]
                 if reaper.ValidatePtr(track, "MediaTrack*") then
-                    reaper.DeleteTrack(track)
-                    trackDeleteCount = trackDeleteCount + 1
+                    local isBoundary, depth = SOURCE_STATE.isFolderBoundaryTrack(reaper, track)
+                    if isBoundary then
+                        sourceFidelityNotes().add({ "folder_track_delete_blocked" })
+                        SW_LOG.logExecResult("folder_track_delete_blocked", nil, "multi_depth=" .. tostring(depth))
+                        for item in pairs(sourceItemsWithStems) do
+                            if reaper.ValidatePtr(item, "MediaItem*") and reaper.GetMediaItem_Track(item) == track then
+                                if reaper.SetMediaItemInfo_Value(item, "B_MUTE", 1) then
+                                    blockedMuteCount = blockedMuteCount + 1
+                                end
+                            end
+                        end
+                    else
+                        reaper.DeleteTrack(track)
+                        trackDeleteCount = trackDeleteCount + 1
+                    end
                 end
             end
             if trackDeleteCount > 0 then
                 actionData = { kind = "tracks", key = "result_action_tracks_deleted", count = trackDeleteCount }
+            elseif blockedMuteCount > 0 then
+                actionData = { kind = "items", key = "result_action_muted", count = blockedMuteCount }
             end
         elseif SETTINGS.muteOriginalTrack then
             local trackMuteCount = 0
@@ -23655,11 +25400,13 @@ _sep.processAllStemsResult = function()
     -- Calculate total audio duration processed
     local totalAudioDur = 0
     for _, job in ipairs(multiTrackQueue.jobs) do
-        totalAudioDur = totalAudioDur + (job.audioDuration or 0)
+        if job.hadImportedStems then
+            totalAudioDur = totalAudioDur + (tonumber(job.audioDuration) or 0)
+        end
     end
 
     -- Calculate realtime factor
-    local realtimeFactor = totalAudioDur > 0 and (totalAudioDur / totalTime) or 0
+    local realtimeFactor = (totalAudioDur > 0 and totalTime > 0) and (totalAudioDur / totalTime) or 0
 
     -- Log benchmark result
     local modeStr = multiTrackQueue.sequentialMode and "Sequential" or "Parallel"
@@ -23685,9 +25432,19 @@ _sep.processAllStemsResult = function()
     -- Show result
     local selectedStemData = {}
     local is6Stem = isEffectiveRun6Stem()
-    for _, stem in ipairs(STEMS) do
+    local resultStemSet = (multiTrackQueue.isDrumKitWorkflow or isDrumKitWorkflowActive()) and DRUMKIT_STEMS or STEMS
+    for _, stem in ipairs(resultStemSet) do
         if stem.selected and (not stem.sixStemOnly or is6Stem) then
             table.insert(selectedStemData, stem)
+        end
+    end
+
+    local totalGeneratedOutputs = 0
+    local succeededSourceJobs = 0
+    for _, job in ipairs(multiTrackQueue.jobs or {}) do
+        if job.hadImportedStems then succeededSourceJobs = succeededSourceJobs + 1 end
+        for _, p in pairs(job.importedStemPaths or {}) do
+            if type(p) == "string" and p ~= "" then totalGeneratedOutputs = totalGeneratedOutputs + 1 end
         end
     end
 
@@ -23746,12 +25503,47 @@ _sep.processAllStemsResult = function()
         resultData.totalJobs = #multiTrackQueue.jobs
         resultData.failedJobIndices = multiTrackQueue.dksFailedJobIndices or ""
     end
+    resultData.generatedOutputs = totalGeneratedOutputs
+    resultData.stemsCreated = resultData.stemsCreated or totalStemsCreated
+    resultData.sourceJobsSucceeded = resultData.successfulJobs or succeededSourceJobs
+    resultData.sourceJobsTotal = #(multiTrackQueue.jobs or {})
+    local mtModel = effectiveRunModel()
+    if multiTrackQueue.isDrumKitWorkflow or isDrumKitWorkflowActive() then
+        resultData.workflowSource = tostring(multiTrackQueue.workflowSource or progressState.workflowSource or "")
+        if resultData.workflowSource == DKS_WORKFLOW.SOURCE_EXTRACT then
+            resultData.workflowLabel = trSafeValue("workflow_edks_label", "Kit Split")
+            resultData.workflowModel = mtModel .. " + DrumSep"
+        else
+            resultData.workflowLabel = trSafeValue("workflow_drumkit_label", "Direct Kit")
+            resultData.workflowModel = "DrumSep"
+        end
+    else
+        resultData.workflowLabel = (mtModel == "htdemucs_ft")
+            and (T("model_label_quality") or "Quality")
+            or ((mtModel == "htdemucs_6s") and (T("model_label_6stem") or "6-Stem") or (T("model_label_fast") or "Fast"))
+        resultData.workflowModel = mtModel
+    end
+    resultData.outputModeKey = SETTINGS.createNewTracks and "result_output_mode_new_tracks"
+        or (SETTINGS.postProcessTakes and "result_output_mode_in_place_exploded" or "result_output_mode_in_place_takes")
+    if actionData and actionData.key == "result_action_tracks_deleted" then
+        resultData.sourceHandlingKey = "result_track_deleted"
+    elseif actionData and actionData.key == "result_action_tracks_muted" then
+        resultData.sourceHandlingKey = "result_track_muted"
+    elseif actionData and actionData.key == "result_action_deleted" then
+        resultData.sourceHandlingKey = "result_item_deleted"
+    elseif actionData and actionData.key == "result_action_muted" then
+        resultData.sourceHandlingKey = "result_item_muted"
+    elseif actionData and actionData.key == "result_action_selection_deleted" then
+        resultData.sourceHandlingKey = "result_selection_deleted"
+    elseif actionData and actionData.key == "result_action_selection_muted" then
+        resultData.sourceHandlingKey = "result_selection_muted"
+    else
+        resultData.sourceHandlingKey = "result_source_kept"
+    end
     resultData.deviceRequest = tostring(effectiveRunDevice() or "")
-    resultData.runtimeSelected = tostring(multiTrackQueue.runtimeSelected or "")
-    resultData.backendRuntime = tostring(multiTrackQueue.backendRuntime or "")
-    resultData.effectiveDevice = tostring(multiTrackQueue.effectiveDevice or multiTrackQueue.drumsepHelperDeviceArg or "")
-    resultData.deviceName = tostring(multiTrackQueue.deviceName or "")
+    applyMultiTrackResultRuntime(resultData, multiTrackQueue)
     resultData.action = actionData
+    resultData.fidelityNotes = sourceFidelityNoteLines()
     resultData.methodLabel = tostring(resolveResultMethodLabel(resultData) or resultData.methodLabel or "")
     logNormalFinalMethodDiagnostics("normal_completion", resultData, resultData.methodLabel)
 
@@ -23782,37 +25574,253 @@ _sep.processAllStemsResult = function()
     -- Reset processing guard
     isProcessingActive = false
 
-    SW_TIMING.endRun((multiTrackQueue.dksResultStatus == "partial") and "partial" or "success", { total_audio = totalAudioDur, rtf = realtimeFactor })
+    local finalStatus = multiTrackQueue.dksResultStatus
+        or (succeededSourceJobs == #multiTrackQueue.jobs and "success" or "partial")
+    SW_TIMING.endRun(finalStatus, { total_audio = totalAudioDur, rtf = realtimeFactor })
     SW_LOG.logExecResult("timing:finalize_end multi", nil, "")
     if multiTrackQueue.runContext then
-        -- Diagnostics-state-only (does not affect actual import/processing
-        -- behavior above): a Drum Kit Split run's own dksResultStatus is
-        -- authoritative when present ("partial"/"failed" both mean this
-        -- run's diagnostics state must record a failure, never
-        -- "completed" -- a plain `== "partial"` check silently treated an
-        -- outright multi-job failure the same as success). Non-DKS
-        -- multi-track runs have no dksResultStatus at all, so they fall
-        -- back to whether every job actually imported its stems
-        -- (job.hadImportedStems, the same per-job success signal already
-        -- used above for timing) -- one or more failed jobs must record a
-        -- failed run, not a silently-completed one.
-        local multiRunWriteStatus
-        if multiTrackQueue.isDrumKitWorkflow then
-            multiRunWriteStatus = (multiTrackQueue.dksResultStatus == "partial" or multiTrackQueue.dksResultStatus == "failed")
-                and "failed" or "completed"
-        else
-            local anyJobFailed = false
-            for _, job in ipairs(multiTrackQueue.jobs or {}) do
-                if not job.hadImportedStems then anyJobFailed = true end
-            end
-            multiRunWriteStatus = anyJobFailed and "failed" or "completed"
-        end
-        SW_LOG.writeCurrentProcessingState(multiTrackQueue.runContext, multiRunWriteStatus)
+        SW_LOG.writeCurrentProcessingState(multiTrackQueue.runContext,
+            finalStatus == "success" and "completed" or finalStatus, totalTime, totalStemsCreated)
     end
     showResultWindow(selectedStemData, resultData)
 end
 
 -- Separation workflow
+-- Plain selection snapshot for DEREVERB_WORKFLOW.resolvePlusPlan (Stage H1).
+-- Reads REAPER state only; never changes the selection or time selection.
+PLUS_QUEUE = nil
+function capturePlusSelectionSnapshot()
+    local soloActive = AUDIBILITY.anySoloActive()
+    local function describe(item)
+        local take = reaper.GetActiveTake(item)
+        return {
+            ref = item,
+            track = reaper.GetMediaItem_Track(item),
+            pos = reaper.GetMediaItemInfo_Value(item, "D_POSITION"),
+            len = reaper.GetMediaItemInfo_Value(item, "D_LENGTH"),
+            hasTake = take ~= nil,
+            isMidi = take ~= nil and reaper.TakeIsMIDI(take) or false,
+            audible = AUDIBILITY.isItemAudible(item, soloActive),
+        }
+    end
+    local snapshot = { selectedItems = {}, selectedTracks = {}, allItems = {} }
+    for i = 0, (reaper.CountSelectedMediaItems(0) or 0) - 1 do
+        local item = reaper.GetSelectedMediaItem(0, i)
+        if item then snapshot.selectedItems[#snapshot.selectedItems + 1] = describe(item) end
+    end
+    for t = 0, (reaper.CountSelectedTracks(0) or 0) - 1 do
+        local track = reaper.GetSelectedTrack(0, t)
+        if track then
+            local entry = { ref = track, audible = AUDIBILITY.isTrackAudible(track, soloActive), items = {} }
+            for i = 0, (reaper.CountTrackMediaItems(track) or 0) - 1 do
+                entry.items[#entry.items + 1] = describe(reaper.GetTrackMediaItem(track, i))
+            end
+            snapshot.selectedTracks[#snapshot.selectedTracks + 1] = entry
+        end
+    end
+    local ts0, ts1 = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+    if not ((ts1 or 0) > (ts0 or 0)) and reaper.GetSet_LoopTimeRange2 then
+        ts0, ts1 = reaper.GetSet_LoopTimeRange2(0, false, false, 0, 0, false)
+    end
+    if (ts1 or 0) > (ts0 or 0) then snapshot.timeSelection = { start = ts0, finish = ts1 } end
+    if snapshot.timeSelection and #snapshot.selectedItems == 0 and #snapshot.selectedTracks == 0 then
+        for t = 0, (reaper.CountTracks(0) or 0) - 1 do
+            local track = reaper.GetTrack(0, t)
+            for i = 0, (reaper.CountTrackMediaItems(track) or 0) - 1 do
+                snapshot.allItems[#snapshot.allItems + 1] = describe(reaper.GetTrackMediaItem(track, i))
+            end
+        end
+    end
+    return snapshot
+end
+
+-- Clear a sequential Plus queue when a job ends in any non-success state.
+function onPlusRunFinished(status)
+    local queue = PLUS_QUEUE
+    if status ~= "completed" and queue then
+        SW_LOG.logExecResult("plus_queue_aborted", nil, string.format(
+            "status=%s completed_jobs=%d total_jobs=%d", tostring(status), queue.completedJobs or 0, #queue.jobs))
+        PLUS_QUEUE = nil
+    end
+end
+
+-- A confirmation covers the active project, its revision and the exact
+-- selection accepted by the user. Recheck them in the deferred callback.
+function WORKFLOW.sourceSelectionSnapshot()
+    local project = reaper.EnumProjects(-1, "")
+    local startPos, endPos = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+    local loopStart, loopEnd = reaper.GetSet_LoopTimeRange(false, true, 0, 0, false)
+    local items, tracks = {}, {}
+    for i = 0, reaper.CountSelectedMediaItems(project) - 1 do
+        items[#items + 1] = reaper.GetSelectedMediaItem(project, i)
+    end
+    for i = 0, reaper.CountSelectedTracks(project) - 1 do
+        tracks[#tracks + 1] = reaper.GetSelectedTrack(project, i)
+    end
+    return {
+        project = project, revision = reaper.GetProjectStateChangeCount(project),
+        timeStart = startPos, timeEnd = endPos, loopStart = loopStart, loopEnd = loopEnd,
+        items = items, tracks = tracks,
+    }
+end
+
+function WORKFLOW.sourceSelectionMatches(snapshot)
+    local current = WORKFLOW.sourceSelectionSnapshot()
+    for _, key in ipairs({"project", "revision", "timeStart", "timeEnd", "loopStart", "loopEnd"}) do
+        if snapshot[key] ~= current[key] then return false end
+    end
+    for _, key in ipairs({"items", "tracks"}) do
+        if #snapshot[key] ~= #current[key] then return false end
+        for i, ptr in ipairs(snapshot[key]) do
+            if ptr ~= current[key][i] then return false end
+        end
+    end
+    return true
+end
+
+function WORKFLOW.describeSourceSelection(snapshot, directItems)
+    local labels, seen = {}, {}
+    local function add(ptr, label)
+        if not seen[ptr] then
+            seen[ptr] = true
+            labels[#labels + 1] = label
+        end
+    end
+    local startPos, endPos = snapshot.timeStart, snapshot.timeEnd
+    if not directItems and endPos <= startPos then startPos, endPos = snapshot.loopStart, snapshot.loopEnd end
+    local items = directItems or snapshot.items
+    if not directItems and endPos > startPos then
+        local resolved = resolveTimeSelectionTargets(startPos, endPos)
+        items = {}
+        for _, target in ipairs(resolved and resolved.items or {}) do
+            items[#items + 1] = target.item
+        end
+    elseif not directItems then
+        for _, track in ipairs(snapshot.tracks) do
+            local _, name = reaper.GetTrackName(track)
+            add(track, tostring(name):gsub("%c", " "))
+        end
+    end
+    for _, item in ipairs(items) do
+        local track = reaper.GetMediaItem_Track(item)
+        local _, trackName = reaper.GetTrackName(track)
+        local take = reaper.GetActiveTake(item)
+        local takeName = take and reaper.GetTakeName(take) or T("footer_item")
+        add(item, (trackName .. " / " .. takeName):gsub("%c", " "))
+    end
+    local description = table.concat(labels, ", ", 1, math.min(#labels, 4))
+    if #labels > 4 then
+        description = description .. " " .. string.format(T("main_confirm_source_more"), #labels - 4)
+    end
+    if endPos > startPos then
+        local range = reaper.format_timestr_pos(startPos, "", -1) .. " – " .. reaper.format_timestr_pos(endPos, "", -1)
+        description = description == "" and range or (description .. " · " .. range)
+    end
+    return description
+end
+
+function WORKFLOW.sourceConfirmationModal(action, description, immediate)
+    local detail = action == "delete_track" and T("main_confirm_delete_track_detail")
+        or action == "delete_selection" and T("tooltip_delete_selection")
+        or action:match("^explode_") and T("main_confirm_explode_detail")
+        or T("main_confirm_delete_item_detail")
+    local consequence = T(immediate and "main_confirm_explode_media" or "main_confirm_source_media")
+    local body = T(action) .. "\n" .. detail .. "\n\n" .. consequence
+    if description ~= "" then
+        body = body .. "\n\n" .. string.format(T("main_confirm_source_targets"), description)
+    end
+    return {mode = "source_confirmation", title = T("main_confirm_source_deletion_title"),
+        message = body, icon = "warning"}
+end
+
+function WORKFLOW.openSourceConfirmation(modal, onFinish)
+    local accepted = false
+    modal.onSubmit = function() accepted = true end
+    GUI.modal = modal
+    GUI.modalWasMouseDown = (gfx.mouse_cap & 1) == 1
+    local w, h, x, y = GUI.applyLiveGeometry(840, 600)
+    gfx.init(SCRIPT_NAME, w, h, 0, x, y)
+    updateScale()
+
+    local function tick()
+        local outcome = drawMainDialogModalOverlay()
+        if GUI.modal then
+            gfx.update()
+            reaper.defer(tick)
+            return
+        end
+        gfx.quit()
+        onFinish(accepted, outcome)
+    end
+    reaper.defer(tick)
+end
+
+function WORKFLOW.requestSourceConfirmation(action, origin, workflowMode, workflowSource)
+    local snapshot = WORKFLOW.sourceSelectionSnapshot()
+    if origin and origin.ref ~= snapshot.project then
+        isProcessingActive = false
+        ACTIVE_RUN_CONFIG, PROCESS_SELECTION_SNAPSHOT = nil, nil
+        showMessage(T("main_confirm_source_deletion_title"), T("main_confirm_source_stale"), "warning", false)
+        return
+    end
+    local modal = WORKFLOW.sourceConfirmationModal(action, WORKFLOW.describeSourceSelection(snapshot))
+    WORKFLOW.openSourceConfirmation(modal, function(accepted, outcome)
+        ACTIVE_RUN_CONFIG = nil
+        isProcessingActive = false
+        if not accepted then
+            PROCESS_SELECTION_SNAPSHOT = nil
+            if outcome ~= "close" then
+                skipExistingWindowCheckOnce = true
+                reaper.defer(showStemSelectionDialog)
+            end
+            return
+        end
+        if workflowMode ~= "" then reaper.SetExtState(EXT_SECTION, "active_workflow_mode", workflowMode, false) end
+        if workflowSource ~= "" then reaper.SetExtState(EXT_SECTION, "active_workflow_source", workflowSource, false) end
+        runSeparationWorkflow(origin, { action = action, source = snapshot })
+    end)
+end
+
+function WORKFLOW.requestImmediateExplode(mode, inMain)
+    local items = WORKFLOW.collectExplodeCandidates()
+    if #items == 0 then return false end
+    -- This action replaces each source item, so inspect all of its takes.
+    for _, item in ipairs(items) do
+        for index = 0, reaper.CountTakes(item) - 1 do
+            local take = reaper.GetTake(item, index)
+            if take and SOURCE_STATE.activeTakeFxCount(reaper, take) > 0 then
+                local body = T("main_explode_take_fx_active")
+                if inMain then openDialogWarning(T("source_take_fx_title"), body)
+                else showMessage(T("source_take_fx_title"), body, "warning", false) end
+                return true
+            end
+        end
+    end
+
+    local snapshot = WORKFLOW.sourceSelectionSnapshot()
+    local action = mode == "explode_new_tracks" and "explode_to_new_tracks" or mode
+    local modal = WORKFLOW.sourceConfirmationModal(action, WORKFLOW.describeSourceSelection(snapshot, items), true)
+    local function apply()
+        if not WORKFLOW.sourceSelectionMatches(snapshot) then
+            local title, body = T("main_confirm_source_deletion_title"), T("main_confirm_source_stale")
+            if inMain then openDialogWarning(title, body)
+            else showMessage(title, body, "warning", false) end
+            return
+        end
+        applyPostProcessToSelectedCandidates(mode, items)
+    end
+    if inMain then
+        modal.onSubmit = apply
+        GUI.modal = modal
+        GUI.modalWasMouseDown = (gfx.mouse_cap & 1) == 1
+    else
+        WORKFLOW.openSourceConfirmation(modal, function(accepted)
+            if accepted then apply() end
+        end)
+    end
+    return true
+end
+
 -- originProjectContext: the requesting REAPER project, pre-captured
 -- synchronously at acceptance time by the caller (see
 -- captureOriginProjectContext() above finalizeDialogLoop) -- normal
@@ -23823,7 +25831,7 @@ end
 -- omitted (defensive path for internal callers that bypass the released
 -- entry points above); no released deferred entry point relies on that
 -- fallback.
-function runSeparationWorkflow(originProjectContext)
+function runSeparationWorkflow(originProjectContext, confirmedSourceAction)
     -- Prevent multiple concurrent runs
     if isProcessingActive then
         debugLog("=== runSeparationWorkflow BLOCKED - already processing ===")
@@ -23831,6 +25839,10 @@ function runSeparationWorkflow(originProjectContext)
     end
     isProcessingActive = true
     debugLog("=== runSeparationWorkflow started ===")
+    if not (PLUS_QUEUE and PLUS_QUEUE.pendingMode) then
+        SOURCE_FIDELITY_NOTES = nil
+        SOURCE_TRACK_APPROVAL = {}
+    end
     captureActiveRunConfig()
 
     local trustedWindowsRuntime = nil
@@ -23846,11 +25858,69 @@ function runSeparationWorkflow(originProjectContext)
         and DKS_WORKFLOW.isDrumKitSource(workflowSourceState)
     local isDirectDKS = isDrumKitWorkflow and workflowSourceState == DKS_WORKFLOW.SOURCE_DIRECT
     local isExtractDKS = isDrumKitWorkflow and workflowSourceState == DKS_WORKFLOW.SOURCE_EXTRACT
+    local isDereverbWorkflow = DEREVERB_WORKFLOW.isDereverbMode(workflowModeState)
+    local plusSpec = DEREVERB_WORKFLOW.plusSpec(workflowModeState)
     if workflowModeState ~= "" then
         reaper.DeleteExtState(EXT_SECTION, "active_workflow_mode", false)
     end
     if workflowSourceState ~= "" then
         reaper.DeleteExtState(EXT_SECTION, "active_workflow_source", false)
+    end
+    -- A chosen card that is gone stops the run until the user chooses again. Vocals HQ and
+    -- Vocals De-Reverb keep a device of their own and check it themselves.
+    local missingDevice = not plusSpec and DEVICE_RUNTIME.missingChosenDevice(isDirectDKS)
+    if missingDevice then
+        ACTIVE_RUN_CONFIG, PROCESS_SELECTION_SNAPSHOT = nil, nil
+        isProcessingActive = false
+        showMessage(T("device") or "Device", string.format(T("chosen_device_missing"), missingDevice), "warning", false)
+        return
+    end
+    captureActiveRunConfig()
+    local component = isDrumKitWorkflow and "drum_separation"
+        or (plusSpec and workflowModeState) or (isDereverbWorkflow and "vocal_dereverb")
+        or "normal_stems"
+    if isDrumKitWorkflow and SW_SETUP.invalidateComponentReadinessCache then
+        SW_SETUP.invalidateComponentReadinessCache()
+    end
+    local compReadiness = SW_SETUP.getComponentReadiness and SW_SETUP.getComponentReadiness(component) or { ready = true }
+    if isDrumKitWorkflow and compReadiness.backends then
+        local device = tostring(SETTINGS.device or "auto"):lower()
+        -- Without the main window nothing has asked yet which devices exist, and Direct Kit
+        -- then ran on the CPU of an Apple Silicon Mac, also when Apple MPS was chosen.
+        if OS == "macOS" then DEVICE_RUNTIME.refreshRuntimeDevicesForRun(device) end
+        local cudaRequested = device == "cuda" or device:match("^cuda:%d+$")
+        local gpuReady = compReadiness.backends.rocm or (cudaRequested and compReadiness.backends.cuda)
+            or (device == "mps" and compReadiness.backends.mps and hasRuntimeSchedulerDeviceType("mps"))
+        -- PyTorch names AMD ROCm adapters cuda:N too: only a named NVIDIA device gets the NVIDIA CUDA reason.
+        local nvidiaRequested = false
+        if cudaRequested then
+            for _, dev in ipairs(RUNTIME_DEVICES or {}) do
+                local id = tostring(dev.id or ""):lower()
+                if id == device or (device == "cuda" and id:match("^cuda:%d+$")) then
+                    nvidiaRequested = tostring(dev.fullName or dev.name or ""):lower():find("nvidia", 1, true) ~= nil
+                    break
+                end
+            end
+        end
+        if (device == "cpu" and not compReadiness.backends.cpu)
+            or (device ~= "" and device ~= "cpu" and device ~= "auto" and not gpuReady) then
+            compReadiness = { ready = false, selected = true,
+                reason = nvidiaRequested and "drumsep_cuda_unavailable" or "runtime_unverified" }
+        end
+    end
+    if (component ~= "normal_stems" and intelMacDrumsepUnsupported() and not isDrumKitWorkflow)
+        or compReadiness.ready == false then
+        ACTIVE_RUN_CONFIG = nil
+        PROCESS_SELECTION_SNAPSHOT = nil
+        isProcessingActive = false
+        local detail = T("components_workflow_unavailable")
+        if compReadiness.reason == "drumsep_cuda_unavailable" then
+            detail = "The requested NVIDIA CUDA device is unavailable for DrumSep. Select Auto or CPU, or verify NVIDIA CUDA Kit Split in Setup."
+        elseif compReadiness.selected == true and compReadiness.reason and compReadiness.reason ~= "ready" then
+            detail = detail .. "\n\n[" .. tostring(compReadiness.reason) .. "]\n" .. (T("components_recovery_hint") or "")
+        end
+        showMessage(T("components_title"), detail, "warning", false)
+        return
     end
     if isDrumKitWorkflow and intelMacDrumsepUnsupported() then
         debugLog("Intel Mac DrumSep/DKS policy block: workflow aborted before runtime setup")
@@ -23858,32 +25928,188 @@ function runSeparationWorkflow(originProjectContext)
         isProcessingActive = false
         return
     end
-    if isDirectDKS then
+    -- Protect Main and toolbar presets from persisted edits that remove or
+    -- replace the original project item. Plus suppresses these choices and
+    -- the legacy De-Reverb path rejects them.
+    if not plusSpec and not isDereverbWorkflow then
+        local action = MAIN_CONTEXT.sourceConfirmationKey(SETTINGS)
+        if action and not confirmedSourceAction then
+            WORKFLOW.requestSourceConfirmation(action, originProjectContext, workflowModeState, workflowSourceState)
+            return
+        end
+        if confirmedSourceAction and (action ~= confirmedSourceAction.action
+            or not WORKFLOW.sourceSelectionMatches(confirmedSourceAction.source)) then
+            ACTIVE_RUN_CONFIG, PROCESS_SELECTION_SNAPSHOT = nil, nil
+            isProcessingActive = false
+            showMessage(T("main_confirm_source_deletion_title"), T("main_confirm_source_stale"), "warning", false,
+                showStemSelectionDialog)
+            return
+        end
+    end
+    if plusSpec then
+        -- Stage H1: Plus uses the Normal selection precedence (selected items,
+        -- else selected tracks, else time selection) and runs the resolved jobs
+        -- sequentially. A queued continuation reuses its precomputed job and
+        -- never re-reads the live selection.
+        local queue, job, contract, planReason = PLUS_QUEUE, nil, nil, nil
+        if queue and queue.pendingMode == workflowModeState and queue.jobs[queue.nextIndex] then
+            queue.pendingMode = nil
+            job, contract = queue.jobs[queue.nextIndex], queue.contract
+            local liveTake = reaper.ValidatePtr(job.item, "MediaItem*") and reaper.GetActiveTake(job.item) or nil
+            if not liveTake or reaper.TakeIsMIDI(liveTake) then planReason = "plus_queue_source_missing"
+            else
+                planReason = sourcePreparationIssue(liveTake)
+                if not planReason and not approveSourceTrackForStems(job.track) then planReason = "fidelity_cancelled" end
+            end
+        else
+            PLUS_QUEUE = nil
+            local settingsReason
+            -- Stage J1: Plus uses the workflow-normalized output options
+            -- (New Tracks, Temp, no folder) that its Main column displays.
+            contract, settingsReason = DEREVERB_WORKFLOW.plusSettingsContract(
+                MAIN_CONTEXT.effectiveSettings(SETTINGS, workflowModeState))
+            if not contract then
+                planReason = settingsReason
+            else
+                local plan
+                plan, planReason = DEREVERB_WORKFLOW.resolvePlusPlan(capturePlusSelectionSnapshot())
+                if plan then
+                    for _, planned in ipairs(plan.jobs) do
+                        planReason = sourcePreparationIssue(reaper.GetActiveTake(planned.item))
+                        if planReason then
+                            plan = nil
+                            break
+                        end
+                        if not approveSourceTrackForStems(planned.track) then
+                            plan, planReason = nil, "fidelity_cancelled"
+                            break
+                        end
+                    end
+                end
+                if plan and #plan.jobs >= 2 then
+                    -- Multi-item Plus runs as one coherent operation on the
+                    -- shared multi-track queue (unified window, per-job
+                    -- telemetry, coordinated import, one Undo transaction).
+                    job, planReason = _sep.startPlusMultiTrackRun(plan, contract, workflowModeState, originProjectContext)
+                    if not job then
+                        PLUS_QUEUE = nil
+                        ACTIVE_RUN_CONFIG = nil
+                        PROCESS_SELECTION_SNAPSHOT = nil
+                        isProcessingActive = false
+                        showMessage(T(plusSpec.labelKey), tostring((planReason and T(planReason)) or planReason or "plus_queue_start_failed"), "warning", false)
+                    end
+                    return
+                end
+                if plan then
+                    queue = {
+                        mode = workflowModeState, jobs = plan.jobs, nextIndex = 1, contract = contract,
+                        origin = originProjectContext, completedJobs = 0, importedTracks = 0,
+                        startedAt = os.time(), successfulAudioDuration = 0,
+                    }
+                    PLUS_QUEUE = queue
+                    job = plan.jobs[1]
+                    SW_LOG.logExecResult("plus_plan", nil, string.format(
+                        "mode=%s jobs=%d time_selection_ignored=%s skipped_midi=%d mute_items=%s mute_track=%s suppressed=%s",
+                        plan.mode, #plan.jobs, tostring(plan.timeSelectionIgnored), plan.skippedMidi or 0,
+                        tostring(contract.muteItems), tostring(contract.muteTrack), table.concat(contract.suppressed, ",")))
+                end
+            end
+        end
+        if planReason or not job then
+            planReason = planReason or "plus_nothing_selected"
+            SW_LOG.logExecResult("workflow_success=no", nil, "workflow_failure_reason=" .. tostring(planReason))
+            PLUS_QUEUE = nil
+            ACTIVE_RUN_CONFIG = nil
+            PROCESS_SELECTION_SNAPSHOT = nil
+            if planReason == "plus_nothing_selected" then
+                local promptTitle, promptMessage = HELPERS.getSelectionMonitorPrompt()
+                showMessage(promptTitle, promptMessage, "info", true)
+            elseif planReason == "source_take_fx_active" then
+                showMessage(T("source_take_fx_title"), T(planReason), "warning", false, showStemSelectionDialog)
+            else
+                showMessage(T(plusSpec.labelKey), T(planReason), "warning", false)
+            end
+            isProcessingActive = false
+            return
+        end
+        local selection = DEREVERB_WORKFLOW.getDeviceSelection(workflowModeState)
+        local device = DEREVERB_WORKFLOW.findPlusDevice(workflowModeState, selection, RUNTIME_PLUS_DEVICES)
+        local reason
+        runOptions, reason = DEREVERB_WORKFLOW.buildPlusRunOptions(workflowModeState, STEMS, device, job.item,
+            job.start, job.len, T)
+        if not runOptions then
+            PLUS_QUEUE = nil
+            ACTIVE_RUN_CONFIG = nil
+            PROCESS_SELECTION_SNAPSHOT = nil
+            local detail = not device and DEREVERB_WORKFLOW.deviceUnavailableMessage(selection) or T(reason)
+            showMessage(T(plusSpec.labelKey), detail, "warning", false, showStemSelectionDialog)
+            isProcessingActive = false
+            return
+        end
+        runOptions.after = DEREVERB_WORKFLOW.plusAfterActions(contract, job, queue.jobs, queue.nextIndex)
+        runOptions.jobIndex, runOptions.jobCount = queue.nextIndex, #queue.jobs
+        ACTIVE_RUN_CONFIG.device = runOptions.device
+    elseif isDereverbWorkflow then
+        -- Legacy De-Reverb: unchanged scope of one full audio item before
+        -- extraction or any worker launch.
+        local dereverbSelectedItems = reaper.CountSelectedMediaItems(0) or 0
+        local dereverbSelectedTracks = reaper.CountSelectedTracks(0) or 0
+        local dereverbTsStart, dereverbTsEnd = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+        local dereverbHasTimeSel = (dereverbTsEnd or 0) > (dereverbTsStart or 0)
+        if reaper.GetSet_LoopTimeRange2 then
+            local s2, e2 = reaper.GetSet_LoopTimeRange2(0, false, false, 0, 0, false)
+            dereverbHasTimeSel = dereverbHasTimeSel or (e2 or 0) > (s2 or 0)
+        end
+        local item = dereverbSelectedItems == 1 and reaper.GetSelectedMediaItem(0, 0) or nil
+        local take = item and reaper.GetActiveTake(item) or nil
+        local safeSettings, settingReason = DEREVERB_IMPORT.assertNewTracksOnly(SETTINGS)
+        local wrongTrack = dereverbSelectedTracks > 1 or (dereverbSelectedTracks == 1 and item
+            and reaper.GetSelectedTrack(0, 0) ~= reaper.GetMediaItem_Track(item))
+        if dereverbSelectedItems ~= 1 or dereverbHasTimeSel or wrongTrack
+            or not item or not take or reaper.TakeIsMIDI(take)
+            or (reaper.GetMediaItemInfo_Value(item, "D_LENGTH") or 0) <= 0 or not safeSettings then
+            SW_LOG.logExecResult("workflow_success=no", nil,
+                "workflow_failure_reason=" .. tostring((not safeSettings and settingReason) or "dereverb_single_full_audio_item_required"))
+            showMessage("De-Reverb", "Select one full audio item with new-track output and source-preserving settings.", "warning", false)
+            isProcessingActive = false
+            return
+        end
+    end
+    if plusSpec then
+        debugLog("Pinned vocal workflow active: " .. runOptions.workflowMode)
+    elseif isDirectDKS then
         runOptions = DKS_WORKFLOW.buildDirectRunOptions()
         debugLog("Direct DKS mode active: skipping Demucs dependency guard")
     elseif isExtractDKS then
         runOptions = DKS_WORKFLOW.buildExtractRunOptions()
         debugLog("Extract DKS mode active: stage1 uses normal runtime, stage2 uses DrumSep runtime")
+    elseif isDereverbWorkflow then
+        runOptions = DEREVERB_WORKFLOW.buildDereverbRunOptions()
+        debugLog("De-Reverb mode active: local-only MDX-Net route")
     else
         runOptions = {
             workflowMode = "stems",
             workflowSource = "normal",
         }
     end
-    activateWorkflowStemSet(isDrumKitWorkflow)
-    setWorkflowContextForRun(runOptions)
-
-    if not verifyProcessingAssetsReady(runOptions) then
-        setWorkflowContextForRun(nil)
-        isProcessingActive = false
-        return
+    if not plusSpec then activateWorkflowStemSet(isDrumKitWorkflow) end
+    if isDereverbWorkflow then
+        STEMS = DEREVERB_STEMS
+        if SETTINGS_MOD and SETTINGS_MOD.configure then SETTINGS_MOD.configure({ STEMS = STEMS }) end
+    end
+    if not plusSpec then
+        setWorkflowContextForRun(runOptions)
+        if not verifyProcessingAssetsReady(runOptions) then
+            setWorkflowContextForRun(nil)
+            isProcessingActive = false
+            return
+        end
+        if OS == "Windows" then
+            showProcessingPlaceholderWindow(T("progress_checking_runtime") or "Checking runtime...")
+        end
     end
 
-    if OS == "Windows" then
-        showProcessingPlaceholderWindow(T("progress_checking_runtime") or "Checking runtime...")
-    end
-
-    if (not trustedWindowsRuntime) and (not isDirectDKS) and (not verifyDependenciesReadyForProcessing()) then
+    if not plusSpec and (not trustedWindowsRuntime) and (not isDirectDKS) and (not verifyDependenciesReadyForProcessing()) then
         if OS == "Windows" and progressState.windowOpen then
             closeProcessingWindow()
         end
@@ -23891,6 +26117,8 @@ function runSeparationWorkflow(originProjectContext)
         isProcessingActive = false
         return
     end
+    -- Direct Kit skips the check above, which also looks up FFmpeg. The extraction below needs it.
+    if isDirectDKS and not trustedWindowsRuntime then canRunFfmpeg() end
 
     -- Capture time selection ONCE to avoid flicker/race conditions (some systems briefly report equal start/end).
     local ts0, ts1 = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
@@ -23906,7 +26134,7 @@ function runSeparationWorkflow(originProjectContext)
             ))
         end
     end
-    if not hasTimeSel then
+    if not hasTimeSel and not isDereverbWorkflow and not plusSpec then
         -- Fallback: if loop points are set but time selection isn't linked, mirror loop points.
         local loopStart, loopEnd = reaper.GetSet_LoopTimeRange(false, true, 0, 0, false)
         if (loopEnd or 0) > (loopStart or 0) then
@@ -23997,7 +26225,11 @@ function runSeparationWorkflow(originProjectContext)
         return
     end
 
-    if tostring(SETTINGS.stemFileDestination or "temp") == "custom" and HELPERS.trimString(SETTINGS.customStemDir) == "" then
+    -- Stage J1: storage checks follow the workflow-normalized options.
+    -- A queued Plus continuation keeps the notes of its earlier jobs.
+    if not (PLUS_QUEUE and PLUS_QUEUE.pendingMode) then HELPERS.resetStorageNotes() end
+    if tostring(MAIN_CONTEXT.effectiveSettings(SETTINGS, plusSpec and workflowModeState or nil).stemFileDestination or "temp") == "custom"
+        and HELPERS.trimString(SETTINGS.customStemDir) == "" then
         if OS == "Windows" and progressState.windowOpen then
             closeProcessingWindow()
         end
@@ -24006,16 +26238,19 @@ function runSeparationWorkflow(originProjectContext)
         isProcessingActive = false
         return
     end
-    if tostring(SETTINGS.stemFileDestination or "temp") == "project_media" and not HELPERS.getProjectMediaDir() then
+    -- A toolbar action has no window yet: open it to ask for a usable folder.
+    -- Not between the jobs of a queue, which would drop the finished ones.
+    if not (PLUS_QUEUE and PLUS_QUEUE.pendingMode)
+        and HELPERS.unusableCustomFolder(MAIN_CONTEXT.effectiveSettings(SETTINGS, plusSpec and workflowModeState or nil)) then
         if OS == "Windows" and progressState.windowOpen then
             closeProcessingWindow()
         end
-        showMessage(HELPERS.getStemFilesWarningTitle(), HELPERS.getStemFilesProjectUnavailableWarning(), "warning")
         setWorkflowContextForRun(nil)
         isProcessingActive = false
+        openCustomFolderDialogManual(T("custom_folder_invalid"))
+        showStemSelectionDialog()
         return
     end
-
     -- Save playback state to restore after processing
     savedPlaybackState = reaper.GetPlayState()
     debugLog("Saved playback state: " .. tostring(savedPlaybackState))
@@ -24023,24 +26258,6 @@ function runSeparationWorkflow(originProjectContext)
     -- Capture solo state once for this run (used by audibility filtering)
     PROCESS_AUDIBILITY_SOLO_ACTIVE = AUDIBILITY.anySoloActive()
     debugLog("Audibility solo active: " .. tostring(PROCESS_AUDIBILITY_SOLO_ACTIVE))
-
-    -- Re-fetch the current selection at processing time (user may have changed it)
-    selectedItem = reaper.GetSelectedMediaItem(0, 0)
-    if (not selectedItem or not reaper.ValidatePtr(selectedItem, "MediaItem*")) and processSelectionSnap and processSelectionSnap.items then
-        for _, it in ipairs(processSelectionSnap.items) do
-            if it and reaper.ValidatePtr(it, "MediaItem*") then
-                reaper.SetMediaItemSelected(it, true)
-                selectedItem = it
-                debugLog("Recovered selected item directly from Process-click snapshot")
-                break
-            end
-        end
-        if selectedItem then
-            reaper.UpdateArrange()
-        end
-    end
-    timeSelectionMode = false
-    debugLog("Selected item: " .. tostring(selectedItem))
 
     local soloActiveWorkflow = getProcessingSoloActive()
     local function trackAudibleWorkflow(track)
@@ -24050,130 +26267,155 @@ function runSeparationWorkflow(originProjectContext)
         return AUDIBILITY.isItemMuted(item)
     end
 
-    -- If no items selected but tracks are selected, auto-select all items on those tracks.
-    -- This intentionally ignores any time selection.
-    if not selectedItem and reaper.CountSelectedTracks(0) > 0 then
-        debugLog("No items/time selection, but tracks selected - auto-selecting items on tracks")
-        local anyAudibleTrack = false
-        for t = 0, reaper.CountSelectedTracks(0) - 1 do
-            local track = reaper.GetSelectedTrack(0, t)
-            if trackAudibleWorkflow(track) then
-                anyAudibleTrack = true
-                local numItems = reaper.CountTrackMediaItems(track)
-                for i = 0, numItems - 1 do
-                    local item = reaper.GetTrackMediaItem(track, i)
-                    if not isItemMutedWorkflow(item) then
-                        reaper.SetMediaItemSelected(item, true)
+    if plusSpec then
+        -- The Plus job was resolved by the Stage H1 contract above.
+        selectedItem = runOptions.sourceItem
+        timeSelectionMode = false
+        itemPos, itemLen = runOptions.itemPos, runOptions.itemLen
+    else
+        -- Re-fetch the current selection at processing time (user may have changed it)
+        selectedItem = reaper.GetSelectedMediaItem(0, 0)
+        if (not selectedItem or not reaper.ValidatePtr(selectedItem, "MediaItem*")) and processSelectionSnap and processSelectionSnap.items then
+            for _, it in ipairs(processSelectionSnap.items) do
+                if it and reaper.ValidatePtr(it, "MediaItem*") then
+                    reaper.SetMediaItemSelected(it, true)
+                    selectedItem = it
+                    debugLog("Recovered selected item directly from Process-click snapshot")
+                    break
+                end
+            end
+            if selectedItem then
+                reaper.UpdateArrange()
+            end
+        end
+        timeSelectionMode = false
+        debugLog("Selected item: " .. tostring(selectedItem))
+
+        -- If no items selected but tracks are selected, auto-select all items on those tracks.
+        -- This intentionally ignores any time selection.
+        if not selectedItem and reaper.CountSelectedTracks(0) > 0 then
+            debugLog("No items/time selection, but tracks selected - auto-selecting items on tracks")
+            local anyAudibleTrack = false
+            for t = 0, reaper.CountSelectedTracks(0) - 1 do
+                local track = reaper.GetSelectedTrack(0, t)
+                if trackAudibleWorkflow(track) then
+                    anyAudibleTrack = true
+                    local numItems = reaper.CountTrackMediaItems(track)
+                    for i = 0, numItems - 1 do
+                        local item = reaper.GetTrackMediaItem(track, i)
+                        if not isItemMutedWorkflow(item) then
+                            reaper.SetMediaItemSelected(item, true)
+                        end
+                    end
+                end
+            end
+            if not anyAudibleTrack then
+                if OS == "Windows" and progressState.windowOpen then
+                    closeProcessingWindow()
+                end
+                showMessage("No audible tracks", "All selected tracks are muted or not solo-audible.", "info", true)
+                setWorkflowContextForRun(nil)
+                isProcessingActive = false
+                return
+            end
+        UI_Window.adjustTrackLayout()
+            selectedItem = reaper.GetSelectedMediaItem(0, 0)
+            debugLog("After auto-select, selected item: " .. tostring(selectedItem))
+        end
+
+        if selectedItem and reaper.ValidatePtr(selectedItem, "MediaItem*") then
+            local selectedItemCount = reaper.CountSelectedMediaItems(0) or 0
+            if selectedItemCount > 1 then
+                local tr = reaper.GetMediaItem_Track(selectedItem)
+                if not (tr and trackAudibleWorkflow(tr)) or isItemMutedWorkflow(selectedItem) then
+                    local found = nil
+                    for i = 0, selectedItemCount - 1 do
+                        local it = reaper.GetSelectedMediaItem(0, i)
+                        local itr = it and reaper.GetMediaItem_Track(it)
+                        if it and itr and trackAudibleWorkflow(itr) and not isItemMutedWorkflow(it) then
+                            found = it
+                            break
+                        end
+                    end
+                    if found then
+                        selectedItem = found
+                        debugLog("Selected item was filtered; using alternate audible selected item")
+                    else
+                        debugLog("Keeping explicitly selected item despite audibility filter to avoid selection regression")
                     end
                 end
             end
         end
-        if not anyAudibleTrack then
+
+        local selTrackCount = reaper.CountSelectedTracks(0) or 0
+        local selItemCount = reaper.CountSelectedMediaItems(0) or 0
+        local useTimeSel = hasTimeSel and selTrackCount == 0 and selItemCount == 0
+
+        -- Only use time selection when nothing else is explicitly selected.
+        if useTimeSel then
+            timeSelectionMode = true
+            timeSelectionStart, timeSelectionEnd = ts0, ts1
+            itemPos = timeSelectionStart
+            itemLen = timeSelectionEnd - timeSelectionStart
+            debugLog("Time selection mode: " .. timeSelectionStart .. " to " .. timeSelectionEnd)
+        elseif selectedItem then
+            -- No time selection, use selected item
+            itemPos = reaper.GetMediaItemInfo_Value(selectedItem, "D_POSITION")
+            itemLen = reaper.GetMediaItemInfo_Value(selectedItem, "D_LENGTH")
+        else
+            if processSelectionSnap then
+                local restored = false
+                if processSelectionSnap.timeStart and processSelectionSnap.timeEnd and (processSelectionSnap.timeEnd > processSelectionSnap.timeStart) then
+                    reaper.GetSet_LoopTimeRange(true, false, processSelectionSnap.timeStart, processSelectionSnap.timeEnd, false)
+                    restored = true
+                end
+                if processSelectionSnap.items then
+                    for _, it in ipairs(processSelectionSnap.items) do
+                        if it and reaper.ValidatePtr(it, "MediaItem*") then
+                            reaper.SetMediaItemSelected(it, true)
+                            selectedItem = it
+                            restored = true
+                            break
+                        end
+                    end
+                end
+                if (not selectedItem) and processSelectionSnap.tracks then
+                    for _, tr in ipairs(processSelectionSnap.tracks) do
+                        if tr and reaper.ValidatePtr(tr, "MediaTrack*") then
+                            reaper.SetTrackSelected(tr, true)
+                            restored = true
+                        end
+                    end
+                end
+                if restored then
+                    reaper.UpdateArrange()
+                    debugLog("Recovered selection from Process-click snapshot before start-screen fallback; retrying workflow")
+                    PROCESS_SELECTION_SNAPSHOT = nil
+                    if OS == "Windows" and progressState.windowOpen then
+                        closeProcessingWindow()
+                    end
+                    isProcessingActive = false
+                    reaper.defer(function() runSeparationWorkflow(originProjectContext, confirmedSourceAction) end)
+                    return
+                end
+            end
+
+            -- No time selection and no item selected (and no track with items)
+            debugLog(string.format(
+                "No selection to process -> Start screen. timeSel=%s selItems=%d selTracks=%d",
+                tostring(hasTimeSel),
+                (reaper.CountSelectedMediaItems(0) or 0),
+                (reaper.CountSelectedTracks(0) or 0)
+            ))
             if OS == "Windows" and progressState.windowOpen then
                 closeProcessingWindow()
             end
-            showMessage("No audible tracks", "All selected tracks are muted or not solo-audible.", "info", true)
+            local promptTitle, promptMessage = HELPERS.getSelectionMonitorPrompt()
+            showMessage(promptTitle, promptMessage, "info", true)
             setWorkflowContextForRun(nil)
             isProcessingActive = false
             return
         end
-    UI_Window.adjustTrackLayout()
-        selectedItem = reaper.GetSelectedMediaItem(0, 0)
-        debugLog("After auto-select, selected item: " .. tostring(selectedItem))
-    end
-
-    if selectedItem and reaper.ValidatePtr(selectedItem, "MediaItem*") then
-        local selectedItemCount = reaper.CountSelectedMediaItems(0) or 0
-        if selectedItemCount > 1 then
-            local tr = reaper.GetMediaItem_Track(selectedItem)
-            if not (tr and trackAudibleWorkflow(tr)) or isItemMutedWorkflow(selectedItem) then
-                local found = nil
-                for i = 0, selectedItemCount - 1 do
-                    local it = reaper.GetSelectedMediaItem(0, i)
-                    local itr = it and reaper.GetMediaItem_Track(it)
-                    if it and itr and trackAudibleWorkflow(itr) and not isItemMutedWorkflow(it) then
-                        found = it
-                        break
-                    end
-                end
-                if found then
-                    selectedItem = found
-                    debugLog("Selected item was filtered; using alternate audible selected item")
-                else
-                    debugLog("Keeping explicitly selected item despite audibility filter to avoid selection regression")
-                end
-            end
-        end
-    end
-
-    local selTrackCount = reaper.CountSelectedTracks(0) or 0
-    local selItemCount = reaper.CountSelectedMediaItems(0) or 0
-    local useTimeSel = hasTimeSel and selTrackCount == 0 and selItemCount == 0
-
-    -- Only use time selection when nothing else is explicitly selected.
-    if useTimeSel then
-        timeSelectionMode = true
-        timeSelectionStart, timeSelectionEnd = ts0, ts1
-        itemPos = timeSelectionStart
-        itemLen = timeSelectionEnd - timeSelectionStart
-        debugLog("Time selection mode: " .. timeSelectionStart .. " to " .. timeSelectionEnd)
-    elseif selectedItem then
-        -- No time selection, use selected item
-        itemPos = reaper.GetMediaItemInfo_Value(selectedItem, "D_POSITION")
-        itemLen = reaper.GetMediaItemInfo_Value(selectedItem, "D_LENGTH")
-    else
-        if processSelectionSnap then
-            local restored = false
-            if processSelectionSnap.timeStart and processSelectionSnap.timeEnd and (processSelectionSnap.timeEnd > processSelectionSnap.timeStart) then
-                reaper.GetSet_LoopTimeRange(true, false, processSelectionSnap.timeStart, processSelectionSnap.timeEnd, false)
-                restored = true
-            end
-            if processSelectionSnap.items then
-                for _, it in ipairs(processSelectionSnap.items) do
-                    if it and reaper.ValidatePtr(it, "MediaItem*") then
-                        reaper.SetMediaItemSelected(it, true)
-                        selectedItem = it
-                        restored = true
-                        break
-                    end
-                end
-            end
-            if (not selectedItem) and processSelectionSnap.tracks then
-                for _, tr in ipairs(processSelectionSnap.tracks) do
-                    if tr and reaper.ValidatePtr(tr, "MediaTrack*") then
-                        reaper.SetTrackSelected(tr, true)
-                        restored = true
-                    end
-                end
-            end
-            if restored then
-                reaper.UpdateArrange()
-                debugLog("Recovered selection from Process-click snapshot before start-screen fallback; retrying workflow")
-                PROCESS_SELECTION_SNAPSHOT = nil
-                if OS == "Windows" and progressState.windowOpen then
-                    closeProcessingWindow()
-                end
-                isProcessingActive = false
-                reaper.defer(function() runSeparationWorkflow(originProjectContext) end)
-                return
-            end
-        end
-
-        -- No time selection and no item selected (and no track with items)
-        debugLog(string.format(
-            "No selection to process -> Start screen. timeSel=%s selItems=%d selTracks=%d",
-            tostring(hasTimeSel),
-            (reaper.CountSelectedMediaItems(0) or 0),
-            (reaper.CountSelectedTracks(0) or 0)
-        ))
-        if OS == "Windows" and progressState.windowOpen then
-            closeProcessingWindow()
-        end
-        local promptTitle, promptMessage = HELPERS.getSelectionMonitorPrompt()
-        showMessage(promptTitle, promptMessage, "info", true)
-        setWorkflowContextForRun(nil)
-        isProcessingActive = false
-        return
     end
 
     PROCESS_SELECTION_SNAPSHOT = nil
@@ -24182,6 +26424,7 @@ function runSeparationWorkflow(originProjectContext)
         showProcessingPlaceholderWindow(T("progress_preparing_audio") or "Preparing audio...")
     end
 
+    HELPERS.sweepCancelledRuns(getTempDir(), PATH_SEP)
     WORKFLOW_TEMP_DIR = makeUniqueTempSubdir("STEMwerk")
     makeDir(WORKFLOW_TEMP_DIR)
     WORKFLOW_TEMP_INPUT = WORKFLOW_TEMP_DIR .. PATH_SEP .. "input.wav"
@@ -24211,6 +26454,7 @@ function runSeparationWorkflow(originProjectContext)
         end
         requestingOriginProjectContext = PROJECT_CONTEXT.capture(reaper, selectedItem, requestingProjectAnchorTracks)
     end
+    if plusSpec then setWorkflowContextForRun(runOptions) end
     progressState.runContext = {
         schema = 1,
         run_id = (reaper and reaper.genGuid and reaper.genGuid()) or ("norunid_" .. tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))),
@@ -24220,11 +26464,39 @@ function runSeparationWorkflow(originProjectContext)
     }
     SW_LOG.writeCurrentProcessingState(progressState.runContext, "running")
 
-    SW_TIMING.beginRun({ mode = "single", model = SETTINGS and SETTINGS.model or "", device = SETTINGS and SETTINGS.device or "" })
-    SW_TIMING.beginJob("single", { model = SETTINGS and SETTINGS.model or "", device = SETTINGS and SETTINGS.device or "" })
+    local timingModel = runOptions.model or (SETTINGS and SETTINGS.model or "")
+    local timingDevice = runOptions.device or (SETTINGS and SETTINGS.device or "")
+    SW_TIMING.beginRun({ mode = "single", model = timingModel, device = timingDevice })
+    SW_TIMING.beginJob("single", { model = timingModel, device = timingDevice })
 
+    local preparePlusInput
     local extracted, err, sourceItem, trackList, trackItems
-	    if timeSelectionMode then
+    if plusSpec then
+        selectedItem = runOptions.sourceItem
+        preparePlusInput = function()
+            writeTimingEvent(WORKFLOW_TEMP_DIR, "lua_extract_start", "single")
+            SW_TIMING.mark("single", "render_start")
+            -- Read arrange-time samples to preserve duration at non-default take playrates.
+            runOptions.sourceState = captureSourceStateForStems(runOptions.sourceItem,
+                { start = runOptions.itemPos, len = runOptions.itemLen }, { playback = true, chanmode = true })
+            if not runOptions.sourceState or not runOptions.sourceState.take then
+                return false, T("plus_queue_source_missing")
+            end
+            local issue = sourcePreparationIssue(runOptions.sourceState.take)
+            if issue then return false, T(issue) end
+            if not approveSourceTrackForStems(runOptions.track) then
+                return false, T("fidelity_cancelled")
+            end
+            local rendered, detail = renderTakeAccessorToWav(runOptions.sourceState.take,
+                runOptions.itemPos, runOptions.itemPos + runOptions.itemLen, WORKFLOW_TEMP_INPUT, true)
+            SW_TIMING.mark("single", "render_end")
+            writeTimingEvent(WORKFLOW_TEMP_DIR, "lua_extract_end", "single", { ok = not not rendered })
+            if rendered then
+                writeTimingEvent(WORKFLOW_TEMP_DIR, "python_launch", "single", { mode = "single", audio_dur = runOptions.itemLen })
+            end
+            return rendered, detail
+        end
+    elseif timeSelectionMode then
 	        debugLog("Rendering time selection to WAV..")
 	        timeSelectionItemMap = nil
 	        selectedItemsNoTimeMap = nil
@@ -24418,17 +26690,24 @@ function runSeparationWorkflow(originProjectContext)
         end
     end
 
-    if not extracted then
+    if not plusSpec and not extracted then
+        SOURCE_FIDELITY_NOTES = nil
         debugLog("Extraction FAILED: " .. (err or "Unknown"))
         isProcessingActive = false
         if OS == "Windows" and progressState.windowOpen then
             closeProcessingWindow()
         end
         local detail = tostring(err or "Unknown")
+        if detail == T("fidelity_cancelled") then
+            setWorkflowContextForRun(nil)
+            return
+        end
         local noAudibleTargets = HELPERS.isNoAudibleTargetsError(detail)
-        local title = noAudibleTargets and HELPERS.getNoAudibleTargetsTitle() or "Extraction Failed"
-        local message = noAudibleTargets
-            and HELPERS.getNoAudibleTargetsMessage()
+        local takeFxRefused = detail == T("source_take_fx_active")
+        local title = takeFxRefused and T("source_take_fx_title")
+            or (noAudibleTargets and HELPERS.getNoAudibleTargetsTitle() or "Extraction Failed")
+        local message = takeFxRefused and detail
+            or (noAudibleTargets and HELPERS.getNoAudibleTargetsMessage())
             or ("Failed to extract audio.\n\n" .. detail .. "\n\nMake sure the items/tracks you want to process overlap your time selection.")
         showMessage(title, message, noAudibleTargets and "info" or "warning", false, function()
             if hasTimeSelection() or hasAnySelection() then
@@ -24442,7 +26721,7 @@ function runSeparationWorkflow(originProjectContext)
         return
     end
 
-    debugLog("Extraction successful, starting separation..")
+    if not plusSpec then debugLog("Extraction successful, starting separation..") end
     debugLog("Model: " .. SETTINGS.model)
     do
         local fallback = THEME and THEME.accent or {1, 1, 1}
@@ -24472,12 +26751,14 @@ function runSeparationWorkflow(originProjectContext)
         progressState.uiColor = getTrackUIColor(uiTrack)
     end
     -- Start separation with progress UI (async)
-    writeTimingEvent(WORKFLOW_TEMP_DIR, "python_launch", "single", { mode = "single" })
-    local workflowModel = SETTINGS.model
+    if not plusSpec then
+        writeTimingEvent(WORKFLOW_TEMP_DIR, "python_launch", "single", { mode = "single", audio_dur = itemLen })
+    end
+    local workflowModel = runOptions.model or SETTINGS.model
     if runOptions and runOptions.workflowSource == DKS_WORKFLOW.SOURCE_DIRECT and runOptions.requestedStage2Model then
         workflowModel = runOptions.requestedStage2Model
     end
-    WORKFLOW.runSeparationWithProgress(WORKFLOW_TEMP_INPUT, WORKFLOW_TEMP_DIR, workflowModel, runOptions)
+    WORKFLOW.runSeparationWithProgress(WORKFLOW_TEMP_INPUT, WORKFLOW_TEMP_DIR, workflowModel, runOptions, preparePlusInput)
     debugLog("runSeparationWithProgress called")
 end
 
@@ -24491,6 +26772,18 @@ function checkQuickPreset()
         -- Apply preset based on quick_preset
         local preset = reaper.GetExtState(EXT_SECTION, "quick_preset")
         reaper.DeleteExtState(EXT_SECTION, "quick_preset", false)
+
+        -- F5: a toolbar action selects its own workflow. Start from the
+        -- Normal Stems state (as the dialog's preset shortcuts do), so a
+        -- workflow restored from the persisted or session state (e.g. a Plus
+        -- workflow) never carries over into this run.
+        clearDialogWorkflowSelection()
+        local function selectQuickWorkflow(mode, source)
+            SETTINGS.workflowMode = mode
+            SETTINGS.workflowSource = source
+            reaper.SetExtState(EXT_SECTION, "active_workflow_mode", mode, false)
+            reaper.SetExtState(EXT_SECTION, "active_workflow_source", source, false)
+        end
 
         if preset == "karaoke" or preset == "instrumental" then
             applyPresetKaraoke()
@@ -24506,16 +26799,60 @@ function checkQuickPreset()
         elseif preset == "all" then
             applyPresetAll()
         elseif preset == DKS_WORKFLOW.SOURCE_EXTRACT then
-            reaper.SetExtState(EXT_SECTION, "active_workflow_mode", DKS_WORKFLOW.WORKFLOW_DRUMKIT, false)
-            reaper.SetExtState(EXT_SECTION, "active_workflow_source", DKS_WORKFLOW.SOURCE_EXTRACT, false)
+            selectQuickWorkflow(DKS_WORKFLOW.WORKFLOW_DRUMKIT, DKS_WORKFLOW.SOURCE_EXTRACT)
         elseif preset == DKS_WORKFLOW.WORKFLOW_DRUMKIT or DKS_WORKFLOW.isDirectPreset(preset) then
-            reaper.SetExtState(EXT_SECTION, "active_workflow_mode", DKS_WORKFLOW.WORKFLOW_DRUMKIT, false)
-            reaper.SetExtState(EXT_SECTION, "active_workflow_source", DKS_WORKFLOW.SOURCE_DIRECT, false)
+            selectQuickWorkflow(DKS_WORKFLOW.WORKFLOW_DRUMKIT, DKS_WORKFLOW.SOURCE_DIRECT)
+        elseif preset == DEREVERB_WORKFLOW.WORKFLOW_DEREVERB then
+            selectQuickWorkflow(DEREVERB_WORKFLOW.WORKFLOW_DEREVERB, DEREVERB_WORKFLOW.SOURCE_NORMAL)
+        elseif DEREVERB_WORKFLOW.plusSpec(preset) then
+            -- No dialog has filled the device list yet: use the last known one, else ask now.
+            DEVICE_RUNTIME.applyLastKnownDevices()
+            if not DEREVERB_WORKFLOW.findPlusDevice(preset, DEREVERB_WORKFLOW.getDeviceSelection(preset), RUNTIME_PLUS_DEVICES) then
+                DEVICE_RUNTIME.refreshRuntimeDevices(true)
+            end
+            DEREVERB_WORKFLOW.selectPlusWorkflow(preset)
         end
 
         return true  -- Quick mode, skip dialog
     end
     return false
+end
+
+-- A toolbar button for a component that is not there says so, and offers Component Setup.
+-- Without this the run would quietly become a Stem Split.
+function HELPERS.stopUnavailableQuickWorkflow()
+    if reaper.GetExtState(EXT_SECTION, "quick_run") ~= "1" then return false end
+    local preset = reaper.GetExtState(EXT_SECTION, "quick_preset")
+    local component, labelKey
+    if DEREVERB_WORKFLOW.plusSpec(preset) then
+        component, labelKey = preset, DEREVERB_WORKFLOW.plusSpec(preset).labelKey
+    elseif preset == DKS_WORKFLOW.SOURCE_EXTRACT and not intelMacDksPolicyBlocked() then
+        component, labelKey = "drum_separation", "workflow_edks_label"
+    elseif DKS_WORKFLOW.isDirectPreset(preset) and not intelMacDksPolicyBlocked() then
+        component, labelKey = "drum_separation", "workflow_drumkit_label"
+    end
+    if not component or isWorkflowComponentAvailable(component) then return false end
+
+    for _, key in ipairs({ "quick_run", "quick_preset", "active_workflow_mode", "active_workflow_source" }) do
+        reaper.DeleteExtState(EXT_SECTION, key, false)
+    end
+    local internalDir = script_path .. "_internal/"
+    local notice = dofile(internalDir .. "STEMwerk_Notice.lua")
+    local tr = notice.load(internalDir)
+    local content = { title = string.format(tr("notice_component_missing"), tr(labelKey)),
+        lines = { tr("notice_component_missing_hint") }, buttons = {
+            { id = "components", label = tr("notice_show_components"), primary = true },
+            { id = "close", label = tr("notice_close") } } }
+    local function choose(id, window)
+        if window then window.close() end
+        if id ~= "components" then return end
+        local command = reaper.AddRemoveReaScript(true, 0, script_path .. "STEMwerk-SETUP.lua", true)
+        if command and command > 0 then reaper.Main_OnCommand(command, 0) end
+    end
+    if not notice.open({ content = function() return content end, choose = choose }) then
+        choose(notice.plain(content))
+    end
+    return true
 end
 
 -- Check for quick command mode (called from toolbar scripts)
@@ -24537,20 +26874,8 @@ function checkQuickCommand()
         return false
     end
 
-    local created = applyPostProcessToSelectedCandidates(cmd)
-    if created <= 0 then
-        local multiTakeCount, hasTimeSel = getSelectedMultiTakeCountRespectingTimeSelection()
-        local hint
-        if hasTimeSel then
-            hint = "Select at least one multi-take item that overlaps the time selection."
-        else
-            hint = "Select at least one multi-take item first."
-        end
-        reaper.ShowMessageBox(
-            "No eligible multi-take items found.\n\n" .. hint,
-            "STEMwerk: Explode Takes",
-            0
-        )
+    if not WORKFLOW.requestImmediateExplode(cmd, false) then
+        showMessage(T("main_explode_title"), T("main_explode_no_eligible"), "info", false)
     end
     return true
 end
@@ -24569,6 +26894,8 @@ main = function()
         reaper.GetExtState(EXT_SECTION, "quick_run") == "1" or
         reaper.GetExtState(EXT_SECTION, "quick_command") ~= ""
     ))
+
+    HELPERS.suppressStoragePrompt = quickRunRequested
 
     -- Check if STEMwerk window is already open - if so, just bring it to focus
     if not quickRunRequested and not skipExistingWindowCheckOnce and reaper.JS_Window_Find then
@@ -24593,7 +26920,7 @@ main = function()
     perfMark("loadSettings() done")
 
     -- Quick command mode (toolbar direct tools): run and exit without opening the main UI.
-    if checkQuickCommand() then
+    if checkQuickCommand() or HELPERS.stopUnavailableQuickWorkflow() then
         return
     end
 

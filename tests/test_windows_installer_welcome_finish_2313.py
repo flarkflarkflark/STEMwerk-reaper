@@ -45,6 +45,8 @@ def _function_body(text: str, name: str) -> str:
     """Same begin/end-nesting extraction as test_windows_installer_truthful_result_2313.py,
     fixed to actually fall back to `procedure` (the original's `if start == -1`
     branch is unreachable since str.index() raises rather than returning -1)."""
+    # A preprocessor "#endif" is not the "end" of a Pascal block.
+    text = re.sub(r"(?m)^[ \t]*#\w+.*$", "", text)
     try:
         start = text.index(f"function {name}")
     except ValueError:
@@ -143,7 +145,7 @@ def test_welcome_no_longer_claims_a_clean_setup_only():
     [
         "This installer will guide you through installing or repairing STEMwerk.",
         "Deze installer begeleidt je bij het installeren of herstellen van STEMwerk.",
-        "Dieser Installer fuehrt dich durch die Installation oder Reparatur von STEMwerk.",
+        "Dieser Installer führt dich durch die Installation oder Reparatur von STEMwerk.",
     ],
 )
 def test_welcome_intro_states_install_or_repair_in_all_three_languages(needle):
@@ -316,7 +318,7 @@ def test_bootstrap_persists_all_footprint_metrics_together_only_after_success():
     final_state_idx = text.index('$lines += "STATUS=$status"', measure_idx)
     assert text.rfind('if ($status -eq "ok")', 0, measure_idx) != -1
     assert measure_idx < final_state_idx
-    state_block = text[final_state_idx:text.index("$lines | Out-File -FilePath $StateFile", final_state_idx)]
+    state_block = text[final_state_idx:text.index("[IO.File]::WriteAllLines($StateFile,", final_state_idx)]
     assert 'if ($null -ne $installedFootprint)' in state_block
     for key in (
         "INSTALLED_SCRIPTS_BYTES",
@@ -412,13 +414,14 @@ def test_size_scan_uses_existing_localized_status_detail_without_fake_progress()
     )
     assert "STEMWERK_STATUS progress=" not in measurement
 
-    localizer = _function_body(_text(), "LocalizeStatusDetail")
+    # The page names this stretch itself, in the last step.
+    page = ISS.with_name("STEMwerk_Setup_Page.iss").read_text(encoding="utf-8")
     for label in (
-        "Calculating installed size...",
-        "Installatiegrootte wordt berekend...",
-        "Installierte Groesse wird berechnet...",
+        "Checking the installation.",
+        "De installatie controleren.",
+        "Die Installation wird geprüft.",
     ):
-        assert label in localizer
+        assert label in page
 
 
 @pytest.mark.parametrize(
@@ -426,7 +429,7 @@ def test_size_scan_uses_existing_localized_status_detail_without_fake_progress()
     [
         "- Use STEMwerk: Setup to check the runtime (Check only). If it reports a problem, re-run this STEMwerk installer to repair it.",
         "- Gebruik STEMwerk: Setup om de runtime te controleren (Check only). Meldt dat een probleem, voer deze STEMwerk-installer opnieuw uit om te herstellen.",
-        "- Nutze STEMwerk: Setup, um die Runtime zu pruefen (Check only). Meldet das ein Problem, fuehre diesen STEMwerk-Installer erneut aus, um sie zu reparieren.",
+        "- Nutze STEMwerk: Setup, um die Runtime zu prüfen (Check only). Meldet das ein Problem, führe diesen STEMwerk-Installer erneut aus, um sie zu reparieren.",
     ],
 )
 def test_protected_check_only_and_installer_repair_guidance_remains(needle):
@@ -556,7 +559,7 @@ def test_get_runtime_disk_space_status_is_the_single_source_of_required_value():
     text = _text()
     body = _function_body(text, "GetRuntimeDiskSpaceStatus")
     assert "RequiredMB := {#MinimumFreeSpaceMB};" in body
-    assert "GetSpaceOnDisk(GetRuntimeBasePath, True, FreeMB, TotalMB)" in body
+    assert "GetSpaceOnDisk(NearestExistingFolder(GetRuntimeBasePath), True, FreeMB, TotalMB)" in body
     # PrepareToInstall (the actual gate) must call the SAME shared function
     # rather than recomputing RequiredMB/FreeMB itself, so the Ready-page
     # display and the real gate can never disagree.
@@ -588,7 +591,7 @@ def test_ready_memo_disk_space_line_localized_in_all_three_languages():
         assert needle in body
     for needle in ("required", "vereist", "erforderlich"):
         assert needle in body
-    for needle in ("available", "beschikbaar", "verfuegbar"):
+    for needle in ("available", "beschikbaar", "verfügbar"):
         assert needle in body
     for needle in (
         "NOT ENOUGH SPACE",
@@ -635,7 +638,7 @@ def test_license_version_display_is_fixed_from_the_wizard_not_the_static_file():
     assert "procedure FixLicenseVersionDisplay;" in text
     body = _function_body(text, "FixLicenseVersionDisplay")
     assert "WizardForm.LicenseMemo" in body
-    assert "'{#MyAppVersion}'" in body, (
+    assert "'{#MyDisplayVersion}'" in body, (
         "must derive the displayed version from the same AppVersion source as "
         "everywhere else in the wizard, not another hardcoded literal"
     )
@@ -689,3 +692,11 @@ def test_installer_compiles_with_the_real_iscc():
     finally:
         if dist_dir.exists() and not existed_before:
             shutil.rmtree(dist_dir, ignore_errors=True)
+
+
+def test_a_test_version_shows_its_label_but_keeps_the_numeric_version():
+    """RC1 is visible for the user; AppVersion stays numeric, so the final release installs over it."""
+    text = (ROOT / "installer" / "windows" / "STEMwerk.iss").read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert '#if ReleaseLabel == ""\n  #define MyDisplayVersion MyAppVersion\n' in text
+    assert '#define MyDisplayVersion MyAppVersion + " " + ReleaseLabel' in text
+    assert "\nAppVersion={#MyAppVersion}\n" in text

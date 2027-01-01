@@ -265,7 +265,7 @@ def test_failed_job_ids_keep_their_raw_order_and_values():
         ("workflow_source=dks_extract\nerror_reason=drumsep_separate_failed", "false", "Kit Split separation failed."),
         # Windows/sh wrappers can omit the source inline; the command line covers it.
         ("error_reason=drumsep_separate_failed", "true", "Direct Kit separation failed."),
-        ("error_reason=drumsep_separate_failed", "false", "Drum Kit separation failed."),
+        ("error_reason=drumsep_separate_failed", "false", "Kit Split separation failed."),
     ],
     ids=["direct-from-log", "kit-split-from-log", "direct-from-cmdline", "unknown-workflow"],
 )
@@ -276,12 +276,13 @@ def test_failure_title_names_the_workflow_actually_run(lower_log, is_direct_cmd,
 
 def test_direct_kit_failure_never_says_drum_kit_split():
     title = _run('print(dksSeparationFailureTitle("workflow_source=dks_direct", false))')
-    assert "Drum Kit Split" not in title
+    assert "Drum Kit Split" not in title and "Kit Split" not in title
 
 
 def test_production_failure_branch_uses_the_workflow_aware_title():
     src = MAIN_LUA.read_text(encoding="utf-8")
-    assert '"Drum Kit Split separation failed.\\n"' not in src, "the hardcoded generic title must be gone"
+    for name in ("Drum Kit Split", "Kit Split"):
+        assert f'"{name} separation failed.\\n"' not in src, "the hardcoded generic title must be gone"
     assert "dksSeparationFailureTitle(lowerLog, isDirectDksCmd)" in src
 
 

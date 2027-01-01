@@ -1,0 +1,116 @@
+{
+  "normal.fast": {
+    "logical_id": "normal.fast",
+    "display_name": "Snel (htdemucs)",
+    "primary_asset": "htdemucs.yaml",
+    "assets": [
+      {
+        "file": "htdemucs.yaml",
+        "url": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/htdemucs.yaml",
+        "size": 21,
+        "sha256": "239c445d0b14454d541ad8bd9bb271c9e536d267e8a4625208744cbb2e7bb66c"
+      },
+      {
+        "file": "955717e8-8726e21a.th",
+        "url": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th",
+        "size": 84141911,
+        "sha256": "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4"
+      }
+    ],
+    "optional": true,
+    "verification": [
+      "size",
+      "sha256"
+    ]
+  },
+  "normal.quality": {
+    "logical_id": "normal.quality",
+    "display_name": "Kwaliteit (htdemucs_ft)",
+    "primary_asset": "htdemucs_ft.yaml",
+    "assets": [
+      {
+        "file": "htdemucs_ft.yaml",
+        "url": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/htdemucs_ft.yaml",
+        "size": 149,
+        "sha256": "69470b8c1bbd674437b51bc9fb491327a10ab0396b702c93389b9cf750016346"
+      },
+      {
+        "file": "f7e0c4bc-ba3fe64a.th",
+        "url": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/f7e0c4bc-ba3fe64a.th",
+        "size": 84141271,
+        "sha256": "ba3fe64ae8ef66ac9a4857222ce48efbdc5eb3ad375cb79dd13debee5aaa4066"
+      },
+      {
+        "file": "d12395a8-e57c48e6.th",
+        "url": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/d12395a8-e57c48e6.th",
+        "size": 84141271,
+        "sha256": "e57c48e6b0e38af4f7118d7bd08c49f0a0c0edf7d09143bdd902ea0d237303e6"
+      },
+      {
+        "file": "92cfc3b6-ef3bcb9c.th",
+        "url": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/92cfc3b6-ef3bcb9c.th",
+        "size": 84141271,
+        "sha256": "ef3bcb9c8b40d14ae5d51b6db2587339cc12c6b77c0be151ce6d69002e087bf2"
+      },
+      {
+        "file": "04573f0d-f3cf25b2.th",
+        "url": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/04573f0d-f3cf25b2.th",
+        "size": 84141271,
+        "sha256": "f3cf25b222c4eed7cd49dd8b2c9597d50c18bd154090f7b919cfa5f93cf22c49"
+      }
+    ],
+    "optional": true,
+    "verification": [
+      "size",
+      "sha256"
+    ]
+  },
+  "normal.sixstem": {
+    "logical_id": "normal.sixstem",
+    "display_name": "6-Stem (htdemucs_6s)",
+    "primary_asset": "htdemucs_6s.yaml",
+    "assets": [
+      {
+        "file": "htdemucs_6s.yaml",
+        "url": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/htdemucs_6s.yaml",
+        "size": 21,
+        "sha256": "207405151270af8fd81c2373c25d27950916682ac91dca7884a11ce13dad6f58"
+      },
+      {
+        "file": "5c90dfd2-34c22ccb.th",
+        "url": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th",
+        "size": 54996327,
+        "sha256": "34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd"
+      }
+    ],
+    "optional": true,
+    "verification": [
+      "size",
+      "sha256"
+    ]
+  },
+  "drumsep": {
+    "logical_id": "drumsep",
+    "display_name": "DrumSep 6-stem",
+    "primary_asset": "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt",
+    "assets": [
+      {
+        "file": "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt",
+        "url": "https://huggingface.co/Sucial/MSST-WebUI/resolve/90b617b15bd0dc0b784f3d361faca1b51173fe44/All_Models/multi_stem_models/aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt",
+        "size": 437652699,
+        "sha256": "d2a4aa53eb584d21eead358a4e66d1882ad182911be018f052b5da73be9096d0"
+      },
+      {
+        "file": "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.yaml",
+        "url": "https://raw.githubusercontent.com/TRvlvr/application_data/adea29c9fdbd2fa115a208965d00a6f03cdfde96/mdx_model_data/mdx_c_configs/aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.yaml",
+        "size": 2417,
+        "sha256": "440a13f67461b2cdad2bb1cb86c08ff27a8ec53093c4a24d4d7fc2c19cb9f5f5"
+      }
+    ],
+    "optional": true,
+    "verification": [
+      "size",
+      "sha256"
+    ]
+  }
+}

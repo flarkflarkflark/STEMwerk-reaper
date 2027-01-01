@@ -96,9 +96,12 @@ def test_perform_post_bootstrap_publish_flag_gates_persistence():
     )
     assert "if publish == nil then publish = true end" in perform_body
     assert "if publish then" in perform_body
-    assert "local wroteCaps, capsErr = writeCapabilities(capPath, {" in perform_body
+    assert 'local wroteCaps, capsErr = false, "directory_creation_failed"' in perform_body
+    assert "if ensureDir(runtime.runtimeState) then\n    wroteCaps, capsErr = writeCapabilities(capPath, {" in perform_body
     assert "local synced = updateBootstrapEnv(stateFile, syncKv)" in perform_body
-    assert perform_body.index("if publish then") < perform_body.index("local wroteCaps, capsErr = writeCapabilities(capPath, {")
+    assert perform_body.index("if publish then") < perform_body.index("wroteCaps, capsErr = writeCapabilities(capPath, {")
+    assert perform_body.index("if publish then") < perform_body.index("if ensureDir(runtime.runtimeState) then")
+    assert perform_body.index("wroteCaps, capsErr = writeCapabilities(capPath, {") < perform_body.rindex("end -- publish")
     assert perform_body.index("local synced = updateBootstrapEnv(stateFile, syncKv)") < perform_body.rindex("end -- publish")
 
     safe_body = _slice(source, "safePerformPostBootstrap = function(", "\nappendLogLine = function(")

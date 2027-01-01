@@ -208,6 +208,60 @@ function M.resolveInstallRoot(scriptDir, opts)
     }
 end
 
+function M.readVersionHeader(path)
+    local file = io.open(path, "r")
+    if not file then return "" end
+    local version
+    for _ = 1, 80 do
+        local line = file:read("*l")
+        if not line then break end
+        version = line:match("^%-%-%s*@version%s+([%w%._%-]+)")
+        if version then break end
+    end
+    file:close()
+    return version or ""
+end
+
+-- Packaged builds can omit VERSION, so ReaPack metadata supplies the fallback.
+function M.resolveVersion(scriptDir)
+    local osName = M.getOS()
+    local sep = M.pathSep(osName)
+    local root = M.deriveInstallRootFromScriptDir(scriptDir, osName, sep)
+    local file = io.open(M.joinPath(sep, root, "VERSION"), "r")
+    if file then
+        local version = (file:read("*a") or ""):match("^%s*([%w%._%-]+)%s*$")
+        file:close()
+        if version then return version end
+    end
+    local mainDir = M.stripTrailingSep(scriptDir)
+    if normalizeForCompare(mainDir, osName):sub(-10) == "/_internal" then
+        mainDir = mainDir:sub(1, -11)
+    end
+    return M.readVersionHeader(M.joinPath(sep, mainDir, "STEMwerk.lua"))
+end
+
+-- Local development build metadata (key=value lines in the install-root BUILD_INFO file). Optional and read-only:
+-- a missing file yields an empty table and changes nothing. Never used for compatibility or update decisions.
+function M.readBuildInfo(scriptDir)
+    local osName = M.getOS()
+    local sep = M.pathSep(osName)
+    local root = M.deriveInstallRootFromScriptDir(scriptDir, osName, sep)
+    local info = {}
+    local file = io.open(M.joinPath(sep, root, "BUILD_INFO"), "r")
+    if not file then return info end
+    for line in file:lines() do
+        local key, value = line:match("^%s*([%w_%.]+)%s*=%s*(.-)%s*$")
+        if key and value ~= "" then info[key] = value end
+    end
+    file:close()
+    return info
+end
+
+function M.versionedTitle(title, version)
+    if not version or version == "" then return title end
+    return title .. " (v" .. version .. ")"
+end
+
 function M.bootstrapScriptName(os)
     if os == "Windows" then return "STEMwerk_Bootstrap_Windows.ps1" end
     if os == "macOS" then return "STEMwerk_Bootstrap_macOS.sh" end

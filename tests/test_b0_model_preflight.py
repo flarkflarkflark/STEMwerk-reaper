@@ -280,7 +280,7 @@ def test_direct_kit_real_run_options_select_direct_kit_branch_only(tmp_path):
 
     assert result["ready"], result["detail"]
     assert "routes=Direct Kit" in result["message"]
-    assert "Normal Stems" not in result["message"]
+    assert "Stem Split" not in result["message"]
 
 
 def test_kit_split_real_run_options_require_both_stage_assets(tmp_path):
@@ -299,7 +299,7 @@ def test_kit_split_real_run_options_require_both_stage_assets(tmp_path):
     _install_direct_assets(tmp_path)
     result = _run_preflight_raw(tmp_path, use_builder="extract")
     assert result["ready"], result["detail"]
-    assert "routes=Normal Stems,Kit Split" in result["message"]
+    assert "routes=Stem Split,Kit Split" in result["message"]
 
 
 def test_kit_split_real_run_options_block_on_missing_stage1_when_stage2_present(tmp_path):
@@ -339,7 +339,7 @@ def test_legacy_direct_literal_is_not_the_production_direct_identity(tmp_path):
         "legacy 'direct' literal was incorrectly accepted as the production "
         "Direct Kit identity"
     )
-    assert "Normal Stems" in result["detail"]
+    assert "Stem Split" in result["detail"]
 
 
 def test_legacy_extract_literal_is_not_the_production_extract_identity(tmp_path):
@@ -355,7 +355,7 @@ def test_legacy_extract_literal_is_not_the_production_extract_identity(tmp_path)
     )
 
     assert result["ready"], result["detail"]
-    assert "routes=Normal Stems" in result["message"]
+    assert "routes=Stem Split" in result["message"]
     assert "Kit Split" not in result["message"]
 
 

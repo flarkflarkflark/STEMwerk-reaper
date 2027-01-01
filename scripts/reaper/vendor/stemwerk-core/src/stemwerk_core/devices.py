@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 import platform
+import re
 import subprocess
+import sys
 import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -348,3 +351,304 @@ def runtime_kind_for_device(device_id: Optional[str]) -> str:
     if device == "cuda" or device.startswith("cuda:"):
         return _torch_cuda_flavor()
     return "unknown"
+
+
+class RocmDeviceUnavailable(ValueError):
+    """HIP could not enumerate or bind the requested device."""
+
+
+def discover_hip_devices():
+    """Enumerate the process-visible HIP namespace and compiled targets."""
+    try:
+        import torch
+
+        if not getattr(getattr(torch, "version", None), "hip", None):
+            raise ValueError("the Plus ROCm route requires HIP-enabled PyTorch")
+        adapters = (
+            [torch.cuda.get_device_properties(i) for i in range(torch.cuda.device_count())]
+            if torch.cuda.is_available()
+            else []
+        )
+        supported_arches = torch.cuda.get_arch_list() if adapters else []
+    except (ImportError, OSError, RuntimeError) as exc:
+        raise RocmDeviceUnavailable(f"could not enumerate HIP devices: {exc}") from exc
+    return torch, adapters, supported_arches
+
+
+def rx9070_capability_error(adapter, supported_arches):
+    """Describe the Linux B-G1 engine's hardware requirements."""
+    arch = str(getattr(adapter, "gcnArchName", "")).partition(":")[0]
+    if arch != "gfx1201" or adapter.name.strip().casefold() != "amd radeon rx 9070":
+        return f"is {adapter.name} ({arch or 'unknown architecture'}), expected RX 9070 (gfx1201)"
+    if not adapter.total_memory or arch not in supported_arches:
+        return f"lacks reported VRAM or PyTorch support for {arch}"
+    return None
+
+
+def has_rocm_gfx_override():
+    return any(value and key.startswith("HSA_OVERRIDE_GFX_VERSION") for key, value in os.environ.items())
+
+
+class DirectmlDeviceUnavailable(ValueError):
+    """torch-directml could not enumerate the requested adapter."""
+
+
+# The Plus models need about 10 GB of video memory. A card reports a little less than it is sold
+# with (a 16 GB RX 9070 reports 15.87 GiB), so the limit sits between the 10 GB and 12 GB classes.
+PLUS_MIN_DEDICATED_BYTES = 11 * 1024 ** 3
+
+
+def dxgi_dedicated_memory():
+    """Return (adapter name, dedicated video memory in bytes) from DXGI; empty when it cannot be read."""
+    if platform.system() != "Windows":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Guid(ctypes.Structure):
+            _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD),
+                        ("d", ctypes.c_ubyte * 8)]
+
+        class AdapterDesc(ctypes.Structure):  # DXGI_ADAPTER_DESC1
+            _fields_ = [("Description", ctypes.c_wchar * 128), ("VendorId", wintypes.UINT),
+                        ("DeviceId", wintypes.UINT), ("SubSysId", wintypes.UINT), ("Revision", wintypes.UINT),
+                        ("DedicatedVideoMemory", ctypes.c_size_t), ("DedicatedSystemMemory", ctypes.c_size_t),
+                        ("SharedSystemMemory", ctypes.c_size_t), ("LuidLow", wintypes.DWORD),
+                        ("LuidHigh", wintypes.LONG), ("Flags", wintypes.UINT)]
+
+        def method(pointer, index, *argtypes):
+            table = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)(table[index])
+
+        iid = Guid(0x770AAE78, 0xF26F, 0x4DBA,  # IDXGIFactory1
+                   (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+        factory = ctypes.c_void_p()
+        if ctypes.WinDLL("dxgi").CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)):
+            return []
+        adapters = []
+        try:
+            enum_adapters = method(factory, 12, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))
+            for index in range(64):
+                adapter = ctypes.c_void_p()
+                if enum_adapters(factory, index, ctypes.byref(adapter)):
+                    break
+                try:
+                    desc = AdapterDesc()
+                    if not method(adapter, 10, ctypes.POINTER(AdapterDesc))(adapter, ctypes.byref(desc)):
+                        adapters.append((desc.Description, int(desc.DedicatedVideoMemory)))
+                finally:
+                    method(adapter, 2)(adapter)  # Release
+        finally:
+            method(factory, 2)(factory)
+        return adapters
+    except (AttributeError, OSError, ValueError):
+        return []
+
+
+def dedicated_video_memory(name):
+    """Bytes of dedicated video memory of the adapter with this name, or None when unknown.
+
+    torch-directml gives only a name. Cards that share a name can differ in memory, so the smallest counts.
+    """
+    wanted = str(name).split("\x00")[0].strip().casefold()
+    sizes = [size for found, size in dxgi_dedicated_memory() if found.strip().casefold() == wanted]
+    return min(sizes) if sizes and min(sizes) > 0 else None
+
+
+def directml_capability_problem(name):
+    """Why an adapter cannot run the Plus models: "adapter", "low_memory", "memory_unknown" or None.
+
+    torch-directml crashes or resets the driver on the Radeon 780M with ViperX, and other integrated
+    adapters are untested, so only discrete Radeon RX adapters with enough memory are accepted. A memory
+    size that cannot be read counts as not enough.
+    """
+    if not re.search(r"\bradeon\s+rx\b", str(name), re.IGNORECASE):
+        return "adapter"
+    memory = dedicated_video_memory(name)
+    if memory is None:
+        return "memory_unknown"
+    return "low_memory" if memory < PLUS_MIN_DEDICATED_BYTES else None
+
+
+def directml_capability_error(name):
+    """Describe why an adapter cannot run the Plus models, or None."""
+    problem = directml_capability_problem(name)
+    if problem == "adapter":
+        return f"is {name}, expected a discrete AMD Radeon RX adapter"
+    if problem == "low_memory":
+        return f"is {name} with less than 12 GB of dedicated video memory; these models need about 10 GB"
+    if problem == "memory_unknown":
+        return f"is {name}, and its dedicated video memory size could not be read"
+    return None
+
+
+def directml_adapters():
+    """Return torch-directml's own adapter names in its index order."""
+    try:
+        import torch_directml
+
+        return [
+            str(torch_directml.device_name(index)).split("\x00")[0].strip()
+            for index in range(torch_directml.device_count())
+        ]
+    except (ImportError, OSError, RuntimeError) as exc:
+        raise DirectmlDeviceUnavailable(f"could not enumerate DirectML adapters: {exc}") from exc
+
+
+def bind_directml_plus_device(selector):
+    """Bind the adapter named by "directml" or "directml:N"; never another one."""
+    match = re.fullmatch(r"directml(?::(0|[1-9][0-9]*))?", str(selector))
+    if not match:
+        raise ValueError(f"invalid DirectML selector {selector!r}")
+    names = directml_adapters()
+    index = int(match[1] or 0)
+    if index >= len(names):
+        raise DirectmlDeviceUnavailable(f"DirectML adapter {index} is not present ({len(names)} found)")
+    error = directml_capability_error(names[index])
+    if error:
+        raise ValueError(f"DirectML adapter {index} {error}")
+    import torch_directml
+
+    return torch_directml.device(index), names[index]
+
+
+def bind_rocm_device(selector):
+    """Bind an RX 9070 using the index in the process-visible HIP device list."""
+    match = re.fullmatch(r"cuda:(0|[1-9][0-9]*)", str(selector))
+    if not match:
+        raise ValueError("expected an indexed ROCm device such as cuda:1")
+    if not sys.platform.startswith("linux"):
+        raise ValueError("the Plus ROCm route requires Linux")
+    if has_rocm_gfx_override():
+        raise ValueError("unset HSA_OVERRIDE_GFX_VERSION and its per-device variants to verify the adapter")
+
+    torch, adapters, supported_arches = discover_hip_devices()
+    index = int(match[1])
+    if index >= len(adapters):
+        raise RocmDeviceUnavailable(f"{selector} is not visible to HIP ({len(adapters)} visible devices)")
+    adapter = adapters[index]
+    if reason := rx9070_capability_error(adapter, supported_arches):
+        raise ValueError(f"{selector} {reason}")
+
+    try:
+        torch.cuda.set_device(index)
+        if torch.cuda.current_device() != index:
+            raise RuntimeError("current HIP device differs from the requested index")
+    except (OSError, RuntimeError) as exc:
+        raise RocmDeviceUnavailable(f"could not bind {selector}: {exc}") from exc
+    return torch.device(str(selector)), adapters
+
+
+class CudaDeviceUnavailable(ValueError):
+    """CUDA could not enumerate or bind the selected NVIDIA adapter."""
+
+
+def is_nvidia_cuda_build():
+    try:
+        import torch
+    except (ImportError, OSError, RuntimeError):
+        return False
+    version = getattr(torch, "version", None)
+    return bool(getattr(version, "cuda", None)) and not getattr(version, "hip", None)
+
+
+# PyTorch and audio-separator of the NVIDIA runtime that STEMwerk installs on each platform.
+PLUS_CUDA_RUNTIMES = {"linux": ("2.10.0+cu128", "0.23.0"), "win32": ("2.7.1+cu128", "0.24.4")}
+# On Windows a 6 GB NVIDIA card is enough; it reports a little less than it is sold with.
+PLUS_CUDA_MIN_DEDICATED_BYTES = 11 * 1024 ** 3 // 2
+
+
+def plus_cuda_runtime():
+    """(PyTorch, audio-separator) that the Plus CUDA route requires on this platform."""
+    try:
+        return PLUS_CUDA_RUNTIMES[sys.platform]
+    except KeyError:
+        raise ValueError("the Plus CUDA route requires Linux or Windows") from None
+
+
+def cuda_plus_memory_ok(memory):
+    """Whether a card on Windows has the memory for the Plus models; an unknown size counts as too little."""
+    return memory is not None and memory >= PLUS_CUDA_MIN_DEDICATED_BYTES
+
+
+def discover_cuda_devices():
+    """Return compatible adapters in PyTorch's process-visible CUDA namespace."""
+    import hashlib
+    from collections import Counter
+    from uuid import UUID
+
+    required_torch, _audio_separator = plus_cuda_runtime()
+    if not is_nvidia_cuda_build():
+        raise ValueError("the Plus CUDA route requires NVIDIA CUDA-enabled PyTorch")
+
+    import torch
+
+    if torch.__version__ != required_torch or torch.version.cuda != "12.8":
+        raise ValueError(f"the Plus CUDA route requires PyTorch {required_torch} and CUDA 12.8")
+    try:
+        if not torch.cuda.is_available():
+            return []
+        # Initialize through CUDA so adapter properties use the runtime's
+        # ordinals, including CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER.
+        torch.cuda.init()
+        properties = [torch.cuda.get_device_properties(i) for i in range(torch.cuda.device_count())]
+        targets = [
+            (int(match[1]), int(match[2]))
+            for arch in torch.cuda.get_arch_list()
+            if (match := re.fullmatch(r"sm_([0-9]+)([0-9])", arch))
+        ]
+    except (OSError, RuntimeError, AssertionError) as exc:
+        raise CudaDeviceUnavailable(f"could not enumerate NVIDIA CUDA devices: {exc}") from exc
+
+    uuids = []
+    for props in properties:
+        raw_uuid = str(getattr(props, "uuid", "")).lower().removeprefix("gpu-")
+        try:
+            uuid = UUID(raw_uuid)
+        except ValueError:
+            uuid = None
+        uuids.append(str(uuid) if uuid and uuid.int else "")
+    counts = Counter(uuids)
+
+    adapters = []
+    for index, (props, uuid) in enumerate(zip(properties, uuids, strict=True)):
+        # CUDA cubins run on the same compute major with an equal or newer minor.
+        if not (uuid and counts[uuid] == 1 and props.total_memory > 0
+                and "MIG" not in props.name.upper()
+                and any(major == props.major and minor <= props.minor for major, minor in targets)):
+            continue
+        adapters.append({
+            "device": f"cuda:{index}",
+            "name": props.name,
+            "uuid": f"gpu-{uuid}",
+            "identity": hashlib.sha256(f"nvidia-cuda:{uuid}".encode("ascii")).hexdigest(),
+            "compute_capability": f"{props.major}.{props.minor}",
+            "vram_bytes": props.total_memory,
+        })
+    return adapters
+
+
+def bind_cuda_device(selector, expected_adapter):
+    """Bind a visible ordinal only if it still identifies the selected NVIDIA GPU."""
+    if not re.fullmatch(r"cuda:(0|[1-9][0-9]*)", str(selector)):
+        raise ValueError("expected an indexed NVIDIA device such as cuda:1")
+    if not expected_adapter:
+        raise ValueError("the Plus CUDA route requires the selected adapter identity")
+    adapters = discover_cuda_devices()
+    adapter = next((row for row in adapters if row["device"] == selector), None)
+    if adapter is None:
+        raise CudaDeviceUnavailable(f"{selector} is not visible or compatible with this CUDA build")
+    if adapter["identity"] != expected_adapter:
+        raise CudaDeviceUnavailable("the visible adapter changed since selection")
+
+    import torch
+
+    index = int(selector.split(":")[1])
+    try:
+        torch.cuda.set_device(index)
+        if torch.cuda.current_device() != index:
+            raise RuntimeError("current CUDA device differs from the requested index")
+    except (OSError, RuntimeError) as exc:
+        raise CudaDeviceUnavailable(f"could not bind {selector}: {exc}") from exc
+    return torch.device(selector), adapter

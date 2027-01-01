@@ -8,24 +8,30 @@ Progress output (stdout):
 """
 
 import argparse
+import contextlib
 from contextlib import contextmanager
+import gc
 import importlib
 import importlib.util
 import json
 import hashlib
+import math
 import os
 import platform
 import re
 import shlex
 import shutil
+import ssl
 import subprocess
 import threading
 import sys
+import tempfile
 import time
+import urllib.error
 import urllib.request
 import yaml
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 StemSeparator = None
 get_available_devices = None
@@ -94,13 +100,21 @@ DIRECT_DKS_MODEL_EXPECTED_SHA256 = {
     DIRECT_DKS_MODEL_FILENAME: DIRECT_DKS_MODEL_CKPT_SHA256,
     DIRECT_DKS_MODEL_YAML: DIRECT_DKS_MODEL_YAML_SHA256,
 }
+# The filenames this caller declares itself. They are the managed pair, and their pins are the table
+# above -- the table is also the test-only injection point. A filename outside this set is not this
+# caller's to pin: its ownership is resolved through the merged registry, the same composition every
+# other consumer reads, so a declared member the table does not re-declare is still judged instead of
+# passing unexamined. The two pins are asserted equal to the registry's for these names, so the table
+# is a copy of one pin value, not a second source of it.
+DIRECT_DKS_DECLARED_FILENAMES = frozenset({DIRECT_DKS_MODEL_FILENAME, DIRECT_DKS_MODEL_YAML})
 DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON = "asset_integrity_mismatch"
 DRUMSEP_RUNTIME_DIRNAME = ".venv-drumsep"
 DRUMSEP_RUNTIME_ROCM_DIRNAME = ".venv-drumsep-rocm"
 DRUMSEP_RUNTIME_CUDA_DIRNAME = ".venv-drumsep-cuda"
 DRUMSEP_RUNTIME_DIRECTML_DIRNAME = ".venv-drumsep-directml"
-DRUMSEP_RUNTIME_GUIDANCE = "Run Setup/Repair Drum Kit Split runtime."
+DRUMSEP_RUNTIME_GUIDANCE = "Run Setup/Repair Kit Split runtime."
 DRUMSEP_HELPER_RELATIVE = Path("_internal") / "stemwerk_drumsep_process.py"
+DRUMSEP_LAUNCHER_RELATIVE = Path("_internal") / "stemwerk_drumsep_launcher.py"
 DKS_EXTRACT_STAGE2_CONCURRENCY_CAP = 2  # ROCm/CUDA DrumSep stage 2: 4 concurrent jobs on one GPU stalls (see 2.3.1.3 Linux AMD release-gate finding); cap=2 is proven stable
 DKS_EXTRACT_STAGE2_BENCHMARK_CAPS = {1, 2, 4}
 BENCHMARK_CPU_CAPS = {1, 2, 4}
@@ -110,7 +124,7 @@ BENCHMARK_DRUMSEP_HELPER_DEVICE_ENV = "STEMWERK_BENCH_DRUMSEP_HELPER_DEVICE"
 BENCHMARK_DRUMSEP_HELPER_DEVICES = {"cpu", "cuda", "rocm", "directml"}
 DIRECT_DKS_EXPECTED_STEMS = ("kick", "snare", "toms", "hihat", "ride", "crash")
 LOW_VRAM_THRESHOLD_BYTES = 6 * 1024 * 1024 * 1024
-CUDA_DKS_RUNTIME_GUIDANCE = "CUDA Drum Kit Split failed on this GPU. Try CPU/low-VRAM mode or rebuild/repair runtime."
+CUDA_DKS_RUNTIME_GUIDANCE = "CUDA Kit Split failed on this GPU. Try CPU/low-VRAM mode or rebuild/repair runtime."
 DRUMSEP_HELPER_POLL_INTERVAL_SECONDS = 2.0
 DRUMSEP_HELPER_NO_OUTPUT_STALL_SECONDS = 60 * 60
 # Bound for one cold-start import/device probe of a DrumSep runtime interpreter
@@ -118,6 +132,20 @@ DRUMSEP_HELPER_NO_OUTPUT_STALL_SECONDS = 60 * 60
 # up to ~30 s (issue #127), so the old 30 s bound misreported them as broken.
 DRUMSEP_RUNTIME_VERIFY_TIMEOUT_SECONDS = 120
 DRUMSEP_RUNTIME_VERIFY_TIMEOUT_DETAIL_PREFIX = "verify_timeout:"
+
+
+def _disable_onnxruntime_telemetry() -> None:
+    """Disable ONNX Runtime native telemetry before or during module load."""
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    modules = getattr(sys, "modules", None)
+    ort = modules.get("onnxruntime") if isinstance(modules, dict) else None
+    if ort is not None:
+        disable_fn = getattr(ort, "disable_telemetry_events", None)
+        if callable(disable_fn):
+            try:
+                disable_fn()
+            except Exception:
+                pass
 
 
 def _prefer_vendored_stemwerk_core() -> None:
@@ -309,6 +337,42 @@ _NORMAL_RUNTIME_EVIDENCE_KEYS = (
 )
 
 
+def _resolve_verified_cpu_device_name() -> str:
+    """Return a verified host CPU model string when available, else empty string."""
+    try:
+        if sys.platform.startswith("linux"):
+            cpuinfo = Path("/proc/cpuinfo")
+            if cpuinfo.exists():
+                for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.lower().startswith("model name") and ":" in line:
+                        name = line.split(":", 1)[1].strip()
+                        if name:
+                            return name
+        elif sys.platform == "darwin":
+            res = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            name = str(res.stdout or "").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    proc = str(platform.processor() or "").strip()
+    if proc and proc.lower() not in {"x86_64", "amd64", "i386", "i686", "arm64", "aarch64", "unknown"}:
+        return proc
+    return ""
+
+
+def _emit_cpu_device_identity() -> None:
+    cpu_name = _resolve_verified_cpu_device_name()
+    if cpu_name:
+        print(f"cpu_device_name={cpu_name}", file=sys.stderr)
+
+
 def _emit_normal_runtime_evidence(separator: object) -> None:
     """Emit authoritative final runtime evidence for a normal-workflow run.
 
@@ -325,6 +389,9 @@ def _emit_normal_runtime_evidence(separator: object) -> None:
         value = str(evidence.get(key, "") or "").strip()
         if value:
             print(f"{key}={value}", file=sys.stderr)
+    rt = str(evidence.get("runtime_selected") or evidence.get("backend_runtime") or "").strip().lower()
+    if rt == "cpu":
+        _emit_cpu_device_identity()
     # device_name is the key the support bundle already consumes for the
     # friendly adapter label.
     adapter = str(evidence.get("selected_device_name", "") or "").strip()
@@ -1171,7 +1238,12 @@ def _classify_direct_dks_preflight_reason(known_err_lower: str) -> str:
     error_reason. An asset-integrity (checksum) mismatch is reported
     distinctly from an ordinary download/network failure -- retrying the
     same network path won't fix a corrupted/tampered download, so it must
-    not be misreported as a generic connectivity problem."""
+    not be misreported as a generic connectivity problem. A processing-time
+    acquisition refusal keeps its own reason word instead of being folded
+    into the network-failure reason: the user must not be told to retry a
+    download that processing is not allowed to make."""
+    if known_err_lower.startswith("processing_download_blocked"):
+        return "processing_download_blocked"
     if DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON in known_err_lower:
         return "drumsep_model_integrity_failed"
     if (
@@ -1189,7 +1261,7 @@ def _emit_direct_dks_preflight_markers(reason: str, requested_model: str, resolv
     print(f"requested_model={requested_model}", file=sys.stderr)
     if resolved_model:
         print(f"resolved_model={resolved_model}", file=sys.stderr)
-    print(f"Direct Drum Kit Split preflight failed: {reason}", file=sys.stderr)
+    print(f"Direct Kit preflight failed: {reason}", file=sys.stderr)
     print(f"Requested model: {requested_model}", file=sys.stderr)
     if resolved_model:
         print(f"Resolved model: {resolved_model}", file=sys.stderr)
@@ -1231,11 +1303,11 @@ def _emit_direct_dks_backend_limited_markers(requested_model: str, resolved_mode
         if value == "" and key in {"found_files", "yaml_target_instrument"}:
             value = "none"
         print(f"{key}={value}", file=sys.stderr)
-    print("Direct Drum Kit Split preflight failed: drumsep_backend_runtime_limited", file=sys.stderr)
+    print("Direct Kit preflight failed: drumsep_backend_runtime_limited", file=sys.stderr)
     print("This DrumSep backend currently returned only Kick and Snare; 6 drum parts are required for Direct Kit / Kit Split.", file=sys.stderr)
     if detail:
         print(f"Detail: {detail}", file=sys.stderr)
-    print("guidance=Use normal stems for now; a 6-output DrumSep backend is still required for Direct Kit / Kit Split.", file=sys.stderr)
+    print("guidance=Use Stem Split for now; a 6-output DrumSep backend is still required for Direct Kit / Kit Split.", file=sys.stderr)
 
 
 def _emit_direct_dks_runtime_unsupported_markers(requested_model: str, resolved_model: str, detail: str) -> None:
@@ -1244,7 +1316,7 @@ def _emit_direct_dks_runtime_unsupported_markers(requested_model: str, resolved_
     print(f"requested_model={requested_model}", file=sys.stderr)
     if resolved_model:
         print(f"resolved_model={resolved_model}", file=sys.stderr)
-    print("Direct Drum Kit Split model load failed: drumsep_model_runtime_unsupported", file=sys.stderr)
+    print("Direct Kit model load failed: drumsep_model_runtime_unsupported", file=sys.stderr)
     print(f"Requested model: {requested_model}", file=sys.stderr)
     if resolved_model:
         print(f"Resolved model: {resolved_model}", file=sys.stderr)
@@ -1271,6 +1343,8 @@ def _drumsep_runtime_failure_is_verify_timeout_only(runtime_info: Dict[str, Any]
 
 
 def _drumsep_runtime_unavailable_reason(runtime_kind: str, runtime_info: Dict[str, Any], requested_device: str) -> str:
+    if runtime_kind == "cuda_unavailable":
+        return "drumsep_cuda_unavailable"
     if runtime_kind != "missing" and _drumsep_runtime_failure_is_verify_timeout_only(runtime_info):
         return "drumsep_runtime_verify_timeout"
     if str(requested_device or "").strip().lower() == "cpu":
@@ -1280,6 +1354,30 @@ def _drumsep_runtime_unavailable_reason(runtime_kind: str, runtime_info: Dict[st
     return reason
 
 
+def _refuse_missing_device(device: str, cards: List[Tuple[str, str, str]], write_done) -> int:
+    print("STEMWERK_ERROR_CLASS=chosen_device_missing", file=sys.stderr)
+    print(f"ERROR: the chosen device {device} is not here now; nothing was processed", file=sys.stderr)
+    print("present_devices=" + "|".join(f"{row[0]} {row[1]}" for row in cards), file=sys.stderr)
+    emit_phase("python_error")
+    if write_done:
+        write_done("ERROR")
+    return 2
+
+
+def _refuse_quiet_cpu(requested_device: str, python: Optional[Path], kind: str, info: Dict[str, Any]):
+    """A chosen graphics card never becomes the CPU without a word; Auto may choose the CPU.
+
+    Some routes of the selection end at the CPU runtime for every request, for example on
+    Linux with a runtime that Component Setup has not recorded yet.
+    """
+    if python is None or not _is_unexpected_cpu_downgrade(requested_device, kind):
+        return python, kind, info
+    device = str(requested_device or "").strip().lower()
+    print(f"drumsep_requested_device_unavailable={device}", file=sys.stderr)
+    nvidia = device.startswith("cuda") and _explicit_gpu_selector_backend(device) == "cuda"
+    return None, "cuda_unavailable" if nvidia else "broken", info
+
+
 def _emit_direct_dks_stage2_runtime_markers(reason: str, python_path: Path, detail: str = "") -> None:
     print("error_stage=stage2_runtime", file=sys.stderr)
     print(f"error_reason={reason}", file=sys.stderr)
@@ -1287,21 +1385,26 @@ def _emit_direct_dks_stage2_runtime_markers(reason: str, python_path: Path, deta
     if detail:
         print(f"detail={detail}", file=sys.stderr)
     guidance = DRUMSEP_RUNTIME_GUIDANCE
+    if reason == "drumsep_cuda_unavailable":
+        guidance = "Select Auto or CPU, or verify NVIDIA CUDA Kit Split in Setup."
+        print("The requested NVIDIA CUDA device is unavailable for DrumSep.", file=sys.stderr)
+        print(f"guidance={guidance}", file=sys.stderr)
+        return
     if reason in {"drumsep_cpu_runtime_missing", "drumsep_cpu_runtime_broken"}:
-        guidance = "CPU Drum Kit Split runtime is missing or broken. Run Setup/Repair Drum Kit Split runtime before using the CPU option."
+        guidance = "CPU Kit Split runtime is missing or broken. Run Setup/Repair Kit Split runtime before using the CPU option."
     elif reason == "drumsep_runtime_verify_timeout":
         guidance = (
-            f"The Drum Kit Split runtime check did not finish within {DRUMSEP_RUNTIME_VERIFY_TIMEOUT_SECONDS} seconds. "
+            f"The Kit Split runtime check did not finish within {DRUMSEP_RUNTIME_VERIFY_TIMEOUT_SECONDS} seconds. "
             "This does not show the runtime is broken; it can happen on a slow or busy first start. "
             "Run the job again; use Setup/Repair only if this keeps happening."
         )
     print(f"guidance={guidance}", file=sys.stderr)
     if reason in {"drumsep_runtime_missing", "drumsep_cpu_runtime_missing"}:
-        print("Direct Drum Kit Split runtime is not installed.", file=sys.stderr)
+        print("Direct Kit runtime is not installed.", file=sys.stderr)
     elif reason == "drumsep_runtime_verify_timeout":
-        print("Direct Drum Kit Split runtime check timed out.", file=sys.stderr)
+        print("Direct Kit runtime check timed out.", file=sys.stderr)
     else:
-        print("Direct Drum Kit Split runtime is broken.", file=sys.stderr)
+        print("Direct Kit runtime is broken.", file=sys.stderr)
     print(guidance, file=sys.stderr)
 
 
@@ -1313,7 +1416,7 @@ def _emit_direct_dks_helper_failure_markers(reason: str, stage: str, requested_m
         print(f"resolved_model={resolved_model}", file=sys.stderr)
     if detail:
         print(f"detail={detail}", file=sys.stderr)
-    print(f"Direct Drum Kit Split helper failed: {reason}", file=sys.stderr)
+    print(f"Direct Kit helper failed: {reason}", file=sys.stderr)
 
 
 def _repository_root() -> Path:
@@ -1322,6 +1425,10 @@ def _repository_root() -> Path:
 
 def _drumsep_helper_path() -> Path:
     return Path(__file__).resolve().parent / DRUMSEP_HELPER_RELATIVE
+
+
+def _drumsep_launcher_path() -> Path:
+    return Path(__file__).resolve().parent / DRUMSEP_LAUNCHER_RELATIVE
 
 
 @contextmanager
@@ -1367,7 +1474,7 @@ def _dks_extract_stage2_lock(output_root: Path, stage2_backend: str = ""):
 
             if effective_cap <= 1:
                 print("lua_dks_extract_stage2_queue_wait_start", file=sys.stderr)
-                print("PROGRESS:50:Stage 2 queued for DrumSep...", flush=True)
+                emit_progress(50, "Stage 2 queued for DrumSep...")
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
                 acquired_slot = 0
                 waited = True
@@ -1393,7 +1500,7 @@ def _dks_extract_stage2_lock(output_root: Path, stage2_backend: str = ""):
                         break
                     if not waited:
                         print("lua_dks_extract_stage2_queue_wait_start", file=sys.stderr)
-                        print("PROGRESS:50:Stage 2 queued for DrumSep...", flush=True)
+                        emit_progress(50, "Stage 2 queued for DrumSep...")
                         waited = True
                     time.sleep(0.5)
                 if waited:
@@ -1481,10 +1588,18 @@ def _resolve_direct_dks_model_catalog_entry(requested_model: str, model_cache_di
         entry = other_network.get(DIRECT_DKS_MODEL_ENTRY_NAME, {}) or {}
         if not isinstance(entry, dict):
             continue
-        normalized = {str(k): str(v) for k, v in entry.items() if str(v).strip()}
-        if not normalized:
+        # A consumed entry is used only when it can express the pair it is consumed as: non-blank
+        # names to non-blank strings. A present entry that cannot is named as a condition instead of
+        # being stringified or silently filtered. Genuinely empty `{}` keeps its own answer. Mirrored
+        # at the helper's consumption point because neither module can import the other.
+        if not entry:
             return resolved_default, {}, path, checked_paths, "catalog_entry_empty"
-        return resolved_default, normalized, path, checked_paths, "ok"
+        if not all(
+            isinstance(key, str) and bool(key.strip()) and isinstance(value, str) and bool(value.strip())
+            for key, value in entry.items()
+        ):
+            return resolved_default, {}, path, checked_paths, "catalog_entry_unusable"
+        return resolved_default, dict(entry), path, checked_paths, "ok"
 
     fallback_assets = _builtin_direct_dks_asset_map()
     return resolved_default, fallback_assets, None, checked_paths, "builtin_fallback"
@@ -1499,10 +1614,30 @@ def _catalog_has_required_audio_separator_sections(data: Any) -> bool:
     )
 
 
+def _open_url(url: str, timeout: int):
+    """urlopen that also accepts the bundled root certificates.
+
+    A fresh Windows, or a Python built without the system store, can miss the
+    root of a download host; verification itself stays on."""
+    try:
+        return urllib.request.urlopen(url, timeout=timeout)
+    except urllib.error.URLError as exc:
+        if not isinstance(exc.reason, ssl.SSLCertVerificationError):
+            raise
+        context = ssl.create_default_context()
+        for name in ("certifi", "pip._vendor.certifi"):
+            try:
+                context.load_verify_locations(cafile=importlib.import_module(name).where())
+                break
+            except Exception:
+                continue
+        return urllib.request.urlopen(url, timeout=timeout, context=context)
+
+
 def _fetch_authoritative_audio_separator_catalog(timeout: int = 120) -> Dict[str, Any]:
     # Same URL, same "just fetch the JSON" approach audio-separator's own
     # list_supported_model_files() uses -- not a STEMwerk-invented source.
-    with urllib.request.urlopen(AUDIO_SEPARATOR_CANONICAL_DOWNLOAD_CHECKS_URL, timeout=timeout) as response:
+    with _open_url(AUDIO_SEPARATOR_CANONICAL_DOWNLOAD_CHECKS_URL, timeout) as response:
         payload = response.read()
     return json.loads(payload.decode("utf-8"))
 
@@ -1598,52 +1733,148 @@ def _direct_dks_yaml_filename(asset_map: Dict[str, str]) -> str:
 
 
 def _expected_direct_dks_sha256(filename: str) -> Optional[str]:
-    return DIRECT_DKS_MODEL_EXPECTED_SHA256.get(str(filename))
+    """The pin this caller judges a filename by, or None when no identity owns it.
+
+    Authoritative core-registry validation always executes first, regardless of whether the filename
+    belongs to the managed DrumSep pair or an arbitrary asset map entry. Only after registry
+    completeness and pin integrity succeed are managed pins read from this caller's table (which
+    preserves the six accepted DrumSep fixture overrides without bypassing registry validation). A
+    registry-owned member with an uncheckable pin returns an empty string so callers classify it as
+    ``unpinned`` rather than ``unowned``.
+    """
+    name = str(filename)
+    catalog = _load_plus_model_catalog()
+    catalog.validate_registry()
+    if name in DIRECT_DKS_DECLARED_FILENAMES:
+        return DIRECT_DKS_MODEL_EXPECTED_SHA256.get(name)
+    owned, sha256, checkable = catalog.asset_pin_info(name)
+    if not owned:
+        return None
+    if not checkable:
+        return ""
+    return sha256
+
+
+# A pin this caller can judge is a lowercase 64-hex SHA-256, the same rule
+# stemwerk_model_catalog._pin_is_checkable applies to a declared asset. It is
+# mirrored here because this caller's table carries pins without the size half,
+# and the two must answer the same file the same way; the test suite asserts
+# that agreement rather than relying on the comment.
+_CHECKABLE_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
+class _DirectDksPinValidation(NamedTuple):
+    ok: bool
+    expected_by_file: Dict[str, Optional[str]]
+    failed_file: str
+    reason: str
+
+
+def _validate_direct_dks_registry_pins(
+    asset_map: Dict[str, str],
+    *,
+    reject_unpinned: bool = True,
+) -> _DirectDksPinValidation:
+    """Unconditionally validate the authoritative core registry and every pin in asset_map
+    before any download_checks write, directory creation, or network acquisition."""
+    first_file = next(iter(asset_map), DIRECT_DKS_MODEL_FILENAME)
+    try:
+        catalog = _load_plus_model_catalog()
+        catalog.validate_registry()
+    except Exception as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        return _DirectDksPinValidation(False, {}, str(first_file), f"registry_unreadable:{detail}")
+    expected_by_file: Dict[str, Optional[str]] = {}
+    for filename in asset_map:
+        try:
+            expected = _expected_direct_dks_sha256(filename)
+        except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            return _DirectDksPinValidation(False, {}, str(filename), f"registry_unreadable:{detail}")
+        if reject_unpinned and expected is not None and not _CHECKABLE_SHA256_RE.fullmatch(str(expected)):
+            return _DirectDksPinValidation(False, {}, str(filename), "unpinned")
+        expected_by_file[filename] = expected
+    return _DirectDksPinValidation(True, expected_by_file, "", "")
+
+
+def _direct_dks_asset_outcome(detail: str) -> str:
+    """The outcome word of an answer: everything before the detail that follows it."""
+    return str(detail).split(":", 1)[0]
 
 
 def _direct_dks_asset_hash_ok(target: Path, filename: str) -> Tuple[bool, str]:
     """Verify target's content against the pinned expected SHA-256 for filename.
 
-    A filename with no entry in DIRECT_DKS_MODEL_EXPECTED_SHA256 is treated as
-    unpinned and passes (the asset_map this is called against always carries
-    exactly the two DrumSep filenames in practice, but this stays permissive
-    for any other entry rather than failing closed on an unrelated file)."""
-    expected = _expected_direct_dks_sha256(filename)
-    if expected is None:
-        return True, "no_expected_hash"
+    The answer is one of L3's outcomes as the outcome word, with the established integrity detail kept after it
+    for ``invalid``, so the readiness detail the worker returns can name the condition it found. Presence is
+    answered before the pin, in L3's order. A table entry that is not a checkable pin is ``unpinned`` and is
+    never reported verified: this caller cannot judge such a member, and that pin has to be repaired at its
+    source. A filename for which neither this caller's declared pair nor the merged registry declares a pin is
+    ``unowned``: it is not judged, not removed and not required by readiness, which is the contract's answer for
+    an unowned file. A pass is reserved for content that matches a checkable pin."""
     if not target.exists():
         return False, "missing"
+    try:
+        expected = _expected_direct_dks_sha256(filename)
+    except Exception as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        return False, f"registry_unreadable:{detail}"
+    if expected is None:
+        return True, "unowned"
+    if not _CHECKABLE_SHA256_RE.match(str(expected)):
+        return False, "unpinned"
     actual = hashlib.sha256(target.read_bytes()).hexdigest()
     if actual != expected:
-        return False, f"{DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON}:{filename}:expected={expected}:actual={actual}"
+        return False, f"invalid:{DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON}:{filename}:expected={expected}:actual={actual}"
     return True, "ok"
 
 
-def _evict_direct_dks_asset_if_hash_mismatched(target: Path, filename: str) -> bool:
-    """Return True if target is present and hash-valid (or unpinned).
+def _judge_direct_dks_asset(target: Path, ok: bool, detail: str) -> bool:
+    """Apply the single removal decision for one asset answer.
 
-    A present-but-mismatched file is deleted here so it can never be silently
-    reused as a valid cache hit -- the caller re-downloads it instead."""
-    if not target.exists():
-        return False
-    ok, detail = _direct_dks_asset_hash_ok(target, filename)
+    A removal decision requires a pin that can be judged: only a content mismatch against a checkable pin
+    is deleted here, so it can never be silently reused as a valid cache hit -- the caller re-downloads it
+    instead. A member whose pin cannot be judged, such as an ``unpinned`` one, is preserved byte-identical.
+    """
     if ok:
         return True
-    print(f"drumsep_cache_integrity_failed target={target} detail={detail}", file=sys.stderr)
-    try:
-        target.unlink()
-    except OSError:
-        pass
+    if _direct_dks_asset_outcome(detail) == "invalid":
+        print(f"drumsep_cache_integrity_failed target={target} detail={detail}", file=sys.stderr)
+        try:
+            target.unlink()
+        except OSError:
+            pass
     return False
 
 
+def _evict_direct_dks_asset_if_hash_mismatched(target: Path, filename: str) -> bool:
+    """Return True when target is present and this caller can accept it: content matches a checkable pin, or
+    the filename is outside the table's scope. A present-but-mismatched file against a checkable pin is
+    deleted here so it can never be silently reused as a valid cache hit -- the caller re-downloads it.
+    """
+    if not target.exists():
+        return False
+    return _judge_direct_dks_asset(target, *_direct_dks_asset_hash_ok(target, filename))
+
+
 def _direct_dks_assets_ready(model_cache_dir: Path, asset_map: Dict[str, str]) -> Tuple[bool, List[str]]:
-    missing_targets: List[str] = []
+    """Fail closed on every answer that is not a pass.
+
+    Each entry names the condition found, so the detail the worker returns can distinguish a member whose pin
+    must be repaired at its source from a genuinely absent one, instead of listing both as the same thing.
+    An ``unowned`` answer is not a pass on the asset, but the contract's answer for an unowned file is to
+    ignore it: it is named on stderr for the log and support bundle, contributes nothing to readiness, and is
+    never removed. Nothing is removed by a decision that cannot be made."""
+    unready: List[str] = []
     for filename in asset_map:
         target = model_cache_dir / str(filename)
-        if not _evict_direct_dks_asset_if_hash_mismatched(target, str(filename)):
-            missing_targets.append(str(target))
-    return len(missing_targets) == 0, missing_targets
+        ok, detail = _direct_dks_asset_hash_ok(target, str(filename))
+        if detail == "unowned":
+            print(f"drumsep_unowned_asset={target}", file=sys.stderr)
+            continue
+        if not _judge_direct_dks_asset(target, ok, detail):
+            unready.append(f"{target}:{detail}")
+    return len(unready) == 0, unready
 
 
 def _validate_direct_dks_yaml(asset_map: Dict[str, str], model_cache_dir: Path, model_name: str) -> Tuple[bool, str]:
@@ -1776,6 +2007,14 @@ def _format_direct_dks_backend_limit_detail(payload: Dict[str, Any]) -> str:
 
 
 def _download_direct_dks_assets(model_cache_dir: Path, asset_map: Dict[str, str]) -> Tuple[bool, str]:
+    # Resolve every required registry pin upfront before touching directories or the network so an
+    # unreadable, incomplete, or unpinned registry fails closed with zero acquisition side effects.
+    validation = _validate_direct_dks_registry_pins(asset_map, reject_unpinned=True)
+    if not validation.ok:
+        if validation.reason.startswith("registry_unreadable:"):
+            return False, f"registry_unreadable:{validation.failed_file}:{validation.reason.split(':', 1)[1]}"
+        return False, f"{validation.reason}:{validation.failed_file}"
+    expected_by_file = validation.expected_by_file
     for filename, url in asset_map.items():
         target = model_cache_dir / filename
         if _evict_direct_dks_asset_if_hash_mismatched(target, str(filename)):
@@ -1788,10 +2027,10 @@ def _download_direct_dks_assets(model_cache_dir: Path, asset_map: Dict[str, str]
         print(f"drumsep_cache_source={url}", file=sys.stderr)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with urllib.request.urlopen(url, timeout=120) as response:
+            with _open_url(url, 120) as response:
                 data = response.read()
             digest = hashlib.sha256(data).hexdigest()
-            expected = _expected_direct_dks_sha256(filename)
+            expected = expected_by_file[filename]
             if expected is not None and digest != expected:
                 print(
                     f"drumsep_cache_error={filename}|{url}|{DRUMSEP_ASSET_INTEGRITY_MISMATCH_REASON}: "
@@ -1836,7 +2075,26 @@ def _direct_dks_preflight_check(
     for filename, source_url in asset_map.items():
         print(f"drumsep_catalog_asset={filename}|{source_url}", file=sys.stderr)
     asset_map = _normalize_direct_dks_asset_map(asset_map)
+    if str(os.environ.get("STEMWERK_PROCESSING_MAY_DOWNLOAD", "")).strip().lower() in {"0", "false", "no"}:
+        allow_downloads = False
     print(f"processing_may_download={'yes' if allow_downloads else 'no'}", file=sys.stderr)
+    validation = _validate_direct_dks_registry_pins(asset_map, reject_unpinned=allow_downloads)
+    if not validation.ok:
+        if not allow_downloads:
+            return (
+                False,
+                requested_model,
+                resolved_model,
+                f"processing_download_blocked:asset_ready_check_failed:{model_cache_dir / validation.failed_file}:{validation.reason}",
+            )
+        if validation.reason.startswith("registry_unreadable:"):
+            return (
+                False,
+                requested_model,
+                resolved_model,
+                f"registry_unreadable:{validation.failed_file}:{validation.reason.split(':', 1)[1]}",
+            )
+        return False, requested_model, resolved_model, f"{validation.reason}:{validation.failed_file}"
     if allow_downloads:
         ok, check_detail = _ensure_runtime_download_checks_has_drumsep(
             model_cache_dir,
@@ -1898,6 +2156,7 @@ def _apply_mps_experimental_policy(
 
 def _require_core() -> None:
     global StemSeparator, get_available_devices, select_device, core_devices, stemwerk_core_file, _core_loaded
+    _disable_onnxruntime_telemetry()
     if _core_loaded:
         return
     try:
@@ -1913,11 +2172,100 @@ def _require_core() -> None:
         ) from exc
 
     StemSeparator = _StemSeparator
-    get_available_devices = _get_available_devices
-    select_device = _select_device
+    get_available_devices = lambda: _with_backend_names(_get_available_devices())
+    select_device = lambda device="auto": _with_backend_name(*_select_device(device))
     core_devices = _core_devices
     stemwerk_core_file = getattr(_stemwerk_core, "__file__", None)
     _core_loaded = True
+
+
+def _with_backend_names(devices):
+    """Name DirectML cards as the backend does.
+
+    The core takes the names from the list of Windows by position. A card that is switched off is
+    still in that list, so another card got its name.
+    """
+    rows = [row for row in devices if str(row.get("id", "")).startswith("directml")]
+    if rows:
+        try:
+            names = core_devices.directml_adapters()
+        except Exception:
+            names = []
+        for row in rows:
+            index = int(str(row["id"]).partition(":")[2] or 0)
+            if index < len(names) and names[index]:
+                row["name"] = names[index]
+    return devices
+
+
+def _with_backend_name(device_id, name):
+    if not str(device_id).startswith("directml"):
+        return device_id, name
+    return device_id, _with_backend_names([{"id": device_id, "name": name}])[0]["name"]
+
+
+def _live_cards() -> List[Tuple[str, str, str]]:
+    """(device id, name, identity) of every graphics card this Python sees at this moment.
+
+    The identity follows the card, not its number: the UUID where the driver gives one. Without it
+    the name has to do, together with the number of cards of that name, so that one of two equal
+    cards is no longer recognized when the other one is gone.
+    """
+    found = []  # id, name, uuid, place on the bus
+    try:
+        import torch
+
+        for index in range(torch.cuda.device_count() if torch.cuda.is_available() else 0):
+            props = torch.cuda.get_device_properties(index)
+            uuid = re.sub(r"[^0-9a-f]", "", str(getattr(props, "uuid", "") or "").lower())
+            place = [getattr(props, key, None) for key in ("pci_domain_id", "pci_bus_id", "pci_device_id")]
+            found.append((f"cuda:{index}", str(props.name), uuid if uuid.strip("0") else "",
+                          "" if None in place else repr(place)))
+    except Exception as exc:
+        print(f"STEMWERK_DIAG live_cards_cuda_error={type(exc).__name__}:{exc}", file=sys.stderr)
+    try:
+        names = core_devices.directml_adapters()
+    except Exception:
+        names = []  # no torch-directml: every system but Windows with AMD
+    found.extend((f"directml:{index}" if len(names) > 1 else "directml", name, "", "")
+                 for index, name in enumerate(names))
+
+    def digest(value: str, length: int = 16) -> str:
+        return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:length]
+
+    cards = []
+    for index, (device_id, name, uuid, place) in enumerate(found):
+        kind = device_id.partition(":")[0]
+        if uuid and sum(row[2] == uuid for row in found) == 1:
+            identity = "u" + digest(f"{kind}|{uuid}|{name}")
+        else:
+            same = [row for row in found if row[1] == name and row[0].partition(":")[0] == kind]
+            which = digest(place, 8) if len(same) > 1 and place else str(same.index(found[index]))
+            identity = f"n{digest(f'{kind}|{name}')}.{len(same)}.{which}"
+        cards.append((device_id, name, identity))
+    return cards
+
+
+def _card_name(value: Any) -> str:
+    return " ".join(str(value or "").lower().split())
+
+
+def _find_chosen_card(device: str, identity: str, cards: List[Tuple[str, str, str]]) -> Optional[str]:
+    """The present number of the card that REAPER passed as "number=identity"; None when it is gone.
+
+    "m" is followed by the name in hexadecimal, for a card that only the Kit Split runtime lists.
+    """
+    kind = device.partition(":")[0]
+    rows = [row for row in cards if row[0].partition(":")[0] == kind]
+    if identity.startswith("m"):
+        try:
+            name = _card_name(bytes.fromhex(identity[1:]).decode("utf-8", "replace"))
+        except ValueError:
+            return None
+        rows = [row for row in rows if _card_name(row[1]) == name]
+    else:
+        rows = [row for row in rows if row[2] == identity]
+    return rows[0][0] if len(rows) == 1 else None
 
 
 class _TeeTextIO:
@@ -1967,6 +2315,24 @@ def _resolve_stem_path(output_dir: Path, stem_path: Path | str) -> Path:
     return output_dir / path
 
 
+def _stream_targets_path(stream, path: Path) -> bool:
+    """True when the stream's own descriptor already writes to this file.
+
+    The POSIX launcher redirects the process's stdout/stderr straight into
+    stdout.txt/separation_log.txt. Opening a second independent handle to the
+    same file then gives two writers with separate offsets, and any direct
+    print() that bypasses emit_progress desynchronizes them into a weave of
+    concatenated and truncated PROGRESS records. In that setup the original
+    stream is the single writer and no duplicate handle is opened.
+    """
+    try:
+        target = os.stat(path)
+        current = os.fstat(stream.fileno())
+    except (OSError, AttributeError, ValueError):
+        return False
+    return (target.st_dev, target.st_ino) == (current.st_dev, current.st_ino)
+
+
 def _setup_reaper_io(output_dir: Optional[str]):
     """If output_dir is set, write progress/log markers into that folder."""
     global _phase_file, _progress_file
@@ -1979,13 +2345,17 @@ def _setup_reaper_io(output_dir: Optional[str]):
     stderr_path = out / "separation_log.txt"
     phase_path = out / "phase_events.jsonl"
 
-    stdout_f = open(stdout_path, "w", encoding="utf-8", buffering=1)
-    stderr_f = open(stderr_path, "w", encoding="utf-8", buffering=1)
-    phase_f = open(phase_path, "w", encoding="utf-8", buffering=1)
+    if _stream_targets_path(sys.stdout, stdout_path):
+        # stdout already is stdout.txt: emit_progress writes it once.
+        stdout_f = None
+    else:
+        stdout_f = open(stdout_path, "w", encoding="utf-8", buffering=1)
     _progress_file = stdout_f
-    _phase_file = phase_f
+    _phase_file = open(phase_path, "w", encoding="utf-8", buffering=1)
 
-    sys.stderr = _TeeTextIO(sys.stderr, stderr_f)
+    if not _stream_targets_path(sys.stderr, stderr_path):
+        stderr_f = open(stderr_path, "w", encoding="utf-8", buffering=1)
+        sys.stderr = _TeeTextIO(sys.stderr, stderr_f)
 
     # done.txt / exit_code.txt are owned by the async launcher wrapper.
     # Writing done.txt here can race with exit_code emission and cause
@@ -2056,6 +2426,10 @@ def _runtime_base_candidates() -> List[Path]:
             return
         seen.add(key)
         candidates.append(path)
+
+    env_runtime_base = os.environ.get("STEMWERK_RUNTIME_BASE", "").strip()
+    if env_runtime_base:
+        add(env_runtime_base)
 
     if _is_windows_runtime():
         local_appdata = os.environ.get("LOCALAPPDATA")
@@ -2192,6 +2566,124 @@ def _drumsep_state_python_candidates(state: Dict[str, str], fallback: Path) -> L
     return candidates
 
 
+# Asking the DrumSep environment whether it works starts a second Python with PyTorch: 7 to 9 s before
+# every Kit Split and Direct Kit on Windows. The answer is remembered after a run that succeeded, and
+# asked again when the environment, a graphics card, its driver or STEMwerk itself has changed.
+_DRUMSEP_CHECK_VERSION = "1"
+_drumsep_checks_used: Dict[str, Dict[str, Any]] = {}
+
+
+def _drumsep_check_file() -> Optional[Path]:
+    bases = _runtime_base_candidates()
+    return bases[0] / "state" / "drumsep_runtime_check.json" if bases else None
+
+
+def _drumsep_check_identity(python_path: Path, needs: Dict[str, bool]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """(entry name, everything the answer depends on), or None when something cannot be read."""
+    if not _is_windows_runtime():
+        return _drumsep_check_identity_nvidia_linux(python_path, needs)
+    try:
+        from stemwerk_core import separator
+
+        cards = sorted({name for name, _memory in core_devices.dxgi_dedicated_memory()
+                        if name != "Microsoft Basic Render Driver"})
+        if not cards and any(needs.values()):
+            return None
+        drivers = {}
+        for name in cards:
+            try:
+                drivers[name] = separator._windows_driver_version(name)
+            except LookupError:  # a virtual or remote display
+                drivers[name] = "unknown"
+        environment = python_path.parent.parent
+        packages = environment / "Lib" / "site-packages"
+        stamps = {}
+        for path in (python_path, environment / "pyvenv.cfg", packages, packages / "torch" / "version.py",
+                     packages / "onnxruntime" / "__init__.py", packages / "audio_separator" / "__init__.py"):
+            stat = path.stat()
+            stamps[str(path)] = [stat.st_mtime_ns, 0 if path.is_dir() else stat.st_size]
+        name = "|".join([str(python_path), *sorted(key for key, needed in needs.items() if needed)])
+        return name, {
+            "check": _DRUMSEP_CHECK_VERSION,
+            "stemwerk": separator._stemwerk_version(),
+            "windows": separator._windows_build(),
+            "drivers": drivers,
+            "stamps": stamps,
+        }
+    except Exception:
+        return None
+
+
+_NVIDIA_PROC = Path("/proc/driver/nvidia")
+
+
+def _drumsep_check_identity_nvidia_linux(
+        python_path: Path, needs: Dict[str, bool]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """The same for Linux with NVIDIA, where the check took 6 s before every run. Other systems still ask."""
+    if not sys.platform.startswith("linux") or needs.get("mps") or needs.get("directml"):
+        return None
+    try:
+        from stemwerk_core import separator
+
+        driver = (_NVIDIA_PROC / "version").read_text(encoding="utf-8", errors="replace")
+        cards = sorted(line.split(":", 1)[1].strip() for path in (_NVIDIA_PROC / "gpus").glob("*/information")
+                       for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                       if line.startswith("Model"))
+        if not cards:
+            return None
+        environment = python_path.parent.parent
+        (packages,) = (environment / "lib").glob("python3.*/site-packages")
+        stamps = {}
+        for path in (python_path, environment / "pyvenv.cfg", packages, packages / "torch" / "version.py",
+                     packages / "onnxruntime" / "__init__.py", packages / "audio_separator" / "__init__.py"):
+            stat = path.stat()
+            stamps[str(path)] = [stat.st_mtime_ns, 0 if path.is_dir() else stat.st_size]
+        name = "|".join([str(python_path), *sorted(key for key, needed in needs.items() if needed)])
+        return name, {
+            "check": _DRUMSEP_CHECK_VERSION,
+            "stemwerk": separator._stemwerk_version(),
+            "kernel": os.uname().release,
+            "driver": driver,
+            "cards": cards,
+            "visible": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+            "stamps": stamps,
+        }
+    except Exception:
+        return None
+
+
+def _read_drumsep_checks() -> Dict[str, Any]:
+    try:
+        entries = json.loads(_drumsep_check_file().read_text(encoding="utf-8"))["entries"]
+        return entries if isinstance(entries, dict) else {}
+    except Exception:
+        return {}
+
+
+def _settle_drumsep_checks(code: int) -> None:
+    """Keep the answers behind a run that succeeded; after any other run they are asked again."""
+    if not _drumsep_checks_used:
+        return
+    known = _read_drumsep_checks()
+    entries = {key: value for key, value in known.items() if key not in _drumsep_checks_used}
+    if code == 0:
+        entries.update(_drumsep_checks_used)
+    _drumsep_checks_used.clear()
+    if entries == known:
+        return
+    temporary = None
+    try:
+        path = _drumsep_check_file()
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps({"schema": 1, "entries": entries}, indent=2), encoding="utf-8")
+        os.replace(temporary, path)
+    except Exception as exc:  # never a reason to fail the run: it is simply asked again
+        print(f"drumsep_runtime_check_not_saved={type(exc).__name__}", file=sys.stderr)
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+
+
 def _probe_drumsep_runtime_candidates(
     candidates: List[Path],
     require_gpu: bool = False,
@@ -2239,6 +2731,28 @@ def _verify_drumsep_runtime(
     require_cuda: bool = False,
     require_directml: bool = False,
 ) -> Tuple[bool, str, Dict[str, Any]]:
+    identity = _drumsep_check_identity(python_path, {
+        "gpu": require_gpu, "mps": require_mps, "cuda": require_cuda, "directml": require_directml})
+    if identity is not None:
+        known = _read_drumsep_checks().get(identity[0])
+        if isinstance(known, dict) and known.get("facts") == identity[1] and isinstance(known.get("payload"), dict):
+            print("drumsep_runtime_check=skipped_verified_earlier", file=sys.stderr)
+            _drumsep_checks_used[identity[0]] = known
+            return True, "verified_earlier", dict(known["payload"])
+    ok, detail, payload = _ask_drumsep_runtime(
+        python_path, require_gpu, require_mps, require_cuda, require_directml)
+    if ok and identity is not None:
+        _drumsep_checks_used[identity[0]] = {"facts": identity[1], "payload": payload}
+    return ok, detail, payload
+
+
+def _ask_drumsep_runtime(
+    python_path: Path,
+    require_gpu: bool = False,
+    require_mps: bool = False,
+    require_cuda: bool = False,
+    require_directml: bool = False,
+) -> Tuple[bool, str, Dict[str, Any]]:
     try:
         exists = python_path.exists()
     except Exception:
@@ -2252,8 +2766,10 @@ def _verify_drumsep_runtime(
 import importlib
 import importlib.metadata as metadata
 import json
+import os
 import sys
 
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 required = ["audio_separator", "numpy", "torch", "onnx", "onnxruntime"]
 optional = ["onnx2torch"]
 versions = {}
@@ -2399,8 +2915,98 @@ print(json.dumps({
     return True, output[:1200] or "ok", payload
 
 
+def _main_torch_gpu_build():
+    """'rocm' or 'cuda' for the GPU build of this process's PyTorch, else None."""
+    try:
+        import torch
+    except (ImportError, OSError, RuntimeError):
+        return None
+    version = getattr(torch, "version", None)
+    if getattr(version, "hip", None):
+        return "rocm"
+    if getattr(version, "cuda", None):
+        return "cuda"
+    return None
+
+
+def _explicit_gpu_selector_backend(device_id):
+    """The backend an explicit ``cuda`` or ``cuda:N`` request names on this host.
+
+    PyTorch names NVIDIA CUDA and AMD ROCm adapters alike. The main runtime's
+    PyTorch build decides, so an unavailable or hidden adapter still gets the
+    error of its own vendor. A device name is used only without a readable build.
+    """
+    build = _main_torch_gpu_build()
+    if build:
+        return build
+    try:
+        live = next((row for row in get_available_devices()
+                     if row["id"] == device_id or (device_id == "cuda" and row["id"].startswith("cuda:"))), None)
+    except (TypeError, OSError, RuntimeError, ValueError, KeyError):
+        live = None
+    name = str(live["name"]).lower() if live else ""
+    return "rocm" if "amd" in name or "radeon" in name else "cuda"
+
+
+def _select_modular_drumsep_runtime(base, cache, request, device_id, explicit_cuda, explicit_rocm):
+    try:
+        setup = _load_internal_module("stemwerk_component_setup_runtime", "stemwerk_component_setup.py")
+        state = setup.load_state(base, cache, "Linux", platform.machine())
+        if "drum_separation" not in state["selected"]:
+            return None, "broken", {"detail": "component_not_selected"}
+        backends = {"auto": ("rocm", "cuda", "cpu"), "cpu": ("cpu",)}.get(request, ())
+        if explicit_rocm:
+            backends = ("rocm",)
+        elif explicit_cuda:
+            backends = (_explicit_gpu_selector_backend(device_id),)
+        failures = {}
+        for backend in backends:
+            source, reason = setup.verified_drum_source(base, cache, state, backend)
+            if source is None:
+                failures[backend + "_detail"] = reason
+                continue
+            python = setup.drum_python(base, source)
+            vendor = Path(__file__).resolve().parent / "vendor/stemwerk-core/src"
+            probe = setup.run_probe(python, setup.DRUM_PROBE, str(vendor), source)
+            if probe.get("probe_timeout"):
+                # Same verdict as _verify_drumsep_runtime: inconclusive, not broken.
+                detail = f"{DRUMSEP_RUNTIME_VERIFY_TIMEOUT_DETAIL_PREFIX}{setup.PROBE_TIMEOUT_SECONDS}s"
+                failures[backend + "_detail"] = detail
+                failures[backend + "_attempts"] = [{"python": str(python), "detail": detail}]
+                continue
+            if not probe.get("drum", {}).get(backend):
+                failures[backend + "_detail"] = "backend_unverified"
+                continue
+            evidence = probe.get("evidence", {})
+            if backend == "cuda":
+                adapter = next((row for row in evidence.get("cuda_adapters", ())
+                                if device_id in ("auto", "cuda", row["device"])), None)
+                if adapter is None:
+                    failures["cuda_detail"] = "requested_nvidia_adapter_unavailable"
+                    continue
+                # The driver requires the uppercase GPU- prefix in CUDA_VISIBLE_DEVICES.
+                adapter = {**adapter, "uuid": "GPU-" + adapter["uuid"].removeprefix("gpu-")}
+                isolation_ok, detail, probe_detail = _probe_cuda_helper_isolation(python, cuda_uuid=adapter["uuid"])
+                if not isolation_ok:
+                    failures["cuda_detail"] = detail
+                    failures["cuda_probe_detail"] = probe_detail
+                    continue
+                evidence = {**evidence, "cuda_adapter": adapter}
+            fallback = failures.get("cuda_detail", "") or failures.get("rocm_detail", "")
+            return python, backend, {**evidence, "kind": backend, "detail": "ok",
+                                     "selection_policy": request + "_verified_component",
+                                     "fallback_reason": fallback if backend == "cpu" else ""}
+        if request == "gpu" and backends == ("cuda",):
+            failures["cuda_python"] = str(setup.drum_python(base, "cuda"))
+            return None, "cuda_unavailable", failures
+        return None, "broken", failures
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, "broken", {"detail": "invalid_component_state"}
+
+
 def _select_drumsep_runtime(
-    requested_device: str = "auto", runtime_base: Optional[Path] = None
+    requested_device: str = "auto", runtime_base: Optional[Path] = None,
+    model_cache: Optional[Path] = None,
 ) -> Tuple[Optional[Path], str, Dict[str, Any]]:
     cuda_state = _drumsep_runtime_state(runtime_base, "cuda")
     directml_state = _drumsep_runtime_state(runtime_base, "directml")
@@ -2440,6 +3046,12 @@ def _select_drumsep_runtime(
 
     normalized_request = _normalized_device_request(device_norm)
     explicit_cpu = normalized_request == "cpu"
+    if sys.platform.startswith("linux") and model_cache is not None:
+        base = runtime_base or _runtime_base_candidates()[0]
+        component_state = base / "state/components.json"
+        if component_state.exists() or component_state.is_symlink():
+            return _select_modular_drumsep_runtime(base, model_cache, normalized_request, device_norm,
+                                                  explicit_cuda, explicit_rocm)
     bench_helper_device = str(os.environ.get(BENCHMARK_DRUMSEP_HELPER_DEVICE_ENV, "") or "").strip().lower()
     print(f"normalized_device_request={normalized_request}", file=sys.stderr)
 
@@ -3095,6 +3707,27 @@ def _resolve_benchmark_drumsep_helper_device(
     return raw, ""
 
 
+def _emit_drumsep_directml_adapter_name(result_data: dict) -> None:
+    """Name the DirectML adapter the DrumSep helper ran on.
+
+    The helper reports its torch device (privateuseone:N) but not the card's
+    name, so Direct Kit had nothing to show on its completion screen. The name
+    is looked up here because the helper file is pinned by its runtime identity.
+    """
+    match = re.fullmatch(r"privateuseone:(\d+)", str(result_data.get("effective_device") or "").strip())
+    if not match or result_data.get("gpu_device_name"):
+        return
+    try:
+        from stemwerk_core.devices import directml_adapters
+
+        names = directml_adapters()
+    except Exception:  # a missing label must never fail a finished separation
+        return
+    index = int(match[1])
+    if index < len(names) and names[index]:
+        print(f"gpu_device_name={names[index]}", file=sys.stderr)
+
+
 def _run_direct_dks_drumsep_helper(
     input_path: Path,
     output_root: Path,
@@ -3106,6 +3739,7 @@ def _run_direct_dks_drumsep_helper(
     device: str = "cpu",
     requested_device: str = "",
     backend_runtime: str = "",
+    cuda_uuid: str = "",
 ) -> Tuple[bool, Dict[str, str], str, str]:
     helper_path = _drumsep_helper_path()
     result_json = output_root / "drumsep_result.json"
@@ -3132,13 +3766,26 @@ def _run_direct_dks_drumsep_helper(
         _runtime_venv_root(drumsep_python),
         device,
     )
+    if cuda_uuid:
+        helper_env["CUDA_VISIBLE_DEVICES"] = cuda_uuid
+        helper_env_diag["drumsep_cuda_visible_devices"] = cuda_uuid
+    else:
+        # The helper always uses the first card it sees, so a second card has to be the only one.
+        number = re.fullmatch(r"cuda:([1-9]\d*)", str(requested_device or "").strip().lower())
+        variable = {"cuda": "CUDA_VISIBLE_DEVICES", "rocm": "HIP_VISIBLE_DEVICES"}.get(device)
+        if number and variable and not helper_env.get(variable):
+            helper_env[variable] = number[1]
+            print(f"drumsep_helper_visible_card={number[1]}", file=sys.stderr)
     _emit_drumsep_subprocess_env_diagnostics(helper_env_diag)
 
-    if not helper_path.exists():
-        return False, {}, "drumsep_helper_failed", f"helper script missing: {helper_path}"
+    launcher_path = _drumsep_launcher_path()
+    missing = [str(path) for path in (launcher_path, helper_path) if not path.exists()]
+    if missing:
+        return False, {}, "drumsep_helper_failed", f"helper script missing: {', '.join(missing)}"
 
     cmd = [
         str(drumsep_python),
+        str(launcher_path),
         str(helper_path),
         "--input",
         str(input_path),
@@ -3161,18 +3808,22 @@ def _run_direct_dks_drumsep_helper(
         "--backend-runtime",
         backend_runtime or device,
     ]
-    print("PROGRESS:1:Starting Drum Kit runtime...", flush=True)
+    emit_progress(1, "Starting Drum Kit runtime...")
     print(f"timing_utc={_ts()} drumsep_helper_python_start", file=sys.stderr)
 
-    def helper_log_percent() -> Optional[int]:
+    def helper_log_progress() -> Tuple[Optional[int], Optional[int], Optional[int]]:
         try:
             text = helper_log.read_text(encoding="utf-8", errors="ignore")
         except Exception:
-            return None
-        matches = list(re.finditer(r"(\d{1,3})%\|", text))
+            return None, None, None
+        matches = list(re.finditer(r"(\d{1,3})%\|[^\r\n]*?\|\s*(\d+)/(\d+)", text))
         if not matches:
-            return None
-        return max(0, min(99, int(matches[-1].group(1))))
+            return None, None, None
+        match = matches[-1]
+        count, total = int(match.group(2)), int(match.group(3))
+        if total <= 0 or count > total:
+            return None, None, None
+        return max(0, min(99, int(match.group(1)))), count, total
 
     def helper_inference_band_percent(raw_percent: int) -> int:
         """Map the helper's inference progress into the reserved 1..90 band.
@@ -3218,6 +3869,7 @@ def _run_direct_dks_drumsep_helper(
             env=helper_env,
             **_windows_no_window_kwargs(),
         )
+        print(f"drumsep_helper_pid={process.pid}", file=sys.stderr)
         start_time = time.monotonic()
         last_output_at = start_time
         last_percent = -1
@@ -3231,15 +3883,21 @@ def _run_direct_dks_drumsep_helper(
         while True:
             now = time.monotonic()
             rc = process.poll()
-            observed_progress = helper_log_percent()
+            observed_progress, batch_count, batch_total = helper_log_progress()
             if observed_progress is None:
-                elapsed = int(now - start_time)
-                percent = min(12, 1 + elapsed // 10)
+                percent = 0
             else:
                 percent = helper_inference_band_percent(observed_progress)
-            if percent != last_percent:
-                print(f"PROGRESS:{percent}:Splitting drum kit...", flush=True)
-                last_percent = percent
+            progress_key = (percent, batch_count, batch_total)
+            if progress_key != last_percent:
+                if batch_total:
+                    detail = f"DrumSep batches {batch_count}/{batch_total}"
+                elif last_real_progress_percent is None:
+                    detail = "Loading drum model..."
+                else:
+                    detail = "Splitting drum kit..."
+                emit_progress(percent, detail)
+                last_percent = progress_key
             file_activity_detected = False
             for name, path in watched_paths.items():
                 signature = helper_file_signature(path)
@@ -3322,6 +3980,9 @@ def _run_direct_dks_drumsep_helper(
         detail = " | ".join(detail_parts)
         return False, {}, reason, detail
 
+    if cuda_uuid and (result_data.get("model_device") != "cuda:0"
+                      or result_data.get("effective_device") not in {"cuda", "cuda:0"}):
+        return False, {}, "drumsep_cuda_device_mismatch", str(result_data.get("model_device"))
     raw_stems = result_data.get("stems") or {}
     if not isinstance(raw_stems, dict):
         return False, {}, "drumsep_output_count_mismatch", "helper result stems is not an object"
@@ -3362,6 +4023,7 @@ def _run_direct_dks_drumsep_helper(
         "requested_device",
         "effective_device",
         "model_device",
+        "gpu_device_name",
         "direct_demix_keys",
     ):
         value = result_data.get(key)
@@ -3369,6 +4031,7 @@ def _run_direct_dks_drumsep_helper(
             value = ",".join(str(item) for item in value)
         if value not in (None, ""):
             print(f"{key}={value}", file=sys.stderr)
+    _emit_drumsep_directml_adapter_name(result_data)
 
     print(f"timing_utc={_ts()} drumsep_helper_ok=true", file=sys.stderr)
     return True, reaper_stems, "", ""
@@ -3490,9 +4153,15 @@ def _default_model_cache_dir() -> Path:
     home = Path.home()
     if os.name == "nt":
         local_appdata = os.environ.get("LOCALAPPDATA")
-        if local_appdata:
-            return Path(local_appdata) / "STEMwerk" / "models"
-        return home / "AppData" / "Local" / "STEMwerk" / "models"
+        base = (Path(local_appdata) if local_appdata else home / "AppData" / "Local") / "STEMwerk"
+        # A model folder chosen in Windows Setup is recorded here.
+        try:
+            saved = Path((base / "state" / "model_dir.txt").read_text(encoding="utf-8-sig").strip())
+        except (OSError, UnicodeError):
+            saved = None
+        if saved is not None and saved.is_absolute():
+            return saved
+        return base / "models"
 
     if sys.platform == "darwin":
         return home / "Library" / "Application Support" / "STEMwerk" / "models"
@@ -3537,8 +4206,15 @@ def emit_phase(phase_name: str):
         return
     event = {
         "time": time.time(),
-        "phase": str(phase_name),
+        "phase": phase_name,
     }
+    run_id = os.environ.get("STEMWERK_RUN_ID")
+    job_id = os.environ.get("STEMWERK_JOB_ID")
+    if run_id and job_id:
+        event.update(run_id=run_id, job_id=job_id)
+    stage = re.match(r"(?:vocal_dereverb_)?stage([12])_", phase_name)
+    if stage:
+        event["stage_index"] = int(stage[1])
     try:
         _phase_file.write(json.dumps(event, separators=(",", ":")) + "\n")
         _phase_file.flush()
@@ -3599,6 +4275,15 @@ def _is_unexpected_cpu_downgrade(requested_device: str, preview_device: str) -> 
     return requested not in ("", "auto", "cpu")
 
 
+def _is_another_device(requested_device: str, preview_device: str) -> bool:
+    """A chosen device that is gone: the CPU, or a card with another number, would do the work."""
+    if _is_unexpected_cpu_downgrade(requested_device, preview_device):
+        return True
+    requested = re.fullmatch(r"(cuda|directml):(\d+)", str(requested_device or "").strip().lower())
+    effective = re.fullmatch(r"(cuda|directml)(?::(\d+))?", str(preview_device or "").strip().lower())
+    return bool(requested and effective and int(requested[2]) != int(effective[2] or 0))
+
+
 def _map_reaper_stems_from_result(result: Any, output_root: Path) -> Dict[str, str]:
     reaper_stems: Dict[str, str] = {}
     for stem_name, stem_path in result.stems.items():
@@ -3644,7 +4329,11 @@ def _get_skip_ids() -> Set[str]:
 def _prefer_linux_amd_device(devices: List[Dict[str, str]], skip_ids: Set[str]) -> Optional[Dict[str, str]]:
     if not devices:
         return None
-    candidates = [d for d in devices if d.get("id") not in skip_ids]
+    candidates = [
+        d
+        for d in devices
+        if d.get("id") not in ("auto", "cpu") and d.get("id") not in skip_ids
+    ]
     if not candidates:
         return None
 
@@ -3675,6 +4364,7 @@ def _clean_env() -> Dict[str, str]:
         "PYTHONHOME",
     ):
         env.pop(key, None)
+    env["ORT_DISABLE_TELEMETRY"] = "1"
     return env
 
 
@@ -3788,6 +4478,8 @@ def build_drumsep_subprocess_env(
 
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
+    env.pop("PYTHONOPTIMIZE", None)
+    env["ORT_DISABLE_TELEMETRY"] = "1"
     env["VIRTUAL_ENV"] = str(runtime_venv)
 
     if backend == "cpu":
@@ -3816,6 +4508,7 @@ def build_drumsep_subprocess_env(
     diagnostics = {
         "drumsep_subprocess_env_profile": profile,
         "drumsep_helper_device_arg": backend or "unknown",
+        "drumsep_python_optimize": "inherited_removed",
         "drumsep_python": str(runtime_python),
         "drumsep_virtual_env": str(runtime_venv),
         "drumsep_cuda_visible_devices": str(env.get("CUDA_VISIBLE_DEVICES", "")),
@@ -3830,7 +4523,7 @@ def build_drumsep_subprocess_env(
     return env, diagnostics
 
 
-def _probe_cuda_helper_isolation(runtime_python: Path) -> tuple[bool, str, str]:
+def _probe_cuda_helper_isolation(runtime_python: Path, *, cuda_uuid: str = "") -> tuple[bool, str, str]:
     if not str(runtime_python or "").strip() or not runtime_python.exists():
         return False, "cuda_helper_probe_runtime_missing", str(runtime_python or "")
     runtime_venv = _runtime_venv_root(runtime_python)
@@ -3842,12 +4535,15 @@ def _probe_cuda_helper_isolation(runtime_python: Path) -> tuple[bool, str, str]:
             diagnostics.get("drumsep_cuda_main_venv_leak_path") or "sanitized_ld_library_path_contains_main_venv",
         )
 
+    if cuda_uuid:
+        env["CUDA_VISIBLE_DEVICES"] = cuda_uuid
     main_venv_root = Path(sys.executable).expanduser().parent.parent
     probe_code = r"""
 import json
 import os
 from pathlib import Path
 
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 from audio_separator.separator import Separator
 import torch
 
@@ -4106,6 +4802,19 @@ def _build_env_json() -> Dict[str, object]:
         pass
 
     return env
+
+
+def _emit_device_in_use(device: Optional[str], name: str) -> None:
+    """Tell REAPER which device this run is about to use, for the progress window.
+
+    Proof of what really ran follows at the end (``runtime_selected``) and replaces this.
+    """
+    try:
+        runtime = core_devices.runtime_kind_for_device(device)
+    except Exception:  # only a label: never a reason to fail the run
+        return
+    if runtime in {"cuda", "rocm", "directml", "mps"}:
+        print(f"normal_workflow_device_in_use={runtime}|{str(name or '').strip()}", file=sys.stderr)
 
 
 def _emit_runtime_diagnostics(selected_device: Optional[str]) -> Dict[str, object]:
@@ -4424,6 +5133,8 @@ def list_devices_machine(skip_devices: Optional[Set[str]] = None):
     print("STEMWERK_HOST_VISIBLE_BEGIN")
     for d in devices:
         print(f"STEMWERK_DEVICE\t{d.get('id','')}\t{d.get('name','')}\t{d.get('type','')}")
+    for card_id, _card, identity in _live_cards():
+        print(f"STEMWERK_DEVICE_IDENTITY\t{card_id}\t{identity}")
 
     skips = _get_device_skips()
     skip_ids = set()
@@ -4503,6 +5214,13 @@ def list_devices_machine(skip_devices: Optional[Set[str]] = None):
     print("STEMWERK_TORCH_VISIBLE_END")
     _log_device_diagnostics(devices, env)
     print("STEMWERK_ENV_JSON " + json.dumps(env, ensure_ascii=False))
+    for mode, selector, name, backend, identity in _plus_device_records():
+        if not skip_devices or selector not in skip_devices:
+            name = " ".join(name.split())
+            print(f"STEMWERK_PLUS_DEVICE\t{mode}\t{selector}\t{backend}\t{identity}\t{name}")
+    for mode, selector, name, identity, kind in _plus_directml_unavailable_records():
+        name = " ".join(name.split())
+        print(f"STEMWERK_PLUS_DEVICE\t{mode}\t{selector}\t{kind}\t{identity}\t{name}")
     print("STEMWERK_DEVICES_END")
 
 
@@ -4521,6 +5239,7 @@ def list_devices(skip_devices: Optional[Set[str]] = None):
 def check_installation():
     """Check if stemwerk-core and audio-separator are properly installed."""
     try:
+        _disable_onnxruntime_telemetry()
         _require_core()
         from audio_separator.separator import Separator  # noqa: F401
         import torch
@@ -4546,6 +5265,1735 @@ def check_installation():
         return False
 
 
+VOCALS_HQ_WORKFLOW_MODE = "vocals_hq"
+VOCALS_HQ_SAMPLE_RATE = 44100
+VOCALS_HQ_STEMS = {"vocals": "Vocals", "instrumental": "Instrumental"}
+VOCALS_HQ_METADATA = "vocals_hq_source_metadata.json"
+
+DEREVERB_WORKFLOW_MODE = "dereverb"
+VOCAL_DEREVERB_WORKFLOW_MODE = "vocal_dereverb"
+DEREVERB_MODEL_LOGICAL_ID = "dereverb"
+DEREVERB_EXPECTED_STEMS = ("dry", "reverb")
+# Exact output labels the MDX engine writes: "<input>_(<label>)_<model>.wav".
+# The primary stem of Reverb HQ is "Reverb"; the secondary stem is the
+# engine's "No " + primary stem. Identification is by this exact label only,
+# never by searching the (user-controlled) source filename.
+DEREVERB_STEM_LABELS = {"dry": "No Reverb", "reverb": "Reverb"}
+DEREVERB_OUTPUT_FORMAT = "WAV"
+# Both stems come from one engine pass over one input, so they must agree to
+# within a few milliseconds of the source (resampling rounds to whole frames).
+DEREVERB_DURATION_TOLERANCE_SECONDS = 0.01
+DEREVERB_DURATION_TOLERANCE_FRAC = 0.0
+DEREVERB_SOURCE_METADATA_FILENAME = "dereverb_source_metadata.json"
+
+
+def _is_dereverb_mode(workflow_mode):
+    return str(workflow_mode or "").strip().lower() == DEREVERB_WORKFLOW_MODE
+
+
+def _is_vocal_dereverb_mode(workflow_mode):
+    return str(workflow_mode or "").strip().lower() == VOCAL_DEREVERB_WORKFLOW_MODE
+
+
+def _load_internal_module(module_name, filename):
+    """Load a sibling _internal module (stdlib-only) by file path."""
+    import importlib.util
+
+    path = Path(__file__).resolve().parent / "_internal" / filename
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_plus_model_catalog():
+    return _load_internal_module("stemwerk_model_catalog_runtime", "stemwerk_model_catalog.py")
+
+
+def _load_plus_wav_validation():
+    return _load_internal_module("stemwerk_wav_validation_runtime", "stemwerk_wav_validation.py")
+
+
+def _resolve_dereverb_model(model_cache_dir):
+    """Resolve and fully verify the De-Reverb model in the managed cache (offline).
+
+    Checks, in order: catalog identity, file present, size + SHA-256 against
+    the catalog, then the MD5 that binds the file to the pinned MDX parameters.
+    Returns {"primary", "spec", "engine_output"}. Raises RuntimeError with a
+    stable reason when the model is absent, incomplete, invalid or has no
+    pinned local loading spec. Never downloads anything and never substitutes
+    another model.
+
+    The reason names the condition L3 found: each outcome of `verify_model_asset` keeps its own word under
+    the `dereverb_model_` prefix, so a declared asset whose pin cannot be checked is reported as
+    `unpinned` and a file no declared identity owns as `unowned`, not collapsed into a content mismatch.
+    Only `ok` proceeds to the MD5 binding step.
+    """
+    catalog = _load_plus_model_catalog()
+    ident = catalog.resolve_model_identity(DEREVERB_MODEL_LOGICAL_ID)
+    if not ident.get("resolved"):
+        raise RuntimeError("dereverb_model_unresolved:%s" % DEREVERB_MODEL_LOGICAL_ID)
+    primary = str(ident.get("primary_asset") or "").strip()
+    if not primary:
+        raise RuntimeError("dereverb_model_unresolved:no_primary_asset")
+    model_path = Path(model_cache_dir) / primary
+    status = catalog.verify_model_asset(str(model_path), primary)
+    if status != "ok":
+        # The word is L3's answer verbatim, so the reason cannot drift from the vocabulary.
+        raise RuntimeError("dereverb_model_%s:%s" % (status, model_path))
+    spec = catalog.local_mdx_spec(DEREVERB_MODEL_LOGICAL_ID)
+    if spec is None:
+        raise RuntimeError("dereverb_model_unresolved:no_local_mdx_spec")
+    md5_status = catalog.verify_local_mdx_model(str(model_path), DEREVERB_MODEL_LOGICAL_ID)
+    if md5_status == "missing":
+        raise RuntimeError("dereverb_model_missing:%s" % model_path)
+    if md5_status != "ok":
+        raise RuntimeError("dereverb_model_hash_mismatch:%s" % model_path)
+    return {"primary": primary, "spec": spec, "engine_output": dict(spec["engine_output"])}
+
+
+def _fresh_dereverb_output_dir(output_root):
+    """Create a fresh, isolated output directory for this run.
+
+    Uses exclusive creation (exist_ok=False) with a pid+counter suffix so a
+    stale directory from an earlier run can never be reused and pre-existing
+    user files are never touched.
+    """
+    output_root.mkdir(parents=True, exist_ok=True)
+    for counter in range(1, 10000):
+        candidate = output_root / ("dereverb_%d_%d" % (os.getpid(), counter))
+        try:
+            candidate.mkdir(parents=False, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+    raise RuntimeError("dereverb_output_dir_exhausted:%s" % output_root)
+
+
+def _extract_dereverb_stems(result, output_root, model_stem):
+    """Take the dry/reverb outputs from the StemSeparator result, exactly.
+
+    The core has already mapped each output by its exact "(label)" token.
+    This re-checks that contract independently: exactly the keys dry+reverb
+    (nothing missing, nothing extra), each file name ending in the exact
+    "_(<label>)_<model>.wav" structure, and two distinct files.
+    """
+    stems = getattr(result, "stems", None)
+    if not isinstance(stems, dict):
+        raise ValueError("dereverb_result_invalid")
+    actual = sorted(str(key) for key in stems)
+    if actual != sorted(DEREVERB_EXPECTED_STEMS):
+        raise RuntimeError(
+            "dereverb_stems_incomplete:expected_%s:got_%s"
+            % ("+".join(sorted(DEREVERB_EXPECTED_STEMS)), "+".join(actual) if actual else "none")
+        )
+    mapped = {}
+    for key in DEREVERB_EXPECTED_STEMS:
+        path = _resolve_stem_path(output_root, stems[key])
+        suffix = "_(%s)_%s.wav" % (DEREVERB_STEM_LABELS[key], model_stem)
+        if not path.name.endswith(suffix):
+            raise ValueError("dereverb_unexpected_stem_label:%s:%s" % (key, path.name))
+        if not os.path.lexists(path):
+            raise FileNotFoundError("dereverb_stem_missing:%s" % path)
+        mapped[key] = str(path)
+    if len(set(mapped.values())) != len(mapped):
+        raise ValueError("dereverb_duplicate_stem_path")
+    return mapped
+
+
+def _probe_dereverb_source(source_path):
+    """Read source duration/sample-rate/channels, fail-closed."""
+    import math
+
+    import soundfile as sf
+
+    path = Path(source_path)
+    if not path.is_file():
+        raise FileNotFoundError("dereverb_source_missing:%s" % path)
+    try:
+        info = sf.info(str(path))
+    except Exception as exc:
+        raise RuntimeError("dereverb_source_unreadable:%s" % type(exc).__name__)
+    frames = int(getattr(info, "frames", 0) or 0)
+    samplerate = int(getattr(info, "samplerate", 0) or 0)
+    channels = int(getattr(info, "channels", 0) or 0)
+    if frames <= 0:
+        raise RuntimeError("dereverb_source_empty")
+    if samplerate <= 0 or channels <= 0:
+        raise RuntimeError("dereverb_source_invalid_layout")
+    duration = frames / float(samplerate)
+    if not (duration > 0 and math.isfinite(duration)):
+        raise RuntimeError("dereverb_source_invalid_duration")
+    return {"frames": frames, "samplerate": samplerate, "channels": channels, "duration": duration}
+
+
+def _validate_and_finalize_dereverb_outputs(stems, output_root, source, engine_output):
+    """Validate every output, then canonicalize to dry.wav + reverb.wav.
+
+    Order matters and every step fails closed: layout safety (symlink,
+    hardlink, outside the run directory, duplicates) -> unexpected entries in
+    the run directory -> content (format, engine sample rate and channels,
+    source duration, finite samples; silence is legitimate) -> dry/reverb
+    frame-count parity -> atomic rename with rollback. Nothing is deleted.
+    Returns (final_paths, per_stem_validation_results).
+    """
+    val = _load_plus_wav_validation()
+    root = Path(output_root).resolve()
+    keys = DEREVERB_EXPECTED_STEMS
+
+    layout_reason = val.check_output_layout(stems, root, keys, canonical_filenames=False)
+    if layout_reason:
+        raise RuntimeError("dereverb_output_layout_invalid:%s" % layout_reason)
+
+    allowed_names = {Path(stems[key]).name for key in keys}
+    unexpected = val.find_unexpected_entries(root, allowed_names)
+    if unexpected:
+        raise RuntimeError("dereverb_unexpected_outputs:%s" % "+".join(unexpected))
+
+    results = {}
+    for key in keys:
+        outcome = val.validate_wav(
+            stems[key],
+            expected_format=DEREVERB_OUTPUT_FORMAT,
+            expected_samplerate=engine_output["samplerate"],
+            expected_channels=engine_output["channels"],
+            expected_duration=source["duration"],
+            duration_tolerance_seconds=DEREVERB_DURATION_TOLERANCE_SECONDS,
+            duration_tolerance_frac=DEREVERB_DURATION_TOLERANCE_FRAC,
+        )
+        if not outcome.ok:
+            raise RuntimeError("dereverb_output_validation_failed:%s:%s" % (key, outcome.reason))
+        results[key] = outcome
+    if results["dry"].frames != results["reverb"].frames:
+        raise RuntimeError(
+            "dereverb_frame_count_mismatch:dry_%d:reverb_%d"
+            % (results["dry"].frames, results["reverb"].frames)
+        )
+
+    renames = []
+    for key in keys:
+        src = Path(stems[key]).resolve()
+        dst = root / ("%s.wav" % key)
+        if src == dst:
+            continue
+        if os.path.lexists(dst):
+            raise RuntimeError("dereverb_finalize_conflict:%s" % dst.name)
+        renames.append((src, dst))
+    done = []
+    try:
+        for src, dst in renames:
+            os.rename(str(src), str(dst))
+            done.append((src, dst))
+    except OSError as exc:
+        for src, dst in reversed(done):
+            try:
+                os.rename(str(dst), str(src))
+            except OSError:
+                pass
+        raise RuntimeError("dereverb_finalize_failed:%s" % type(exc).__name__)
+    final = {key: str(root / ("%s.wav" % key)) for key in keys}
+    final_reason = val.check_output_layout(final, root, keys, canonical_filenames=True)
+    if final_reason:
+        raise RuntimeError("dereverb_output_layout_invalid:%s" % final_reason)
+    return final, results
+
+
+def _write_dereverb_source_metadata(output_root, input_path, source, engine_output, results):
+    """Record the source's own format next to the outputs (additive evidence).
+
+    The engine resamples to its own rate and converts mono to stereo, so the
+    outputs do NOT keep the source's sample rate or channel count; later REAPER
+    integration needs the original values. Written atomically; never replaces
+    an existing file.
+    """
+    payload = {
+        "schema": 1,
+        "run_id": os.environ.get("STEMWERK_RUN_ID", ""),
+        "source": {
+            "path": str(input_path),
+            "samplerate": source["samplerate"],
+            "channels": source["channels"],
+            "frames": source["frames"],
+            "duration_seconds": source["duration"],
+        },
+        "engine_output": {
+            "format": DEREVERB_OUTPUT_FORMAT,
+            "samplerate": engine_output["samplerate"],
+            "channels": engine_output["channels"],
+            "frames": results["dry"].frames,
+            "duration_seconds": results["dry"].duration,
+        },
+        "samplerate_preserved": source["samplerate"] == engine_output["samplerate"],
+        "channels_preserved": source["channels"] == engine_output["channels"],
+        "resampled_by_engine": source["samplerate"] != engine_output["samplerate"],
+        "mono_converted_to_stereo": source["channels"] == 1 and engine_output["channels"] == 2,
+    }
+    target = Path(output_root) / DEREVERB_SOURCE_METADATA_FILENAME
+    if os.path.lexists(target):
+        raise RuntimeError("dereverb_finalize_conflict:%s" % target.name)
+    temp = Path(output_root) / (DEREVERB_SOURCE_METADATA_FILENAME + ".tmp")
+    temp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(str(temp), str(target))
+    for key in ("samplerate_preserved", "channels_preserved", "resampled_by_engine", "mono_converted_to_stereo"):
+        print(f"dereverb_{key}={'yes' if payload[key] else 'no'}", file=sys.stderr)
+    return payload
+
+
+def _emit_dereverb_failure_evidence(output_root):
+    """List what a failed run left behind (names only); never deletes anything."""
+    if output_root is None:
+        return
+    try:
+        names = sorted(child.name for child in Path(output_root).iterdir())
+    except Exception:
+        return
+    print(f"dereverb_failure_run_dir={output_root}", file=sys.stderr)
+    print(f"dereverb_failure_run_dir_entries={'|'.join(names) if names else 'none'}", file=sys.stderr)
+    print("dereverb_failure_outputs_preserved_for_inspection=yes", file=sys.stderr)
+
+
+def _run_dereverb_route(args, model_cache_dir, device_preference, write_done, benchmark_sampler):
+    """De-Reverb route: input -> Reverb HQ (local-only MDX-Net) -> dry + reverb."""
+    import traceback
+
+    print(f"De-Reverb route detected: workflow_mode={args.workflow_mode}", file=sys.stderr)
+    print("workflow_mode=dereverb", file=sys.stderr)
+    output_root = None
+    runtime_env: Dict[str, object] = {}
+    resolved_device = str(device_preference or "auto")
+    primary = ""
+    try:
+        model = _resolve_dereverb_model(model_cache_dir)
+        primary = model["primary"]
+        print(f"dereverb_model={primary}", file=sys.stderr)
+        print(f"dereverb_model_cache_dir={model_cache_dir}", file=sys.stderr)
+        print("dereverb_model_loading=local_only_pinned", file=sys.stderr)
+        input_path = str(Path(args.input).resolve())
+        source = _probe_dereverb_source(input_path)
+        engine_output = model["engine_output"]
+        print(
+            "dereverb_source_samplerate=%d dereverb_source_channels=%d dereverb_source_duration=%.6f"
+            % (source["samplerate"], source["channels"], source["duration"]),
+            file=sys.stderr,
+        )
+        print(
+            "dereverb_engine_output_samplerate=%d dereverb_engine_output_channels=%d"
+            % (engine_output["samplerate"], engine_output["channels"]),
+            file=sys.stderr,
+        )
+    except Exception as exc:
+        text = traceback.format_exc()
+        print(f"ERROR: {exc}", file=sys.stderr)
+        print(text, file=sys.stderr, end="" if text.endswith("\n") else "\n")
+        emit_phase("python_error")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(benchmark_sampler, 1)
+
+    # Same device policy as the Normal workflow: an explicitly requested
+    # accelerator that is not available is refused, never silently downgraded.
+    requested_device, resolved_device, preview_text, live_device_ids = _resolve_normal_runtime_device(device_preference)
+    preview_device_id, _sep, preview_device_name = preview_text.partition("|")
+    print(f"normal_workflow_backend_seen_device_request={requested_device}", file=sys.stderr)
+    print(f"normal_workflow_live_device_ids={','.join(live_device_ids)}", file=sys.stderr)
+    print(f"normal_workflow_backend_seen_device_resolved={resolved_device}", file=sys.stderr)
+    print(f"normal_workflow_backend_preview_device={preview_device_id}", file=sys.stderr)
+    print(f"normal_workflow_backend_preview_name={preview_device_name}", file=sys.stderr)
+    backend = _resolve_normal_workflow_backend(resolved_device)
+    print("workflow_source=normal", file=sys.stderr)
+    print("route=dereverb", file=sys.stderr)
+    print("stage=single_stage", file=sys.stderr)
+    print(f"model_name={primary}", file=sys.stderr)
+    print(f"device={resolved_device}", file=sys.stderr)
+    print(f"backend={backend}", file=sys.stderr)
+    if backend == "cpu" or str(resolved_device or "").strip().lower() == "cpu":
+        _emit_cpu_device_identity()
+    if _is_another_device(device_preference, preview_device_id):
+        print("normal_workflow_backend_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
+        print(
+            "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live Stem Split runtime.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        output_root = _fresh_dereverb_output_dir(Path(args.output_dir).resolve())
+        print(f"dereverb_output_dir={output_root}", file=sys.stderr)
+        _configure_mps_runtime_fallback(device_preference, resolved_device)
+        resolved_device = _apply_mps_experimental_policy(device_preference, resolved_device, primary)
+        runtime_env = _emit_runtime_diagnostics(resolved_device)
+        _enable_torch_weights_only_compat(primary, resolved_device)
+
+        emit_phase("model_setup_start")
+        sep = StemSeparator(
+            model=primary,
+            device=resolved_device,
+            local_mdx_models={primary: model["spec"]},
+        )
+        emit_phase("model_setup_end")
+
+        def dereverb_progress(pct, msg):
+            emit_progress(pct, "De-Reverb: %s" % (msg or ""))
+
+        sep.on_progress = dereverb_progress
+        with _working_directory(output_root):
+            emit_phase("separate_start")
+            try:
+                result = sep.separate(input_path, str(output_root), stems=DEREVERB_EXPECTED_STEMS)
+            finally:
+                _emit_normal_runtime_evidence(sep)
+            emit_phase("separate_end")
+
+        emit_phase("stem_write_start")
+        mapped = _extract_dereverb_stems(result, output_root, primary.split(".")[0])
+        final, results = _validate_and_finalize_dereverb_outputs(mapped, output_root, source, engine_output)
+        _write_dereverb_source_metadata(output_root, input_path, source, engine_output, results)
+        emit_phase("stem_write_end")
+
+        print(json.dumps(final))
+        emit_phase("python_done")
+        if write_done:
+            write_done("DONE")
+        return _finish_benchmark_run(benchmark_sampler, 0)
+    except KeyboardInterrupt:
+        print("dereverb_cancelled=yes", file=sys.stderr)
+        print("ERROR: dereverb_cancelled", file=sys.stderr)
+        _emit_dereverb_failure_evidence(output_root)
+        emit_phase("python_cancelled")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(benchmark_sampler, 130)
+    except Exception as exc:
+        traceback_text = traceback.format_exc()
+        failure, model_failure = _classify_final_failure(
+            exc,
+            traceback_text,
+            device_preference,
+            resolved_device,
+            primary,
+            runtime_env,
+        )
+        if model_failure:
+            print(f"STEMWERK_ERROR_CLASS={model_failure['error_class']}", file=sys.stderr)
+            print(f"STEMWERK_ERROR_HINT={model_failure['error_hint']}", file=sys.stderr)
+            print(f"STEMWERK_MODEL_CACHE_HINT={model_failure['model_cache_hint']}", file=sys.stderr)
+            if model_failure.get("model_url"):
+                print(f"STEMWERK_MODEL_URL={model_failure['model_url']}", file=sys.stderr)
+            if model_failure.get("model_path"):
+                print(f"STEMWERK_MODEL_PATH={model_failure['model_path']}", file=sys.stderr)
+        if failure:
+            if failure.get("error_reason"):
+                print(f"error_reason={failure['error_reason']}", file=sys.stderr)
+            if failure.get("error_hint"):
+                print(f"error_hint={failure['error_hint']}", file=sys.stderr)
+            print(failure["marker"], file=sys.stderr)
+            for key, value in failure.get("details", {}).items():
+                if value in (None, ""):
+                    continue
+                print(f"STEMWERK_MPS_CONTEXT {key}={value}", file=sys.stderr)
+                print(f"STEMWERK_DIAG {key}={value}", file=sys.stderr)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        print(traceback_text, file=sys.stderr, end="" if traceback_text.endswith("\n") else "\n")
+        _emit_dereverb_failure_evidence(output_root)
+        emit_phase("python_error")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(benchmark_sampler, 1)
+
+
+def _requests_vocals_hq_asset(*names):
+    requested = {name.strip().casefold().replace("\\", "/").rsplit("/", 1)[-1] for name in names}
+    if VOCALS_HQ_WORKFLOW_MODE in requested:
+        return True
+    if not any("roformer" in name for name in requested):
+        return False
+    model = _load_plus_model_catalog().get_model(VOCALS_HQ_WORKFLOW_MODE)
+    identities = {model["catalog_entry_name"].casefold(), model["display_name"].casefold()}
+    for asset in model["assets"]:
+        filename = Path(asset["file"].casefold())
+        identities.update((filename.name, filename.stem))
+    return bool(requested & identities)
+
+
+def _read_vocals_hq_source(path):
+    import numpy as np
+    import soundfile as sf
+
+    samples, rate = sf.read(str(path), dtype="float32", always_2d=True)
+    frames, channels = samples.shape
+    if frames <= 0 or rate <= 0 or channels not in (1, 2):
+        raise ValueError("vocals_hq_source_invalid:expected nonempty mono or stereo audio")
+    if not np.isfinite(samples).all():
+        raise ValueError("vocals_hq_source_invalid:non-finite samples")
+    metadata = {"path": str(path), "samplerate": rate, "channels": channels, "frames": frames}
+    if rate != VOCALS_HQ_SAMPLE_RATE:
+        from scipy.signal import resample_poly
+
+        divisor = math.gcd(rate, VOCALS_HQ_SAMPLE_RATE)
+        samples = resample_poly(samples, VOCALS_HQ_SAMPLE_RATE // divisor, rate // divisor, axis=0)
+        target_frames = max(1, (frames * VOCALS_HQ_SAMPLE_RATE + rate // 2) // rate)
+        samples = samples[:target_frames]
+    if channels == 1:
+        samples = np.repeat(samples, 2, axis=1)
+    return samples, metadata
+
+
+def _pad_vocals_hq_mix(mix, chunk_frames):
+    import numpy as np
+
+    if len(mix) < chunk_frames:
+        return np.pad(mix, ((0, chunk_frames - len(mix)), (0, 0)))
+    return mix
+
+
+def _write_vocals_hq_outputs(run_dir, separated, frames, padded_frames):
+    import numpy as np
+    import soundfile as sf
+
+    if not isinstance(separated, dict) or set(separated) != set(VOCALS_HQ_STEMS.values()):
+        raise RuntimeError("vocals_hq_output_stems:expected Vocals and Instrumental")
+    output = {key: str(run_dir / f"{key}.wav") for key in VOCALS_HQ_STEMS}
+    for key, label in VOCALS_HQ_STEMS.items():
+        stem = separated[label]
+        if not isinstance(stem, np.ndarray) or stem.shape != (2, padded_frames):
+            raise RuntimeError(f"vocals_hq_output_frames:{key}")
+        with open(output[key], "xb") as handle:
+            sf.write(handle, stem[:, :frames].T, VOCALS_HQ_SAMPLE_RATE, format="WAV", subtype="FLOAT")
+
+    validator = _load_plus_wav_validation()
+    reason = validator.check_output_layout(output, run_dir, tuple(VOCALS_HQ_STEMS))
+    if reason:
+        raise RuntimeError(f"vocals_hq_output_invalid:{reason}")
+    extra = validator.find_unexpected_entries(run_dir, {Path(path).name for path in output.values()})
+    if extra:
+        raise RuntimeError(f"vocals_hq_output_invalid:unexpected_outputs:{','.join(extra)}")
+    for key, path in output.items():
+        result = validator.validate_wav(
+            path, expected_format="WAV", expected_samplerate=VOCALS_HQ_SAMPLE_RATE, expected_channels=2,
+        )
+        if not result.ok:
+            raise RuntimeError(f"vocals_hq_output_invalid:{key}:{result.reason}")
+        if result.frames != frames:
+            raise RuntimeError(f"vocals_hq_output_frames:{key}:{result.frames}_vs_{frames}")
+    return output
+
+
+_PLUS_MODEL_IDS = {"vocals_hq": ("vocals_hq",), "vocal_dereverb": ("vocals_hq", "dereverb")}
+
+
+def _plus_package_version(distribution):
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version(distribution)
+    except PackageNotFoundError:
+        return ""
+
+
+def _plus_cpu_qualified():
+    # B-1f and B-H3 are Linux CPU evidence. Darwin arm64 is qualified separately
+    # in Phase 04 on Apple Silicon M1 8 GB. The Windows runtime ships
+    # audio-separator 0.24.4 and is qualified on that build.
+    if sys.platform == "win32":
+        return _plus_package_version("audio-separator") == "0.24.4"
+    is_supported_platform = sys.platform.startswith("linux") or (
+        sys.platform == "darwin" and platform.machine() in {"arm64", "aarch64"}
+    )
+    return is_supported_platform and _plus_package_version("audio-separator") == "0.23.0"
+
+
+def _plus_directml_qualified():
+    # Qualified on Windows with a Radeon RX 9070; the adapter rule lives in the core.
+    return (
+        sys.platform == "win32"
+        and _plus_package_version("audio-separator") == "0.24.4"
+        and bool(_plus_package_version("torch-directml"))
+    )
+
+
+def _plus_directml_identity(index, name, names=()):
+    """Two equal cards carry their number as well: when one is gone, nothing says which one is left."""
+    count = list(names).count(name)
+    return hashlib.sha256(repr(("directml", index, name) + ((count,) if count > 1 else ())).encode()).hexdigest()
+
+
+def _follow_plus_card(selected, expected, workflow):
+    """(number, identity) of the chosen card now; unchanged when it is not found, so that the check refuses it."""
+    _require_core()
+    if selected.startswith("directml"):
+        names = core_devices.directml_adapters()
+        old = int(selected.partition(":")[2] or 0)
+        for index, name in enumerate(names):
+            if names.count(name) == 1 and _plus_directml_identity(old, name) == expected:
+                return f"directml:{index}", _plus_directml_identity(index, name)
+        return selected, expected
+    now = [row[1] for row in _plus_device_records() if row[0] == workflow and row[4] == expected]
+    return (now[0] if len(now) == 1 else selected), expected
+
+
+def _plus_directml_device_records():
+    if not _plus_directml_qualified():
+        return
+    _require_core()
+    try:
+        names = core_devices.directml_adapters()
+    except ValueError:
+        return
+    for workflow in _PLUS_MODEL_IDS:
+        for index, name in enumerate(names):
+            if not core_devices.directml_capability_error(name):
+                yield workflow, f"directml:{index}", name, "directml", _plus_directml_identity(index, name, names)
+
+
+def _plus_directml_unavailable_records():
+    """GPUs the Plus workflows cannot use, so the screen can say so instead of hiding them."""
+    if not _plus_directml_qualified():
+        return
+    _require_core()
+    try:
+        names = core_devices.directml_adapters()
+    except ValueError:
+        return
+    for workflow in _PLUS_MODEL_IDS:
+        for index, name in enumerate(names):
+            problem = core_devices.directml_capability_problem(name)
+            if problem and re.search(r"\b(radeon|intel)\b", name, re.IGNORECASE):
+                # The suffix tells the screen which reason to show.
+                kind = "directml_unavailable" if problem == "adapter" else f"directml_unavailable_{problem}"
+                yield workflow, f"directml:{index}", name, _plus_directml_identity(index, name, names), kind
+
+
+def _plus_mps_qualified(workflow, torch):
+    return (
+        workflow in {"vocals_hq", "vocal_dereverb"}
+        and sys.platform == "darwin"
+        and platform.machine() in {"arm64", "aarch64"}
+        and bool(
+            getattr(getattr(torch, "backends", None), "mps", None)
+            and torch.backends.mps.is_built()
+            and torch.backends.mps.is_available()
+        )
+        and _plus_package_version("audio-separator") == "0.23.0"
+    )
+
+
+def _plus_rocm_qualified(workflow, torch):
+    # B-G3 and B-G4 qualified both Plus routes on this HIP build.
+    return (
+        workflow in {"vocals_hq", "vocal_dereverb"}
+        and sys.platform.startswith("linux")
+        and getattr(torch, "__version__", "") == "2.10.0+rocm7.0"
+        and getattr(torch.version, "hip", "") == "7.0.51831"
+        and _plus_package_version("audio-separator") == "0.23.0"
+    )
+
+
+def _plus_adapter_identity(props):
+    uuid = getattr(props, "uuid", None)
+    pci = tuple(getattr(props, key, None) for key in ("pci_domain_id", "pci_bus_id", "pci_device_id"))
+    if not uuid and None in pci:
+        return ""
+    return hashlib.sha256(repr((str(uuid), pci, props.name, props.gcnArchName)).encode()).hexdigest()
+
+
+# Each platform and workflow requires independent acceptance. Entries are
+# (adapter name, compute capability) on the pinned CUDA runtime. B-P1b Linux
+# qualified the RTX 3060 Laptop GPU (6 GiB) on native Linux: SHORT and full-track
+# runs of both workflows on PyTorch 2.10.0+cu128 with audio-separator 0.23.0.
+# Windows has no list: any NVIDIA card with enough memory runs them, see _plus_cuda_accepts.
+_PLUS_RTX_3060_LAPTOP = ("NVIDIA GeForce RTX 3060 Laptop GPU", "8.6")
+_PLUS_CUDA_QUALIFIED = {
+    "linux": {"vocals_hq": {_PLUS_RTX_3060_LAPTOP}, "vocal_dereverb": {_PLUS_RTX_3060_LAPTOP}},
+}
+
+
+def _plus_cuda_accepts(workflow, adapter):
+    if _plus_cuda_platform() == "win32":
+        return core_devices.cuda_plus_memory_ok(adapter["vram_bytes"])
+    qualified = _PLUS_CUDA_QUALIFIED.get(_plus_cuda_platform(), {})
+    return (adapter["name"], adapter["compute_capability"]) in qualified.get(workflow, ())
+
+
+def _require_plus_cuda_package():
+    _require_core()
+    required = core_devices.plus_cuda_runtime()[1]
+    if _plus_package_version("audio-separator") != required:
+        raise ValueError(f"the Plus CUDA route requires audio-separator {required}")
+
+
+def _plus_cuda_platform():
+    # WSL reports "linux" but runs the Windows NVIDIA driver; it has no CUDA acceptance.
+    if sys.platform == "linux" and "microsoft" in platform.release().lower():
+        return "wsl"
+    return sys.platform
+
+
+def _plus_cuda_candidates():
+    _require_plus_cuda_package()
+    return core_devices.discover_cuda_devices()
+
+
+def _plus_cuda_device_records():
+    if _plus_cuda_platform() not in {"linux", "win32"}:
+        return
+    try:
+        adapters = _plus_cuda_candidates()
+    except ValueError:
+        return
+    for workflow in _PLUS_MODEL_IDS:
+        for adapter in adapters:
+            if _plus_cuda_accepts(workflow, adapter):
+                yield workflow, adapter["device"], adapter["name"], "cuda", adapter["identity"]
+
+
+def _plus_device_records():
+    """Advertise only workflow-qualified choices in the live runtime."""
+    if _plus_cpu_qualified():
+        for workflow in _PLUS_MODEL_IDS:
+            yield workflow, "cpu", "CPU", "cpu", "cpu"
+    yield from _plus_cuda_device_records()
+    yield from _plus_directml_device_records()
+    if sys.platform == "darwin" and platform.machine() in {"arm64", "aarch64"}:
+        try:
+            import torch
+        except Exception:
+            return
+        for workflow in _PLUS_MODEL_IDS:
+            if _plus_mps_qualified(workflow, torch):
+                yield workflow, "mps", "Apple MPS", "mps", "mps"
+        return
+    if not sys.platform.startswith("linux"):
+        return
+    _require_core()
+    if core_devices.has_rocm_gfx_override():
+        return
+    try:
+        torch, adapters, arches = core_devices.discover_hip_devices()
+    except ValueError:
+        return
+    for workflow in _PLUS_MODEL_IDS:
+        if _plus_rocm_qualified(workflow, torch):
+            for index, props in enumerate(adapters):
+                if not core_devices.rx9070_capability_error(props, arches) and (identity := _plus_adapter_identity(props)):
+                    yield workflow, f"cuda:{index}", props.name, "rocm", identity
+
+
+def _run_plus_preflight(args):
+    """Verify the launcher selection and catalog pins before rendering audio."""
+    _disable_onnxruntime_telemetry()
+    workflow = args.plus_preflight
+    if not args.expected_workflow_adapter:
+        print("DEVICE:missing_adapter_identity")
+        return 2
+    try:
+        _resolve_plus_device(args.device, args.skip_devices, workflow, args.expected_workflow_adapter, report=False)
+    except ValueError as exc:
+        print(f"DEVICE:{exc}")
+        return 2
+
+    required = ["torch", "audio_separator", "numpy", "scipy", "soundfile", "ml_collections"]
+    if workflow == "vocal_dereverb":
+        required.extend(("onnx2torch", "onnx", "onnxruntime"))
+    missing = [name for name in required if importlib.util.find_spec(name) is None]
+    if missing:
+        print("RUNTIME:missing Python modules: " + ", ".join(missing))
+        return 2
+
+    try:
+        catalog = _load_plus_model_catalog()
+        provision = _load_internal_module("stemwerk_model_provision_runtime", "stemwerk_model_provision.py")
+        cache = _default_model_cache_dir()
+        problems = []
+        for model_id in _PLUS_MODEL_IDS[workflow]:
+            model = catalog.get_model(model_id)
+            if not model:
+                raise ValueError(f"model missing from the local catalog: {model_id}")
+            for asset in model["assets"]:
+                path = cache / asset["file"]
+                state = "symlink" if path.is_symlink() else provision.verify_file(
+                    catalog, model, asset, str(path),
+                )["state"]
+                if state != "ok":
+                    problems.append(f"{asset['file']}: {state}")
+        if problems:
+            print("MODEL:" + "\n".join(problems))
+            return 2
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        print(f"MODEL:{exc}")
+        return 2
+
+    print("STEMWERK_PLUS_READY")
+    return 0
+
+
+def _select_plus_auto_record(workflow, skip_devices=""):
+    """Select the best qualified device for a Plus workflow when Auto is requested."""
+    skipped = set(_split_list(str(skip_devices or "").lower()))
+    if "mps" not in skipped and sys.platform == "darwin" and platform.machine() in {"arm64", "aarch64"}:
+        try:
+            import torch
+            if _plus_mps_qualified(workflow, torch):
+                return "mps", "mps", "Apple MPS", "", "apple_silicon_mps"
+        except Exception:
+            pass
+    records = [row for row in _plus_device_records() if row[0] == workflow]
+    available = [row for row in records if row[1].lower() not in skipped]
+    gpu_records = [row for row in available if row[3] in ("rocm", "cuda", "directml")]
+    if gpu_records:
+        if sys.platform.startswith("linux") and len(gpu_records) > 1:
+            preferred = _prefer_linux_amd_device(
+                [{"id": row[1], "name": row[2], "type": row[3]} for row in gpu_records],
+                skipped,
+            )
+            if preferred:
+                chosen = next((row for row in gpu_records if row[1] == preferred.get("id")), gpu_records[0])
+                return chosen[1], chosen[3], chosen[2], chosen[4], f"qualified_{chosen[3]}_preferred"
+        chosen = gpu_records[0]
+        return chosen[1], chosen[3], chosen[2], chosen[4], f"qualified_{chosen[3]}_available"
+    cpu_records = [row for row in available if row[3] == "cpu"]
+    if cpu_records:
+        had_gpu = any(row[3] in ("rocm", "cuda", "directml") for row in records)
+        reason = "all_qualified_gpus_skipped" if had_gpu else "no_qualified_gpu_available"
+        chosen = cpu_records[0]
+        return chosen[1], chosen[3], chosen[2], chosen[4], reason
+    raise ValueError(f"{workflow}_device_unsupported:no qualified device available for Auto")
+
+
+def _resolve_plus_device(device, skip_devices, workflow, expected_adapter="", *, report=True):
+    requested = device.strip().lower()
+    error = f"{workflow}_device_unsupported"
+    if requested == "auto":
+        selected, auto_backend, _auto_name, _auto_identity, auto_reason = _select_plus_auto_record(
+            workflow, skip_devices
+        )
+        if expected_adapter and expected_adapter != "cpu" and selected == "cpu":
+            raise ValueError(f"{workflow}_device_unavailable:the visible adapter changed since selection")
+        if report:
+            print(f"plus_auto_selected={selected}", file=sys.stderr)
+            print(f"plus_auto_backend={auto_backend}", file=sys.stderr)
+            print(f"plus_auto_reason={auto_reason}", file=sys.stderr)
+    else:
+        selected = requested
+    if selected in _split_list(skip_devices.lower()):
+        raise ValueError(f"{error}:{selected} is excluded by --skip-devices")
+    if selected == "cpu":
+        if requested != "auto" and expected_adapter and (expected_adapter != "cpu" or not _plus_cpu_qualified()):
+            raise ValueError(f"{error}:CPU is not qualified for this runtime")
+        if not _plus_cpu_qualified():
+            raise ValueError(f"{error}:CPU is not qualified for this runtime")
+        if report:
+            print("runtime_selected=cpu", file=sys.stderr)
+            print("backend_runtime=cpu", file=sys.stderr)
+            print("selected_device=cpu", file=sys.stderr)
+            print("selected_device_name=CPU", file=sys.stderr)
+            _emit_cpu_device_identity()
+        return selected, "cpu"
+
+    if selected == "mps":
+        if not (sys.platform == "darwin" and platform.machine() in {"arm64", "aarch64"}):
+            raise ValueError(f"{error}:MPS is only supported on Apple Silicon macOS")
+        try:
+            import torch
+        except Exception as exc:
+            raise ValueError(f"{workflow}_device_unavailable:torch import failed: {exc}") from exc
+        if not _plus_mps_qualified(workflow, torch):
+            raise ValueError(f"{workflow}_device_unavailable:Apple MPS is not available for {workflow}")
+        if report:
+            print("runtime_selected=mps", file=sys.stderr)
+            print("backend_runtime=mps", file=sys.stderr)
+            print("selected_device=mps", file=sys.stderr)
+            print("selected_device_name=Apple MPS", file=sys.stderr)
+        return "mps", "mps"
+
+    _prefer_vendored_stemwerk_core()
+    from stemwerk_core.devices import (
+        CudaDeviceUnavailable, RocmDeviceUnavailable, bind_cuda_device, bind_rocm_device, is_nvidia_cuda_build,
+    )
+
+    if expected_adapter and requested != "auto":
+        try:
+            selected, expected_adapter = _follow_plus_card(selected, expected_adapter, workflow)
+        except ValueError:
+            pass  # the checks below name the problem
+
+    if sys.platform == "win32" and selected.startswith("directml"):
+        if not _plus_directml_qualified():
+            raise ValueError(f"{error}:the Plus DirectML route requires audio-separator 0.24.4 and torch-directml")
+        from stemwerk_core.devices import DirectmlDeviceUnavailable, bind_directml_plus_device
+
+        try:
+            _bound, name = bind_directml_plus_device(selected)
+        except DirectmlDeviceUnavailable as exc:
+            raise ValueError(f"{workflow}_device_unavailable:{exc}") from exc
+        except ValueError as exc:
+            raise ValueError(f"{error}:{exc}") from exc
+        index = int(selected.partition(":")[2] or 0)
+        if expected_adapter and expected_adapter != _plus_directml_identity(index, name, core_devices.directml_adapters()):
+            raise ValueError(f"{workflow}_device_unavailable:the visible adapter changed since selection")
+        selected = f"directml:{index}"
+        if report:
+            print("runtime_selected=directml", file=sys.stderr)
+            print("backend_runtime=directml", file=sys.stderr)
+            print(f"selected_device={selected}", file=sys.stderr)
+            print(f"selected_device_name={name}", file=sys.stderr)
+        return selected, "directml"
+
+    if sys.platform == "win32" or is_nvidia_cuda_build():
+        try:
+            _require_plus_cuda_package()
+            if not _default_model_cache_dir().is_absolute():
+                raise ValueError("AUDIO_SEPARATOR_MODEL_DIR must be absolute for the Plus CUDA route")
+            bound, adapter = bind_cuda_device(selected, expected_adapter)
+        except CudaDeviceUnavailable as exc:
+            raise ValueError(f"{workflow}_device_unavailable:{exc}") from exc
+        except ValueError as exc:
+            raise ValueError(f"{error}:{exc}") from exc
+        if report:
+            print("plus_cuda_adapter=" + json.dumps(adapter), file=sys.stderr)
+            print("runtime_selected=cuda", file=sys.stderr)
+            print("backend_runtime=cuda", file=sys.stderr)
+            print(f"selected_device={bound}", file=sys.stderr)
+            print(f"selected_device_name={adapter['name']}", file=sys.stderr)
+        return str(bound), "cuda"
+
+    try:
+        bound, adapters = bind_rocm_device(selected)
+    except RocmDeviceUnavailable as exc:
+        raise ValueError(f"{workflow}_device_unavailable:{exc}") from exc
+    except ValueError as exc:
+        raise ValueError(f"{error}:{exc}; select CPU or a visible RX 9070 via cuda:N") from exc
+    if expected_adapter:
+        import torch
+
+        props = adapters[int(selected.split(":")[1])]
+        if not _plus_rocm_qualified(workflow, torch):
+            raise ValueError(f"{error}:the runtime is not qualified for {workflow}")
+        if expected_adapter != _plus_adapter_identity(props):
+            raise ValueError(f"{workflow}_device_unavailable:the visible adapter changed since selection")
+    if report:
+        print("plus_rocm_visible_adapters=" + json.dumps([
+            {
+                "device": f"cuda:{index}",
+                "name": props.name,
+                "arch": getattr(props, "gcnArchName", ""),
+                "vram_bytes": props.total_memory,
+                "pci_domain": getattr(props, "pci_domain_id", None),
+                "pci_bus": getattr(props, "pci_bus_id", None),
+                "pci_device": getattr(props, "pci_device_id", None),
+            }
+            for index, props in enumerate(adapters)
+        ]), file=sys.stderr)
+        print("runtime_selected=rocm", file=sys.stderr)
+        print("backend_runtime=rocm", file=sys.stderr)
+        print(f"selected_device={bound}", file=sys.stderr)
+        print(f"selected_device_name={adapters[int(selected.split(':')[1])].name}", file=sys.stderr)
+    return str(bound), "rocm"
+
+
+def _is_plus_gpu_oom(device, exc):
+    if device == "cpu":
+        return False
+    oom_type = getattr(getattr(sys.modules.get("torch"), "cuda", None), "OutOfMemoryError", ())
+    while exc is not None:
+        detail = str(exc).lower()
+        if isinstance(exc, oom_type) or any(text in detail for text in (
+            "hiperroroutofmemory", "hip out of memory", "hip error: out of memory", "cuda out of memory",
+            "not enough memory resources", "could not allocate tensor",
+        )):
+            return True
+        exc = exc.__cause__
+    return False
+
+
+def _start_plus_gpu_stage(device):
+    import torch
+
+    if device == "mps" or device.startswith("directml"):
+        return
+    torch.cuda.reset_peak_memory_stats(device)
+
+
+def _release_plus_gpu_stage(device, stage, backend):
+    """Release unused allocations from this worker after the model is dropped."""
+    import torch
+
+    if device.startswith("directml"):
+        # torch-directml exposes no allocator counters; dropping the model frees it.
+        gc.collect()
+        print(f"{stage}_{backend}_memory device={device} allocator=unreported", file=sys.stderr)
+        return
+
+    if device == "mps":
+        if hasattr(torch, "mps"):
+            torch.mps.synchronize()
+            gc.collect()
+            torch.mps.empty_cache()
+            cur = torch.mps.current_allocated_memory() if hasattr(torch.mps, "current_allocated_memory") else 0
+            drv = torch.mps.driver_allocated_memory() if hasattr(torch.mps, "driver_allocated_memory") else 0
+            print(
+                f"{stage}_{backend}_memory device={device} "
+                f"current_allocated_bytes={cur} "
+                f"driver_allocated_bytes={drv}",
+                file=sys.stderr,
+            )
+        else:
+            gc.collect()
+        return
+
+    torch.cuda.synchronize(device)
+    gc.collect()
+    with torch.cuda.device(device):
+        torch.cuda.empty_cache()
+    print(
+        f"{stage}_{backend}_memory device={device} "
+        f"peak_allocated_bytes={torch.cuda.max_memory_allocated(device)} "
+        f"peak_reserved_bytes={torch.cuda.max_memory_reserved(device)} "
+        f"allocated_after_release_bytes={torch.cuda.memory_allocated(device)} "
+        f"reserved_after_release_bytes={torch.cuda.memory_reserved(device)}",
+        file=sys.stderr,
+    )
+
+
+@contextmanager
+def _foxjoy_cuda_fp32_convolutions(backend):
+    """Run NVIDIA FoxJoy with full-FP32 cuDNN convolutions, then restore the caller's policy.
+
+    PyTorch allows TF32 for cuDNN convolutions by default. On Ampere and newer
+    GPUs that moved FoxJoy ~3.4e-5 away from CPU and ROCm on identical input.
+    Only CUDA FoxJoy changes; ViperX, ROCm and CPU keep their precision.
+    """
+    if backend != "cuda":
+        print(f"foxjoy_cudnn_precision=unchanged backend={backend}", file=sys.stderr)
+        yield
+        return
+    import torch
+
+    if getattr(torch, "__version__", "") == core_devices.PLUS_CUDA_RUNTIMES["win32"][0]:
+        # This older PyTorch has one switch for all cuDNN operators.
+        cudnn = torch.backends.cudnn
+        previous = cudnn.allow_tf32
+        try:
+            cudnn.allow_tf32 = False
+            if cudnn.allow_tf32:
+                raise RuntimeError("vocal_dereverb_cuda_precision_not_applied")
+            print("foxjoy_cudnn_precision=ieee backend=cuda cudnn_allow_tf32=false", file=sys.stderr)
+            yield
+        finally:
+            cudnn.allow_tf32 = previous
+            print(f"foxjoy_cudnn_precision_restored cudnn_allow_tf32={str(previous).lower()}", file=sys.stderr)
+        return
+
+    try:
+        cudnn = torch.backends.cudnn
+        # The legacy getter raises when conv and RNN were set inconsistently; refuse to guess.
+        previous = (cudnn.allow_tf32, cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision)
+    except (AttributeError, RuntimeError) as exc:
+        raise RuntimeError(f"vocal_dereverb_cuda_precision_unavailable:{exc}") from exc
+    try:
+        # The legacy switch keeps allow_tf32 readable; explicit "ieee" does not inherit a TF32 parent.
+        cudnn.allow_tf32 = False
+        cudnn.conv.fp32_precision = "ieee"
+        cudnn.rnn.fp32_precision = "ieee"
+        if (cudnn.allow_tf32, cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision) != (False, "ieee", "ieee"):
+            raise RuntimeError("vocal_dereverb_cuda_precision_not_applied")
+        print("foxjoy_cudnn_precision=ieee backend=cuda cudnn_allow_tf32=false", file=sys.stderr)
+        yield
+    finally:
+        cudnn.allow_tf32 = previous[0]
+        cudnn.conv.fp32_precision = previous[1]
+        cudnn.rnn.fp32_precision = previous[2]
+        print(
+            f"foxjoy_cudnn_precision_restored cudnn_allow_tf32={str(previous[0]).lower()} "
+            f"conv={previous[1]} rnn={previous[2]}",
+            file=sys.stderr,
+        )
+
+
+class _ViperXChunkLog:
+    """Mirror MDXC's existing CPU tqdm writes and observe completed windows."""
+
+    _counter = re.compile(r"^\s*\d{1,3}%\|[^|]*\|\s*(\d+)/(\d+)\s*\[")
+
+    def __init__(self, stream, completed):
+        self._stream = stream
+        self._completed = completed
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def write(self, text):
+        written = self._stream.write(text)
+        if match := self._counter.match(text):
+            self._completed(int(match[1]), int(match[2]))
+        return written
+
+
+@contextlib.contextmanager
+def _report_directml_selfcheck(stage, percent):
+    """Say that the CPU is checking the graphics card while the first block is compared."""
+    separator = sys.modules.get("stemwerk_core.separator")
+    if separator is None:
+        yield
+        return
+    separator.directml_selfcheck_listener = lambda _label: emit_progress(
+        percent(), f"{stage}: checking the graphics card with the processor")
+    try:
+        yield
+    finally:
+        separator.directml_selfcheck_listener = None
+
+
+def _demix_viperx_with_progress(engine, mix, device, stage, ceiling):
+    from contextlib import redirect_stderr
+
+    last_percent = 15
+    last_count = 0
+
+    def completed(count, total):
+        nonlocal last_percent, last_count
+        if not 0 < count <= total:
+            return
+        percent = 15 + (ceiling - 15) * count // total
+        if count > last_count or percent > last_percent:
+            emit_progress(percent, f"{stage}: ViperX chunks {count}/{total}")
+            last_count = count
+            last_percent = max(last_percent, percent)
+
+    if device == "cpu":
+        with redirect_stderr(_ViperXChunkLog(sys.stderr, completed)):
+            return engine.demix(mix)
+    engine.chunk_progress = completed
+    try:
+        with _report_directml_selfcheck(stage, lambda: last_percent):
+            return engine.demix(mix)
+    finally:
+        engine.chunk_progress = None
+
+
+def _verify_plus_loader_assets(cache_dir: Path, logical_id: str, reason_prefix: str = "") -> Dict[str, Any]:
+    """Verify a Plus route's declared loader read-set before the stage creates a workspace.
+
+    L6 is existence and size, no re-hash: the loader's own L3 verification still hashes the bytes when it
+    loads them. The declaration is the merged registry's, so a descriptor the loader reads (the YAML next to
+    the weights) is checked here too, and a missing or short one rejects the request before the directory the
+    stage would work in exists. Never downloads, writes, repairs or substitutes. ``reason_prefix`` lets a
+    caller keep the reason family its loader already reports for the same condition, so moving the check
+    earlier does not rename an existing failure.
+    """
+    catalog = _load_plus_model_catalog()
+    model = catalog.get_model(logical_id)
+    if not model:
+        raise RuntimeError(f"{logical_id}_model_unresolved")
+    prefix = reason_prefix or f"{logical_id}_model"
+    assets = model.get("assets")
+    if not isinstance(assets, list) or not assets:
+        raise RuntimeError(f"{prefix}_invalid:missing_assets")
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise RuntimeError(f"{prefix}_invalid:malformed_asset_entry")
+        filename = asset.get("file")
+        if not isinstance(filename, str) or not filename.strip():
+            raise RuntimeError(f"{prefix}_invalid:missing_asset_filename")
+        target = Path(cache_dir) / filename
+        if not target.exists():
+            raise RuntimeError(f"{prefix}_missing:{filename}")
+        declared_size = asset.get("size")
+        if not isinstance(declared_size, int) or isinstance(declared_size, bool) or declared_size <= 0:
+            raise RuntimeError(f"{prefix}_invalid:{filename}:invalid_declared_size")
+        if target.stat().st_size != declared_size:
+            raise RuntimeError(f"{prefix}_invalid:{filename}")
+    return model
+
+
+def _approve_plus_outputs(workflow, output_root, input_path):
+    """Check the published files here, so REAPER need not start Python twice more to do it.
+
+    Never a reason to fail the run: without the answer REAPER checks the files itself and reports what
+    is wrong with them.
+    """
+    try:
+        sys.stdout.flush()
+        output_root = Path(output_root).resolve()
+        # A queued job runs in a folder named after it, and only then is its context part of the check.
+        job_id = os.environ.get("STEMWERK_JOB_ID", "")
+        _load_plus_wav_validation().publish_worker_approval(
+            workflow, output_root, output_root / "stdout.txt", Path(input_path).resolve(),
+            os.environ.get("STEMWERK_RUN_ID", ""), job_id if job_id == output_root.name else None,
+        )
+    except Exception as exc:
+        print(f"plus_worker_validation_skipped={type(exc).__name__}: {' '.join(str(exc).split())[:200]}",
+              file=sys.stderr)
+
+
+def _run_vocals_hq_route(args):
+    """CLI backend contract for Vocals HQ. Publish one JSON result on success."""
+    _disable_onnxruntime_telemetry()
+    write_done = None
+    sampler = None
+    stage = "vocals_hq_setup_failed"
+    device = "cpu"
+    try:
+        output_root = Path(args.output_dir).resolve()
+        output_root.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="vocals_hq_", dir=output_root))
+        write_done = _setup_reaper_io(str(output_root))
+        _write_worker_context(str(output_root))
+        emit_phase("python_start")
+        print("workflow_mode=vocals_hq", file=sys.stderr)
+        print("route=vocals_hq", file=sys.stderr)
+        print(f"vocals_hq_run_dir={run_dir}", file=sys.stderr)
+
+        device, backend = _resolve_plus_device(
+            args.device, args.skip_devices, VOCALS_HQ_WORKFLOW_MODE, args.expected_workflow_adapter,
+        )
+        gpu_options = {"cuda_adapter": args.expected_workflow_adapter} if backend == "cuda" else {}
+        print(f"device={device}", file=sys.stderr)
+        if _benchmark_resource_sampling_requested():
+            sampler = BenchmarkResourceSampler(run_dir)
+            sampler.start()
+
+        stage = "vocals_hq_source_invalid"
+        mix, source = _read_vocals_hq_source(Path(args.input).resolve())
+        stage = "vocals_hq_model_load_failed"
+        os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = "no"
+        catalog = _load_plus_model_catalog()
+        _prefer_vendored_stemwerk_core()
+        from stemwerk_core.separator import load_local_roformer
+
+        if device != "cpu":
+            _start_plus_gpu_stage(device)
+        emit_progress(5, "Vocals HQ: verifying and loading the local model")
+        emit_phase("model_setup_start")
+        cache_dir = _default_model_cache_dir()
+        model = catalog.get_model(VOCALS_HQ_WORKFLOW_MODE)
+        engine, chunk_frames = load_local_roformer(cache_dir, model["assets"], device=device, **gpu_options)
+        print("vocals_hq_model_loading=local_only_pinned", file=sys.stderr)
+        if device != "cpu":
+            print(f"vocals_hq_sdpa_backend={'directml' if backend == 'directml' else getattr(engine, 'attention', 'math')}", file=sys.stderr)
+        emit_phase("model_setup_end")
+
+        stage = "vocals_hq_separation_failed"
+        frames = len(mix)
+        mix = _pad_vocals_hq_mix(mix, chunk_frames)
+        emit_progress(15, f"Vocals HQ: separating vocals and instrumental on {device.upper()}")
+        emit_phase("separate_start")
+        separated = _demix_viperx_with_progress(engine, mix.T, device, "Vocals HQ", 94)
+        emit_phase("separate_end")
+
+        stage = "vocals_hq_output_invalid"
+        emit_phase("stem_write_start")
+        output_stage = run_dir
+        if device != "cpu":
+            output_stage = run_dir / ".outputs_pending"
+            output_stage.mkdir()
+        final = _write_vocals_hq_outputs(output_stage, separated, frames, len(mix))
+        del engine, separated
+        if device != "cpu":
+            _release_plus_gpu_stage(device, "vocals_hq", backend)
+        with (run_dir / VOCALS_HQ_METADATA).open("x", encoding="utf-8") as handle:
+            json.dump({
+                "schema": 1,
+                "run_id": os.environ.get("STEMWERK_RUN_ID", ""),
+                "job_id": os.environ.get("STEMWERK_JOB_ID", ""),
+                "source": source,
+                "engine_output": {
+                    "format": "WAV", "subtype": "FLOAT", "samplerate": VOCALS_HQ_SAMPLE_RATE,
+                    "channels": 2, "frames": frames,
+                },
+                "padded_frames": len(mix) - frames,
+            }, handle, indent=2)
+        if device != "cpu":
+            published = run_dir / "outputs"
+            final = {key: str(published / Path(path).name) for key, path in final.items()}
+            output_stage.rename(published)
+        emit_phase("stem_write_end")
+    except KeyboardInterrupt:
+        print(f"STEMWERK_ERROR_STAGE={stage}", file=sys.stderr)
+        print("STEMWERK_ERROR_CLASS=vocals_hq_cancelled", file=sys.stderr)
+        emit_phase("python_cancelled")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(sampler, 130)
+    except Exception as exc:
+        detail = " ".join(str(exc).split())[:500]
+        reason = detail.partition(":")[0]
+        if _is_plus_gpu_oom(device, exc):
+            reason = "vocals_hq_gpu_out_of_memory"
+        elif isinstance(exc, MemoryError) or any(
+            phrase in detail.lower() for phrase in ("out of memory", "can't allocate memory")
+        ):
+            reason = "vocals_hq_out_of_memory"
+        elif not re.fullmatch(r"(vocals_hq|local_roformer)_[a-z_]+", reason):
+            reason = stage
+        print(f"STEMWERK_ERROR_STAGE={stage}", file=sys.stderr)
+        print(f"STEMWERK_ERROR_CLASS={reason}", file=sys.stderr)
+        print(f"ERROR: {detail or type(exc).__name__}", file=sys.stderr)
+        emit_phase("python_error")
+        if write_done:
+            write_done("ERROR")
+        return _finish_benchmark_run(sampler, 2 if reason in {
+            "vocals_hq_device_unsupported", "vocals_hq_device_unavailable",
+        } else 1)
+
+    emit_progress(100, "Vocals HQ: outputs validated")
+    print(json.dumps(final))
+    _approve_plus_outputs(VOCALS_HQ_WORKFLOW_MODE, output_root, args.input)
+    emit_phase("python_done")
+    if write_done:
+        write_done("DONE")
+    return _finish_benchmark_run(sampler, 0)
+
+
+VOCAL_DEREVERB_STEMS = ("dry_vocal", "vocal_reverb", "instrumental")
+VOCAL_DEREVERB_METADATA = "vocal_dereverb_source_metadata.json"
+
+
+def _verify_vocal_dereverb_foxjoy(cache_dir):
+    model = _resolve_dereverb_model(cache_dir)
+    # The core loader rejects symlinks. Catch the same condition in preflight.
+    if (cache_dir / model["primary"]).is_symlink():
+        raise RuntimeError(f"dereverb_model_invalid:symlink:{model['primary']}")
+    return model
+
+
+def _run_vocal_dereverb_foxjoy(vocals, stage_dir, model, device, **gpu_options):
+    primary = model["primary"]
+    sep = StemSeparator(
+        model=primary, device=device, local_mdx_models={primary: model["spec"]}, preserve_local_mdx_gain=True,
+        **gpu_options,
+    )
+    stage = "Stage 2/2 - De-Reverb"
+    last_percent = 56
+    last_count = 0
+
+    def on_phase(phase):
+        if phase == "model_setup_start":
+            emit_progress(52, f"{stage}: loading FoxJoy model")
+        elif phase == "separate_start":
+            emit_progress(56, f"{stage}: processing FoxJoy audio")
+
+    def on_chunk(count, total):
+        nonlocal last_percent, last_count
+        if not 0 < count <= total:
+            return
+        percent = 56 + 38 * count // total
+        if count > last_count or percent > last_percent:
+            emit_progress(percent, f"{stage}: FoxJoy chunks {count}/{total}")
+            last_count = count
+            last_percent = max(last_percent, percent)
+
+    # The generic on_progress callback reports time-based estimates. The Plus
+    # route uses actual phase boundaries and completed local MDX windows.
+    sep.on_phase = on_phase
+    sep.on_local_mdx_chunk = on_chunk
+    try:
+        with _working_directory(stage_dir), _report_directml_selfcheck(stage, lambda: last_percent):
+            result = sep.separate(vocals, str(stage_dir), stems=DEREVERB_EXPECTED_STEMS)
+    finally:
+        _emit_normal_runtime_evidence(sep)
+        evidence = getattr(sep, "runtime_evidence", None)
+        if isinstance(evidence, dict) and evidence:
+            s2_rt = str(evidence.get("runtime_selected") or evidence.get("backend_runtime") or "").strip()
+            s2_dev = str(evidence.get("selected_device") or "").strip()
+            s2_name = str(evidence.get("selected_device_name") or "").strip()
+            if s2_rt:
+                print(f"vocal_dereverb_stage2_runtime={s2_rt}", file=sys.stderr)
+            if s2_dev:
+                print(f"vocal_dereverb_stage2_device={s2_dev}", file=sys.stderr)
+            if s2_name and s2_name.lower() != "unknown":
+                print(f"vocal_dereverb_stage2_device_name={s2_name}", file=sys.stderr)
+            if s2_rt.lower() == "cpu":
+                _emit_cpu_device_identity()
+
+    if result.device_used != device:
+        raise RuntimeError(f"vocal_dereverb_unexpected_device:{device}:{result.device_used}")
+    stems = _extract_dereverb_stems(result, stage_dir, primary.split(".")[0])
+    emit_progress(98, f"{stage}: validating FoxJoy outputs")
+    return stems
+
+
+def _has_vocal_signal(path):
+    import numpy as np
+    import soundfile as sf
+
+    with sf.SoundFile(path) as source:
+        return any(np.any(block) for block in source.blocks(blocksize=65536, dtype="float32"))
+
+
+def _write_silent_vocal_dereverb_outputs(stage_dir, frames):
+    import numpy as np
+    import soundfile as sf
+
+    silence = np.zeros((min(frames, 65536), 2), dtype=np.float32)
+    stems = {key: str(stage_dir / f"{key}.wav") for key in DEREVERB_EXPECTED_STEMS}
+    for path in stems.values():
+        with open(path, "xb") as handle, sf.SoundFile(
+            handle, mode="w", samplerate=VOCALS_HQ_SAMPLE_RATE, channels=2, format="WAV", subtype="FLOAT",
+        ) as output:
+            for start in range(0, frames, len(silence)):
+                output.write(silence[:frames - start])
+    return stems
+
+
+def _validate_vocal_dereverb_reconstruction(vocals, stems):
+    import numpy as np
+    import soundfile as sf
+
+    peak, error = 0.0, 0.0
+    with (
+        sf.SoundFile(vocals) as source,
+        sf.SoundFile(stems["dry"]) as dry,
+        sf.SoundFile(stems["reverb"]) as reverb,
+    ):
+        for block in source.blocks(blocksize=65536, dtype="float64", always_2d=True):
+            summed = dry.read(len(block), dtype="float64", always_2d=True)
+            summed += reverb.read(len(block), dtype="float64", always_2d=True)
+            peak = max(peak, float(np.max(np.abs(block))))
+            error = max(error, float(np.max(np.abs(summed - block))))
+    precision = np.finfo(np.float32)
+    tolerance = max(8 * float(precision.eps) * peak, float(precision.smallest_subnormal)) if peak else 0.0
+    if error > tolerance:
+        raise RuntimeError(f"vocal_dereverb_reconstruction_failed:{error:.9g}_vs_{tolerance:.9g}")
+    print(f"vocal_dereverb_reconstruction_max_abs={error:.9g} tolerance={tolerance:.9g}", file=sys.stderr)
+
+
+def _prepare_vocal_dereverb_outputs(stage_dir, stems, frames):
+    import soundfile as sf
+
+    pending = stage_dir / ".outputs_pending"
+    pending.mkdir()
+    paths = {key: str(pending / f"{key}.wav") for key in VOCAL_DEREVERB_STEMS}
+    for key, path in paths.items():
+        Path(stems[key]).rename(path)
+
+    validator = _load_plus_wav_validation()
+    reason = validator.check_output_layout(paths, pending, VOCAL_DEREVERB_STEMS)
+    if reason:
+        raise RuntimeError(f"vocal_dereverb_output_invalid:{reason}")
+    expected_names = {Path(path).name for path in paths.values()}
+    if {path.name for path in pending.iterdir()} != expected_names:
+        raise RuntimeError("vocal_dereverb_output_invalid:unexpected_outputs")
+    for key, path in paths.items():
+        result = validator.validate_wav(
+            path, expected_format="WAV", expected_samplerate=VOCALS_HQ_SAMPLE_RATE, expected_channels=2,
+        )
+        if not result.ok:
+            raise RuntimeError(f"vocal_dereverb_output_invalid:{key}:{result.reason}")
+        if result.frames != frames:
+            raise RuntimeError(f"vocal_dereverb_output_frames:{key}:{result.frames}_vs_{frames}")
+        if sf.info(path).subtype != "FLOAT":
+            raise RuntimeError(f"vocal_dereverb_output_invalid:{key}:expected_float32_wav")
+    return pending
+
+
+def _run_vocal_dereverb_route(args):
+    """Separate the mix, then de-reverb the validated vocal stem in isolation."""
+    import traceback
+
+    _disable_onnxruntime_telemetry()
+    sampler = None
+    stage, fallback_error = "setup", "vocal_dereverb_setup_failed"
+    device = "cpu"
+    try:
+        output_root = Path(args.output_dir).resolve()
+        output_root.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="vocal_dereverb_", dir=output_root))
+        _setup_reaper_io(str(output_root))
+        _write_worker_context(str(output_root))
+        emit_phase("python_start")
+        print("workflow_mode=vocal_dereverb", file=sys.stderr)
+        print("route=vocal_dereverb", file=sys.stderr)
+        print(f"vocal_dereverb_run_dir={run_dir}", file=sys.stderr)
+        if _benchmark_resource_sampling_requested():
+            sampler = BenchmarkResourceSampler(run_dir)
+            sampler.start()
+
+        device, backend = _resolve_plus_device(
+            args.device, args.skip_devices, "vocal_dereverb", args.expected_workflow_adapter,
+        )
+        print(f"vocal_dereverb_stage1_runtime={backend}", file=sys.stderr)
+        print(f"vocal_dereverb_stage1_device={device}", file=sys.stderr)
+        gpu_options = {"cuda_adapter": args.expected_workflow_adapter} if backend == "cuda" else {}
+        if device == "cpu":
+            # Roformer construction can query a visible accelerator even with CPU tensors.
+            for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+                os.environ[key] = ""
+        print(f"device={device}", file=sys.stderr)
+
+        stage, fallback_error = "preflight", "vocal_dereverb_preflight_failed"
+        emit_progress(0, "Stage 1/2 - Vocals HQ: verifying both local models")
+        emit_phase("vocal_dereverb_preflight_start")
+        cache_dir = _default_model_cache_dir().resolve()
+        os.environ["AUDIO_SEPARATOR_MODEL_DIR"] = str(cache_dir)
+        os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = "no"
+        print(f"STEMWERK_DIAG model_cache_dir={cache_dir}", file=sys.stderr)
+        _require_core()
+        _emit_source_contamination_diagnostics()
+        # L6 for this run's loaders, before either stage's workspace exists: every declared read-set
+        # member (weights and the descriptor each loader reads) is checked by presence and declared size,
+        # with no re-hash and no download. A rejected request therefore leaves no stage directory behind.
+        _verify_plus_loader_assets(cache_dir, VOCALS_HQ_WORKFLOW_MODE, "local_roformer_asset")
+        _verify_plus_loader_assets(cache_dir, DEREVERB_MODEL_LOGICAL_ID)
+        _verify_vocal_dereverb_foxjoy(cache_dir)
+        stage1_dir = run_dir / "stage1_vocals_hq"
+        stage2_dir = run_dir / "stage2_dereverb"
+        stage1_dir.mkdir()
+        stage2_dir.mkdir()
+
+        fallback_error = "vocals_hq_source_invalid"
+        mix, source = _read_vocals_hq_source(Path(args.input).resolve())
+        frames = len(mix)
+        fallback_error = "vocals_hq_model_load_failed"
+        from stemwerk_core.separator import load_local_roformer
+
+        assets = _load_plus_model_catalog().get_model(VOCALS_HQ_WORKFLOW_MODE)["assets"]
+        if device != "cpu":
+            _start_plus_gpu_stage(device)
+        emit_progress(5, "Stage 1/2 - Vocals HQ: loading the verified ViperX model")
+        engine, chunk_frames = load_local_roformer(cache_dir, assets, device=device, **gpu_options)
+        print("vocals_hq_model_loading=local_only_pinned", file=sys.stderr)
+        print("dereverb_model_loading=local_only_pinned", file=sys.stderr)
+        if device != "cpu":
+            print(f"vocals_hq_sdpa_backend={'directml' if backend == 'directml' else getattr(engine, 'attention', 'math')}", file=sys.stderr)
+        emit_phase("vocal_dereverb_preflight_end")
+
+        stage, fallback_error = "stage1", "vocals_hq_separation_failed"
+        emit_phase("vocal_dereverb_stage1_start")
+        mix = _pad_vocals_hq_mix(mix, chunk_frames)
+        padded_frames = len(mix)
+        with (run_dir / VOCAL_DEREVERB_METADATA).open("x", encoding="utf-8") as handle:
+            json.dump({
+                "schema": 1,
+                "run_id": os.environ.get("STEMWERK_RUN_ID", ""),
+                "job_id": os.environ.get("STEMWERK_JOB_ID", ""),
+                "source": {**source, "duration_seconds": source["frames"] / source["samplerate"]},
+                "engine_output": {
+                    "format": "WAV", "subtype": "FLOAT", "samplerate": VOCALS_HQ_SAMPLE_RATE, "channels": 2,
+                    "frames": frames, "duration_seconds": frames / VOCALS_HQ_SAMPLE_RATE,
+                },
+                "padded_frames": padded_frames - frames,
+            }, handle, indent=2)
+
+        emit_progress(15, f"Stage 1/2 - Vocals HQ: separating vocals and instrumental on {device.upper()}")
+        with _working_directory(stage1_dir):
+            separated = _demix_viperx_with_progress(engine, mix.T, device, "Stage 1/2 - Vocals HQ", 48)
+        del mix
+        fallback_error = "vocals_hq_output_invalid"
+        stage1 = _write_vocals_hq_outputs(stage1_dir, separated, frames, padded_frames)
+        del engine, separated
+        if device != "cpu":
+            _release_plus_gpu_stage(device, "vocals_hq", backend)
+        emit_progress(49, "Stage 1/2 - Vocals HQ: vocals and instrumental validated")
+        emit_phase("vocal_dereverb_stage1_end")
+
+        stage, fallback_error = "stage2", "vocal_dereverb_stage2_failed"
+        emit_progress(50, "Stage 2/2 - De-Reverb: checking the vocal stem")
+        emit_phase("vocal_dereverb_stage2_start")
+        # Recheck FoxJoy's full pins after ViperX in case the cache changed.
+        model = _verify_vocal_dereverb_foxjoy(cache_dir)
+        print(f"dereverb_model={model['primary']}", file=sys.stderr)
+        vocals = stage1["vocals"]
+        vocals_source = _probe_dereverb_source(vocals)
+        if _has_vocal_signal(vocals):
+            print("vocal_dereverb_foxjoy_inference=run", file=sys.stderr)
+            if device != "cpu":
+                _start_plus_gpu_stage(device)
+                engine_backend = "mps" if backend == "mps" else ("hip" if backend == "rocm" else "cuda")
+                print(f"foxjoy_model_backend=onnx2torch_{engine_backend}", file=sys.stderr)
+            with _foxjoy_cuda_fp32_convolutions(backend):
+                mapped = _run_vocal_dereverb_foxjoy(vocals, stage2_dir, model, device, **gpu_options)
+            if device != "cpu":
+                _release_plus_gpu_stage(device, "foxjoy", backend)
+        else:
+            print("vocal_dereverb_foxjoy_inference=skipped_digital_silence", file=sys.stderr)
+            print("vocal_dereverb_stage2_runtime=skipped_digital_silence", file=sys.stderr)
+            emit_progress(98, "Stage 2/2 - De-Reverb: digital silence, writing silent vocal stems")
+            mapped = _write_silent_vocal_dereverb_outputs(stage2_dir, frames)
+        final_foxjoy, results = _validate_and_finalize_dereverb_outputs(
+            mapped, stage2_dir, vocals_source, model["engine_output"],
+        )
+        if results["dry"].frames != frames:
+            raise RuntimeError(f"vocal_dereverb_output_frames:stage2:{results['dry'].frames}_vs_{frames}")
+        _validate_vocal_dereverb_reconstruction(vocals, final_foxjoy)
+        emit_phase("vocal_dereverb_stage2_end")
+
+        stage, fallback_error = "publish", "vocal_dereverb_publish_failed"
+        emit_phase("vocal_dereverb_publish_start")
+        emit_progress(99, "Stage 2/2 - De-Reverb: validating final outputs")
+        pending = _prepare_vocal_dereverb_outputs(stage2_dir, {
+            "dry_vocal": final_foxjoy["dry"],
+            "vocal_reverb": final_foxjoy["reverb"],
+            "instrumental": stage1["instrumental"],
+        }, frames)
+        published = run_dir / "outputs"
+        final = {key: str(published / f"{key}.wav") for key in VOCAL_DEREVERB_STEMS}
+        if os.path.lexists(published):
+            raise RuntimeError("vocal_dereverb_publish_failed:output_directory_exists")
+        pending.rename(published)
+    except KeyboardInterrupt:
+        print(f"STEMWERK_ERROR_STAGE={stage}", file=sys.stderr)
+        print("STEMWERK_ERROR_CLASS=vocal_dereverb_cancelled", file=sys.stderr)
+        emit_phase("python_cancelled")
+        return _finish_benchmark_run(sampler, 130)
+    except Exception as exc:
+        detail = " ".join(str(exc).split())[:500]
+        reason = detail.partition(":")[0]
+        if _is_plus_gpu_oom(device, exc):
+            reason = "vocal_dereverb_gpu_out_of_memory"
+        elif isinstance(exc, MemoryError) or any(
+            text in detail.lower() for text in ("out of memory", "can't allocate memory")
+        ):
+            reason = "vocal_dereverb_out_of_memory"
+        elif not re.fullmatch(r"(vocal_dereverb|vocals_hq|dereverb|local_roformer|local_mdx)_[a-z_]+", reason):
+            reason = fallback_error
+        print(f"STEMWERK_ERROR_STAGE={stage}", file=sys.stderr)
+        print(f"STEMWERK_ERROR_CLASS={reason}", file=sys.stderr)
+        print(f"ERROR: {detail or type(exc).__name__}", file=sys.stderr)
+        traceback.print_exc()
+        emit_phase("python_error")
+        return _finish_benchmark_run(sampler, 2 if reason in {
+            "vocal_dereverb_device_unsupported", "vocal_dereverb_device_unavailable",
+        } else 1)
+
+    emit_phase("vocal_dereverb_publish_end")
+    emit_progress(100, "Stage 2/2 - De-Reverb: three outputs validated and published")
+    print(json.dumps(final), flush=True)
+    _approve_plus_outputs("vocal_dereverb", output_root, args.input)
+    emit_phase("python_done")
+    return _finish_benchmark_run(sampler, 0)
+
+
+def _directml_test_signal(frames):
+    """A fixed stereo signal made here: a sung-like tone with vibrato, in a reverberant room.
+
+    Both models must answer it with real audio. Plain tones or noise make the vocal model answer with
+    near-silence, and then an adapter that returns nothing would pass the check.
+    """
+    import numpy as np
+
+    rate = VOCALS_HQ_SAMPLE_RATE
+    seconds = np.arange(frames) / rate
+    phase = 2 * np.pi * np.cumsum(220 * (1 + 0.02 * np.sin(2 * np.pi * 5.5 * seconds))) / rate
+    voice = np.zeros(frames)
+    for harmonic in range(1, 25):
+        formants = sum(np.exp(-((220 * harmonic - centre) / width) ** 2)
+                       for centre, width in ((700, 150), (1200, 200), (2600, 300)))
+        voice += (formants + 0.03) / harmonic ** 0.5 * np.sin(harmonic * phase)
+    voice *= 0.5 * (1 - np.cos(2 * np.pi * 2 * seconds)) / np.abs(voice).max()  # two syllables a second
+    random = np.random.default_rng(0)
+    dry = 0.4 * voice + 0.02 * random.standard_normal((2, frames))  # without the noise: near-silence
+    room = np.random.default_rng(1).standard_normal((2, rate)) * np.exp(-6.9 * np.arange(rate) / rate)
+    room /= np.sqrt((room ** 2).sum(axis=1, keepdims=True))  # one second of reverb
+    size = frames + rate
+    reverb = np.fft.irfft(np.fft.rfft(dry, size) * np.fft.rfft(room, size), size)[:, :frames]
+    signal = dry + 0.7 * reverb
+    return (0.5 * signal / np.abs(signal).max()).astype(np.float32)
+
+
+def _run_directml_selfcheck(workflows):
+    """Check the graphics card at the end of Setup, so the first processing need not.
+
+    Each model is loaded as processing loads it, so a passed check lands in the same remembered file.
+    As after processing, it is written only when everything here succeeded.
+
+    Exit code 0 only says that nothing failed. Setup reads what happened to each component from the
+    graphics_check_result lines: checked, still_valid, no_card or not_remembered.
+    """
+    wanted = [name for name in _split_list(workflows) if name in _PLUS_MODEL_IDS]
+    devices = sorted({device for workflow, device, *_rest in _plus_directml_device_records() if workflow in wanted})
+
+    def report(component, outcome):
+        print(json.dumps({"event": "graphics_check_result", "component": component, "outcome": outcome}), flush=True)
+
+    if not devices:  # no adapter that is offered, so nothing that processing would check
+        if not _plus_directml_qualified():
+            raise RuntimeError("this Python cannot check the card: audio-separator or torch-directml does not fit")
+        for component in wanted:
+            report(component, "no_card")
+        return 0
+    os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = "no"
+    cache_dir = _default_model_cache_dir().resolve()
+    os.environ["AUDIO_SEPARATOR_MODEL_DIR"] = str(cache_dir)
+    _require_core()
+    _prefer_vendored_stemwerk_core()
+    from stemwerk_core import separator
+
+    def viperx(device):
+        import torch
+
+        engine, chunk_frames = separator.load_local_roformer(cache_dir, assets, device=device)
+        with torch.no_grad():
+            engine.model_run(torch.from_numpy(_directml_test_signal(chunk_frames))[None])
+        del engine
+        gc.collect()
+
+    def foxjoy(device):
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory(prefix="stemwerk-check-", ignore_cleanup_errors=True) as folder:
+            source = Path(folder) / "check.wav"
+            signal = _directml_test_signal(2 * VOCALS_HQ_SAMPLE_RATE)
+            sf.write(str(source), signal.T, VOCALS_HQ_SAMPLE_RATE, subtype="FLOAT")
+            output = Path(folder) / "out"
+            output.mkdir()
+            _run_vocal_dereverb_foxjoy(str(source), output, model, device)
+
+    # ViperX serves both workflows and is checked once.
+    assets = _load_plus_model_catalog().get_model(VOCALS_HQ_WORKFLOW_MODE)["assets"]
+    models = [("vocals_hq", viperx, separator.local_roformer_selfcheck_key(assets))]
+    if "vocal_dereverb" in wanted:
+        model = _verify_vocal_dereverb_foxjoy(cache_dir)
+        models.append(("vocal_dereverb", foxjoy, separator.local_mdx_selfcheck_key(model["primary"], model["spec"])))
+    # False: to be checked. None: it could not be remembered, so checking it now would be wasted.
+    checks = [(component, check, key, device) for component, check, key in models for device in devices
+              if separator.directml_selfcheck_remembered(key, device) is False]
+    for index, (component, check, _key, device) in enumerate(checks, start=1):
+        print(json.dumps({"event": "graphics_check", "component": component, "device": device,
+                          "index": index, "count": len(checks)}), flush=True)
+        check(device)
+    separator.commit_directml_selfchecks()  # only reached when every check passed
+    checked_now = {(key, device) for _component, _check, key, device in checks}
+    for component in wanted:
+        # Vocals HQ is ViperX; De-Reverb is ViperX and then FoxJoy.
+        needs = [(key, device) for name, _check, key in models if name in {"vocals_hq", component}
+                 for device in devices]
+        if not all(separator.directml_selfcheck_remembered(*need) is True for need in needs):
+            report(component, "not_remembered")
+        else:
+            report(component, "checked" if checked_now.intersection(needs) else "still_valid")
+    return 0
+
+
+def _remember_directml_selfchecks(code):
+    """A passed graphics card check is kept only when the whole run succeeded."""
+    separator = sys.modules.get("stemwerk_core.separator")
+    if code == 0 and separator is not None:
+        separator.commit_directml_selfchecks()
+    _settle_drumsep_checks(code)
+    return code
+
+
+def _leave(code):
+    """End the process with this exit code.
+
+    With torch-directml loaded, Python's own teardown costs about half a second that REAPER waits for, and
+    a graphics card used through CUDA has the same teardown. Every file is closed by then, so only the exit
+    handlers and the flushes are still needed.
+    """
+    torch = sys.modules.get("torch")
+    if sys.platform == "win32" and ("torch_directml" in sys.modules
+                                    or (torch is not None and torch.cuda.is_initialized())):
+        import atexit
+
+        atexit._run_exitfuncs()
+        for stream in (_progress_file, _phase_file, sys.stdout, sys.stderr):
+            with contextlib.suppress(Exception):
+                stream.flush()
+        os._exit(int(code or 0))
+    raise SystemExit(code)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Audio Separator for STEMwerk")
     parser.add_argument("input", nargs="?", help="Input audio file")
@@ -4569,13 +7017,57 @@ def main():
     parser.add_argument("--list-devices-machine", action="store_true",
                         help="List available devices in a machine-readable format (for REAPER UIs)")
     parser.add_argument("--workflow-mode", default="",
-                        help="Optional workflow mode")
+                        help="Optional workflow mode (vocals_hq and vocal_dereverb use pinned local models)")
     parser.add_argument("--workflow-source", default="",
                         help="Optional workflow source route (internal)")
     parser.add_argument("--requested-stage2-model", default="",
                         help="Optional stage2 model override for direct DKS")
 
+    parser.add_argument("--plus-cuda-probe", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--directml-selfcheck", default="", help=argparse.SUPPRESS)  # run by Windows Setup
+    parser.add_argument("--plus-preflight", choices=tuple(_PLUS_MODEL_IDS),
+                        help="Verify local workflow assets and the selected REAPER device")
+    parser.add_argument("--expected-workflow-adapter", default="",
+                        help="Physical adapter identity reported by the workflow device probe")
     args = parser.parse_args()
+    _disable_onnxruntime_telemetry()
+
+    if args.directml_selfcheck:
+        try:
+            return _run_directml_selfcheck(args.directml_selfcheck)
+        except Exception as exc:  # Setup carries on; the first processing checks as before
+            print(f"ERROR: {' '.join(str(exc).split())[:500]}", file=sys.stderr)
+            return 1
+
+    if args.plus_cuda_probe:
+        try:
+            candidates = _plus_cuda_candidates()
+        except ValueError as exc:
+            print(f"DEVICE:{exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(candidates))
+        return 0 if candidates else 2
+    if args.plus_preflight:
+        return _run_plus_preflight(args)
+
+    workflow_mode = args.workflow_mode.strip().lower()
+    if workflow_mode == VOCALS_HQ_WORKFLOW_MODE:
+        if not args.input or not args.output_dir:
+            parser.error("vocals_hq requires input and output_dir")
+        # These routes return early and audio-separator needs "ffmpeg" on PATH.
+        _configure_ffmpeg_runtime()
+        return _run_vocals_hq_route(args)
+    if _is_vocal_dereverb_mode(workflow_mode):
+        if not args.input or not args.output_dir:
+            parser.error("vocal_dereverb requires input and output_dir")
+        _configure_ffmpeg_runtime()
+        return _run_vocal_dereverb_route(args)
+    if workflow_mode != DEREVERB_WORKFLOW_MODE and _requests_vocals_hq_asset(
+        args.model, args.requested_stage2_model,
+    ):
+        print("STEMWERK_ERROR_CLASS=vocals_hq_mode_required", file=sys.stderr)
+        print("ERROR: use --workflow-mode vocals_hq for the pinned local ViperX model", file=sys.stderr)
+        return 2
 
     if sys.platform == "darwin":
         print(f"STEMWERK_DIAG runtime_executable={sys.executable}", file=sys.stderr)
@@ -4653,6 +7145,8 @@ def main():
         parser.print_help()
         return 1
 
+    # Setup may download; processing never does, whichever launcher started us.
+    os.environ["STEMWERK_PROCESSING_MAY_DOWNLOAD"] = "no"
     _require_core()
     if stemwerk_core_file:
         print(f"STEMWERK_DIAG stemwerk_core_file={stemwerk_core_file}", file=sys.stderr)
@@ -4667,21 +7161,50 @@ def main():
         benchmark_sampler = BenchmarkResourceSampler(Path(args.output_dir).resolve())
         benchmark_sampler.start()
 
-    device_preference = args.device
+    # REAPER may work with a list of devices of up to ten minutes old. The cards that are here now decide.
+    device_preference, _, chosen_identity = args.device.partition("=")
+    if chosen_identity:
+        chosen_device, live_cards = device_preference, _live_cards()
+        same_backend = [row for row in live_cards if row[0].partition(":")[0] == chosen_device.partition(":")[0]]
+        # Direct Kit can use a card that this runtime does not support; its own runtime is asked below.
+        ask_drum_runtime = (not same_backend and chosen_identity.startswith("m")
+                            and _is_direct_dks_source(args.workflow_mode, args.workflow_source))
+        if not ask_drum_runtime:
+            device_preference = _find_chosen_card(chosen_device, chosen_identity, live_cards)
+            chosen_identity = ""
+            print(f"chosen_device={chosen_device} chosen_device_now={device_preference or 'missing'}", file=sys.stderr)
+            if device_preference is None:
+                return _finish_benchmark_run(benchmark_sampler, _refuse_missing_device(chosen_device, live_cards, write_done))
     if device_preference in skip_devices:
+        if (
+            sys.platform.startswith("linux")
+            and core_devices.is_nvidia_cuda_build()
+            and str(device_preference).lower().startswith("cuda")
+            and (_is_direct_dks_source(args.workflow_mode, args.workflow_source)
+                 or _is_extract_dks_source(args.workflow_mode, args.workflow_source))
+        ):
+            _emit_direct_dks_stage2_runtime_markers(
+                "drumsep_cuda_unavailable", _drumsep_cuda_runtime_python_path(),
+                f"{device_preference} is excluded by --skip-devices",
+            )
+            if write_done:
+                write_done("ERROR")
+            return _finish_benchmark_run(benchmark_sampler, 1)
         print(f"WARNING: Device '{device_preference}' skipped; using auto", file=sys.stderr)
         device_preference = "auto"
 
     stems = _split_list(args.stems)
     run_model = _resolve_run_model(args)
     requested_stage2_model = _resolve_requested_stage2_model(args)
+    if _is_dereverb_mode(args.workflow_mode):
+        return _run_dereverb_route(
+            args, model_cache_dir, device_preference, write_done, benchmark_sampler
+        )
     if _is_extract_dks_source(args.workflow_mode, args.workflow_source):
         output_root = Path(args.output_dir).resolve()
         output_root.mkdir(parents=True, exist_ok=True)
         stage1_root = output_root / "stage1_normal"
         stage2_root = output_root / "stage2_drumsep"
-        stage1_root.mkdir(parents=True, exist_ok=True)
-        stage2_root.mkdir(parents=True, exist_ok=True)
         stage1_model = run_model
         stage1_requested, stage1_resolved, stage1_preview, live_device_ids = _resolve_normal_runtime_device(device_preference)
         stage1_preview_device, _sep, stage1_preview_name = stage1_preview.partition("|")
@@ -4700,12 +7223,24 @@ def main():
         print(f"dks_extract_stage1_live_device_ids={','.join(live_device_ids)}", file=sys.stderr)
         print(f"dks_extract_intermediate_dir={stage1_root}", file=sys.stderr)
         print(f"dks_extract_stage2_dir={stage2_root}", file=sys.stderr)
+        # The same rule as for Stem Split: a chosen card that is not there is refused.
+        if _is_another_device(stage1_requested, stage1_preview_device):
+            print("dks_extract_stage1_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
+            print(
+                "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live Stem Split runtime.",
+                file=sys.stderr,
+            )
+            emit_phase("python_error")
+            if write_done:
+                write_done("ERROR")
+            return _finish_benchmark_run(benchmark_sampler, 2)
         emit_phase("stage2_preflight")
-        print("PROGRESS:0:Checking Drum Kit backend...", flush=True)
+        emit_progress(0, "Checking Drum Kit backend...")
         if str(device_preference or "").strip().lower() == "mps":
             _configure_mps_runtime_fallback("mps", "mps")
         print(f"timing_utc={_ts()} drumsep_runtime_select_start", file=sys.stderr)
-        drumsep_python, runtime_kind, runtime_info = _select_drumsep_runtime(device_preference)
+        drumsep_python, runtime_kind, runtime_info = _refuse_quiet_cpu(
+            device_preference, *_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir)))
         print(f"timing_utc={_ts()} drumsep_runtime_select_end", file=sys.stderr)
         print(f"dks_extract_stage2_backend={runtime_kind}", file=sys.stderr)
         if drumsep_python is None:
@@ -4737,6 +7272,8 @@ def main():
         print(f"drumsep_torch_version={versions.get('torch', '')}", file=sys.stderr)
         print(f"drumsep_torch_hip={runtime_info.get('torch_hip', '')}", file=sys.stderr)
         print(f"drumsep_device_names={'|'.join(str(x) for x in device_names if str(x).strip())}", file=sys.stderr)
+        if runtime_kind == "cpu":
+            _emit_cpu_device_identity()
         if fallback_reason:
             print(f"drumsep_runtime_fallback_reason={fallback_reason}", file=sys.stderr)
         use_direct_demix, direct_demix_reason = _should_use_drumsep_mps_direct_demix(
@@ -4778,12 +7315,13 @@ def main():
             return _finish_benchmark_run(benchmark_sampler, 1)
         requested_stage2_model = requested_model or requested_stage2_model
         run_model = resolved_model or run_model
-        stage1_fallback_reason = ""
-        if _is_unexpected_cpu_downgrade(stage1_requested, stage1_preview_device):
-            stage1_fallback_reason = "live_runtime_cpu_only"
-            print(f"dks_extract_stage1_fallback_reason={stage1_fallback_reason}", file=sys.stderr)
+        # Both stage workspaces are created only after runtime selection and preflight accept the request;
+        # a rejected request leaves no empty stage1 or stage2 directories behind.
+        stage1_root.mkdir(parents=True, exist_ok=True)
+        stage2_root.mkdir(parents=True, exist_ok=True)
+        cuda_adapter = runtime_info.get("cuda_adapter")
         try:
-            print("PROGRESS:1:Extracting drums...", flush=True)
+            emit_progress(0, "Stage 1/2 - Extracting drums: Loading model...")
             emit_phase("stage1_parent_start")
             runtime_env = _emit_runtime_diagnostics(stage1_preview_device or stage1_resolved)
             _configure_mps_runtime_fallback(stage1_requested, stage1_resolved)
@@ -4792,20 +7330,42 @@ def main():
                 stage1_preview_device or stage1_resolved,
                 stage1_model,
             )
+            if cuda_adapter:
+                _, stage1_adapter = core_devices.bind_cuda_device(cuda_adapter["device"], cuda_adapter["identity"])
+                stage1_runtime_device = stage1_adapter["device"]
             _enable_torch_weights_only_compat(stage1_model, stage1_runtime_device)
             emit_phase("model_setup_start")
             stage1_sep = StemSeparator(model=stage1_model, device=stage1_runtime_device)
             emit_phase("model_setup_end")
 
-            def stage1_progress(pct: float, _msg: str):
-                bounded = max(1, min(48, int(float(pct or 0) * 0.48)))
-                emit_progress(bounded, "Extracting drums...")
+            def stage1_progress(pct: float, msg: str):
+                detail = str(msg or "").strip() or "Extracting drums..."
+                if not detail.startswith("Stage 1/2 -"):
+                    detail = f"Stage 1/2 - Extracting drums: {detail}"
+                emit_progress(pct / 2 if "Demucs segments " in detail else 0, detail)
 
             stage1_sep.on_progress = stage1_progress
             with _working_directory(stage1_root):
                 emit_phase("separate_start")
-                stage1_result = stage1_sep.separate(args.input, str(stage1_root), stems=["drums"])
+                try:
+                    stage1_result = stage1_sep.separate(args.input, str(stage1_root), stems=["drums"])
+                finally:
+                    evidence = getattr(stage1_sep, "runtime_evidence", None)
+                    if isinstance(evidence, dict) and evidence:
+                        s1_rt = str(evidence.get("runtime_selected") or evidence.get("backend_runtime") or "").strip()
+                        s1_dev = str(evidence.get("selected_device") or "").strip()
+                        s1_name = str(evidence.get("selected_device_name") or "").strip()
+                        if s1_rt:
+                            print(f"dks_extract_stage1_effective_runtime={s1_rt}", file=sys.stderr)
+                        if s1_dev:
+                            print(f"dks_extract_stage1_effective_device={s1_dev}", file=sys.stderr)
+                        if s1_name and s1_name.lower() != "unknown":
+                            print(f"dks_extract_stage1_effective_device_name={s1_name}", file=sys.stderr)
+                        if s1_rt.lower() == "cpu":
+                            _emit_cpu_device_identity()
                 emit_phase("separate_end")
+            if cuda_adapter and getattr(stage1_sep, "runtime_evidence", {}).get("selected_device") != cuda_adapter["device"]:
+                raise RuntimeError("Kit Split Demucs did not execute on the selected NVIDIA CUDA adapter")
             print("stage1_mapping_source=generated_stem_token", file=sys.stderr)
             for identity, stem_path in sorted(stage1_result.stems.items()):
                 print(
@@ -4822,10 +7382,12 @@ def main():
             print(f"dks_extract_stage1_output={drums_input}", file=sys.stderr)
             emit_phase("stage1_parent_end")
 
-            print("PROGRESS:50:Starting Drum Kit runtime [Stage 2]...", flush=True)
+            emit_progress(50, "Starting Drum Kit runtime [Stage 2]...")
             emit_phase("stage2_separate")
             stage2_backend = _detect_dks_extract_stage2_backend(runtime_kind, runtime_info, drumsep_python)
-            helper_device, _ = _resolve_benchmark_drumsep_helper_device(device_preference, runtime_kind, drumsep_python)
+            helper_device = "cuda" if cuda_adapter else _resolve_benchmark_drumsep_helper_device(
+                device_preference, runtime_kind, drumsep_python
+            )[0]
             with _dks_extract_stage2_lock(output_root, stage2_backend):
                 helper_ok, helper_stems, helper_reason, helper_detail = _run_direct_dks_drumsep_helper(
                     drums_input,
@@ -4838,6 +7400,7 @@ def main():
                     device=direct_demix_device if use_direct_demix else (managed_wrapper_device or helper_device),
                     requested_device=device_preference,
                     backend_runtime=direct_demix_device if use_direct_demix else stage2_backend,
+                    **({"cuda_uuid": cuda_adapter["uuid"]} if cuda_adapter else {}),
                 )
             if not helper_ok:
                 stage = "stage2_separate"
@@ -4857,7 +7420,7 @@ def main():
                     write_done("ERROR")
                 return _finish_benchmark_run(benchmark_sampler, 1)
             emit_phase("stem_write_start")
-            print("PROGRESS:95:Writing drum tracks...", flush=True)
+            emit_progress(95, "Writing drum tracks...")
             final_stems: Dict[str, str] = {}
             for stem_name, stage2_path in helper_stems.items():
                 src = Path(stage2_path).resolve()
@@ -4885,7 +7448,7 @@ def main():
 
     if _is_direct_dks_source(args.workflow_mode, args.workflow_source):
         emit_phase("stage2_preflight")
-        print("PROGRESS:0:Preparing Direct Drum Kit...", flush=True)
+        emit_progress(0, "Preparing Direct Drum Kit...")
         print(f"timing_utc={_ts()} drumsep_runtime_select_start", file=sys.stderr)
         print(
             f"Direct Drum Kit Split route detected: workflow_mode={args.workflow_mode} workflow_source={args.workflow_source}",
@@ -4895,7 +7458,16 @@ def main():
         print(f"backend_device_arg={device_preference}", file=sys.stderr)
         if str(device_preference or "").strip().lower() == "mps":
             _configure_mps_runtime_fallback("mps", "mps")
-        drumsep_python, runtime_kind, runtime_info = _select_drumsep_runtime(device_preference)
+        drumsep_python, runtime_kind, runtime_info = _refuse_quiet_cpu(
+            device_preference, *_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir)))
+        if chosen_identity and drumsep_python is not None:
+            drum_cards = [(f"cuda:{index}", str(name), "")
+                          for index, name in enumerate(runtime_info.get("device_names") or [])]
+            chosen_device = device_preference
+            device_preference = _find_chosen_card(chosen_device, chosen_identity, drum_cards)
+            print(f"chosen_device={chosen_device} chosen_device_now={device_preference or 'missing'}", file=sys.stderr)
+            if device_preference is None:
+                return _finish_benchmark_run(benchmark_sampler, _refuse_missing_device(chosen_device, drum_cards, write_done))
         print(f"timing_utc={_ts()} drumsep_runtime_select_end", file=sys.stderr)
         if drumsep_python is None:
             reason = _drumsep_runtime_unavailable_reason(runtime_kind, runtime_info, device_preference)
@@ -4925,6 +7497,8 @@ def main():
         print(f"drumsep_torch_version={versions.get('torch', '')}", file=sys.stderr)
         print(f"drumsep_torch_hip={runtime_info.get('torch_hip', '')}", file=sys.stderr)
         print(f"drumsep_device_names={'|'.join(str(x) for x in device_names if str(x).strip())}", file=sys.stderr)
+        if runtime_kind == "cpu":
+            _emit_cpu_device_identity()
         if fallback_reason:
             print(f"drumsep_runtime_fallback_reason={fallback_reason}", file=sys.stderr)
         use_direct_demix, direct_demix_reason = _should_use_drumsep_mps_direct_demix(
@@ -4978,7 +7552,10 @@ def main():
         emit_phase("separate_start")
         print(f"timing_utc={_ts()} drumsep_helper_start", file=sys.stderr)
         stage2_backend = _detect_dks_extract_stage2_backend(runtime_kind, runtime_info, drumsep_python)
-        helper_device, _ = _resolve_benchmark_drumsep_helper_device(device_preference, runtime_kind, drumsep_python)
+        cuda_adapter = runtime_info.get("cuda_adapter")
+        helper_device = "cuda" if cuda_adapter else _resolve_benchmark_drumsep_helper_device(
+            device_preference, runtime_kind, drumsep_python
+        )[0]
         helper_ok, helper_stems, helper_reason, helper_detail = _run_direct_dks_drumsep_helper(
             Path(args.input).resolve(),
             output_root,
@@ -4990,6 +7567,7 @@ def main():
             device=direct_demix_device if use_direct_demix else (managed_wrapper_device or helper_device),
             requested_device=device_preference,
             backend_runtime=direct_demix_device if use_direct_demix else stage2_backend,
+            **({"cuda_uuid": cuda_adapter["uuid"]} if cuda_adapter else {}),
         )
         if not helper_ok:
             stage = "stage2_separate"
@@ -5010,7 +7588,7 @@ def main():
             return _finish_benchmark_run(benchmark_sampler, 1)
         emit_phase("separate_end")
         emit_phase("stem_write_start")
-        print("PROGRESS:95:Writing drum tracks...", flush=True)
+        emit_progress(95, "Writing drum tracks...")
         print(json.dumps(helper_stems))
         emit_phase("stem_write_end")
         emit_phase("python_done")
@@ -5037,10 +7615,12 @@ def main():
     print(f"model_name={run_model}", file=sys.stderr)
     print(f"device={resolved_device}", file=sys.stderr)
     print(f"backend={backend}", file=sys.stderr)
-    if _is_unexpected_cpu_downgrade(device_preference, preview_device_id):
+    if backend == "cpu" or str(resolved_device or "").strip().lower() == "cpu":
+        _emit_cpu_device_identity()
+    if _is_another_device(device_preference, preview_device_id):
         print("normal_workflow_backend_fallback_reason=live_runtime_cpu_only", file=sys.stderr)
         print(
-            "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live normal STEMwerk runtime.",
+            "Runtime device fallback blocked: the explicitly requested accelerator is unavailable in the live Stem Split runtime.",
             file=sys.stderr,
         )
         return 2
@@ -5058,6 +7638,7 @@ def main():
         runtime_env = _emit_runtime_diagnostics(resolved_device)
         _enable_torch_weights_only_compat(run_model, resolved_device)
 
+        _emit_device_in_use(resolved_device, preview_device_name)
         emit_phase("model_setup_start")
         sep = StemSeparator(model=run_model, device=resolved_device)
         emit_phase("model_setup_end")
@@ -5148,4 +7729,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    _leave(_remember_directml_selfchecks(main()))

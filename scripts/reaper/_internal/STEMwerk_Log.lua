@@ -17,18 +17,29 @@ function SW_LOG.getCacheBase()
     return os.getenv("XDG_CACHE_HOME") or ((os.getenv("HOME") or "/tmp") .. "/.cache")
 end
 
+local sw_scriptDir = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or ""
+local sw_system
+local function sw_directoryExists(path)
+    if package.config:sub(1, 1) ~= "\\" then
+        if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+        local f = io.open(path .. "/.", "r")
+        if f then f:close(); return true end
+        return false
+    end
+    sw_system = sw_system or dofile(sw_scriptDir .. "STEMwerk_System.lua")
+    return sw_system.directoryExists(path)
+end
+
 function SW_LOG.ensureDir(path)
-    if not path or path == "" then return end
+    if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
+    if sw_directoryExists(path) then return true end
     if reaper and reaper.RecursiveCreateDirectory then
-        reaper.RecursiveCreateDirectory(path, 0)
-        return true
+        local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+        return ok and type(result) == "number" and result > 0 and sw_directoryExists(path)
     end
-    if SW_LOG.isWindows() then
-        os.execute('mkdir "' .. path .. '" 2>nul')
-    else
-        os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
-    end
-    return true
+    if SW_LOG.isWindows() then return false end
+    os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
+    return sw_directoryExists(path)
 end
 
 function SW_LOG.getLogDir()
@@ -98,7 +109,7 @@ end
 -- like the real path otherwise (same tmpPath, same payload).
 SW_LOG._openForWrite = SW_LOG._openForWrite or io.open
 
-function SW_LOG.writeCurrentProcessingState(runContext, status)
+function SW_LOG.writeCurrentProcessingState(runContext, status, wallClock, importedCount)
     if not runContext or not runContext.run_id or runContext.run_id == "" then
         return nil
     end
@@ -107,12 +118,23 @@ function SW_LOG.writeCurrentProcessingState(runContext, status)
     local sep = SW_LOG.isWindows() and "\\" or "/"
     local path = dir .. sep .. tostring(runContext.run_id) .. ".json"
     local tmpPath = path .. ".tmp"
+    local metrics = ""
+    if type(runContext.job_count) == "number" then
+        metrics = metrics .. '  "job_count": ' .. tostring(runContext.job_count) .. ',\n'
+    end
+    if type(wallClock) == "number" and wallClock > 0 and wallClock < math.huge then
+        metrics = metrics .. '  "wall_clock_total": ' .. string.format("%.3f", wallClock) .. ',\n'
+    end
+    if type(importedCount) == "number" and importedCount >= 0 and importedCount % 1 == 0 then
+        metrics = metrics .. '  "imported_output_count": ' .. tostring(importedCount) .. ',\n'
+    end
     local payload = "{\n"
         .. '  "schema": 1,\n'
         .. '  "run_id": ' .. sw_jsonStringField(runContext.run_id) .. ',\n'
         .. '  "run_dir_name": ' .. sw_jsonStringField(runContext.run_dir_name) .. ',\n'
         .. '  "started_utc": ' .. sw_jsonStringField(runContext.started_utc) .. ',\n'
         .. '  "status": ' .. sw_jsonStringField(status) .. ',\n'
+        .. metrics
         .. '  "updated_utc": ' .. sw_jsonStringField(os.date("!%Y-%m-%dT%H:%M:%SZ")) .. '\n'
         .. "}\n"
     local f = SW_LOG._openForWrite(tmpPath, "w")
@@ -180,27 +202,42 @@ function SW_LOG.logExecResult(cmd, rc, out)
     return logPath
 end
 
+local function sw_quoteWindowsCrt(value)
+    if value == nil then return nil end
+    local s = tostring(value)
+    if s:find("%z") or s:find("[\r\n]") then return nil end
+    local out = { '"' }
+    local slashes = 0
+    for i = 1, #s do
+        local c = s:sub(i, i)
+        if c == "\\" then
+            slashes = slashes + 1
+        elseif c == '"' then
+            out[#out + 1] = string.rep("\\", slashes * 2 + 1) .. '"'
+            slashes = 0
+        else
+            out[#out + 1] = string.rep("\\", slashes) .. c
+            slashes = 0
+        end
+    end
+    out[#out + 1] = string.rep("\\", slashes * 2) .. '"'
+    return table.concat(out)
+end
+
 function SW_LOG.wrapCmdForWindows(cmd)
-    local lower = tostring(cmd or ""):lower()
+    if type(cmd) ~= "string" or cmd == "" or cmd:find("%z") or cmd:find("[\r\n]") then return nil end
+    local lower = cmd:lower()
     if lower:match("^%s*cmd%.exe") or lower:match("^%s*cmd%s") then
-        if lower:find("/c", 1, true) then
-            return cmd
-        end
+        if lower:find("/c", 1, true) then return cmd end
     end
-    local c = tostring(cmd or "")
+    local c = cmd
     if not c:match('^%s*"') then
-        local exe, rest = c:match("^%s*([^%s]+)%s*(.*)$")
-        if exe then
-            if rest ~= "" then
-                c = '"' .. exe .. '" ' .. rest
-            else
-                c = '"' .. exe .. '"'
-            end
-        end
+        local lead, exe, rest = c:match("^(%s*)([^%s]+)%s*(.*)$")
+        local quotedExe = sw_quoteWindowsCrt(exe)
+        if not quotedExe then return nil end
+        c = (lead or "") .. quotedExe .. (rest ~= "" and (" " .. rest) or "")
     end
-    if not c:find("2>&1", 1, true) then
-        c = c .. " 2>&1"
-    end
+    if not c:find("2>&1", 1, true) then c = c .. " 2>&1" end
     return 'cmd.exe /S /C "' .. c .. '"'
 end
 
@@ -209,11 +246,21 @@ function SW_LOG.commandNeedsWindowsShell(cmd)
     local lower = c:lower()
     if lower == "" then return false end
     if lower:match("^%s*cmd%.exe") or lower:match("^%s*cmd%s") then return true end
-    if c:find(">", 1, true) or c:find("<", 1, true) or c:find("|", 1, true) then return true end
-    if c:find("&&", 1, true) or c:find("&", 1, true) then return true end
     if c:find("%ERRORLEVEL%", 1, true) then return true end
-    if lower:find(" if errorlevel ", 1, true) then return true end
-    if lower:find(" copy ", 1, true) then return true end
+    local quoted = false
+    local slashes = 0
+    for i = 1, #c do
+        local char = c:sub(i, i)
+        if char == "\\" then
+            slashes = slashes + 1
+        elseif char == '"' then
+            if slashes % 2 == 0 then quoted = not quoted end
+            slashes = 0
+        else
+            if not quoted and (char == ">" or char == "<" or char == "|" or char == "&") then return true end
+            slashes = 0
+        end
+    end
     return false
 end
 
@@ -564,7 +611,9 @@ function SW_LOG.preserveDiagnosticsForRun(outputDir, opts)
         end
         failure = {
             error_class = tostring(opts.errorClass or dksReason),
-            error_hint = "One or more Drum Kit Split stage-2 jobs failed. Save this support bundle and retry with fewer parallel items.",
+            error_hint = opts.errorClass == "stem_import_failed"
+                and "The separation finished, but the stems of these items could not be placed in REAPER. Save this support bundle."
+                or "One or more Kit Split stage-2 jobs failed. Save this support bundle and retry with fewer parallel items.",
             model_cache_hint = "",
             reason = reason,
         }

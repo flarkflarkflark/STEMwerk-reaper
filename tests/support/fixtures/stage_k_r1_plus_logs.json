@@ -1,0 +1,58 @@
+[
+  {
+    "run": "STEMwerk_fixture_01",
+    "workflow": "Fast",
+    "separation_log.txt": "normal_workflow_backend_seen_device_request=auto\nworkflow_source=normal\nworkflow_mode=stems\ndevice=cuda:0\nSTEMWERK_DIAG torch_weights_only_compat=enabled mode=TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD torch_version=2.10.0+rocm7.0 model=htdemucs device=cuda:0\nruntime_selected=rocm\nbackend_runtime=rocm\n",
+    "stdout.txt": "PROGRESS:100:Complete\n{\"bass\": \"[TEMP_AUDIO_FILE]\", \"drums\": \"[TEMP_AUDIO_FILE]\", \"other\": \"[TEMP_AUDIO_FILE]\", \"vocals\": \"[TEMP_AUDIO_FILE]\"}\n",
+    "done.txt": "DONE\n",
+    "exit_code.txt": "0\n"
+  },
+  {
+    "run": "STEMwerk_fixture_02",
+    "workflow": "Quality",
+    "separation_log.txt": "normal_workflow_backend_seen_device_request=auto\nworkflow_source=normal\nworkflow_mode=stems\ndevice=cuda:0\nSTEMWERK_DIAG torch_weights_only_compat=enabled mode=TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD torch_version=2.10.0+rocm7.0 model=htdemucs_ft device=cuda:0\nruntime_selected=rocm\nbackend_runtime=rocm\n",
+    "stdout.txt": "PROGRESS:100:Complete\n{\"bass\": \"[TEMP_AUDIO_FILE]\", \"drums\": \"[TEMP_AUDIO_FILE]\", \"other\": \"[TEMP_AUDIO_FILE]\", \"vocals\": \"[TEMP_AUDIO_FILE]\"}\n",
+    "done.txt": "DONE\n",
+    "exit_code.txt": "0\n"
+  },
+  {
+    "run": "STEMwerk_fixture_03",
+    "workflow": "6-Stem",
+    "separation_log.txt": "normal_workflow_backend_seen_device_request=auto\nworkflow_source=normal\nworkflow_mode=stems\ndevice=cuda:0\nSTEMWERK_DIAG torch_weights_only_compat=enabled mode=TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD torch_version=2.10.0+rocm7.0 model=htdemucs_6s device=cuda:0\nruntime_selected=rocm\nbackend_runtime=rocm\n",
+    "stdout.txt": "PROGRESS:100:Complete\n{\"bass\": \"[TEMP_AUDIO_FILE]\", \"drums\": \"[TEMP_AUDIO_FILE]\", \"other\": \"[TEMP_AUDIO_FILE]\", \"vocals\": \"[TEMP_AUDIO_FILE]\", \"guitar\": \"[TEMP_AUDIO_FILE]\", \"piano\": \"[TEMP_AUDIO_FILE]\"}\n",
+    "done.txt": "DONE\n",
+    "exit_code.txt": "0\n"
+  },
+  {
+    "run": "STEMwerk_fixture_04",
+    "workflow": "Direct Kit",
+    "separation_log.txt": "ui_device_selected_before_run=auto\noutput_validation_reason=ok\nexpected_stems=kick,snare,toms,hihat,ride,crash\nfound_stems=kick,snare,toms,hihat,ride,crash\nbackend_runtime=rocm\nDirect Drum Kit Split route detected: workflow_mode=drumkit workflow_source=dks_direct\nrequested_model=MDX23C-DrumSep-aufr33-jarredou.ckpt\nmodel_id=MDX23C-DrumSep-aufr33-jarredou.ckpt\ndrumsep_helper_model=aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt\n",
+    "stdout.txt": "{\"kick\": \"[TEMP_AUDIO_FILE]\", \"snare\": \"[TEMP_AUDIO_FILE]\", \"toms\": \"[TEMP_AUDIO_FILE]\", \"hi-hat\": \"[TEMP_AUDIO_FILE]\", \"ride\": \"[TEMP_AUDIO_FILE]\", \"crash\": \"[TEMP_AUDIO_FILE]\"}\n",
+    "done.txt": "DONE\n",
+    "exit_code.txt": "0\n"
+  },
+  {
+    "run": "STEMwerk_fixture_05",
+    "workflow": "Kit Split",
+    "separation_log.txt": "workflow_mode=drumkit\nworkflow_source=dks_extract\nui_device_selected_before_run=auto\ndks_extract_stage1_runtime=normal\ndks_extract_stage1_requested_device=auto\ndks_extract_stage1_device=cuda:0\ndks_extract_stage2_runtime=drumsep\ndks_extract_stage2_device=rocm\ndks_extract_stage2_requested_device=auto\nSTEMWERK_DIAG torch_weights_only_compat=enabled mode=TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD torch_version=2.10.0+rocm7.0 model=htdemucs_ft device=cuda:0\noutput_validation_reason=ok\nexpected_stems=kick,snare,toms,hihat,ride,crash\nfound_stems=kick,snare,toms,hihat,ride,crash\nbackend_runtime=rocm\nrequested_model=MDX23C-DrumSep-aufr33-jarredou.ckpt\nmodel_id=MDX23C-DrumSep-aufr33-jarredou.ckpt\ndrumsep_helper_model=aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt\ndrumsep_helper_model=aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt\n",
+    "stdout.txt": "{\"kick\": \"[TEMP_AUDIO_FILE]\", \"snare\": \"[TEMP_AUDIO_FILE]\", \"toms\": \"[TEMP_AUDIO_FILE]\", \"hi-hat\": \"[TEMP_AUDIO_FILE]\", \"ride\": \"[TEMP_AUDIO_FILE]\", \"crash\": \"[TEMP_AUDIO_FILE]\"}\n",
+    "done.txt": "DONE\n",
+    "exit_code.txt": "0\n"
+  },
+  {
+    "run": "STEMwerk_fixture_06",
+    "workflow": "Vocals HQ",
+    "separation_log.txt": "workflow_mode=vocals_hq\nruntime_selected=rocm\nbackend_runtime=rocm\ndevice=cuda:0\nvocals_hq_model_loading=local_only_pinned\n",
+    "stdout.txt": "PROGRESS:100:Vocals HQ: outputs validated\n{\"vocals\": \"[TEMP_AUDIO_FILE]\", \"instrumental\": \"[TEMP_AUDIO_FILE]\"}\n",
+    "done.txt": "DONE\n",
+    "exit_code.txt": "0\n"
+  },
+  {
+    "run": "STEMwerk_fixture_07",
+    "workflow": "Vocal De-Reverb",
+    "separation_log.txt": "workflow_mode=vocal_dereverb\nruntime_selected=rocm\nbackend_runtime=rocm\nvocal_dereverb_stage1_runtime=rocm\nvocal_dereverb_stage1_device=cuda:0\ndevice=cuda:0\nvocals_hq_model_loading=local_only_pinned\ndereverb_model=Reverb_HQ_By_FoxJoy.onnx\nvocal_dereverb_foxjoy_inference=run\nvocal_dereverb_stage2_runtime=rocm\nvocal_dereverb_stage2_device=cuda:0\nvocal_dereverb_stage2_device_name=AMD Radeon RX 9070\nvocal_dereverb_reconstruction_max_abs=7.4505806e-09 tolerance=1.6679013e-07\n",
+    "stdout.txt": "PROGRESS:100:Stage 2/2 - De-Reverb: three outputs validated and published\n{\"dry_vocal\": \"[TEMP_AUDIO_FILE]\", \"vocal_reverb\": \"[TEMP_AUDIO_FILE]\", \"instrumental\": \"[TEMP_AUDIO_FILE]\"}\n",
+    "done.txt": "DONE\n",
+    "exit_code.txt": "0\n"
+  }
+]

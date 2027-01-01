@@ -358,6 +358,8 @@ def _capture_helper_argv(tmp_path, monkeypatch, output_root: Path, requested_dev
     captured = {}
 
     class FakePopen:
+
+        pid = 4242  # logged as drumsep_helper_pid
         def __init__(self, cmd, **_kwargs):
             captured["cmd"] = [str(part) for part in cmd]
             result_json = Path(cmd[cmd.index("--result-json") + 1])
@@ -411,7 +413,7 @@ def test_caller_argv_reaches_helper_adapter_index(tmp_path, monkeypatch, workflo
     _install_fake_torch_directml(monkeypatch)
     fake_separator = _install_fake_audio_separator(monkeypatch)
     _prepare_helper_run(helper, monkeypatch)
-    monkeypatch.setattr(sys, "argv", [cmd[1], *cmd[2:]])
+    monkeypatch.setattr(sys, "argv", [cmd[2], *cmd[3:]])
 
     helper.main()
 

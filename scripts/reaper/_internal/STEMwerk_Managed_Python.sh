@@ -268,7 +268,9 @@ install_managed_python_runtime() {
     fi
   done
 
-  if [ "${STEMWERK_OFFLINE:-0}" = "1" ]; then
+  # The Linux bootstrap supplies its shared offline policy; other callers keep
+  # the original literal check.
+  if { command -v offline_policy_active >/dev/null 2>&1 && offline_policy_active; } || [ "${STEMWERK_OFFLINE:-0}" = "1" ]; then
     MANAGED_PYTHON_STATUS="failed"
     MANAGED_PYTHON_ERROR="offline_local_payload_missing"
     managed_log "Offline bundled installer is missing a local STEMwerk-managed Python runtime payload."

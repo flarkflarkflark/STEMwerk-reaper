@@ -1,0 +1,160 @@
+[img]https://forum.cockos.com/attachment.php?attachmentid=65077&stc=1&d=1779148653[/img]
+
+[b]Tired of exporting audio, opening a separate stem separation app, waiting, then re-importing and lining everything up again?[/b]
+
+Me too, so I built [b]STEMwerk[/b]: stem separation inside REAPER.
+
+Select an item, a track or a time range, run STEMwerk, and the stems appear in your project in the right place: on new tracks, in a folder, or as takes on the same item.
+
+[i][b]No export, no round trip.[/b][/i] It is free and open source, runs on Windows, macOS and Linux, and works on your own computer. Your audio is never uploaded.
+
+[b]STEMwerk 2.4 is here[/b]
+
+You now choose what you want in Setup, and only that is installed:
+
+[list]
+[*][b]Stem Split[/b]: a whole song into vocals, drums, bass and other. The 6-Stem model adds guitar and piano.
+[*][b]Kit Split[/b]: takes the drums out of a song and splits them into kick, snare, toms, hi-hat, ride and crash.
+[*][b]Direct Kit[/b]: the same six parts from a drum track, loop or break that you already have.
+[*][b]Vocals HQ[/b] (new): vocals and instrumental in the best quality. Takes longer than Stem Split.
+[*][b]Vocals De-Reverb[/b] (new): the dry vocal, its reverb and the instrumental, each on its own track.
+[/list]
+
+Also new: a completely new Setup on Windows, a toolbar button for every workflow, a new Help window in English, Dutch and German, and support for Windows user names with letters such as ñ, ä and ö. The full list is at the end of this post.
+
+[b]Which one should I use?[/b]
+
+[list]
+[*]Not sure? Start with Stem Split.
+[*]The drums are still in a mix: Kit Split. You only have drums: Direct Kit.
+[*]The cleanest vocal or instrumental: Vocals HQ.
+[*]You also want to lose the room or the reverb: Vocals De-Reverb. Give it the whole mix.
+[/list]
+
+[b]Screenshots[/b]
+
+[img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-windows-nvidia-kit-split.png[/img]
+STEMwerk 2.4 on Windows.
+
+[img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-macos-kit-split.png[/img]
+STEMwerk 2.4 on macOS, Apple Silicon.
+
+[img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-linux-nvidia-rtx3060-kit-split.png[/img]
+STEMwerk 2.4 on Linux.
+
+[img]SCREENSHOT-WINDOWS-SETUP[/img]
+The new Setup on Windows.
+
+[img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk-2.4-visual.png[/img]
+The same tool in the flarkAUDIO Visual look.
+
+[b]Download[/b]
+
+[url]https://github.com/flarkflarkflark/STEMwerk-reaper/releases/tag/v2.4.0.0[/url]
+
+[b]Windows[/b]: use the Setup, for a first installation and for every update.
+
+[list]
+[*][i]STEMwerk-Setup-2.4.0.0.exe[/i]
+[*][i]STEMwerk-Setup-2.4.0.0-bundled.exe[/i], with Python and FFmpeg included
+[/list]
+
+Please do not use ReaPack or the ReaperPkg on Windows. They only bring the scripts, while Setup also takes care of Python, the libraries and the models.
+
+[b]macOS[/b]
+
+[list]
+[*][b]Apple Silicon (M1 or newer):[/b] [i]STEMwerk-2.4.0.0-bundled-apple-silicon.pkg[/i], with Python and FFmpeg included
+[*][b]Intel:[/b] [i]STEMwerk-2.4.0.0.pkg[/i]
+[*]Updating on Apple Silicon? Take the bundled package again if you had it before. The small one stops when it finds the bundled version.
+[*]Does macOS block the package? System Settings → Privacy & Security → Open Anyway
+[*]Script updates also come through ReaPack
+[*]After every installation or update: open REAPER and run [i]STEMwerk: Setup[/i] once. Not in the Action List yet? Choose ReaScript: Add... and load [i]STEMwerk_Setup_Toolbar.lua[/i] from ~/Library/Application Support/REAPER/Scripts/STEMwerk-reaper
+[/list]
+
+[b]Linux[/b]
+
+[list]
+[*]ReaPack, or [i]STEMwerk-2.4.0.0-x86_64.AppImage[/i]
+[*]After every installation or update: open REAPER and run [i]STEMwerk: Setup[/i] once
+[/list]
+
+[b]ReaPack[/b] (Linux and macOS): Extensions → ReaPack → Import repositories, and add:
+
+[url]https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/main/index.xml[/url]
+
+[b]ReaperPkg[/b] (Linux and macOS, REAPER 7.86 or newer): drag [i]STEMwerk-2.4.0.0.ReaperPkg[/i] onto REAPER.
+
+After ReaPack or the ReaperPkg, run [i]STEMwerk: Setup[/i] once. It installs what is needed and downloads the models you choose from their original source.
+
+[b]Good to know[/b]
+
+[list]
+[*]A graphics card is much faster. Without one STEMwerk uses the processor.
+[*]Vocals HQ and Vocals De-Reverb use the graphics card with NVIDIA from 6 GB and with a Radeon RX from 12 GB. Otherwise they use the processor, which can take up to an hour for three minutes of music. On an Apple M1 with 8 GB they do use the graphics chip, but one minute of music still takes about 6 to 9 minutes. Try a short piece first.
+[*]On an Intel Mac only Stem Split is available.
+[*]Windows with an NVIDIA card and all components needs about 19 GB of free disk space during installation.
+[*]After Setup everything works offline.
+[/list]
+
+[b]Something not working?[/b]
+
+Run [i]STEMwerk: Save Support Bundle[/i] and attach the ZIP to your post here or to an issue on GitHub:
+
+[url]https://github.com/flarkflarkflark/STEMwerk-reaper/issues[/url]
+
+The bundle has logs and settings, but no audio, no user name and no song titles. Please also tell me your system, your graphics card, and what you selected.
+
+[b]Thank you[/b]
+
+STEMwerk stands on the work of others: Demucs by Alexandre Défossez and Meta AI, the DrumSep model by aufr33 and jarredou, the Vocals HQ model by ViperX, the Reverb HQ model by FoxJoy, Ultimate Vocal Remover by Anjok07, aufr33 and contributors, and python-audio-separator by Andrew Beveridge. And thank you to everyone here who tested, reported and waited.
+
+[b]Support STEMwerk[/b]
+
+STEMwerk is free and stays free, under the MIT license. Keeping it working on Windows, macOS and Linux, with every kind of graphics card, takes a lot of time, testing, vinyl and stubbornness. :)
+
+A donation is very welcome: [url]https://ko-fi.com/flarkaudio[/url]
+
+[img]https://forum.cockos.com/attachment.php?attachmentid=65079&stc=1&d=1779151010[/img]
+
+[img]https://github.com/flarkflarkflark/STEMwerk-reaper/raw/main/docs/assets/stemwerk_fullscreen.gif[/img]
+
+[b]Changelog[/b]
+
+[b]2.4.0.0[/b]
+[list]
+[*]Four components, chosen in Setup: Stem Split, Kit Split (with Direct Kit), Vocals HQ and Vocals De-Reverb
+[*]New Setup on Windows that shows what is happening, and opens REAPER with the toolbar at the end
+[*]NVIDIA: all workflows on the graphics card, with 6 GB or more for Vocals HQ and De-Reverb
+[*]New stems go to the project folder by default
+[*]Windows user names with letters such as ñ, ä and ö work
+[*]New toolbar icons with a button for every workflow
+[*]New Help window in English, Dutch and German
+[/list]
+
+[b]2.3.1.3[/b]
+[list]
+[*]Safer Repair on Windows, outside the REAPER process
+[*]Linux: the Radeon RX 6700 workaround also reaches single items
+[*]The drum check allows slower computers up to 120 seconds
+[*]Choosing CPU for the drum workflows on Windows with NVIDIA is respected
+[/list]
+
+[b]2.3.1.2[/b]
+[list]
+[*]Support for NVIDIA RTX 50-series (Blackwell) on Windows
+[*]Better drum separation, most of all for the snare
+[/list]
+
+[b]2.3.1.0 and 2.3.1.1[/b]
+[list]
+[*]Repair on macOS works online, and FFmpeg for Apple Silicon is included in the bundled package
+[*]Models are only downloaded in Setup, never while processing
+[/list]
+
+[b]2.3.0.0[/b]
+[list]
+[*]Direct Kit and Kit Split, and support for the graphics chip of Apple Silicon Macs
+[/list]
+
+All versions: [url]https://github.com/flarkflarkflark/STEMwerk-reaper/releases[/url]

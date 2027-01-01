@@ -299,9 +299,16 @@ def test_publish_job_downloads_from_the_validated_build_run_and_never_builds():
 
 def test_build_jobs_gated_on_build_mode_and_checkout_the_exact_source_commit():
     workflow = _load_workflow()
-    for job_name in ("windows-exe", "macos-pkg", "linux-packages", "checksums"):
+    for job_name in ("windows-exe", "macos-pkg", "linux-packages"):
         job = _job(workflow, job_name)
         assert job["if"] == "${{ needs.resolve-mode.outputs.mode == 'build' }}", job_name
+    # A labelled test build (RC1) gets no manifest, and publication refuses a build without one.
+    assert _job(workflow, "checksums")["if"] == (
+        "${{ needs.resolve-mode.outputs.mode == 'build' && github.event.inputs.rc_label == '' }}")
+    publish = [step["name"] for step in _job(workflow, "publish")["steps"]]
+    manifest = _step_by_name(_job(workflow, "publish")["steps"], "Require the checksum manifest of the validated build")
+    assert "sha256sum --check SHA256SUMS-*.txt" in manifest["run"]
+    assert publish.index(manifest["name"]) < publish.index("Publish release assets")
 
     for job_name in ("windows-exe", "macos-pkg", "linux-packages"):
         job = _job(workflow, job_name)

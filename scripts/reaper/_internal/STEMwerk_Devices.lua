@@ -4,8 +4,19 @@
 DEVICE_RUNTIME = DEVICE_RUNTIME or {}
 
 local C = {}
+local scriptDir = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or ""
+local systemHelper
+local function directoryExists(path)
+    if package.config:sub(1, 1) ~= "\\" then
+        local f = io.open(path .. "/.", "r")
+        if f then f:close(); return true end
+        return false
+    end
+    systemHelper = systemHelper or dofile(scriptDir .. "STEMwerk_System.lua")
+    return systemHelper.directoryExists(path)
+end
 local DEVICE_PROBE_CACHE_TTL_SECONDS = 600
-local DEVICE_PROBE_CACHE_VERSION = "1"
+local DEVICE_PROBE_CACHE_VERSION = "2"
 
 function DEVICE_RUNTIME.configure(ctx)
     for k, v in pairs(ctx or {}) do
@@ -47,7 +58,7 @@ local function writeSuccessfulDeviceProbeCache(out, now)
     return ok and true or false
 end
 
-local function readFreshDeviceProbeCache(now)
+local function readFreshDeviceProbeCache(now, allowExpired)
     local path = deviceProbeCachePath()
     if not path then return nil, "path_unavailable" end
     local f = io.open(path, "r")
@@ -64,8 +75,9 @@ local function readFreshDeviceProbeCache(now)
     if not cachedAt then return nil, "timestamp_missing" end
     if tostring(cachedPython) ~= tostring(PYTHON_PATH or "") then return nil, "python_changed" end
     if tostring(cachedSeparator) ~= tostring(SEPARATOR_SCRIPT or "") then return nil, "separator_changed" end
-    if (now or os.time()) - cachedAt > DEVICE_PROBE_CACHE_TTL_SECONDS then return nil, "expired" end
-    return content, "fresh"
+    local expired = (now or os.time()) - cachedAt > DEVICE_PROBE_CACHE_TTL_SECONDS
+    if expired and not allowExpired then return nil, "expired" end
+    return content, expired and "expired" or "fresh", cachedAt
 end
 
 local function sanitizeFriendlyName(name)
@@ -114,6 +126,68 @@ local function isAmdGpuName(name)
     local n = string.lower(tostring(name or ""))
     if n == "" then return false end
     return n:find("amd", 1, true) or n:find("radeon", 1, true) or n:find("gfx", 1, true)
+end
+
+-- The single shared display-name formatter for hardware labels (Stage K-R3.01).
+-- Presentation only: canonical device identifiers, the fullName/marketing_name
+-- values used by tooltips, logs and Support Bundles, and every detection,
+-- qualification and scheduling decision stay untouched here. Labels in the
+-- device picker, Progress window, Complete window and Component Setup all go
+-- through this one function, so a name reads the same everywhere.
+--
+-- Recognized vendor families keep the model name and lose marketing noise:
+--   "CPU · AMD Ryzen 7 7840HS w/ Radeon 780M Graphics" -> "CPU · AMD Ryzen 7 7840HS"
+--   "Intel(R) Core(TM) Ultra 7 255H with Intel Graphics" -> "Intel Core Ultra 7 255H"
+--   "NVIDIA GeForce RTX 4070 Laptop GPU" -> unchanged (model already readable)
+--   "Apple M3 Pro" -> unchanged
+-- A processor head only loses a trailing integrated-graphics clause. A name
+-- from an unrecognized family is returned exactly as it was passed in, so an
+-- unusual or future hardware name is never rewritten.
+function DEVICE_RUNTIME.formatHardwareDisplayName(name)
+    if not name then return "" end
+    local raw = tostring(name)
+    if raw == "" then return raw end
+
+    -- A display label can carry the runtime kind or backend before the hardware
+    -- part ("CPU · ...", "AMD ROCm · ..."). Only the hardware part is formatted.
+    local separatorAt = raw:find(" · ", 1, true)
+    local prefix = separatorAt and raw:sub(1, separatorAt - 1) or ""
+    local hardware = separatorAt and raw:sub(separatorAt + 3) or raw
+    if hardware == "" then return raw end
+
+    local cleaned = hardware:gsub("%c", " ")
+    cleaned = cleaned:gsub("%(%s*[Tt][Mm]%s*%)", "")
+    cleaned = cleaned:gsub("%(%s*[Rr]%s*%)", "")
+    cleaned = cleaned:gsub("%s+", " ")
+    cleaned = cleaned:gsub("^%s+", ""):gsub("%s+$", "")
+    local lower = cleaned:lower()
+
+    local isProcessorHead = lower:find("ryzen", 1, true) or lower:find("athlon", 1, true)
+        or lower:match("^intel%s+core") or lower:match("^intel%s+ultra")
+        or lower:match("^apple%s+m%d") or lower:match("^m%d")
+        or lower:match("^nvidia%s+grace") or lower:match("^nvidia%s+tegra")
+    local isKnownVendorName = isProcessorHead
+        or lower:find("amd", 1, true) or lower:find("intel", 1, true)
+        or lower:find("nvidia", 1, true) or lower:find("apple", 1, true)
+        or lower:find("radeon", 1, true) or lower:find("geforce", 1, true)
+        or lower:match("%f[%a]rtx%s*%d") or lower:match("%f[%a]gtx%s*%d")
+    if not isKnownVendorName then return raw end
+
+    if isProcessorHead then
+        local head, clause = cleaned:match("^(.-)%s+[Ww]%s*/%s*(.-)$")
+        if not head then
+            head, clause = cleaned:match("^(.-)%s+[Ww]ith%s+(.-)$")
+        end
+        if head and head ~= "" then
+            local clauseLower = tostring(clause or ""):lower()
+            if clauseLower:find("graphics", 1, true) or clauseLower:find("radeon", 1, true) then
+                cleaned = head
+            end
+        end
+    end
+
+    if prefix == "" then return cleaned end
+    return prefix .. " · " .. cleaned
 end
 
 local function rocmShortName(base)
@@ -167,9 +241,9 @@ end
 local function buildRuntimeGpuUiLabel(dev, gpuCount)
     if not dev then return "" end
     local backend = deviceBackendPrefix(dev)
-    local base = sanitizeFriendlyName(dev.fullName or dev.name or dev.id) or ""
+    local base = DEVICE_RUNTIME.formatHardwareDisplayName(sanitizeFriendlyName(dev.fullName or dev.name or dev.id)) or ""
     if base == "" or isPlaceholderGpuName(base) then
-        base = sanitizeFriendlyName(dev.name or dev.id) or ""
+        base = DEVICE_RUNTIME.formatHardwareDisplayName(sanitizeFriendlyName(dev.name or dev.id)) or ""
     end
     local idx = tonumber(tostring(dev.id or ""):match(":(%d+)$")) or 0
     local suffix = gpuCount > 1 and (" " .. tostring(idx)) or ""
@@ -230,6 +304,7 @@ end
 local function parseDeviceListFromPythonOutput(out)
     if not out or out == "" then return nil, nil end
     local devices = {}
+    devices.plus = {}
     local envJson = nil
     local skipNote = nil
     local sawMachine = false
@@ -242,6 +317,18 @@ local function parseDeviceListFromPythonOutput(out)
             local id, name, typ = line:match("^STEMWERK_DEVICE\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
             if id and id ~= "" then
                 devices[#devices + 1] = { id = id, name = name ~= "" and name or id, type = typ or "", desc = "" }
+            end
+        elseif line:match("^STEMWERK_DEVICE_IDENTITY\t") then
+            local id, identity = line:match("^STEMWERK_DEVICE_IDENTITY\t([%w:]+)\t([%w%.]+)$")
+            for _, dev in ipairs(devices) do
+                if id and dev.id == id then dev.identity = identity end
+            end
+        elseif line:match("^STEMWERK_PLUS_DEVICE\t") then
+            local mode, id, backend, identity, name = line:match(
+                "^STEMWERK_PLUS_DEVICE\t([%w_]+)\t([%w_:]+)\t([%w_]+)\t([%w]+)\t([^\t]+)$")
+            if mode and id and identity then
+                devices.plus[mode] = devices.plus[mode] or {}
+                table.insert(devices.plus[mode], { id = id, name = name, type = backend, identity = identity })
             end
         elseif line:match("^STEMWERK_DEVICE_SKIPPED\t") then
             local id, name, reason = line:match("^STEMWERK_DEVICE_SKIPPED\t([^\t]*)\t([^\t]*)\t(.*)$")
@@ -424,10 +511,145 @@ local function filterExplicitMpsDevices(devices, envJson)
     return filtered
 end
 
+-- The device the user chose, kept apart from SETTINGS.device: reading a list of devices replaces a
+-- setting that is not in it, and a number alone does not say which card it was. With two cards
+-- "directml:0" becomes "directml" when one is gone, and that is the other card.
+local function isCard(id)
+    id = tostring(id or ""):lower()
+    return id ~= "" and id ~= "auto" and id ~= "cpu"
+end
+
+-- "rtx 3060", "9070 xt" or "780m"; empty for a name that does not tell which card it is.
+local function cardModel(name)
+    name = tostring(name or ""):lower()
+    if name:match("^directml") then return "" end
+    local number, suffix = name:match("(%d%d%d+m?)%s*(%a*)")
+    if not number then return "" end
+    return (suffix == "xt" or suffix == "xtx" or suffix == "ti" or suffix == "super") and (number .. " " .. suffix) or number
+end
+
+local function chosenDevice()
+    local stored = reaper and reaper.GetExtState and reaper.GetExtState("STEMwerk", "chosen_device") or ""
+    local id, name, identity = tostring(stored):match("^([^|]+)|([^|]*)|?([^|]*)$")
+    return id, name or "", identity or ""
+end
+
+-- Two descriptions of one card, as far as can be told: by identity when both have one, else by model.
+local function sameCard(name, identity, dev)
+    if identity ~= "" and dev.identity then return identity == dev.identity end
+    local model, other = cardModel(name), cardModel(dev.fullName or dev.name)
+    return model == "" or other == "" or model == other
+end
+
+-- "cuda" and "cuda:0" are two names for the first card.
+local function sameNumber(a, b)
+    a, b = tostring(a or ""):lower(), tostring(b or ""):lower()
+    return a == b or a:gsub(":0$", "") == b:gsub(":0$", "")
+end
+
+function DEVICE_RUNTIME.rememberChosenDevice(id, name, identity)
+    if not identity then
+        -- Direct Kit has a list of its own, without identities.
+        for _, dev in ipairs(RUNTIME_DEVICES or {}) do
+            if isCard(id) and dev.identity and sameNumber(dev.id, id) and sameCard(name, "", dev) then identity = dev.identity end
+        end
+    end
+    if reaper and reaper.SetExtState then
+        local clean = tostring(name or ""):gsub("[|\r\n]", " ")
+        reaper.SetExtState("STEMwerk", "chosen_device", table.concat({ tostring(id), clean, identity or "" }, "|"), true)
+    end
+end
+
+function DEVICE_RUNTIME.chosenDeviceName()
+    local id, name = chosenDevice()
+    return name ~= "" and name or id or ""
+end
+
+-- The worker refused the chosen device, so the list on disk is out of date.
+function DEVICE_RUNTIME.forgetDeviceList()
+    local path = deviceProbeCachePath()
+    if path then os.remove(path) end
+end
+
+-- A choice of an earlier version has no record yet.
+local function rememberEarlierChoice()
+    if not chosenDevice() and SETTINGS and isCard(SETTINGS.device) then
+        DEVICE_RUNTIME.rememberChosenDevice(SETTINGS.device, "")
+    end
+end
+
+-- The chosen card in a list, also under another number; nil when it is not there or when more than
+-- one card could be the one.
+function DEVICE_RUNTIME.findChosenDevice(list)
+    local id, name, identity = chosenDevice()
+    if not id or not isCard(id) then return nil end
+    local others = {}
+    for _, dev in ipairs(list or {}) do
+        local kind = tostring(dev.id or ""):lower():match("^(%a+)")
+        if kind == id:lower():match("^(%a+)") and sameCard(name, identity, dev) then
+            if sameNumber(dev.id, id) then return dev end
+            if (identity ~= "" and dev.identity) or cardModel(name) ~= "" and cardModel(dev.fullName or dev.name) ~= "" then
+                others[#others + 1] = dev
+            end
+        end
+    end
+    return #others == 1 and others[1] or nil
+end
+
+-- After reading a list: back to the chosen card when it is there, never to another one.
+function DEVICE_RUNTIME.followChosenDevice(list)
+    if not (SETTINGS and isCard((chosenDevice()))) then return end
+    local dev = DEVICE_RUNTIME.findChosenDevice(list)
+    if dev then
+        local _, name, identity = chosenDevice()
+        if cardModel(dev.fullName or dev.name) ~= "" then name = dev.fullName or dev.name end
+        DEVICE_RUNTIME.rememberChosenDevice(dev.id, name, dev.identity or identity)
+    end
+    local device = dev and dev.id or (isCard(SETTINGS.device) and "auto" or SETTINGS.device)
+    if SETTINGS.device ~= device then
+        SETTINGS.device = device
+        if saveSettings then saveSettings() end
+    end
+end
+
+-- Before a run: the name of a chosen card that is not there, or nil. The list may be ten minutes
+-- old here; the worker checks the card again. Direct Kit has its own runtime, which can use a card
+-- that this list does not know; then the worker asks that runtime.
+function DEVICE_RUNTIME.missingChosenDevice(direct)
+    rememberEarlierChoice()
+    local id, _, identity = chosenDevice()
+    if not isCard(id) then return nil end
+    local kept = SETTINGS.device
+    if not direct or OS == "macOS" or identity == "" or not isCard(kept) then
+        DEVICE_RUNTIME.refreshRuntimeDevicesForRun(id)
+    end
+    local dev = DEVICE_RUNTIME.findChosenDevice(RUNTIME_DEVICES)
+    if dev then
+        if not sameNumber(SETTINGS.device, dev.id) then
+            SETTINGS.device = dev.id
+            if saveSettings then saveSettings() end
+        end
+        return nil
+    end
+    if direct and isCard(kept) and OS ~= "macOS" then
+        local others = false
+        for _, dev in ipairs(RUNTIME_DEVICES or {}) do
+            others = others or tostring(dev.id or ""):match("^%a+") == id:match("^%a+")
+        end
+        if not RUNTIME_DEVICES or (identity == "" and not others) then
+            SETTINGS.device = kept
+            return nil
+        end
+    end
+    return DEVICE_RUNTIME.chosenDeviceName()
+end
+
 function DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, now, opts)
+    rememberEarlierChoice()
     now = now or os.time()
     opts = opts or {}
     local skipQuickBench = (OS == "Windows") and (opts.skipQuickBench == true)
+    RUNTIME_PLUS_DEVICES = devices and devices.plus or nil
 
     if not devices then
         debugLog("  probe FAILED -> safe device list (Auto/CPU)")
@@ -556,7 +778,7 @@ function DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, now, opt
         if isGpuLikeDevice(d) then
             d.uiName = buildRuntimeGpuUiLabel(d, gpuOptionCount)
         else
-            d.uiName = d.name
+            d.uiName = DEVICE_RUNTIME.formatHardwareDisplayName(d.name)
         end
         if d.id == "auto" then
             d.descKey = "device_auto_desc"
@@ -612,6 +834,7 @@ function DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, now, opt
             if not C.fileExists(benchScript) then return nil end
         end
         local idx = tonumber((d.id or ""):match("%d+$")) or 0
+        if not (C.quoteArg(PYTHON_PATH) and C.quoteArg(benchScript)) then return nil end
         local cmd = C.quoteArg(PYTHON_PATH) .. " -u " .. C.quoteArg(benchScript) .. " --size 800 --iters 1 --dml-device " .. tostring(idx)
         local rc, out = execCapture(cmd, 20000)
         if rc ~= 0 then return nil end
@@ -656,6 +879,7 @@ function DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, now, opt
             if saveSettings then saveSettings() end
         end
     end
+    DEVICE_RUNTIME.followChosenDevice(RUNTIME_DEVICES)
     return true
 end
 
@@ -683,15 +907,15 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
         return os.getenv("TMPDIR") or "/tmp"
     end
     local function makeDirEarly(path)
+        if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
+        if directoryExists(path) then return true end
         if reaper and reaper.RecursiveCreateDirectory then
-            reaper.RecursiveCreateDirectory(path, 0)
-            return
+            local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+            return ok and type(result) == "number" and result > 0 and directoryExists(path)
         end
-        if OS == "Windows" then
-            os.execute('mkdir "' .. path .. '" 2>nul')
-        else
-            os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
-        end
+        if OS == "Windows" then return false end
+        os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
+        return directoryExists(path)
     end
     local function uniqueProbeDir()
         local t = (reaper and reaper.time_precise) and reaper.time_precise() or os.clock() or 0
@@ -700,7 +924,10 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
     end
 
     local probeDir = uniqueProbeDir()
-    makeDirEarly(probeDir)
+    if not makeDirEarly(probeDir) then
+        RUNTIME_DEVICE_PROBE_DEBUG = "directory_creation_failed"
+        return false
+    end
 
     local outFile = probeDir .. C.PATH_SEP .. "probe_out.txt"
     local doneFile = probeDir .. C.PATH_SEP .. "done.txt"
@@ -736,14 +963,6 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
             return false
         end
 
-        local function escVbs(s)
-            return tostring(s or ""):gsub('"', '""')
-        end
-
-        local function escPsSingle(s)
-            return tostring(s or ""):gsub("'", "''")
-        end
-
         local psPath = probeDir .. C.PATH_SEP .. "run_probe_hidden.ps1"
         local psScript = io.open(psPath, "w")
         if not psScript then
@@ -753,61 +972,95 @@ function DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(force)
             return false
         end
 
+        local errFile = probeDir .. C.PATH_SEP .. "probe_error.txt"
+        for _, value in ipairs({ PYTHON_PATH, SEPARATOR_SCRIPT, outFile, rcFile, doneFile, psPath, vbsPath, errFile }) do
+            if type(value) ~= "string" or value:find("%z") or value:find("[\r\n]") then
+                psScript:close()
+                vbsFile:close()
+                RUNTIME_DEVICE_PROBE.active = false
+                return false
+            end
+        end
+        local quotedSeparator = C.quoteArg(SEPARATOR_SCRIPT)
+        if not quotedSeparator then
+            psScript:close()
+            vbsFile:close()
+            RUNTIME_DEVICE_PROBE.active = false
+            return false
+        end
+        systemHelper = systemHelper or dofile(scriptDir .. "STEMwerk_System.lua")
+        local lit = systemHelper.windowsPsLiteral
         psScript:write("$ErrorActionPreference='Stop'\n")
-        psScript:write("$py='" .. escPsSingle(PYTHON_PATH) .. "'\n")
-        psScript:write("$sep='" .. escPsSingle(SEPARATOR_SCRIPT) .. "'\n")
-        psScript:write("$out='" .. escPsSingle(outFile) .. "'\n")
-        psScript:write("$rc='" .. escPsSingle(rcFile) .. "'\n")
-        psScript:write("$done='" .. escPsSingle(doneFile) .. "'\n")
-        psScript:write("$outLast='" .. escPsSingle(C.script_path .. "probe_out_last.txt") .. "'\n")
-        psScript:write("$rcLast='" .. escPsSingle(C.script_path .. "probe_rc_last.txt") .. "'\n")
-        psScript:write("$cmd1='\"' + $py + '\" -u \"' + $sep + '\" --list-devices-machine > \"' + $out + '\" 2>&1'\n")
-        psScript:write("$cmd2='\"' + $py + '\" -u \"' + $sep + '\" --list-devices > \"' + $out + '\" 2>&1'\n")
+        psScript:write("$py=" .. lit(PYTHON_PATH) .. "\n")
+        psScript:write("$out=" .. lit(outFile) .. "\n")
+        psScript:write("$err=" .. lit(errFile) .. "\n")
+        psScript:write("$rc=" .. lit(rcFile) .. "\n")
+        psScript:write("$done=" .. lit(doneFile) .. "\n")
+        psScript:write("$outLast=" .. lit(C.script_path .. "probe_out_last.txt") .. "\n")
+        psScript:write("$rcLast=" .. lit(C.script_path .. "probe_rc_last.txt") .. "\n")
+        psScript:write("$args1=@('-u'," .. lit(quotedSeparator) .. ",'--list-devices-machine')\n")
+        psScript:write("$args2=@('-u'," .. lit(quotedSeparator) .. ",'--list-devices')\n")
+        psScript:write("function Invoke-Probe([string[]]$Arguments) {\n")
+        psScript:write("  Remove-Item -LiteralPath $out,$err -Force -ErrorAction SilentlyContinue\n")
+        local bracketed = (outFile .. errFile):find("[%[%]]") ~= nil -- Start-Process cannot redirect there.
+        local startLines = { "  $p=Start-Process -FilePath $py -ArgumentList $Arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err" }
+        if bracketed then startLines = systemHelper.windowsRedirectedStart("$py", "$Arguments", "$out", "$err") end
+        psScript:write(table.concat(startLines, "\n") .. "\n")
+        psScript:write("  $p.WaitForExit()\n")
+        if bracketed then psScript:write(systemHelper.windowsRedirectedEnd .. "\n") end
+        psScript:write("  if (Test-Path -LiteralPath $err) { Get-Content -LiteralPath $err | Add-Content -LiteralPath $out }\n")
+        psScript:write("  return [int]$p.ExitCode\n")
+        psScript:write("}\n")
         psScript:write("$exitCode=1\n")
         psScript:write("try {\n")
-        psScript:write("  Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue\n")
-        psScript:write("  cmd.exe /d /c $cmd1\n")
-        psScript:write("  $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }\n")
-        psScript:write("  if ($exitCode -ne 0) {\n")
-        psScript:write("    Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue\n")
-        psScript:write("    cmd.exe /d /c $cmd2\n")
-        psScript:write("    $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }\n")
-        psScript:write("  }\n")
+        psScript:write("  $exitCode=Invoke-Probe $args1\n")
+        psScript:write("  if ($exitCode -ne 0) { $exitCode=Invoke-Probe $args2 }\n")
         psScript:write("} catch {\n")
         psScript:write("  ($_ | Out-String) | Out-File -LiteralPath $out -Encoding utf8\n")
-        psScript:write("  if ($null -eq $exitCode) { $exitCode = 1 }\n")
+        psScript:write("  $exitCode=1\n")
         psScript:write("}\n")
         psScript:write("if (-not (Test-Path -LiteralPath $out)) { '' | Out-File -LiteralPath $out -Encoding utf8 }\n")
-        psScript:write("Set-Content -Path $rc -Value $exitCode -Encoding ascii\n")
-        psScript:write("Set-Content -Path $done -Value 'DONE' -Encoding ascii\n")
+        psScript:write("Set-Content -LiteralPath $rc -Value $exitCode -Encoding ascii\n")
+        psScript:write("Set-Content -LiteralPath $done -Value 'DONE' -Encoding ascii\n")
         psScript:write("Copy-Item -LiteralPath $out -Destination $outLast -Force -ErrorAction SilentlyContinue\n")
         psScript:write("Copy-Item -LiteralPath $rc -Destination $rcLast -Force -ErrorAction SilentlyContinue\n")
-        psScript:close()
+        if not psScript:close() then
+            vbsFile:close()
+            RUNTIME_DEVICE_PROBE.active = false
+            return false
+        end
 
-        local psCmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File ' .. C.quoteArg(psPath)
-
-        vbsFile:write('Set sh = CreateObject("WScript.Shell")' .. "\n")
-        vbsFile:write('cmd = "' .. escVbs(psCmd) .. '"' .. "\n")
-        vbsFile:write('sh.Run cmd, 0, False' .. "\n")
-        vbsFile:close()
+        local quotedPsPath = C.quoteArg(psPath)
+        local quotedVbsPath = C.quoteArg(vbsPath)
+        local quotedPowerShell = C.quoteArg("powershell.exe")
+        local quotedWscript = C.quoteArg("wscript.exe")
+        if not (quotedPsPath and quotedVbsPath and quotedPowerShell and quotedWscript) then
+            vbsFile:close()
+            RUNTIME_DEVICE_PROBE.active = false
+            return false
+        end
+        local psCmd = quotedPowerShell .. " -NoProfile -ExecutionPolicy Bypass -File " .. quotedPsPath
+        vbsFile:write('Set sh = CreateObject("WScript.Shell")\n')
+        vbsFile:write("cmd = " .. systemHelper.windowsVbsLiteral(psCmd) .. "\n")
+        vbsFile:write('sh.Run cmd, 0, False\n')
+        if not vbsFile:close() then
+            RUNTIME_DEVICE_PROBE.active = false
+            return false
+        end
 
         local dbgPath = C.script_path .. "probe_debug_last.txt"
         local dbgF = io.open(dbgPath, "w")
         if dbgF then
-            dbgF:write("--- PowerShell launcher (for device probe) ---\n")
-            dbgF:write(psCmd .. "\n\n")
-            dbgF:write("--- VBS wrapper content (will run wscript) ---\n")
-            local vbsContent = 'Set sh = CreateObject("WScript.Shell")\n' .. 'cmd = "' .. escVbs(psCmd) .. '"\n' .. 'sh.Run cmd, 0, False\n'
-            dbgF:write(vbsContent .. "\n")
+            dbgF:write("--- PowerShell launcher (for device probe) ---\n" .. psCmd .. "\n")
             dbgF:close()
         end
 
-        local wscriptCmd = 'wscript "' .. vbsPath .. '"'
+        local wscriptCmd = quotedWscript .. " " .. quotedVbsPath
         if reaper.ExecProcess then
             reaper.ExecProcess(wscriptCmd, -1)
         else
-            local h = io.popen(wscriptCmd)
-            if h then h:close() end
+            RUNTIME_DEVICE_PROBE.active = false
+            return false
         end
     else
         local launcherPath = probeDir .. C.PATH_SEP .. "run_bg.sh"
@@ -966,6 +1219,44 @@ function DEVICE_RUNTIME.applyFreshDeviceProbeCache(opts)
     return true, "fresh"
 end
 
+-- The list of the last check, also when it is older. The dialog shows it at once and still starts a
+-- new check; nothing changes on screen unless that check finds something else.
+function DEVICE_RUNTIME.applyLastKnownDevices()
+    local content = readFreshDeviceProbeCache(os.time(), true)
+    local devices, envJson, skipNote
+    if content then devices, envJson, skipNote = parseDeviceListFromPythonOutput(content) end
+    if not devices then return false end
+    RUNTIME_DEVICE_SKIP_NOTE = skipNote
+    DEVICE_RUNTIME.applyRuntimeDevicesFromParsed(devices, envJson, os.time(), { skipQuickBench = true })
+    markDeviceUiSource("last_known")
+    return true
+end
+
+-- Setup leaves a mark with its closing time. One check after it is enough: every later STEMwerk
+-- window in the same REAPER session still sees that mark.
+function DEVICE_RUNTIME.refreshDevicesAfterSetup(mark)
+    local closedAt = tonumber(tostring(mark or ""):match("^(%d+)"))
+    local content, _, checkedAt = readFreshDeviceProbeCache(os.time())
+    if content and closedAt and checkedAt > closedAt then return false end
+    return DEVICE_RUNTIME.startRuntimeDeviceProbeAsync(true)
+end
+
+-- Before a run. Asking PyTorch again takes seconds in which nothing seems to happen, so it is only
+-- done when no recent check covers the chosen device. The worker checks the device itself as well
+-- and refuses to continue on the CPU when a chosen graphics card is gone.
+function DEVICE_RUNTIME.refreshRuntimeDevicesForRun(requestedDevice)
+    local request = string.lower(tostring(requestedDevice or ""))
+    if request == "cpu" then return false end
+    if DEVICE_RUNTIME.applyFreshDeviceProbeCache({ skipQuickBench = true }) then
+        if request == "" or request == "auto" then return false end
+        for _, device in ipairs(RUNTIME_DEVICES or {}) do
+            if string.lower(tostring(device.id or "")) == request then return false end
+        end
+    end
+    DEVICE_RUNTIME.refreshRuntimeDevices(true)
+    return true
+end
+
 function DEVICE_RUNTIME.refreshRuntimeDevices(force)
     force = force or false
     local now = os.time()
@@ -976,6 +1267,7 @@ function DEVICE_RUNTIME.refreshRuntimeDevices(force)
     if not force and DEVICE_RUNTIME.applyCachedRuntimeDevices() then
         return
     end
+    rememberEarlierChoice()
 
     debugLog("=== Device probe: refreshRuntimeDevices() ===")
     debugLog("  PYTHON_PATH=" .. tostring(PYTHON_PATH))
@@ -991,6 +1283,7 @@ function DEVICE_RUNTIME.refreshRuntimeDevices(force)
         if out ~= "" then
             return rc, out
         end
+        if OS == "Windows" then return rc, out end
         local h = io.popen(cmd .. " 2>&1")
         if h then
             local content = h:read("*a") or ""
@@ -1010,6 +1303,10 @@ function DEVICE_RUNTIME.refreshRuntimeDevices(force)
         return rc, out
     end
 
+    if not (C.quoteArg(PYTHON_PATH) and C.quoteArg(SEPARATOR_SCRIPT)) then
+        RUNTIME_DEVICE_PROBE_DEBUG = "probe_command_invalid"
+        return
+    end
     local cmd1 = C.quoteArg(PYTHON_PATH) .. " -u " .. C.quoteArg(SEPARATOR_SCRIPT) .. " --list-devices-machine"
     debugLog("  probe cmd1=" .. cmd1)
     local rc1, out1 = execCapture(cmd1, PROBE_TIMEOUT_MS)
@@ -1020,6 +1317,7 @@ function DEVICE_RUNTIME.refreshRuntimeDevices(force)
             debugLog("  probe cmd1 output:\n" .. snippet)
         end
         devices, envJson, RUNTIME_DEVICE_SKIP_NOTE = parseDeviceListFromPythonOutput(out1)
+        if devices then writeSuccessfulDeviceProbeCache(out1, now) end
         debugLog("  probe cmd1 parsed devices=" .. tostring(devices and #devices or 0))
     end
     if not devices then
@@ -1083,15 +1381,15 @@ if env.get('directml_possible'):
             return os.getenv("TMPDIR") or "/tmp"
         end
         local function makeDirEarly(path)
+            if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
+            if directoryExists(path) then return true end
             if reaper and reaper.RecursiveCreateDirectory then
-                reaper.RecursiveCreateDirectory(path, 0)
-                return
+                local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+                return ok and type(result) == "number" and result > 0 and directoryExists(path)
             end
-            if OS == "Windows" then
-                os.execute('mkdir "' .. path .. '" 2>nul')
-            else
-                os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
-            end
+            if OS == "Windows" then return false end
+            os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
+            return directoryExists(path)
         end
         local function uniqueProbeDir()
             local t = (reaper and reaper.time_precise) and reaper.time_precise() or os.clock() or 0
@@ -1100,12 +1398,21 @@ if env.get('directml_possible'):
         end
 
         local probeDir = uniqueProbeDir()
-        makeDirEarly(probeDir)
+        if not makeDirEarly(probeDir) then
+            RUNTIME_DEVICE_PROBE_DEBUG = "directory_creation_failed"
+            RUNTIME_DEVICES = DEVICE_RUNTIME.runtimeDeviceSafeList()
+            RUNTIME_DEVICE_NOTE_KEY = "device_note_probe_failed"
+            return
+        end
         local probePath = probeDir .. C.PATH_SEP .. "stemwerk_probe_devices.py"
         local f = io.open(probePath, "w")
         if f then
             f:write(py)
             f:close()
+        end
+        if not (C.quoteArg(PYTHON_PATH) and C.quoteArg(probePath)) then
+            RUNTIME_DEVICE_PROBE_DEBUG = "probe_command_invalid"
+            return
         end
         local cmd3 = C.quoteArg(PYTHON_PATH) .. " " .. C.quoteArg(probePath)
         debugLog("  probe cmd3=" .. cmd3)
@@ -1195,7 +1502,7 @@ if env.get('directml_possible'):
         if isGpuLikeDevice(d) then
             d.uiName = buildRuntimeGpuUiLabel(d, gpuOptionCount)
         else
-            d.uiName = d.name
+            d.uiName = DEVICE_RUNTIME.formatHardwareDisplayName(d.name)
         end
         if d.id == "auto" then
             d.descKey = "device_auto_desc"
@@ -1228,6 +1535,7 @@ if env.get('directml_possible'):
         SETTINGS.device = "auto"
         saveSettings()
     end
+    DEVICE_RUNTIME.followChosenDevice(RUNTIME_DEVICES)
 end
 
 function DEVICE_RUNTIME.applyCachedRuntimeDevices(opts)
@@ -1321,7 +1629,19 @@ function DEVICE_RUNTIME.applyTrustedWindowsRuntimeState(state)
     return true
 end
 
+-- The device argument of the worker. A chosen card goes with its identity ("cuda:1=..."), because
+-- the list of devices here can be ten minutes old; the worker looks for that very card.
 function DEVICE_RUNTIME.normalizeRequestedDeviceForRuntime(requestedDevice)
+    local device = DEVICE_RUNTIME.presentDeviceNumber(requestedDevice)
+    local id, name, identity = chosenDevice()
+    if not isCard(device) or device == "mps" or not isCard(id) then return device end
+    if identity == "" and cardModel(name) ~= "" then
+        identity = "m" .. name:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    end
+    return identity ~= "" and (device .. "=" .. identity) or device
+end
+
+function DEVICE_RUNTIME.presentDeviceNumber(requestedDevice)
     local rawReq = tostring(requestedDevice or "auto")
     local req = rawReq:gsub("^%s+", ""):gsub("%s+$", ""):lower()
     if req == "" then return "auto" end
@@ -1345,10 +1665,9 @@ function DEVICE_RUNTIME.normalizeRequestedDeviceForRuntime(requestedDevice)
     end
 
     if req == "mps" then
-        if isAppleSiliconMpsPlatform() and hasId("mps") then
-            return "mps"
-        end
-        return "cpu"
+        -- Also when no list of devices was read yet: the worker checks MPS itself and refuses
+        -- when it is not there. Answering "cpu" here ran a chosen MPS on the CPU without a word.
+        return isAppleSiliconMpsPlatform() and "mps" or "cpu"
     end
     if req == "auto" or req == "cpu" then return req end
 
@@ -1359,16 +1678,13 @@ function DEVICE_RUNTIME.normalizeRequestedDeviceForRuntime(requestedDevice)
     if req == "directml" then
         return firstNumbered("directml") or (hasId("directml") and "directml") or req
     end
-    if req:match("^directml:%d+$") then
-        return (hasId("directml") and "directml") or firstNumbered("directml") or req
-    end
+    -- A number that is not in the list is passed on as it is: the worker refuses it.
+    if req == "directml:0" then return hasId("directml") and "directml" or req end
 
     if req == "cuda" then
         return firstNumbered("cuda") or (hasId("cuda") and "cuda") or req
     end
-    if req:match("^cuda:%d+$") then
-        return firstNumbered("cuda") or (hasId("cuda") and "cuda") or req
-    end
+    if req == "cuda:0" then return hasId("cuda") and "cuda" or req end
 
     return req
 end

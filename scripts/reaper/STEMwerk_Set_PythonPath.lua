@@ -3,6 +3,7 @@
 --
 -- This sets REAPER ExtState section "STEMwerk" key "pythonPath".
 
+pcall(dofile, (debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "") .. "_internal/STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
 local section = "STEMwerk"
 
 local function getOS()

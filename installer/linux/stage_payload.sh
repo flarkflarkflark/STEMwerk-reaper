@@ -16,6 +16,7 @@ copy_linux_payload() {
     --exclude='__MACOSX/' \
     --exclude='__pycache__/' \
     --exclude='sync_to_reaper.sh' \
+    --exclude='python_override_test.txt' \
     --exclude='STEMwerk_Enable_Debug.lua' \
     --exclude='STEMwerk_Disable_Debug.lua' \
     --exclude='STEMwerk_Set_PythonPath.lua' \
@@ -34,8 +35,12 @@ copy_linux_payload() {
     "$root_dir/installer/assets/stemwerk.svg" \
     "$root_dir/installer/assets/stemwerk.png" \
     "$root_dir/README.md" \
+    "$root_dir/VERSION" \
     "$root_dir/LICENSE" \
     "$dest_dir/"
+
+  python3 "$root_dir/tools/generate_build_info.py" --output "$dest_dir/BUILD_INFO" || return 1
+  python3 "$root_dir/tools/release_gate.py" --shell-payload-dir "$dest_dir" || return 1
 
   local variant="${STEMWERK_LINUX_VARIANT:-online-minimal}"
   local bundle_dir="${STEMWERK_BUNDLED_PAYLOAD_DIR:-}"

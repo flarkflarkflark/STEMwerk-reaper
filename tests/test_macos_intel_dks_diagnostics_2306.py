@@ -14,11 +14,11 @@ def test_intel_dks_selection_and_saved_state_are_guarded_before_dispatch():
 
 
 def test_intel_dks_presets_are_not_drawn_but_normal_presets_remain():
-    guarded = MAIN.index("if not intelMacDksPolicyBlocked() then")
-    direct = MAIN.index("presetLabelDrumKit", guarded)
-    kit_split = MAIN.index("presetLabelEdks", direct)
-    guard_end = MAIN.index("\n    end", kit_split)
-    assert guarded < direct < kit_split < guard_end
+    avail_fn = MAIN.index("isWorkflowComponentAvailable = function(component)")
+    avail_end = MAIN.index("\nend\n", avail_fn)
+    avail_body = MAIN[avail_fn:avail_end]
+    assert 'if not component or component == "" or component == "normal_stems" then\n        return true\n    end' in avail_body
+    assert 'if intelMacDksPolicyBlocked() then return false end' in avail_body
     assert "applyPresetAll()" in MAIN
     assert 'isModelAvailableInCurrentMode("htdemucs_6s")' in MAIN
 
@@ -35,7 +35,7 @@ def test_policy_block_is_handled_and_cannot_reach_runtime_work():
 def test_safe_message_box_does_not_depend_on_setup_module_export():
     assert 'type(reaper.ShowMessageBox) == "function"' in MAIN
     assert "SW_SETUP.showMessageBox(title, body, 0)" not in MAIN
-    assert "Normal CPU stem separation, including the normal six-stem mode" in MAIN
+    assert "Stem Split on the CPU, including the six-stem model" in MAIN
 
 
 def test_support_parser_consumes_actual_output_json_evidence():

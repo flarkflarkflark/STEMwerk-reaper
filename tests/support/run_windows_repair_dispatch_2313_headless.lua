@@ -77,6 +77,12 @@ local function newSetupEnv(reportedOS)
         get_action_context = function() return "", "" end,
         ExecProcess = function(cmd) ctx.execs[#ctx.execs + 1] = tostring(cmd); return nil end,
         time_precise = function() return os.clock() end,
+        RecursiveCreateDirectory = function(path, ignored)
+            assert(ignored == 0)
+            local quoted = "'" .. tostring(path):gsub("'", "'\\''") .. "'"
+            local ok = REAL_OS_EXECUTE("mkdir -p -- " .. quoted)
+            return (ok == true or ok == 0) and 1 or 0
+        end,
     }
     local g = { w = 1260, h = 904, x = 0, y = 0, mouse_x = 0, mouse_y = 0, mouse_cap = 0, mouse_wheel = 0, texth = 14 }
     g.measurestr = function(s) return #tostring(s) * 7, 14 end
@@ -126,11 +132,49 @@ local function pump(ctx, ticks)
     end
 end
 
-local function findLabel(ctx, label, minY)
+local function findLabel(ctx, label)
     for _, d in ipairs(ctx.drawn) do
-        if d.s == label and d.y >= (minY or 0) then return d end
+        if d.s == label then return d end
     end
     return nil
+end
+
+-- The Modes rail's x position, derived from its title draw rather than a
+-- hardcoded constant (precedent: modesPanelRect/drawForExactText in
+-- run_macos_intel_dks_setup_ui_headless.lua).
+local function modesRailX(ctx)
+    local title = setupText("setup_modes_title", "Modes")
+    for _, d in ipairs(ctx.drawn) do
+        if d.s == title then return d.x end
+    end
+    return nil
+end
+
+local function hasTextNear(ctx, text, anchor)
+    for _, d in ipairs(ctx.drawn) do
+        if d.s == text and d.y > anchor.y and d.y - anchor.y <= 3 * (ctx.gfx.texth or 14) then return true end
+    end
+    return false
+end
+
+-- Semantic action-card lookup: a card label lies in the content column LEFT
+-- of the Modes rail and is paired with its own subtitle drawn just below it.
+-- This replaces the former y-threshold lookup, which silently broke when the
+-- layout moved the card above the threshold while the rail kept drawing the
+-- same string. Ambiguity (two matching cards) is a loud failure, never a
+-- silent wrong click.
+local function findActionCard(ctx, label, sub)
+    local rail = modesRailX(ctx)
+    local hit = nil
+    for _, d in ipairs(ctx.drawn) do
+        if d.s == label and (rail == nil or d.x < rail) then
+            if sub == nil or hasTextNear(ctx, sub, d) then
+                assertf(hit == nil, "ambiguous action card: " .. label)
+                hit = d
+            end
+        end
+    end
+    return hit
 end
 
 local function hasText(ctx, needle)
@@ -161,8 +205,18 @@ local function openWindowsCheckOnlyFinalWindow()
     ctx.passThroughLinuxSetup = true
     startExistingRuntimeSetupMenu(ctx.runtime, "audio_separator_process.py")
     pump(ctx, 1)
-    local checkOnly = findLabel(ctx, "Check only", 600)
-    assertf(checkOnly, "Windows Setup menu did not render the Check only action")
+    -- Identify the Check only action card semantically: label and subtitle
+    -- come from the real choices model (never duplicated as literals here),
+    -- and the card is distinguished from the Modes rail's identically-worded
+    -- entry by geometry derived from the current render -- no y threshold.
+    local choices = buildSetupMenuChoices(ctx.runtime)
+    refreshSetupMenuChoiceLabels({ choices = choices })
+    local verifyLabel, verifySub = "Check only", nil
+    for _, c in ipairs(choices) do
+        if c.id == "verify" then verifyLabel, verifySub = c.label, c.sub end
+    end
+    local checkOnly = findActionCard(ctx, verifyLabel, verifySub)
+    assertf(checkOnly, "Windows Setup menu did not render the Check only action card")
     click(ctx, checkOnly)
     for _ = 1, 60 do
         pump(ctx, 1)

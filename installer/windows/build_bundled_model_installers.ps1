@@ -146,6 +146,8 @@ function Build-Flavor([string]$Name, [string]$WheelSubdir, [string]$DrumsepWheel
 }
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+& python (Join-Path $repoDir "tools\\generate_build_info.py") "--output" (Join-Path $rootDir "payload\\BUILD_INFO")
+if ($LASTEXITCODE -ne 0) { throw "Could not generate BUILD_INFO." }
 $isccPath = Resolve-IsccPath
 $stampValue = Resolve-ModelStamp
 

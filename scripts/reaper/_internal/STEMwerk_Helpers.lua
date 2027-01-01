@@ -27,26 +27,165 @@ function HELPERS.configure(ctx)
     for k, v in pairs(ctx) do C[k] = v end
 end
 
+-- "mix.wav" names the same thing as "mix"; "Track 1.5" does not end in an extension.
+HELPERS.MEDIA_EXTENSIONS = {}
+for ext in ([[wav wave bwf rf64 w64 aif aiff aifc flac mp3 mp2 ogg oga opus m4a m4b aac caf wv wma ape alac
+    au snd mka mp4 mov]]):gmatch("%S+") do
+    HELPERS.MEDIA_EXTENSIONS[ext] = true
+end
+
+function HELPERS.stripAudioExtension(name)
+    local stem, ext = tostring(name or ""):match("^(.-)%.(%w+)$")
+    if stem and HELPERS.MEDIA_EXTENSIONS[ext:lower()] then
+        local base = stem:match("([^/\\]+)$")
+        if base then return base end
+    end
+    return name
+end
+
+-- The stem comes first on tracks and items: REAPER's track panel cuts off the end of a name.
+-- File names keep the source first, so that the stems of one song stay together in a folder.
 function HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, stemName)
     local trackBase = tostring(sourceTrackName or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local itemBase = tostring(sourceItemName or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local stemBase = tostring(stemName or ""):gsub("^%s+", ""):gsub("%s+$", "")
 
+    trackBase = HELPERS.stripAudioExtension(trackBase)  -- REAPER names a new track after the file
     if trackBase == "" then trackBase = "Track" end
+    itemBase = HELPERS.stripAudioExtension(itemBase)
     if itemBase == "" then itemBase = trackBase end
     if stemBase == "" then stemBase = "Stem" end
 
-    local takeName = itemBase .. " - " .. stemBase
+    -- A stem that is processed again: "Vocals - mix" on track "Vocals - Track 1 - mix" adds nothing new.
+    local earlierStem, earlierSource = itemBase:match("^(.-) %- (.+)$")
+    local repeated = earlierStem and trackBase:sub(1, #earlierStem + 3) == earlierStem .. " - "
+        and trackBase:sub(-#earlierSource) == earlierSource
     local folderBase = trackBase
-    if itemBase ~= "" and itemBase ~= trackBase then
+    if itemBase ~= trackBase and not repeated then
         folderBase = trackBase .. " - " .. itemBase
     end
 
     return {
         folderBase = folderBase,
-        trackName = folderBase .. " - " .. stemBase,
-        takeName = takeName,
+        trackName = stemBase .. " - " .. folderBase,
+        takeName = stemBase .. " - " .. itemBase,
+        fileName = itemBase .. " - " .. stemBase,
     }
+end
+
+-- Track and source names used to name stem tracks: the track name (or its
+-- number), and the take or file name without extension.
+function HELPERS.stemSourceNames(item)
+    local track = reaper.GetMediaItem_Track(item)
+    local _, trackName = reaper.GetSetMediaTrackInfo_String(track, "P_NAME", "", false)
+    if trackName == "" then trackName = "Track " .. math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER")) end
+
+    local take = reaper.GetActiveTake(item)
+    local sourceName = trackName
+    if take then
+        local _, takeName = reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", "", false)
+        if takeName and takeName ~= "" then
+            sourceName = HELPERS.stripAudioExtension(takeName)
+        else
+            local source = reaper.GetMediaItemTake_Source(take)
+            if source then
+                local sourcePath = reaper.GetMediaSourceFileName(source, "")
+                if sourcePath and sourcePath ~= "" then
+                    sourceName = HELPERS.stripAudioExtension(sourcePath:match("([^/\\]+)$") or sourcePath)
+                end
+            end
+        end
+    end
+    return trackName, sourceName
+end
+
+-- Cancelled runs leave a copy of the user's audio (input.wav) in their run
+-- folder. The marker proves a folder is a cancelled STEMwerk run, so the copy
+-- can be removed now or, while a worker still holds it, at a later run. Logs
+-- stay. Only direct children of the temp folder are ever touched.
+HELPERS.CANCEL_MARKER = "stemwerk_cancelled.marker"
+
+local function isRunFolderName(name)
+    return tostring(name or ""):match("^STEMwerk_%d+_%d+_%d+$") ~= nil
+end
+
+local function samePath(a, b)
+    local function norm(p)
+        p = tostring(p or ""):gsub("\\", "/"):gsub("/+$", "")
+        return p:match("^%a:/") and p:lower() or p
+    end
+    return norm(a) == norm(b)
+end
+
+local function splitPath(path)
+    return tostring(path or ""):match("^(.*)[/\\]([^/\\]+)[/\\]*$")
+end
+
+-- The run folder for a run or job directory, or nil when it is not one.
+function HELPERS.cancelledRunFolder(dir, tempDir)
+    local parent, name = splitPath(dir)
+    if not parent then return nil end
+    if not isRunFolderName(name) then
+        dir = parent
+        parent, name = splitPath(dir)
+    end
+    if parent and isRunFolderName(name) and samePath(parent, tempDir) then return dir end
+    return nil
+end
+
+local function subfolders(dir)
+    local names = {}
+    if not (reaper and reaper.EnumerateSubdirectories) then return names end
+    reaper.EnumerateSubdirectories(dir, -1) -- REAPER caches listings.
+    local index = 0
+    while true do
+        local name = reaper.EnumerateSubdirectories(dir, index)
+        if not name then return names end
+        names[#names + 1] = name
+        index = index + 1
+    end
+end
+
+-- Returns true when no input copy is left, and then removes the marker.
+function HELPERS.removeCancelledInputs(runDir, sep)
+    local dirs = { runDir }
+    for _, name in ipairs(subfolders(runDir)) do dirs[#dirs + 1] = runDir .. sep .. name end
+    local clean = true
+    for _, dir in ipairs(dirs) do
+        local input = dir .. sep .. "input.wav"
+        os.remove(input)
+        local left = io.open(input, "rb")
+        if left then
+            left:close()
+            clean = false
+        end
+    end
+    if clean then os.remove(runDir .. sep .. HELPERS.CANCEL_MARKER) end
+    return clean
+end
+
+function HELPERS.discardCancelledRun(dir, tempDir, sep)
+    local runDir = HELPERS.cancelledRunFolder(dir, tempDir)
+    if not runDir or (SETTINGS and SETTINGS.keepTempFiles) or (DEBUG and DEBUG.enabled) then return false end
+    local marker = io.open(runDir .. sep .. HELPERS.CANCEL_MARKER, "w")
+    if not marker then return false end
+    marker:write("cancelled\n")
+    marker:close()
+    return HELPERS.removeCancelledInputs(runDir, sep)
+end
+
+function HELPERS.sweepCancelledRuns(tempDir, sep)
+    if SETTINGS and SETTINGS.keepTempFiles then return end
+    for _, name in ipairs(subfolders(tempDir)) do
+        if isRunFolderName(name) then
+            local runDir = tempDir .. sep .. name
+            local marker = io.open(runDir .. sep .. HELPERS.CANCEL_MARKER, "r")
+            if marker then
+                marker:close()
+                HELPERS.removeCancelledInputs(runDir, sep)
+            end
+        end
+    end
 end
 
 function HELPERS.trimString(s)
@@ -235,16 +374,16 @@ end
 
 function HELPERS.getStemFilesTempTooltip()
     local lang = HELPERS.getUiLanguageCode()
-    if lang == "nl" then return "Bewaar de gemaakte stemfiles in de tijdelijke STEMwerk-map." end
-    if lang == "de" then return "Speichert die erzeugten Stem-Dateien im temporären STEMwerk-Ordner." end
-    return "Keep generated stem files in STEMwerk temp folders."
+    if lang == "nl" then return "Bewaar de gemaakte stemfiles in de tijdelijke STEMwerk-map. Let op: Temp kan geleegd worden; het project is deze stems dan kwijt." end
+    if lang == "de" then return "Speichert die erzeugten Stem-Dateien im temporären STEMwerk-Ordner. Achtung: Temp kann geleert werden; dann fehlen dem Projekt diese Stems." end
+    return "Keep generated stem files in STEMwerk temp folders. Warning: Temp can be emptied; the project then loses these stems."
 end
 
 function HELPERS.getStemFilesProjectTooltip()
     local lang = HELPERS.getUiLanguageCode()
-    if lang == "nl" then return "Verplaats de gemaakte stemfiles eerst naar de huidige REAPER-projectmap en importeer ze daarna." end
-    if lang == "de" then return "Verschiebt die erzeugten Stem-Dateien zuerst in den aktuellen REAPER-Projektordner und importiert sie dann." end
-    return "Move generated stem files to the current REAPER project path before importing."
+    if lang == "nl" then return "Verplaats de gemaakte stemfiles eerst naar de huidige REAPER-projectmap en importeer ze daarna. Zolang het project niet is opgeslagen blijven ze in Temp." end
+    if lang == "de" then return "Verschiebt die erzeugten Stem-Dateien zuerst in den aktuellen REAPER-Projektordner und importiert sie dann. Solange das Projekt nicht gespeichert ist, bleiben sie in Temp." end
+    return "Move generated stem files to the current REAPER project path before importing. Until the project is saved they stay in Temp."
 end
 
 function HELPERS.getStemFilesCustomTooltip()
@@ -273,13 +412,6 @@ function HELPERS.getStemFilesMissingCustomWarning()
     if lang == "nl" then return "Stel eerst een eigen stemmap in, of zet Stem files terug op Temp/Project." end
     if lang == "de" then return "Zuerst einen eigenen Stem-Ordner festlegen, oder Stem-Dateien auf Temp/Projekt zurücksetzen." end
     return "Set a custom stem folder first, or switch Stem files back to Temp/Project."
-end
-
-function HELPERS.getStemFilesProjectUnavailableWarning()
-    local lang = HELPERS.getUiLanguageCode()
-    if lang == "nl" then return "Project is niet beschikbaar voor dit project. Sla het project eerst op, of gebruik Temp/Custom." end
-    if lang == "de" then return "Projekt ist für dieses Projekt nicht verfügbar. Projekt zuerst speichern, oder Temp/Custom verwenden." end
-    return "Project is unavailable for this project. Save the project first, or use Temp/Custom."
 end
 
 function HELPERS.getNoAudibleTargetsTitle()
@@ -332,7 +464,16 @@ function HELPERS.getSelectionMonitorPrompt()
     return "Start", "Select audio in REAPER"
 end
 
+-- REAPER reports its default recording folder as the path of a project that
+-- has never been saved, so only the project file name tells them apart.
+function HELPERS.isProjectSaved()
+    if not (reaper and reaper.EnumProjects) then return true end
+    local _, projectFile = reaper.EnumProjects(-1, "")
+    return type(projectFile) == "string" and projectFile ~= ""
+end
+
 function HELPERS.getProjectMediaDir()
+    if not HELPERS.isProjectSaved() then return nil end
     local projectPath = nil
     if reaper and reaper.GetProjectPathEx then
         local ok, result = pcall(reaper.GetProjectPathEx, 0, "")
@@ -390,7 +531,10 @@ function HELPERS.makeUniqueFilePath(dir, baseName, ext)
     return candidate
 end
 
+-- Copies to a new file only, and reports success only for a complete copy: a
+-- full disk can show up at write time, at close, or not at all.
 function HELPERS.copyFile(src, dst)
+    if helperFileExists(dst) then return false end
     local inFile = io.open(src, "rb")
     if not inFile then return false end
     local outFile = io.open(dst, "wb")
@@ -398,27 +542,151 @@ function HELPERS.copyFile(src, dst)
         inFile:close()
         return false
     end
-    local data = inFile:read("*all")
-    inFile:close()
-    if not data then
-        outFile:close()
-        os.remove(dst)
-        return false
+    local copied, complete = 0, true
+    while true do
+        local chunk = inFile:read(1048576)
+        if not chunk then break end
+        if not outFile:write(chunk) then
+            complete = false
+            break
+        end
+        copied = copied + #chunk
     end
-    outFile:write(data)
-    outFile:close()
-    return true
+    local size = inFile:seek("end")
+    inFile:close()
+    if not outFile:close() then complete = false end
+    if complete then
+        local written = io.open(dst, "rb")
+        complete = written ~= nil and copied == size and written:seek("end") == size
+        if written then written:close() end
+    end
+    if not complete then os.remove(dst) end
+    return complete
 end
 
+-- Never overwrites, and keeps the original unless the new file is complete.
 function HELPERS.moveFile(src, dst)
     if src == dst then return true end
-    local ok = os.rename(src, dst)
-    if ok then return true end
+    if helperFileExists(dst) then return false end
+    if os.rename(src, dst) then return true end
     if HELPERS.copyFile(src, dst) then
         os.remove(src)
         return true
     end
     return false
+end
+
+-- What the user has to know about where the stems of this run ended up.
+local storageNotes = {}
+local noticeLines = {}
+local noteSources = {}
+
+-- A line for the result window that can follow a change of language there.
+function HELPERS.noteLine(key, detail)
+    local line = (T(key) or key) .. (detail and (" " .. detail) or "")
+    noteSources[line] = { key = key, detail = detail }
+    return line
+end
+
+function HELPERS.translateNoteLines(lines)
+    for i, line in ipairs(lines or {}) do
+        local source = noteSources[line]
+        if source then
+            lines[i] = HELPERS.noteLine(source.key, source.detail)
+            noticeLines[lines[i]] = noticeLines[line]
+        end
+    end
+end
+
+-- So the result window can set these lines apart from its statistics.
+function HELPERS.isStorageNotice(line)
+    return noticeLines[line] == true
+end
+
+function HELPERS.resetStorageNotes()
+    storageNotes = {}
+end
+
+function HELPERS.takeStorageNoteLines()
+    local notes = storageNotes
+    storageNotes = {}
+    local lines = {}
+    if notes.unsaved then lines[#lines + 1] = HELPERS.noteLine("stem_storage_unsaved_note") end
+    if notes.failed then
+        lines[#lines + 1] = HELPERS.noteLine("stem_storage_move_failed_note", table.concat(notes.failed, ", "))
+    end
+    for _, line in ipairs(lines) do noticeLines[line] = true end
+    return lines
+end
+
+-- Moves each listed stem to the chosen storage folder. Returns a complete map:
+-- a stem that could not be moved keeps the path it has now.
+function HELPERS.relocateStems(stems, entries, sourceTrackName, sourceItemName)
+    local relocated, moved = {}, {}
+    for key, path in pairs(stems) do relocated[key] = path end
+    local finalDir = HELPERS.resolveFinalStemOutputDir()
+    if not finalDir or finalDir == "" then
+        if tostring(SETTINGS.stemFileDestination) == "project_media" then storageNotes.unsaved = true end
+        return relocated, moved
+    end
+
+    C.makeDir(finalDir)
+    for _, entry in ipairs(entries) do
+        local src = stems[entry.key]
+        if src then
+            local names = HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, entry.name)
+            local dst = HELPERS.makeUniqueFilePath(finalDir, names.fileName, ".wav")
+            if HELPERS.moveFile(src, dst) then
+                relocated[entry.key] = dst
+                moved[#moved + 1] = dst
+            else
+                storageNotes.failed = storageNotes.failed or {}
+                table.insert(storageNotes.failed, src)
+                SW_LOG.logExecResult("stem_storage_move_failed", nil, "source=" .. tostring(src))
+            end
+        end
+    end
+    return relocated, moved
+end
+
+-- Vocals HQ and De-Reverb: move the validated stems before they are imported.
+function HELPERS.relocateValidatedStems(stems, sourceItem, entries)
+    local trackName, itemName = HELPERS.getStemNamingContextForItem(sourceItem, "Selection", "Selection")
+    local wanted = {}
+    for _, entry in ipairs(entries) do
+        if entry.selected ~= false then wanted[#wanted + 1] = { key = entry.id, name = entry.name } end
+    end
+    DEREVERB_IMPORT.relocateApprovedStems(stems, function(current)
+        return (HELPERS.relocateStems(current, wanted, trackName, itemName))
+    end)
+end
+
+-- A stored Temp choice is never changed without asking; it is asked once.
+function HELPERS.markStorageChoiceMade()
+    reaper.SetExtState(EXT_SECTION, "stemStorageChoiceMade", "1", true)
+end
+
+function HELPERS.storagePromptModal()
+    if HELPERS.suppressStoragePrompt
+        or reaper.GetExtState(EXT_SECTION, "stemFileDestination") ~= "temp"
+        or reaper.GetExtState(EXT_SECTION, "stemStorageChoiceMade") == "1" then
+        return nil
+    end
+    local function answer(destination)
+        SETTINGS.stemFileDestination = destination
+        reaper.SetExtState(EXT_SECTION, "stemFileDestination", destination, true)
+        HELPERS.markStorageChoiceMade()
+    end
+    return {
+        mode = "storage_prompt",
+        title = T("stem_storage_prompt_title"),
+        message = T("stem_storage_prompt_body"),
+        okText = T("stem_storage_prompt_switch"),
+        cancelText = T("stem_storage_prompt_keep"),
+        icon = "warning",
+        onSubmit = function() answer("project_media") end,
+        onCancel = function() answer("temp") end,
+    }
 end
 
 function HELPERS.getStemNamingContextForItem(item, fallbackTrackName, fallbackItemName)
@@ -441,34 +709,16 @@ function HELPERS.getStemNamingContextForItem(item, fallbackTrackName, fallbackIt
 end
 
 function HELPERS.finalizeStemFiles(stems, sourceTrackName, sourceItemName, stemSet)
-    local finalDir = HELPERS.resolveFinalStemOutputDir()
-    if not finalDir or finalDir == "" then
-        return stems, nil
-    end
-
-    C.makeDir(finalDir)
-    local moved = {}
-    local relocated = {}
     -- Iterate the stem set resolved from the validated output map when given,
     -- not the mutable global STEMS: a mid-run settings reload can swap the
     -- global set (e.g. drumkit -> standard), which would silently discard
     -- already validated output paths from the import handoff.
     local set = (type(stemSet) == "table" and #stemSet > 0) and stemSet or STEMS
+    local entries = {}
     for _, stem in ipairs(set) do
-        local key = stem.name:lower()
-        local src = stems[key]
-        if src then
-            local names = HELPERS.buildStemOutputNames(sourceTrackName, sourceItemName, stem.name)
-            local dst = HELPERS.makeUniqueFilePath(finalDir, names.takeName, ".wav")
-            if HELPERS.moveFile(src, dst) then
-                relocated[key] = dst
-                moved[#moved + 1] = dst
-            else
-                relocated[key] = src
-            end
-        end
+        entries[#entries + 1] = { key = stem.name:lower(), name = stem.name }
     end
-    return relocated, moved
+    return HELPERS.relocateStems(stems, entries, sourceTrackName, sourceItemName)
 end
 
 function HELPERS.refreshImportedMediaItems(items, sourcePaths)
@@ -526,6 +776,47 @@ function HELPERS.refreshImportedMediaItems(items, sourcePaths)
     C.adjustTrackLayout()
 end
 
+-- Imported Plus takes own their PCM sources. Only build peaks while the
+-- project still owns the imported item, take and source captured at commit.
+function HELPERS.deferImportedPeakBuild(items)
+    if not (reaper.EnumProjects and reaper.ValidatePtr2 and reaper.defer
+        and reaper.PCM_Source_BuildPeaks and reaper.UpdateItemInProject) then return end
+    local project = reaper.EnumProjects(-1, "")
+    if not project then return end
+    local pending = {}
+    for _, item in ipairs(items) do
+        local take = reaper.GetActiveTake(item)
+        local source = take and reaper.GetMediaItemTake_Source(take)
+        if source then pending[#pending + 1] = {item = item, take = take, source = source, mode = 0} end
+    end
+    if #pending == 0 then return end
+
+    local index, update = 1, false
+    local function step()
+        if not C.isProjectStillOpen(project) then return end
+        local peak = pending[index]
+        local take = reaper.ValidatePtr2(project, peak.item, "MediaItem*") and reaper.GetActiveTake(peak.item)
+        if take == peak.take and reaper.GetMediaItemTake_Source(take) == peak.source then
+            local remaining = reaper.PCM_Source_BuildPeaks(peak.source, peak.mode)
+            if remaining and remaining ~= 0 then
+                peak.mode = 1
+                reaper.defer(step)
+                return
+            end
+            if peak.mode == 1 then reaper.PCM_Source_BuildPeaks(peak.source, 2) end
+            reaper.UpdateItemInProject(peak.item)
+            update = true
+        end
+        index = index + 1
+        if index <= #pending then
+            reaper.defer(step)
+        elseif update and reaper.EnumProjects(-1, "") == project then
+            reaper.UpdateArrange()
+        end
+    end
+    reaper.defer(step)
+end
+
 function HELPERS.forceArrangeRefresh()
     if reaper.PreventUIRefresh then
         pcall(reaper.PreventUIRefresh, 1)
@@ -537,31 +828,17 @@ function HELPERS.forceArrangeRefresh()
     C.adjustTrackLayout()
 end
 
-function HELPERS.scheduleResultWindowRefresh()
-    local step = 0
-    local function tick()
-        step = step + 1
-        HELPERS.forceArrangeRefresh()
-
-        if reaper.JS_Window_SetFocus then
-            local mainHwnd = reaper.GetMainHwnd and reaper.GetMainHwnd() or nil
-            if mainHwnd then
-                pcall(reaper.JS_Window_SetFocus, mainHwnd)
-            end
-        end
-
-        if step < 6 then
-            reaper.defer(tick)
-        end
-    end
-
-    reaper.defer(tick)
-end
-
 -- Best-effort: kill a Windows process tree from a pid file
 function HELPERS.killWindowsProcessFromPidFile(pidFile)
     if OS ~= "Windows" then return false end
     if not pidFile or pidFile == "" then return false end
+    -- The launcher may not have written the process id yet; it looks for this marker
+    -- right after it does, so write the marker before reading the id.
+    local marker = io.open(pidFile .. ".cancel", "w")
+    if marker then
+        marker:write("cancel\n")
+        marker:close()
+    end
     local f = io.open(pidFile, "r")
     if not f then return false end
     local pidStr = (f:read("*l") or ""):match("%d+")

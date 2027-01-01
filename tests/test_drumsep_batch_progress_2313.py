@@ -287,21 +287,23 @@ def test_tqdm_hundred_percent_becomes_at_most_ninety_end_to_end():
 
 def test_writing_and_completion_markers_are_untouched():
     source = CALLER.read_text(encoding="utf-8")
-    assert source.count('PROGRESS:95:Writing drum tracks...') == 2, "writing still owns 95"
+    assert source.count('emit_progress(95, "Writing drum tracks...")') == 2, "writing still owns 95"
     assert "PROGRESS:100:" not in source, "nothing may claim 100 from the helper signal"
 
 
-# --- C. synthetic fallback ----------------------------------------------------
+# --- C. indeterminate fallback ------------------------------------------------
 
 
-def test_synthetic_ramp_is_unchanged_and_only_used_without_real_progress():
+def test_unknown_helper_progress_stays_indeterminate_until_real_batches_arrive():
     source = CALLER.read_text(encoding="utf-8")
-    assert "percent = min(12, 1 + elapsed // 10)" in source, "the fallback must stay as-is"
-    block = source[source.index("observed_progress = helper_log_percent()") :][:400]
+    assert "percent = min(12, 1 + elapsed // 10)" not in source
+    block = source[source.index("observed_progress, batch_count, batch_total = helper_log_progress()") :][:800]
     assert "if observed_progress is None:" in block
+    assert "percent = 0" in block
     assert "percent = helper_inference_band_percent(observed_progress)" in block, (
         "real helper progress must be used as soon as it exists"
     )
+    assert 'f"DrumSep batches {batch_count}/{batch_total}"' in block
 
 
 def test_first_real_sample_below_the_ramp_cannot_move_visible_progress_backwards():

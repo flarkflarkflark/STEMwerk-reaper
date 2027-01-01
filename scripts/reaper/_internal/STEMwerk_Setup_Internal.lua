@@ -1,6 +1,6 @@
 -- @description STEMwerk: Setup (internal)
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.3.1.3
+-- @version 2.4.0.0
 -- @changelog
 --   2026-03-15: Added live Linux setup status window and stricter post-bootstrap verification.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
@@ -15,6 +15,8 @@
 -- - Keep main UI, setup UI, support-bundle/status messages, and first-run flow
 --   on the same language setting.
 -- - Use EN as default/fallback when unset or unknown.
+
+pcall(dofile, (debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "") .. "STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
 
 local EXT_SECTION = "STEMwerk"
 local BOOTSTRAP_GUARD_STALE_SECONDS = 600
@@ -67,43 +69,6 @@ local function setupPlatformLabel()
     return "Linux"
 end
 
-local function readSetupScriptVersion()
-    local info = debug.getinfo(1, "S")
-    local source = (info and info.source) or ""
-    local path = source:match("^@(.*)$")
-    if not path or path == "" then
-        return ""
-    end
-    local f = io.open(path, "r")
-    if not f then
-        return ""
-    end
-    for _ = 1, 40 do
-        local line = f:read("*l")
-        if not line then break end
-        local version = line:match("^%-%-%s*@version%s+([%w%._%-]+)")
-        if version and version ~= "" then
-            f:close()
-            return version
-        end
-    end
-    f:close()
-    return ""
-end
-
-local SETUP_VERSION = readSetupScriptVersion()
-
-local function setupWindowTitle(platformLabel)
-    local title = "STEMwerk Setup"
-    if platformLabel and platformLabel ~= "" then
-        title = title .. " [" .. tostring(platformLabel) .. "]"
-    end
-    if SETUP_VERSION ~= "" then
-        title = title .. " (v" .. SETUP_VERSION .. ")"
-    end
-    return title
-end
-
 local function getScriptDir()
     local info = debug.getinfo(1, "S")
     return (info and info.source and info.source:match("@?(.*[/\\])")) or ""
@@ -140,6 +105,19 @@ local INSTALL = PATH_HELPER and PATH_HELPER.resolveInstallRoot(RAW_SCRIPT_DIR, {
     canonicalMismatch = false,
     canonical = "",
 }
+
+local SETUP_VERSION = PATH_HELPER and PATH_HELPER.resolveVersion(RAW_SCRIPT_DIR) or ""
+
+local function setupWindowTitle(platformLabel)
+    local title = "STEMwerk Setup"
+    if platformLabel and platformLabel ~= "" then
+        title = title .. " [" .. tostring(platformLabel) .. "]"
+    end
+    if SETUP_VERSION ~= "" then
+        title = title .. " (v" .. SETUP_VERSION .. ")"
+    end
+    return title
+end
 
 local function warnInstallMismatch()
     if not INSTALL.ok then
@@ -199,7 +177,7 @@ local function normalizePlatformPath(path, preserveTrailing)
     if preserveTrailing then
         return value
     end
-    return value:gsub("[/\\]+$", "")
+    return value:gsub(OS == "Windows" and "[/\\]+$" or "/+$", "")
 end
 
 local function launchMainStemwerkScript()
@@ -233,7 +211,7 @@ local function launchMainStemwerkScript()
     return true
 end
 
-local function runSupportBundleAction()
+local function runSupportBundleAction(embedded)
     local scriptsDir = resolveSetupScriptsDir()
     local supportScript = tostring(scriptsDir or "") .. "STEMwerk_Save_Support_Bundle.lua"
     if not fileExists(supportScript) then
@@ -244,7 +222,13 @@ local function runSupportBundleAction()
         )
         return false
     end
-    local ok, err = pcall(dofile, supportScript)
+    local action, loadError = loadfile(supportScript)
+    local ok, err
+    if action then
+        ok, err = pcall(action, embedded)
+    else
+        err = loadError
+    end
     if not ok then
         msgBox(
             "STEMwerk Setup",
@@ -279,7 +263,33 @@ local function runSetFfmpegPathAction()
     return true
 end
 
+function quoteWindowsArg(s)
+    if s == nil then return nil end
+    s = tostring(s)
+    if s:find("%z") or s:find("[\r\n]") then return nil end
+    local quote = s == "" or s:find("%s") or s:find('["&%%%^%(%)!;,=\'$`<>|]')
+        or s:find("\\$") or s:find("[\128-\255]")
+    if not quote then return s end
+    local out = { '"' }
+    local slashes = 0
+    for i = 1, #s do
+        local c = s:sub(i, i)
+        if c == "\\" then
+            slashes = slashes + 1
+        elseif c == '"' then
+            out[#out + 1] = string.rep("\\", slashes * 2 + 1) .. '"'
+            slashes = 0
+        else
+            out[#out + 1] = string.rep("\\", slashes) .. c
+            slashes = 0
+        end
+    end
+    out[#out + 1] = string.rep("\\", slashes * 2) .. '"'
+    return table.concat(out)
+end
+
 quoteArg = function(s)
+    if OS == "Windows" then return quoteWindowsArg(s) end
     s = tostring(s)
     if s:find('"') then
         s = s:gsub('"', '\\"')
@@ -312,19 +322,81 @@ local function exec(cmd, timeoutMs)
     return (ok == true or ok == 0) and 0 or 1, ""
 end
 
+-- POSIX execution boundary for Optional Models, Setup launch and desktop opening.
+-- Only constant programs are accepted by callers. Values cross both ExecProcess's
+-- quote grouping and a real shell as inert data; printf decodes octal exactly once.
+function setupPosixArgvCommand(script, args)
+    if type(args) ~= "table" or #args == 0 then return nil end
+    local parts = {}
+    for _, value in ipairs(args) do
+        if type(value) ~= "string" or value:find("%z") then return nil end
+        if value == "" then
+            parts[#parts + 1] = '""'
+        elseif not value:find("[^A-Za-z0-9_./:=+, %-]") then
+            parts[#parts + 1] = value:find(" ", 1, true) and ('"' .. value .. '"') or value
+        else
+            local encoded = value:gsub(".", function(c) return string.format("\\0%03o", c:byte()) end)
+            parts[#parts + 1] = setupDeleteExecArg(encoded)
+        end
+    end
+    -- Rotate each decoded argument to the tail; the sentinel retains trailing LF.
+    local decoder = 'n=$#; while [ "$n" -gt 0 ]; do p=$(printf "%bX" "$1"); p=${p%X}; shift; set -- "$@" "$p"; n=$((n-1)); done; '
+    local program = setupDeleteExecArg(decoder .. script)
+    if not program then return nil end
+    return "/bin/sh -c " .. program .. " sh " .. table.concat(parts, " ")
+end
+
+function setupPosixCapture(command, timeoutMs)
+    if type(command) ~= "string" or command == "" or command:find("%z") then return -1, "" end
+    if reaper and reaper.ExecProcess then
+        local ok, result = pcall(reaper.ExecProcess, command, timeoutMs or 5000)
+        if not ok then return -1, "" end
+        local rc, out = parseExecProcessResult(result)
+        return rc or -1, out
+    end
+    -- Choose this backend only when the native API is absent, never after dispatch.
+    local ok, h = pcall(io.popen, command .. ' 2>&1; r=$?; printf "\\nSTEMWERK_POSIX_RC=%s\\n" "$r"')
+    if not ok or not h then return -1, "" end
+    local readOk, content = pcall(h.read, h, "*a")
+    local closeOk, status = pcall(h.close, h)
+    if not readOk or not closeOk then return -1, "" end
+    local out, rc = (content or ""):match("^(.*)\nSTEMWERK_POSIX_RC=(%d+)\n$")
+    if not rc or (status ~= true and tonumber(rc) == 0) then return -1, out or "" end
+    return tonumber(rc), out
+end
+
+function setupPosixLaunch(command, timeoutMs)
+    local rc, out = setupPosixCapture(command, timeoutMs)
+    return rc == 0 and out == "launched", rc
+end
+
+-- Start a long-running worker in the background and record its pid.
+-- reaper.ExecProcess on Linux does NOT run a shell: it only splits the command
+-- line on spaces and quotes, so "... </dev/null >log 2>&1 & echo $! > pid" reaches
+-- the worker as plain arguments, the worker runs in the foreground and
+-- ExecProcess waits for it (and terminates it when the timeout runs out, 20 s for
+-- the old callers). The shell operators therefore live inside ONE constant
+-- script handed to /bin/sh -c; the log, the pid file and the worker argv are
+-- positional arguments ($1, $2, then "$@"), so no path is ever re-parsed by a
+-- shell. workerArgv is a table of literal arguments (program first); every
+-- element travels through setupPosixArgvCommand, byte-exact on both ExecProcess
+-- and a real shell. Returns at once (the script ends right after the "&") and
+-- the worker keeps running. appendLog selects ">>" instead of ">".
+-- nil = an argument cannot be transported (refuse before any dispatch).
+function setupBackgroundCommand(workerArgv, logFile, pidFile, appendLog)
+    local redirect = appendLog and ">>" or ">"
+    local argv = { logFile, pidFile }
+    for _, value in ipairs(workerArgv or {}) do
+        argv[#argv + 1] = value
+    end
+    return setupPosixArgvCommand('l=$1; p=$2; shift 2; "$@" </dev/null ' .. redirect .. '"$l" 2>&1 & echo $! > "$p"', argv)
+end
+
 local function execCapture(cmd, timeoutMs)
     local rc, out = exec(cmd, timeoutMs or 20000)
     out = out or ""
     if out ~= "" then
         return rc, out
-    end
-    if OS == "Windows" then
-        local wrapped = 'cmd.exe /d /c ' .. quoteArg(cmd .. ' 2>&1')
-        local rc2, out2 = exec(wrapped, timeoutMs or 20000)
-        out2 = out2 or ""
-        if out2 ~= "" then
-            return rc2, out2
-        end
     end
     if OS ~= "Windows" then
         local h = io.popen(cmd .. " 2>&1")
@@ -366,44 +438,12 @@ local function directRuntimeDeviceProbe(pythonPath)
         return nil, nil
     end
 
-    local py = [[
-import json, importlib.util
-env = {}
-try:
-    import torch
-    env['torch'] = getattr(torch, '__version__', '')
-    env['cuda_available'] = bool(torch.cuda.is_available())
-    env['cuda_count'] = int(torch.cuda.device_count()) if env['cuda_available'] else 0
-    env['cuda_names'] = [torch.cuda.get_device_name(i) for i in range(env['cuda_count'])] if env['cuda_available'] else []
-    try:
-        env['mps_available'] = bool(getattr(torch.backends, 'mps', None) is not None and torch.backends.mps.is_available())
-    except Exception:
-        env['mps_available'] = False
-except Exception as e:
-    env['torch_error'] = str(e)
-    env['cuda_available'] = False
-    env['cuda_count'] = 0
-    env['cuda_names'] = []
-    env['mps_available'] = False
-env['directml_possible'] = importlib.util.find_spec('torch_directml') is not None
-print('STEMWERK_ENV_JSON ' + json.dumps(env, ensure_ascii=False))
-for i, n in enumerate(env.get('cuda_names', [])):
-    print(f'STEMWERK_CUDA_DEVICE\tcuda:{i}\t{n}')
-if env.get('mps_available'):
-    print('STEMWERK_MPS_DEVICE\tmps\tApple MPS')
-if env.get('directml_possible'):
-    try:
-        import torch_directml
-        c = torch_directml.device_count()
-        for i in range(c):
-            print(f'STEMWERK_DML_DEVICE\tdirectml:{i}\tDirectML GPU {i}')
-        if c == 1:
-            print('STEMWERK_DML_ALIAS\tdirectml\tdirectml:0')
-    except Exception:
-        pass
-]]
+    local py = "exec(\"\\nimport json, importlib.util\\nenv = {}\\ntry:\\n    import torch\\n    env['torch'] = getattr(torch, '__version__', '')\\n    env['cuda_available'] = bool(torch.cuda.is_available())\\n    env['cuda_count'] = int(torch.cuda.device_count()) if env['cuda_available'] else 0\\n    env['cuda_names'] = [torch.cuda.get_device_name(i) for i in range(env['cuda_count'])] if env['cuda_available'] else []\\n    try:\\n        env['mps_available'] = bool(getattr(torch.backends, 'mps', None) is not None and torch.backends.mps.is_available())\\n    except Exception:\\n        env['mps_available'] = False\\nexcept Exception as e:\\n    env['torch_error'] = str(e)\\n    env['cuda_available'] = False\\n    env['cuda_count'] = 0\\n    env['cuda_names'] = []\\n    env['mps_available'] = False\\nenv['directml_possible'] = importlib.util.find_spec('torch_directml') is not None\\nprint('STEMWERK_ENV_JSON ' + json.dumps(env, ensure_ascii=False))\\nfor i, n in enumerate(env.get('cuda_names', [])):\\n    print(f'STEMWERK_CUDA_DEVICE\\\\tcuda:{i}\\\\t{n}')\\nif env.get('mps_available'):\\n    print('STEMWERK_MPS_DEVICE\\\\tmps\\\\tApple MPS')\\nif env.get('directml_possible'):\\n    try:\\n        import torch_directml\\n        c = torch_directml.device_count()\\n        for i in range(c):\\n            print(f'STEMWERK_DML_DEVICE\\\\tdirectml:{i}\\\\tDirectML GPU {i}')\\n        if c == 1:\\n            print('STEMWERK_DML_ALIAS\\\\tdirectml\\\\tdirectml:0')\\n    except Exception:\\n        pass\\n\")"
 
     local prefix = linuxEnvPrefix()
+    local quotedPython = quoteArg(pythonPath)
+    local quotedPy = quoteArg(py)
+    if not (quotedPython and quotedPy) then return nil, nil end
     local cmd = prefix .. quoteArg(pythonPath) .. " -B -c " .. quoteArg(py)
     local rc, out = execCapture(cmd, 30000)
     out = out or ""
@@ -433,25 +473,115 @@ pathExists = function(path)
 end
 
 ensureDir = function(path)
-    if not path or path == "" then return false end
-    local quoted = quoteArg(path)
+    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+    if OS == "Windows" and path:find("[\r\n]") then return false end
+    if setupDirectoryExists(path) then return true end
     if OS == "Windows" then
-        os.execute("mkdir " .. quoted .. " 2>nul")
-    else
-        os.execute("mkdir -p " .. quoted .. " 2>/dev/null")
+        if not (reaper and reaper.RecursiveCreateDirectory) then return false end
+        local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+        return ok and type(result) == "number" and result > 0 and setupDirectoryExists(path)
     end
-    return true
+    if reaper and reaper.RecursiveCreateDirectory then
+        local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+        -- REAPER returns a positive integer on success, zero on failure (not a boolean).
+        return ok and type(result) == "number" and result > 0 and setupDirectoryExists(path)
+    end
+    local rc, out = setupPosixFilesystemCapture(
+        'case "$1" in /*) ;; *) set -- "./$1";; esac; mkdir -p -- "$1" && [ -d "$1" ] && printf directory', path, 5000)
+    return rc == 0 and out == "directory" and setupDirectoryExists(path)
 end
 
 local function ensureWritableDir(path)
-    if not path or path == "" then return false end
-    ensureDir(path)
-    local testPath = path .. PATH_SEP .. ".stemwerk_write_test"
+    if not ensureDir(path) then return false end
+    if OS == "Windows" then
+        local f = io.open(path .. PATH_SEP .. ".stemwerk_write_test", "w")
+        if not f then return false end
+        local wrote, closed = f:write("ok"), f:close()
+        local removed = os.remove(path .. PATH_SEP .. ".stemwerk_write_test")
+        return wrote ~= nil and closed ~= nil and removed ~= nil
+    end
+    -- mkdir is exclusive for this probe: never open an existing file or symlink.
+    local probe = path .. PATH_SEP .. ".stemwerk_write_test_" .. tostring({}):gsub("[^%w]", "")
+    local rc, out = setupPosixFilesystemCapture(
+        'case "$1" in /*) ;; *) set -- "./$1";; esac; mkdir -- "$1" && printf created', probe, 5000)
+    if rc ~= 0 or out ~= "created" then return false end
+    local testPath = probe .. PATH_SEP .. "write"
     local f = io.open(testPath, "w")
-    if not f then return false end
-    f:write("ok")
-    f:close()
-    os.remove(testPath)
+    if not f then os.remove(probe); return false end
+    local wrote = f:write("ok")
+    local closed = f:close()
+    local removed = os.remove(testPath)
+    local removedDir = os.remove(probe)
+    return wrote ~= nil and closed ~= nil and removed ~= nil and removedDir ~= nil
+end
+
+-- Filesystem-only execution contract. Select the backend before dispatch, never retry
+-- an empty/failed/ambiguous acknowledgement. The shell program is constant at each call;
+-- paths are positional data. ExecProcess and a shell have different argument grammars.
+-- Globals avoid adding active locals to the Setup application chunk.
+function setupPosixFilesystemCapture(script, path, timeoutMs)
+    if OS == "Windows" or type(path) ~= "string" or path == "" or path:find("%z") then return -1, "" end
+    local pathArg = setupDeleteExecArg(path)
+    if reaper and reaper.ExecProcess then
+        if not pathArg then
+            -- Transport otherwise unrepresentable bytes as ASCII octal data. The
+            -- constant decoder preserves trailing newlines using a final sentinel.
+            local encoded = path:gsub(".", function(c) return string.format("\\0%03o", c:byte()) end)
+            pathArg = setupDeleteExecArg(encoded)
+            script = 'p=$(printf "%bX" "$1"); p=${p%X}; set -- "$p"; ' .. script
+        end
+        local scriptArg = setupDeleteExecArg(script)
+        if not pathArg or not scriptArg then return -1, "" end
+        local ok, result = pcall(reaper.ExecProcess, "/bin/sh -c " .. scriptArg .. " sh " .. pathArg, timeoutMs or 5000)
+        if not ok then return -1, "" end
+        local rc, out = parseExecProcessResult(result)
+        return rc or -1, out
+    end
+    -- API-absent/headless fallback only; native REAPER always keeps its timeout
+    -- and descriptor contract. Never re-dispatch after an ExecProcess result.
+    local function shellArg(value) return "'" .. value:gsub("'", "'\\''") .. "'" end
+    local command = "/bin/sh -c " .. shellArg(script) .. " sh " .. shellArg(path)
+        .. ' 2>&1; r=$?; printf "\\nSTEMWERK_FS_RC=%s\\n" "$r"'
+    local ok, h = pcall(io.popen, command)
+    if not ok or not h then return -1, "" end
+    local readOk, content = pcall(h.read, h, "*a")
+    local closeOk, status = pcall(h.close, h)
+    if not readOk or not closeOk then return -1, "" end
+    -- LuaJIT's pclose does not expose child exit status; require our own trailer.
+    local out, rc = (content or ""):match("^(.*)\nSTEMWERK_FS_RC=(%d+)\n$")
+    if not rc or (status ~= true and tonumber(rc) == 0) then return -1, out or "" end
+    return tonumber(rc), out
+end
+
+function setupDirectoryExists(path)
+    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+    -- The "/." postcondition below is inverted on a Windows host.
+    if package.config:sub(1, 1) == "\\" then
+        return dofile(RAW_SCRIPT_DIR .. "STEMwerk_System.lua").directoryExists(path)
+    end
+    -- A /.-suffix can be opened only through a directory, never a regular file.
+    -- This read-only postcondition needs neither a shell nor a probe write.
+    local f = io.open(path .. "/.", "r")
+    if f then f:close(); return true end
+    -- Read permission is not needed to use a writable/searchable directory.
+    -- A failed open is not evidence that an existing object is a regular file.
+    if not pathExists(path) then return false end
+    local rc, out = setupPosixFilesystemCapture('[ -d "$1" ] && printf directory', path, 4000)
+    return rc == 0 and out == "directory"
+end
+
+
+function setupDirectoryCreationFailed(path)
+    local text = setupText("setup_directory_creation_failed",
+        "Could not create or use the required directory:\n\n<path>\n\nCheck the path and write permissions. Setup stopped.")
+    msgBox("STEMwerk Setup", (text:gsub("<path>", function() return tostring(path or "") end)), 16)
+    return false
+end
+
+function setupPrepareRuntimeDirectories(runtime)
+    for _, path in ipairs({runtime.runtimeState, runtime.runtimeLogs}) do
+        if not ensureDir(path) then return setupDirectoryCreationFailed(path) end
+    end
     return true
 end
 
@@ -459,13 +589,82 @@ local function getHome()
     if OS == "Windows" then
         return os.getenv("USERPROFILE") or "C:\\Users\\Default"
     end
-    return os.getenv("HOME") or "/tmp"
+    local home = os.getenv("HOME") or "/tmp"
+    if home:sub(1, 1) ~= "/" then return home end
+    -- Normalize only redundant POSIX HOME spelling, never targets or symlinks.
+    -- Leave parent traversal intact so the worker and deletion guards refuse it.
+    local parts = {}
+    for part in home:gmatch("[^/]+") do
+        if part == ".." then return home end
+        if part ~= "." then parts[#parts + 1] = part end
+    end
+    -- Exactly two leading separators have implementation-defined POSIX semantics.
+    local prefix = home:sub(1, 2) == "//" and home:sub(3, 3) ~= "/" and "//" or "/"
+    return prefix .. table.concat(parts, "/")
 end
 
-local function getRuntimeBase()
+-- Issue #137: a saved runtimeBase that carries another operating system's
+-- signature (a macOS ".../Library/Application Support" home path, a Linux
+-- ".../.local/share" home path, a Windows drive/UNC path) can never work here.
+-- Only these proven signatures are refused; every other path, including ones
+-- that merely contain "Application Support", stays honored. The same rule lives
+-- in STEMwerk_Runtime_Setup.lua (M.foreignRuntimeBaseOrigin); keep them equal.
+-- Returns the owning OS name of a proven foreign path, otherwise nil.
+function setupForeignRuntimeBaseOrigin(osName, path)
+    if osName ~= "Windows" and osName ~= "macOS" and osName ~= "Linux" then return nil end
+    local p = tostring(path or "")
+    if osName ~= "Windows" and (p:match("^%a:[/\\]") or p:match("^\\\\")) then return "Windows" end
+    local slashed = p .. "/"
+    if osName ~= "macOS" and slashed:match("^/Users/[^/]+/Library/Application Support/") then return "macOS" end
+    if osName ~= "Linux" and slashed:match("^/home/[^/]+/%.local/share/") then return "Linux" end
+    return nil
+end
+
+-- Issue #128: Windows Setup always installs in %LOCALAPPDATA%\STEMwerk. A location saved by an
+-- older version can be out of date, or damaged where the user name has a letter such as "ñ".
+-- It then holds no runtime while the default one does, so the default one is used.
+-- The same rule lives in STEMwerk_Runtime_Setup.lua (M.staleWindowsRuntimeBase); keep them equal.
+function setupStaleWindowsRuntimeBase(osName, saved, exists)
+    local localAppData = os.getenv("LOCALAPPDATA") or ""
+    if osName ~= "Windows" or localAppData == "" or tostring(saved or "") == "" then return false end
+    local python = "\\.venv\\Scripts\\python.exe"
+    return not exists(tostring(saved):gsub("[/\\]+$", "") .. python) and exists(localAppData .. "\\STEMwerk" .. python)
+end
+
+-- Text of the consent dialog shown when the saved runtime location is refused.
+function setupRuntimeBaseRejectionPrompt(runtime)
+    local rejection = runtime.rejectedOverride
+    local function fill(text)
+        return (text:gsub("<os>", rejection.os):gsub("<origin>", rejection.origin)
+            :gsub("<path>", function() return rejection.value end)
+            :gsub("<default>", function() return runtime.base end))
+    end
+    return fill(setupText("rtbase_foreign_body",
+        "The saved STEMwerk runtime location belongs to another operating system and cannot be used on <os>:\n\n  <path>\n\nIt looks like a <origin> location. This usually happens when REAPER settings were copied from, or shared with, another computer."))
+        .. "\n\n" .. fill(setupText("rtbase_reset_question",
+        "Remove the saved location and use the default location for this computer instead?\n\n  <default>\n\nYes: the saved setting is removed and Setup continues.\nNo: nothing is changed and Setup closes."))
+end
+
+local function getRuntimeBase(readOnly)
     local override = reaper and reaper.GetExtState and reaper.GetExtState(EXT_SECTION, "runtimeBase") or ""
+    if setupStaleWindowsRuntimeBase(OS, override, function(path)
+        local file = io.open(path, "rb")
+        if file then file:close() end
+        return file ~= nil
+    end) then override = "" end
+    local rejected = nil
     if override ~= "" then
-        return normalizePlatformPath(override, false)
+        local origin = setupForeignRuntimeBaseOrigin(OS, override)
+        if not origin then
+            local base = normalizePlatformPath(override, false)
+            if base == "" or base:find("%z") or (OS ~= "Windows" and pathExists(base) and not setupDirectoryExists(base)) then
+                return base, nil, false
+            end
+            return base
+        end
+        -- Refused, never rewritten: the saved value is left untouched. The default
+        -- below is only reported (no directory is created); the caller decides.
+        rejected = { value = override, origin = origin, os = OS }
     end
     local home = getHome()
     local candidates = {}
@@ -483,17 +682,23 @@ local function getRuntimeBase()
         end
         table.insert(candidates, home .. "/.local/share/STEMwerk")
     end
+    if rejected then
+        return (normalizePlatformPath(candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), false)), rejected
+    end
     for _, base in ipairs(candidates) do
         base = normalizePlatformPath(base, false)
-        if ensureWritableDir(base) then
+        if (readOnly and setupDirectoryExists(base)) or (not readOnly and ensureWritableDir(base)) then
             return base
         end
     end
-    return normalizePlatformPath(candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), false)
+    local fallback = normalizePlatformPath(candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), false)
+    if readOnly then return fallback end
+    return fallback, nil, false
 end
 
-local function getRuntimePaths()
-    local base = normalizePlatformPath(getRuntimeBase(), false)
+local function getRuntimePaths(readOnly)
+    local rawBase, rejectedOverride, directoryWritable = getRuntimeBase(readOnly)
+    local base = normalizePlatformPath(rawBase, false)
     local runtimeRoot = base
     local runtimeState = base .. PATH_SEP .. "state"
     local runtimeLogs = base .. PATH_SEP .. "logs"
@@ -501,6 +706,8 @@ local function getRuntimePaths()
     local venvDir = base .. PATH_SEP .. ".venv"
     return {
         base = base,
+        rejectedOverride = rejectedOverride,
+        directoryWritable = directoryWritable,
         runtimeRoot = runtimeRoot,
         runtimeState = runtimeState,
         runtimeLogs = runtimeLogs,
@@ -510,14 +717,23 @@ local function getRuntimePaths()
     }
 end
 
+if STEMWERK_SETUP_HEADLESS_TEST and type(STEMWERK_SETUP_TEST_HOOKS) == "table" then
+    STEMWERK_SETUP_TEST_HOOKS.getRuntimePaths = getRuntimePaths
+end
+
 local function getModelCacheDir()
     local home = getHome()
     if OS == "Windows" then
         local localAppData = os.getenv("LOCALAPPDATA") or ""
-        if localAppData ~= "" then
-            return normalizePlatformPath(localAppData .. "\\STEMwerk\\models", false)
+        if localAppData == "" then localAppData = home .. "\\AppData\\Local" end
+        -- A model folder chosen in Windows Setup is recorded here. Lua never deletes models on Windows.
+        local f = io.open(localAppData .. "\\STEMwerk\\state\\model_dir.txt", "rb")
+        if f then
+            local saved = (f:read(4096) or ""):gsub("^\239\187\191", ""):gsub("^%s+", ""):gsub("%s+$", "")
+            f:close()
+            if saved ~= "" then return normalizePlatformPath(saved, false) end
         end
-        return normalizePlatformPath(home .. "\\AppData\\Local\\STEMwerk\\models", false)
+        return normalizePlatformPath(localAppData .. "\\STEMwerk\\models", false)
     elseif OS == "macOS" then
         return home .. "/Library/Application Support/STEMwerk/models"
     else
@@ -647,6 +863,9 @@ function setLanguage(code)
     end
     SETTINGS.language = lang
     I18N.setLanguage(lang)
+    if type(I18N.LANG) == "function" then
+        LANG = I18N.LANG()
+    end
     saveSettings()
     return true
 end
@@ -831,7 +1050,7 @@ local function prettySetupReason(reason)
         elseif lower == "execution_policy_restricted" then
             part = "PowerShell execution policy is restrictive for script execution"
         elseif lower == "unsupported_mac_intel" then
-            part = "Drum Kit Split is not enabled on Intel Mac in this release. Normal CPU stem separation remains available."
+            part = "Kit Split and Direct Kit are not enabled on Intel Mac in this release. Stem Split on the CPU remains available."
         end
         local key = part:lower()
         if key ~= "" and not seen[key] then
@@ -1141,11 +1360,16 @@ local function runCommandWithProbe(path, suffix, expectPattern, timeoutMs)
     if not path or path == "" then return false end
     if not fileExists(path) then return false end
 
-    local cmd = quoteArg(path) .. suffix
+    local quotedPath = quoteArg(path)
+    if not quotedPath then return false end
+    local cmd = quotedPath .. suffix
     if OS ~= "Linux" then
         local rc, out = exec(cmd, timeoutMs or 12000)
         if rc == 0 then
             return true
+        end
+        if OS == "Windows" then
+            return expectPattern ~= nil and tostring(out or ""):find(expectPattern, 1, true) ~= nil
         end
 
         local h = io.popen(cmd .. " 2>&1")
@@ -1219,6 +1443,9 @@ end
 local function pythonVersionText(path)
     path = resolvePath(path)
     if path == "" or not fileExists(path) then return "" end
+    local quotedPath = quoteArg(path)
+    local quotedScript = quoteArg("import platform; print(platform.python_version())")
+    if not (quotedPath and quotedScript) then return "" end
     local cmd = quoteArg(path) .. " -B -c " .. quoteArg("import platform; print(platform.python_version())")
     local rc, out = execProcess(cmd, 12000)
     if tonumber(rc) ~= 0 then return "" end
@@ -1247,94 +1474,15 @@ function checkPinnedTorchRuntime(path)
         result.driftReason = "python_missing"
         return result
     end
-    local script = [=[
-import sys
-
-def core(ver):
-    return str(ver).split("+", 1)[0]
-
-def parse_major_minor(ver):
-    try:
-        parts = core(ver).split(".")
-        return int(parts[0]), int(parts[1])
-    except Exception:
-        return 999, 999
-
-try:
-    import torch
-    torch_ver = core(getattr(torch, "__version__", ""))
-except Exception as exc:
-    print("TORCH_VERSION=")
-    print("TORCHAUDIO_VERSION=")
-    print("TORCH_SUPPORTED=no")
-    print("TORCHAUDIO_PRESENT=no")
-    print("RUNTIME_DRIFT_DETECTED=yes")
-    print("RUNTIME_DRIFT_REASON=torch_import_failed")
-    sys.exit(1)
-
-try:
-    import torchaudio
-    torchaudio_ver = core(getattr(torchaudio, "__version__", ""))
-    torchaudio_present = "yes"
-except Exception:
-    torchaudio_ver = "missing"
-    torchaudio_present = "no"
-
-try:
-    import numpy, numba
-    @numba.njit
-    def _stemwerk_numba_probe(x):
-        return x + 1
-    numpy_numba_ok = _stemwerk_numba_probe(1) == 2
-except Exception:
-    numpy_numba_ok = False
-
-major, minor = parse_major_minor(torch_ver)
-torch_supported = (major, minor) < (2, 6)
-allow_rocm7_gfx1201 = False
-if not torch_supported:
-    try:
-        hip = getattr(getattr(torch, "version", None), "hip", None)
-        cuda_available = bool(torch.cuda.is_available())
-        cuda_count = int(torch.cuda.device_count()) if cuda_available else 0
-        names = []
-        if cuda_available:
-            for i in range(cuda_count):
-                try:
-                    names.append(str(torch.cuda.get_device_name(i)))
-                except Exception:
-                    pass
-        dev_text = "|".join(names).lower()
-        allow_rocm7_gfx1201 = (
-            (major, minor) == (2, 10)
-            and hip is not None
-            and cuda_available
-            and cuda_count > 0
-            and ("rx 9070" in dev_text or "gfx1201" in dev_text)
-        )
-    except Exception:
-        allow_rocm7_gfx1201 = False
-if allow_rocm7_gfx1201:
-    torch_supported = True
-reason = ""
-if not torch_supported:
-    reason = "torch_too_new_for_demucs"
-elif torchaudio_present != "yes":
-    reason = "torchaudio_missing_for_demucs"
-elif torchaudio_ver != torch_ver:
-    reason = "torchaudio_version_mismatch"
-elif not numpy_numba_ok:
-    reason = "numpy_numba_runtime_probe_failed"
-
-print("TORCH_VERSION=" + str(torch_ver))
-print("TORCHAUDIO_VERSION=" + str(torchaudio_ver))
-print("TORCH_SUPPORTED=" + ("yes" if torch_supported else "no"))
-print("TORCHAUDIO_PRESENT=" + torchaudio_present)
-print("RUNTIME_DRIFT_DETECTED=" + ("yes" if reason else "no"))
-print("RUNTIME_DRIFT_REASON=" + reason)
-sys.exit(0 if not reason else 1)
-]=]
-    local cmd = quoteArg(path) .. " -B -c " .. quoteArg(script)
+    local script = [=[exec('\nimport sys\n\ndef core(ver):\n    return str(ver).split("+", 1)[0]\n\ndef parse_major_minor(ver):\n    try:\n        parts = core(ver).split(".")\n        return int(parts[0]), int(parts[1])\n    except Exception:\n        return 999, 999\n\ntry:\n    import torch\n    torch_ver = core(getattr(torch, "__version__", ""))\nexcept Exception as exc:\n    print("TORCH_VERSION=")\n    print("TORCHAUDIO_VERSION=")\n    print("TORCH_SUPPORTED=no")\n    print("TORCHAUDIO_PRESENT=no")\n    print("RUNTIME_DRIFT_DETECTED=yes")\n    print("RUNTIME_DRIFT_REASON=torch_import_failed")\n    sys.exit(1)\n\ntry:\n    import torchaudio\n    torchaudio_ver = core(getattr(torchaudio, "__version__", ""))\n    torchaudio_present = "yes"\nexcept Exception:\n    torchaudio_ver = "missing"\n    torchaudio_present = "no"\n\ntry:\n    import numpy, numba\n    @numba.njit\n    def _stemwerk_numba_probe(x):\n        return x + 1\n    numpy_numba_ok = _stemwerk_numba_probe(1) == 2\nexcept Exception:\n    numpy_numba_ok = False\n\nmajor, minor = parse_major_minor(torch_ver)\ntorch_supported = (major, minor) < (2, 6)\nallow_rocm7_gfx1201 = False\nif not torch_supported:\n    try:\n        hip = getattr(getattr(torch, "version", None), "hip", None)\n        cuda_available = bool(torch.cuda.is_available())\n        cuda_count = int(torch.cuda.device_count()) if cuda_available else 0\n        names = []\n        if cuda_available:\n            for i in range(cuda_count):\n                try:\n                    names.append(str(torch.cuda.get_device_name(i)))\n                except Exception:\n                    pass\n        dev_text = "|".join(names).lower()\n        allow_rocm7_gfx1201 = (\n            (major, minor) == (2, 10)\n            and hip is not None\n            and cuda_available\n            and cuda_count > 0\n            and ("rx 9070" in dev_text or "gfx1201" in dev_text)\n        )\n    except Exception:\n        allow_rocm7_gfx1201 = False\nallow_cuda = False\ntry:\n    sys.path.insert(0, sys.argv[1])\n    from stemwerk_component_setup import cuda_stack_available\n    allow_cuda = cuda_stack_available(require_device=False)\nexcept Exception:\n    pass\nif allow_rocm7_gfx1201 or allow_cuda:\n    torch_supported = True\nreason = ""\nif not torch_supported:\n    reason = "torch_too_new_for_demucs"\nelif torchaudio_present != "yes":\n    reason = "torchaudio_missing_for_demucs"\nelif torchaudio_ver != torch_ver:\n    reason = "torchaudio_version_mismatch"\nelif not numpy_numba_ok:\n    reason = "numpy_numba_runtime_probe_failed"\n\nprint("TORCH_VERSION=" + str(torch_ver))\nprint("TORCHAUDIO_VERSION=" + str(torchaudio_ver))\nprint("TORCH_SUPPORTED=" + ("yes" if torch_supported else "no"))\nprint("TORCHAUDIO_PRESENT=" + torchaudio_present)\nprint("RUNTIME_DRIFT_DETECTED=" + ("yes" if reason else "no"))\nprint("RUNTIME_DRIFT_REASON=" + reason)\nsys.exit(0 if not reason else 1)\n')]=]
+    local quotedPath = quoteArg(path)
+    local quotedScript = quoteArg(script)
+    if not (quotedPath and quotedScript) then
+        result.driftReason = "python_path_invalid"
+        result.error = "torch_runtime_probe_failed"
+        return result
+    end
+    local cmd = quoteArg(path) .. " -B -c " .. quoteArg(script) .. " " .. quoteArg(RAW_SCRIPT_DIR)
     local rc, out = execProcess(cmd, 15000)
     local text = tostring(out or "")
     for line in text:gmatch("[^\r\n]+") do
@@ -1398,6 +1546,10 @@ local function canImportAudioSeparator(path)
     path = resolvePath(path)
     if not path or path == "" then return false end
     if not fileExists(path) then return false end
+    local quotedPath = quoteArg(path)
+    local quotedFullProbe = quoteArg("import audio_separator; import onnxruntime; from audio_separator.separator import Separator")
+    local quotedLightProbe = quoteArg("import audio_separator; import onnxruntime")
+    if not (quotedPath and quotedFullProbe and quotedLightProbe) then return false end
     local fullCmd = quoteArg(path) .. " -B -c " .. quoteArg("import audio_separator; import onnxruntime; from audio_separator.separator import Separator")
     if OS == "macOS" then
         local rc = select(1, exec(fullCmd, 15000))
@@ -1425,6 +1577,9 @@ local function canImportStemwerkCore(path)
     path = resolvePath(path)
     if not path or path == "" then return false end
     if not fileExists(path) then return false end
+    local quotedPath = quoteArg(path)
+    local quotedProbe = quoteArg("import stemwerk_core")
+    if not (quotedPath and quotedProbe) then return false end
     local cmd = quoteArg(path) .. " -B -c " .. quoteArg("import stemwerk_core")
     if OS ~= "Linux" then
         local rc = select(1, exec(cmd, 15000))
@@ -1618,6 +1773,9 @@ local function probeRuntimeDevices(pythonPath, separatorScript)
         return nil, nil, "separator_missing"
     end
 
+    if not (quoteArg(pythonPath) and quoteArg(separatorScript)) then
+        return nil, nil, "device_probe_command_invalid"
+    end
     local prefix = linuxEnvPrefix()
     local cmd1 = prefix .. quoteArg(pythonPath) .. " -B -u " .. quoteArg(separatorScript) .. " --list-devices-machine"
     local rc1, out1 = execCapture(cmd1, 30000)
@@ -2243,10 +2401,14 @@ local function recoverStaleBootstrapGuard(guardPath, pidFile)
 end
 
 local function isWindowsProcessAlive(pid)
-    if not pid then
-        return false
-    end
-    local cmd = "tasklist /FI " .. quoteArg("PID eq " .. tostring(pid)) .. " /NH /FO CSV 2>nul"
+    if type(pid) ~= "number" and type(pid) ~= "string" then return false end
+    if type(pid) == "string" and not pid:match("^[1-9]%d*$") then return false end
+    local numericPid = tonumber(pid)
+    if not numericPid or numericPid <= 0 or numericPid == math.huge or numericPid ~= math.floor(numericPid) then return false end
+    local pidText = tostring(numericPid)
+    local filter = quoteArg("PID eq " .. pidText)
+    if not filter then return false end
+    local cmd = "tasklist /FI " .. filter .. " /NH /FO CSV 2>nul"
     local h = io.popen(cmd)
     if not h then
         return false
@@ -2358,8 +2520,9 @@ end
 local function runBootstrap(runtime)
     local stateFile = runtime.runtimeState .. PATH_SEP .. "bootstrap.env"
     local logFile = runtime.runtimeLogs .. PATH_SEP .. "bootstrap.log"
-    ensureDir(runtime.runtimeState)
-    ensureDir(runtime.runtimeLogs)
+    if not setupPrepareRuntimeDirectories(runtime) then
+        return false, stateFile, logFile, { STATUS = "error", ERROR = "directory_creation_failed" }
+    end
 
     if OS == "Windows" then
         return false, stateFile, logFile, {
@@ -2621,13 +2784,13 @@ local function windowsSetupTick()
         local isCuda = WINDOWS_SETUP.mode == "drumsep-cuda-runtime"
         local isRocm = WINDOWS_SETUP.mode == "drumsep-rocm-runtime"
         local isDirectml = WINDOWS_SETUP.mode == "drumsep-directml-runtime"
-        local runtimeLabel = "Drum Kit Split runtime"
+        local runtimeLabel = "Kit Split runtime"
         if isCuda then
-            runtimeLabel = "Drum Kit Split CUDA runtime"
+            runtimeLabel = "Kit Split CUDA runtime"
         elseif isRocm then
-            runtimeLabel = "Drum Kit Split ROCm runtime"
+            runtimeLabel = "Kit Split ROCm runtime"
         elseif isDirectml then
-            runtimeLabel = "Drum Kit Split DirectML runtime"
+            runtimeLabel = "Kit Split DirectML runtime"
         end
         local modelStatus = trim(localState.DRUMSEP_CUDA_MODEL_STATUS or localState.DRUMSEP_DIRECTML_MODEL_STATUS or localState.DRUMSEP_ROCM_MODEL_STATUS or localState.DRUMSEP_MODEL_STATUS or "")
         local runtimePython = trim(localState.DRUMSEP_CUDA_PYTHON or localState.DRUMSEP_DIRECTML_PYTHON or localState.DRUMSEP_ROCM_PYTHON or localState.DRUMSEP_PYTHON or localState.PYTHON_PATH or "")
@@ -2825,8 +2988,7 @@ function startWindowsSetup(runtime, separatorScript, mode, reuseWindow)
     local pidFile = runtime.runtimeState .. PATH_SEP .. ((isDrumsepRuntime and "drumsep_runtime.pid") or (isDrumsepCudaRuntime and "drumsep_cuda_runtime.pid") or (isDrumsepRocmRuntime and "drumsep_rocm_runtime.pid") or (isDrumsepDirectmlRuntime and "drumsep_directml_runtime.pid") or (isReadyToGoVerify and "ready_to_go_verify.pid") or "bootstrap.pid")
     local scriptPath = PATH_HELPER.getBootstrapScriptPath(INSTALL_ROOT, OS, PATH_SEP)
     local guardPath = PATH_HELPER.getBootstrapGuardPath(runtime.runtimeState, PATH_SEP)
-    ensureDir(runtime.runtimeState)
-    ensureDir(runtime.runtimeLogs)
+    if not setupPrepareRuntimeDirectories(runtime) then return false end
 
     local busy, scriptInUse = isBootstrapBusy(guardPath, pidFile)
     if busy then
@@ -2851,24 +3013,30 @@ function startWindowsSetup(runtime, separatorScript, mode, reuseWindow)
     else
         powershellPath = "powershell.exe"
     end
-    local cmd = powershellPath
+    for _, value in ipairs({ powershellPath, scriptPath, runtime.base, stateFile, logFile, pidFile, launchMode }) do
+        if not quoteArg(value) then
+            msgBox("STEMwerk Setup", "Could not launch Windows setup task: an argument contains an invalid control character.", 16)
+            return false
+        end
+    end
+    local cmd = quoteArg(powershellPath)
         .. " -NoProfile -ExecutionPolicy Bypass -Command "
-        .. psSingleQuote(
+        .. quoteArg(
             "$p = Start-Process -FilePath " .. psSingleQuote(powershellPath)
             .. " -ArgumentList @("
-            .. psSingleQuote("-NoProfile") .. ","
-            .. psSingleQuote("-ExecutionPolicy") .. ","
-            .. psSingleQuote("Bypass") .. ","
-            .. psSingleQuote("-File") .. ","
-            .. psSingleQuote(scriptPath) .. ","
-            .. psSingleQuote("-RuntimeBase") .. ","
-            .. psSingleQuote(runtime.base) .. ","
-            .. psSingleQuote("-StateFile") .. ","
-            .. psSingleQuote(stateFile) .. ","
-            .. psSingleQuote("-LogFile") .. ","
-            .. psSingleQuote(logFile) .. ","
-            .. psSingleQuote("-Mode") .. ","
-            .. psSingleQuote(launchMode)
+            .. psSingleQuote(quoteArg("-NoProfile")) .. ","
+            .. psSingleQuote(quoteArg("-ExecutionPolicy")) .. ","
+            .. psSingleQuote(quoteArg("Bypass")) .. ","
+            .. psSingleQuote(quoteArg("-File")) .. ","
+            .. psSingleQuote(quoteArg(scriptPath)) .. ","
+            .. psSingleQuote(quoteArg("-RuntimeBase")) .. ","
+            .. psSingleQuote(quoteArg(runtime.base)) .. ","
+            .. psSingleQuote(quoteArg("-StateFile")) .. ","
+            .. psSingleQuote(quoteArg(stateFile)) .. ","
+            .. psSingleQuote(quoteArg("-LogFile")) .. ","
+            .. psSingleQuote(quoteArg(logFile)) .. ","
+            .. psSingleQuote(quoteArg("-Mode")) .. ","
+            .. psSingleQuote(quoteArg(launchMode))
             .. ") -WindowStyle Hidden -PassThru; "
             .. "[System.IO.File]::WriteAllText(" .. psSingleQuote(pidFile) .. ", [string]$p.Id, [System.Text.Encoding]::ASCII)"
         )
@@ -3402,8 +3570,9 @@ local function performPostBootstrap(runtime, stateFile, logFile, bootstrapSucces
     if publish then
     -- Creating the state directory is publication, not verification: a
     -- Check-only run must not mkdir it on an otherwise clean machine.
-    ensureDir(runtime.runtimeState)
-    local wroteCaps, capsErr = writeCapabilities(capPath, {
+    local wroteCaps, capsErr = false, "directory_creation_failed"
+    if ensureDir(runtime.runtimeState) then
+    wroteCaps, capsErr = writeCapabilities(capPath, {
         profile = profile,
         backend = backend,
         backendReason = backendReason,
@@ -3477,6 +3646,7 @@ local function performPostBootstrap(runtime, stateFile, logFile, bootstrapSucces
         normalStemsSupported = normalStemsSupported,
         envJson = envJson,
     }, deviceOut)
+    end
     if not wroteCaps then
         local lf = io.open(logFile, "a")
         if lf then
@@ -3545,7 +3715,7 @@ local function performPostBootstrap(runtime, stateFile, logFile, bootstrapSucces
         if OS == "macOS" and MAC_ARCH == "x86_64" and profile == "mac-cpu" and backend == "cpu" then
             finalMessage[#finalMessage + 1] = "Setup completed using Intel macOS CPU fallback."
             finalMessage[#finalMessage + 1] = "MPS is unavailable on Intel Macs; CPU processing is expected."
-            finalMessage[#finalMessage + 1] = "Drum Kit Split is not enabled on Intel Macs in this release."
+            finalMessage[#finalMessage + 1] = "Kit Split and Direct Kit are not enabled on Intel Macs in this release."
         end
         finalMessage[#finalMessage + 1] = ""
         finalMessage[#finalMessage + 1] = "Python path: " .. tostring(verification.pythonPath)
@@ -3683,8 +3853,12 @@ end
 
 local function runPipInstall(pythonPath, package, logFile)
     if not pythonPath or pythonPath == "" or not package or package == "" then return false end
+    local quotedPython = quoteArg(pythonPath)
+    if not quotedPython then return false end
     local cmd = quoteArg(pythonPath) .. " -m pip install " .. package
     if logFile and logFile ~= "" then
+        local quotedLog = quoteArg(logFile)
+        if not quotedLog then return false end
         cmd = cmd .. " >> " .. quoteArg(logFile) .. " 2>&1"
     end
     local rc = select(1, exec(cmd, 180000))
@@ -4058,8 +4232,7 @@ local function windowsVerifyTick()
 end
 
 local function windowsVerifyStart(runtime, separatorScript, reuseWindow)
-    ensureDir(runtime.runtimeState)
-    ensureDir(runtime.runtimeLogs)
+    if not setupPrepareRuntimeDirectories(runtime) then return false end
     if not reuseWindow then
         gfx.init(setupWindowTitle("Windows"), 900, 620, 0, 140, 100)
     end
@@ -4103,6 +4276,9 @@ end
 local SETUP_MENU = nil
 local SETUP_MENU_DEFAULT_W = 1260
 local SETUP_MENU_DEFAULT_H = 904
+if type(STEMWERK_SETUP_TEST_HOOKS) == "table" then
+    STEMWERK_SETUP_TEST_HOOKS.getSetupMenu = function() return SETUP_MENU end
+end
 local LINUX_SETUP_FONT_SCALE_KEY = "linuxSetupFontScale"
 local LINUX_SETUP_FONT_SCALE_DEFAULT = 1.0
 local LINUX_SETUP_FONT_SCALE_MIN = 0.7
@@ -4261,47 +4437,59 @@ local function copyToClipboard(text)
 end
 
 local function openPath(path)
-    if not path or path == "" then return end
+    -- Refuse invalid input before ANY dispatch, native API included: a NUL byte
+    -- cannot cross execve, and a missing path can only produce a broken launch.
+    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+    -- Supported targets are existing local files/directories and http(s) URLs.
+    if not path:find("^https?://") and not pathExists(path) then return false end
+    -- The SWS native opener gets the path exactly once, verbatim. Its outcome is
+    -- never second-guessed by a shell fallback, not even when it reports failure
+    -- or throws: the desktop application may already have been launched.
     if reaper and reaper.CF_ShellExecute then
-        reaper.CF_ShellExecute(path)
-        return
+        pcall(reaper.CF_ShellExecute, path)
+        return true
     end
-    if OS == "macOS" then
-        tryExec("open " .. quoteArg(path) .. " >/dev/null 2>&1 &")
-        return
+    if OS == "Windows" and reaper and reaper.ExecProcess and not path:find('["\r\n]') then
+        reaper.ExecProcess('explorer.exe "' .. path .. '"', -1)
+        return true
     end
-    if OS == "Linux" then
-        tryExec("xdg-open " .. quoteArg(path) .. " >/dev/null 2>&1 &")
-    end
+    local opener = (OS == "macOS") and "/usr/bin/open" or (OS == "Linux") and "xdg-open" or nil
+    if not opener then return false end
+    -- One literal positional argument, launched detached. The "launched"
+    -- acknowledgement only proves the wrapper ran, never that the desktop
+    -- application finished; a failed/ambiguous dispatch is never retried.
+    return setupPosixLaunch(setupPosixArgvCommand(
+        '"$1" "$2" </dev/null >/dev/null 2>&1 & printf launched', { opener, path }), 5000)
 end
 
 function openCapabilitiesPath(path)
-    local capPath = trim(path or "")
-    if capPath == "" then
+    if type(path) ~= "string" or path == "" or path:find("%z") then
         msgBox("STEMwerk Setup", "Capabilities path is empty.", 0)
         return false
     end
+    -- POSIX filenames may legitimately start or end with whitespace; keep them
+    -- literal. Windows keeps its historical trim.
+    local capPath = (OS == "Windows") and trim(path) or path
     if not fileExists(capPath) then
         msgBox("STEMwerk Setup", "Capabilities file not found:\n\n" .. tostring(capPath), 0)
         return false
     end
     if OS == "macOS" then
-        if tryExec("open -R " .. quoteArg(capPath) .. " >/dev/null 2>&1 &") then
+        if setupPosixLaunch(setupPosixArgvCommand('"$1" -R "$2" </dev/null >/dev/null 2>&1 & printf launched', { "/usr/bin/open", capPath }), 5000) then
             return true
         end
         local capDir = capPath:match("^(.*)[/\\][^/\\]+$") or ""
-        if capDir ~= "" and tryExec("open " .. quoteArg(capDir) .. " >/dev/null 2>&1 &") then
+        if capDir ~= "" and setupPosixLaunch(setupPosixArgvCommand('"$1" "$2" </dev/null >/dev/null 2>&1 & printf launched', { "/usr/bin/open", capDir }), 5000) then
             return true
         end
         if reaper and reaper.CF_ShellExecute then
-            reaper.CF_ShellExecute(capPath)
+            pcall(reaper.CF_ShellExecute, capPath)
             return true
         end
         msgBox("STEMwerk Setup", "Could not open/reveal capabilities file:\n\n" .. tostring(capPath), 0)
         return false
     end
-    openPath(capPath)
-    return true
+    return openPath(capPath)
 end
 
 local function isWindowsPythonAliasPath(path)
@@ -5167,6 +5355,19 @@ function adjustLinuxLogScroll(delta, totalLines, visibleLines, target)
     setLinuxLogScrollManual((target.logScroll or 0) + delta, totalLines, visibleLines, target)
 end
 
+-- Keyboard line/page steps are deliberate: after one, a view that left the exact bottom must stop live-follow
+-- (setLinuxLogScrollManual's "within 2 lines of the bottom" tolerance is meant for the wheel and would silently snap a
+-- 1-line Up back to the tail). Keeps the same anchor behaviour as a manual scroll away from the tail.
+function leaveLinuxLiveFollowAfterKey(totalLines, visibleLines, target)
+    target = target or LINUX_SETUP
+    if not target or not target.followTail or (target.logScroll or 0) <= 0 then return end
+    target.followTail = false
+    if target.lastDisplayLines and #target.lastDisplayLines == totalLines then
+        local firstVisible = math.max(1, totalLines - visibleLines - target.logScroll + 1)
+        target.logAnchor = captureLinuxLogAnchor(target.lastDisplayLines, firstVisible)
+    end
+end
+
 drawLinuxScrollbar = function(rect, totalLines, visibleLines)
     if not rect then return end
     local x, y, w, h = rect.x, rect.y, rect.w, rect.h
@@ -5342,8 +5543,10 @@ function setupChoiceLabel(choiceId)
         ["drumsep-rocm-runtime"] = "setup_choice_drumsep_rocm_runtime_label",
         ["drumsep-cuda-runtime"] = "setup_choice_drumsep_cuda_runtime_label",
         ["drumsep-directml-runtime"] = "setup_choice_drumsep_directml_runtime_label",
+        ["optional-models"] = "setup_choice_optional_models_label",
         ["delete-models"] = "setup_choice_delete_models_label",
         ["delete-runtime"] = "setup_choice_delete_runtime_label",
+        ["task-status"] = "setup_task_status_label",
         ["cancel"] = "setup_choice_cancel_label",
     })[tostring(choiceId or "")]
     return key and setupText(key, tostring(choiceId or "")) or tostring(choiceId or "")
@@ -5361,8 +5564,10 @@ function setupChoiceSubtitle(choiceId)
         ["drumsep-rocm-runtime"] = "setup_choice_drumsep_rocm_runtime_sub",
         ["drumsep-cuda-runtime"] = "setup_choice_drumsep_cuda_runtime_sub",
         ["drumsep-directml-runtime"] = "setup_choice_drumsep_directml_runtime_sub",
+        ["optional-models"] = "setup_choice_optional_models_sub",
         ["delete-models"] = "setup_choice_delete_models_sub",
         ["delete-runtime"] = "setup_choice_delete_runtime_sub",
+        ["task-status"] = "setup_task_status_sub",
         ["cancel"] = "setup_choice_cancel_sub",
     })[tostring(choiceId or "")]
     return key and setupText(key, "") or ""
@@ -5380,8 +5585,10 @@ function setupSummaryLabel(choiceId, fallback)
         ["drumsep-rocm-runtime"] = "setup_summary_drumkit_rocm",
         ["drumsep-cuda-runtime"] = "setup_summary_drumkit_cuda",
         ["drumsep-directml-runtime"] = "setup_summary_drumkit_dml",
+        ["optional-models"] = "setup_summary_optional_models",
         ["delete-models"] = "setup_summary_delete_models",
         ["delete-runtime"] = "setup_summary_delete_runtime",
+        ["task-status"] = "setup_task_status_label",
         ["cancel"] = "setup_summary_cancel",
     })[tostring(choiceId or "")]
     return key and setupText(key, fallback or tostring(choiceId or "")) or tostring(fallback or choiceId or "")
@@ -5395,11 +5602,11 @@ function refreshSetupMenuChoiceLabels(menu)
         -- "unknown" (not yet probed) falls through to the same neutral
         -- generic label as macOS -- never claim a backend without evidence.
         if choice.id == "drumsep-runtime" and choice.linuxGpuCapability == "cpu" then
-            choice.label = setupText("setup_choice_drumsep_runtime_cpu_label", "Drum Kit Split CPU runtime")
-            choice.sub = setupText("setup_choice_drumsep_runtime_cpu_sub", "Install/repair optional Drum Kit runtime (CPU)")
+            choice.label = setupText("setup_choice_drumsep_runtime_cpu_label", "Kit Split CPU runtime")
+            choice.sub = setupText("setup_choice_drumsep_runtime_cpu_sub", "Install/repair optional Kit Split runtime (CPU)")
         elseif choice.id == "drumsep-runtime" and choice.linuxGpuCapability == "cuda" then
-            choice.label = setupText("setup_choice_drumsep_runtime_cuda_label", "Drum Kit Split CUDA GPU runtime")
-            choice.sub = setupText("setup_choice_drumsep_runtime_cuda_sub", "Install/repair optional Drum Kit runtime (NVIDIA CUDA GPU)")
+            choice.label = setupText("setup_choice_drumsep_runtime_cuda_label", "Kit Split CUDA GPU runtime")
+            choice.sub = setupText("setup_choice_drumsep_runtime_cuda_sub", "Install/repair optional Kit Split runtime (NVIDIA CUDA GPU)")
         else
             choice.label = setupChoiceLabel(choice.id)
             choice.sub = setupChoiceSubtitle(choice.id)
@@ -5420,7 +5627,7 @@ function linuxStepLegendModel(intelMacUnsupported)
         "2. Python + venv",
         "3. STEMwerk runtime",
         "4. FFmpeg",
-        "5. Drum Kit runtime",
+        "5. Kit Split runtime",
     }
     local colors = {
         { 255, 100, 100 },
@@ -5713,16 +5920,25 @@ function linuxDrawFinal(finalLines, finalSuccess, state, logLines, pid)
         end
         actionButtons[#actionButtons + 1] = { label = "Set FFmpeg Path...", action = "set_ffmpeg_path" }
     else
-        actionButtons[#actionButtons + 1] = { label = "Open STEMwerk", action = "open_stemwerk", style = "primary" }
+        -- On Apple Silicon only Stem Split is there now; the other components are one click away.
+        local more = OS == "macOS" and (MAC_ARCH == "arm64" or MAC_ARCH == "aarch64")
+        if more then
+            actionButtons[#actionButtons + 1] = { label = T("notice_show_components"), action = "components", style = "primary" }
+        end
+        actionButtons[#actionButtons + 1] = { label = "Open STEMwerk", action = "open_stemwerk", style = not more and "primary" or nil }
     end
     actionButtons[#actionButtons + 1] = { label = "Open Log", action = "open_log" }
     actionButtons[#actionButtons + 1] = { label = "Open Capabilities", action = "open_cap" }
     actionButtons[#actionButtons + 1] = { label = "Save Support Bundle", action = "save_support_bundle" }
     actionButtons[#actionButtons + 1] = { label = "Open Action List", action = "open_action_list" }
-    actionButtons[#actionButtons + 1] = { label = "Open REAPER Help", action = "open_help" }
+    if OS ~= "macOS" then  -- two rows there, so that the last one stays clear of the help text
+        actionButtons[#actionButtons + 1] = { label = "Open REAPER Help", action = "open_help" }
+    end
     actionButtons[#actionButtons + 1] = { label = "Copy Summary", action = "copy_summary" }
     actionButtons[#actionButtons + 1] = { label = "Copy Log Path", action = "copy_log" }
-    actionButtons[#actionButtons + 1] = { label = "Copy Capabilities", action = "copy_cap" }
+    if OS ~= "macOS" then
+        actionButtons[#actionButtons + 1] = { label = "Copy Capabilities", action = "copy_cap" }
+    end
     local buttonAreaW = infoW - 28
     local buttonStartX = outerPad + 14
     local preferredCols = 4
@@ -5921,11 +6137,10 @@ function linuxSetupTick()
     end
 
     if LINUX_SETUP.launchPending and LINUX_SETUP.launchCmd then
-        if OS == "macOS" then
-            tryExec(LINUX_SETUP.launchCmd)
-        else
-            exec(LINUX_SETUP.launchCmd, 20000)
-        end
+        -- One bounded dispatch on both POSIX platforms: the command is a
+        -- constant /bin/sh wrapper with positional arguments, so the native API
+        -- needs no shell and an ambiguous result is never retried.
+        setupPosixCapture(LINUX_SETUP.launchCmd, 20000)
         LINUX_SETUP.launchPending = false
     end
 
@@ -6013,6 +6228,14 @@ function linuxSetupTick()
     if LINUX_SETUP.finalized then
         restoreLinuxWindowGeometry()
         linuxDrawFinal(LINUX_SETUP.finalMessage, LINUX_SETUP.finalSuccess, state, logLines, pid)
+        -- Repair never downloads optional models; it only re-verifies them (P3b)
+        -- and points a damaged one at Setup > Optional models. Once per run.
+        if LINUX_SETUP.finalSuccess and LINUX_SETUP.mode == "repair"
+            and not LINUX_SETUP.optionalModelsReverified and OptionalModels
+            and not fileExists(RAW_SCRIPT_DIR .. "stemwerk_components.json") then
+            LINUX_SETUP.optionalModelsReverified = true
+            pcall(OptionalModels.reverifyAfterRepair, LINUX_SETUP.runtime)
+        end
         if LINUX_SETUP.finalSuccess
             and not LINUX_SETUP.postActionRefreshQueued
             and (LINUX_SETUP.mode == "repair" or LINUX_SETUP.mode == "rebuild-venv") then
@@ -6053,12 +6276,64 @@ function linuxSetupTick()
     end
 
     gfx.update()
-    if LINUX_SETUP and LINUX_SETUP.finalized and LINUX_SETUP.buttons then
-        local cap = gfx.mouse_cap
-        local last = LINUX_SETUP.lastMouseCap or 0
-        local clicked = (cap & 1) == 1 and (last & 1) == 0
-        LINUX_SETUP.lastMouseCap = cap
-        if clicked then
+    local prevCap = (LINUX_SETUP and LINUX_SETUP.lastMouseCap) or 0
+    local curCap = gfx.mouse_cap or 0
+    local mouseDownNow = (curCap & 1) == 1
+    local wasMouseDown = (prevCap & 1) == 1
+    local mouseClicked = mouseDownNow and not wasMouseDown
+    if LINUX_SETUP then
+        LINUX_SETUP.lastMouseCap = curCap
+    end
+
+    local function updateLinuxLogScrollbar()
+        if not (LINUX_SETUP and LINUX_SETUP.scrollbarRect) then return false end
+        local mx, my = tonumber(gfx.mouse_x), tonumber(gfx.mouse_y)
+        if not (mx and my) then
+            LINUX_SETUP.logScrollDrag = nil
+            return false
+        end
+        local rect = LINUX_SETUP.scrollbarRect
+        local total = LINUX_SETUP.totalLogLines or 0
+        local visible = LINUX_SETUP.visibleLogLines or 1
+        local maxScroll = math.max(0, total - visible)
+        if maxScroll <= 0 then
+            LINUX_SETUP.logScrollDrag = nil
+            return false
+        end
+        local thumbH = math.max(20, math.floor((visible / math.max(1, total)) * rect.h))
+        local travel = math.max(1, rect.h - thumbH)
+        local curScroll = clamp(LINUX_SETUP.logScroll or 0, 0, maxScroll)
+        local thumbY = rect.y + math.floor((1 - (curScroll / math.max(1, maxScroll))) * travel)
+        local overTrack = isMouseIn(rect.x - 4, rect.y, rect.w + 8, rect.h)
+        local handled = false
+        if mouseClicked and overTrack then
+            handled = true
+            if my >= thumbY and my <= thumbY + thumbH then
+                LINUX_SETUP.logScrollDrag = { dragging = true, offset = my - thumbY }
+            else
+                local step = math.max(1, visible - 1)
+                local dir = (my < (thumbY + thumbH / 2)) and 1 or -1
+                setLinuxLogScrollManual(curScroll + dir * step, total, visible)
+            end
+        end
+        if LINUX_SETUP.logScrollDrag and LINUX_SETUP.logScrollDrag.dragging then
+            if mouseDownNow then
+                handled = true
+                local rel = my - rect.y - (LINUX_SETUP.logScrollDrag.offset or 0)
+                local pos = clamp(rel, 0, travel)
+                local ratio = pos / travel
+                setLinuxLogScrollManual(math.floor((1 - ratio) * maxScroll + 0.5), total, visible)
+            else
+                LINUX_SETUP.logScrollDrag = nil
+            end
+        end
+        return handled
+    end
+
+    local scrollbarHandled = updateLinuxLogScrollbar()
+
+    if LINUX_SETUP and LINUX_SETUP.finalized and LINUX_SETUP.buttons and not scrollbarHandled then
+        if mouseClicked then
             for _, b in ipairs(LINUX_SETUP.buttons) do
                 if isMouseIn(b.x, b.y, b.w, b.h) then
                     if b.action == "copy_summary" then
@@ -6108,6 +6383,13 @@ function linuxSetupTick()
                         LINUX_SETUP = nil
                         startLinuxSetup(runtime, separatorScript, "rebuild-venv")
                         return
+                    elseif b.action == "components" then
+                        local runtime = LINUX_SETUP.runtime
+                        local separatorScript = LINUX_SETUP.separatorScript or (SCRIPT_DIR .. "audio_separator_process.py")
+                        gfx.quit()
+                        LINUX_SETUP = nil
+                        reaper.defer(function() startModularComponentSetup(runtime, separatorScript) end)
+                        return
                     elseif b.action == "open_stemwerk" then
                         gfx.quit()
                         LINUX_SETUP = nil
@@ -6121,37 +6403,6 @@ function linuxSetupTick()
             end
         end
     end
-    if LINUX_SETUP and not LINUX_SETUP.finalized then
-        local cap = gfx.mouse_cap
-        local last = LINUX_SETUP.lastMouseCap or 0
-        local clicked = (cap & 1) == 1 and (last & 1) == 0
-        LINUX_SETUP.lastMouseCap = cap
-        if clicked and LINUX_SETUP.scrollbarRect and isMouseIn(LINUX_SETUP.scrollbarRect.x, LINUX_SETUP.scrollbarRect.y, LINUX_SETUP.scrollbarRect.w, LINUX_SETUP.scrollbarRect.h) then
-            local rect = LINUX_SETUP.scrollbarRect
-            local total = LINUX_SETUP.totalLogLines or 0
-            local visible = LINUX_SETUP.visibleLogLines or 1
-            if total > visible then
-                local ratio = clamp((gfx.mouse_y - rect.y) / math.max(1, rect.h), 0, 1)
-                local maxScroll = math.max(0, total - visible)
-                setLinuxLogScrollManual(math.floor((1 - ratio) * maxScroll + 0.5), total, visible)
-            end
-        end
-    end
-    if LINUX_SETUP and LINUX_SETUP.finalized then
-        local cap = gfx.mouse_cap
-        local last = LINUX_SETUP.lastMouseCap or 0
-        local clicked = (cap & 1) == 1 and (last & 1) == 0
-        if clicked and LINUX_SETUP.scrollbarRect and isMouseIn(LINUX_SETUP.scrollbarRect.x, LINUX_SETUP.scrollbarRect.y, LINUX_SETUP.scrollbarRect.w, LINUX_SETUP.scrollbarRect.h) then
-            local rect = LINUX_SETUP.scrollbarRect
-            local total = LINUX_SETUP.totalLogLines or 0
-            local visible = LINUX_SETUP.visibleLogLines or 1
-            if total > visible then
-                local ratio = clamp((gfx.mouse_y - rect.y) / math.max(1, rect.h), 0, 1)
-                local maxScroll = math.max(0, total - visible)
-                setLinuxLogScrollManual(math.floor((1 - ratio) * maxScroll + 0.5), total, visible)
-            end
-        end
-    end
     local key = gfx.getchar()
     if key == 43 or key == 61 then
         adjustLinuxSetupFontScale(LINUX_SETUP_FONT_SCALE_STEP)
@@ -6160,15 +6411,21 @@ function linuxSetupTick()
     elseif key == 48 then
         resetLinuxSetupFontScale()
     elseif key == 30064 then
-        adjustLinuxLogScroll(5, LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        -- Up: one line further back in the buffer
+        adjustLinuxLogScroll(1, LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        leaveLinuxLiveFollowAfterKey(LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
     elseif key == 1685026670 then
-        adjustLinuxLogScroll(-5, LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        -- Down: one line back toward the bottom
+        adjustLinuxLogScroll(-1, LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        leaveLinuxLiveFollowAfterKey(LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
     elseif key == 1885828464 then
         -- Page Up: a full page (visibleLogLines) further back in the buffer.
         adjustLinuxLogScroll(LINUX_SETUP and (LINUX_SETUP.visibleLogLines or 5) or 5, LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        leaveLinuxLiveFollowAfterKey(LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
     elseif key == 1885824110 then
         -- Page Down: a full page back toward the bottom.
         adjustLinuxLogScroll(-(LINUX_SETUP and (LINUX_SETUP.visibleLogLines or 5) or 5), LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
+        leaveLinuxLiveFollowAfterKey(LINUX_SETUP and LINUX_SETUP.totalLogLines or 0, LINUX_SETUP and LINUX_SETUP.visibleLogLines or 1)
     elseif key == 1752132965 then
         -- Home: jump to the oldest (top) end of the buffer.
         if LINUX_SETUP then
@@ -6192,7 +6449,7 @@ do
 
 local function appendSetupLog(runtime, line, replace)
     if not runtime or not runtime.runtimeLogs then return end
-    ensureDir(runtime.runtimeLogs)
+    if not ensureDir(runtime.runtimeLogs) then return false end
     local logFile = runtime.runtimeLogs .. PATH_SEP .. "bootstrap.log"
     local mode = replace and "w" or "a"
     local f = io.open(logFile, mode)
@@ -6202,25 +6459,27 @@ local function appendSetupLog(runtime, line, replace)
 end
 
 local function removeDirRecursive(path)
-    if not path or path == "" or OS == "Windows" then
+    if type(path) ~= "string" or path == "" or OS == "Windows" then
         return false, "unsupported_or_empty_path", -1, ""
     end
-    local cmd = "rm -rf " .. quoteArg(path)
-    local rc, out = execCapture(cmd, 120000)
-    out = trim(out or "")
-    if rc == 0 and not pathExists(path) then
+    path = path:gsub("/+$", "")
+    if not setupDeleteExecArg(path) or path:sub(1, 1) ~= "/" or path == "/"
+        or (path .. "/"):find("/%.%.?/") then
+        return false, "invalid_path", -1, ""
+    end
+    local rc, out = setupPosixFilesystemCapture(
+        'if [ -L "$1" ] || [ ! -d "$1" ]; then exit 2; fi; '
+        .. 'rm -rf -- "$1" && [ ! -e "$1" ] && [ ! -L "$1" ] && printf removed', path, 120000)
+    if rc == 0 and out == "removed" and not pathExists(path) then
         return true, nil, rc, out
     end
-    if rc == 0 and pathExists(path) then
-        return false, "path_still_exists_after_delete", rc, out
-    end
-    return false, "rm_failed", rc, out
+    return false, "rm_failed_or_unverified", rc, out
 end
 
 local function normalizePathForSafety(path)
-    local p = resolvePath(path or "")
+    local p = (OS ~= "Windows" and type(path) == "string" and path:sub(1, 1) == "/") and path or resolvePath(path or "")
     if p == "" then return "" end
-    p = p:gsub("\\", "/")
+    if OS == "Windows" then p = p:gsub("\\", "/") end
     local prefix = ""
     local rest = p
     if rest:match("^//%?/UNC/") then
@@ -6242,22 +6501,14 @@ end
 function stemwerkSetupCanonicalOutputToPath(out)
     local text = tostring(out or "")
     if text == "" then return nil, "canonical_empty" end
-    local lines = {}
-    for line in text:gmatch("[^\r\n]+") do
-        local trimmed = trim(line or "")
-        if trimmed ~= "" then
-            lines[#lines + 1] = trimmed
-        end
-    end
-    if #lines ~= 1 then
-        return nil, "canonical_multiline_output"
-    end
-    local line = lines[1]
-    local lower = line:lower()
-    if lower:find("terminate called", 1, true)
-        or lower:find("traceback", 1, true)
-        or lower:find("error", 1, true) then
-        return nil, "canonical_error_output"
+    -- pwd emits one line. Strip only its terminator, never literal path whitespace.
+    local line = text:gsub("\r?\n$", "")
+    if line == "" then return nil, "canonical_empty" end
+    if line:find("[\r\n]") then return nil, "canonical_multiline_output" end
+    -- A physical POSIX pwd result is absolute and contains no dot segments.
+    -- Never reinterpret malformed output relative to the script installation.
+    if OS ~= "Windows" and (line:sub(1, 1) ~= "/" or (line .. "/"):find("/%.%.?/")) then
+        return nil, "canonical_not_absolute_or_physical"
     end
     local canon = normalizePathForSafety(line)
     if canon == "" then
@@ -6266,26 +6517,22 @@ function stemwerkSetupCanonicalOutputToPath(out)
     if not isAbsolutePath(canon) then
         return nil, "canonical_not_absolute"
     end
+    local lower = line:lower()
+    if lower:find("terminate called", 1, true)
+        or lower:find("traceback", 1, true)
+        or lower:find("error", 1, true) then
+        local existingDirectory = OS ~= "Windows" and type(setupDirectoryExists) == "function"
+            and setupDirectoryExists(canon)
+        if not existingDirectory then
+            return nil, "canonical_error_output"
+        end
+    end
     return canon, nil
 end
 
-function stemwerkSetupDirectShellCapture(cmd)
-    if OS == "Windows" then return nil, "" end
-    local h = io.popen(cmd .. " 2>&1")
-    if not h then return nil, "" end
-    local content = h:read("*a") or ""
-    local ok, _, code = h:close()
-    local rc = 1
-    if ok == true then
-        rc = 0
-    elseif type(code) == "number" then
-        rc = code
-    end
-    return rc, content
-end
-
 local function canonicalizeDir(path)
-    local raw = resolvePath(path or "")
+    if type(path) ~= "string" or path:find("%z") then return nil, "invalid_path" end
+    local raw = (OS ~= "Windows" and path:sub(1, 1) == "/") and normalizePlatformPath(path, false) or resolvePath(path or "")
     if raw == "" then return nil, "empty_path" end
     if not pathExists(raw) then return nil, "path_missing" end
     if OS == "Windows" then
@@ -6296,34 +6543,13 @@ local function canonicalizeDir(path)
         end
         return canon, nil
     end
-    local cmd = 'cd ' .. quoteArg(raw) .. ' >/dev/null 2>&1 && pwd -P'
-    local rc, out = execCapture(cmd, 4000)
-    if rc == 0 then
-        local canon, canonErr = stemwerkSetupCanonicalOutputToPath(out)
-        if canon then
-            return canon, nil
-        end
-        if OS ~= "Windows" then
-            local directRc, directOut = stemwerkSetupDirectShellCapture(cmd)
-            if directRc == 0 then
-                local directCanon = stemwerkSetupCanonicalOutputToPath(directOut)
-                if directCanon then
-                    return directCanon, nil
-                end
-            end
-        end
-        return nil, canonErr or "canonical_invalid_output"
+    if raw:find("%z") or raw:find("[\r\n]") then
+        return nil, "canonical_invalid_path"
     end
-    if OS ~= "Windows" then
-        local directRc, directOut = stemwerkSetupDirectShellCapture(cmd)
-        if directRc == 0 then
-            local directCanon = stemwerkSetupCanonicalOutputToPath(directOut)
-            if directCanon then
-                return directCanon, nil
-            end
-        end
-    end
-    return nil, "canonical_resolution_failed"
+    local rc, out = setupPosixFilesystemCapture(
+        'case "$1" in /*) ;; *) set -- "./$1";; esac; cd -P -- "$1" 2>/dev/null && pwd -P', raw, 4000)
+    if rc ~= 0 then return nil, "canonical_resolution_failed" end
+    return stemwerkSetupCanonicalOutputToPath(out)
 end
 
 local function canonicalizeParentAndJoin(path)
@@ -6351,13 +6577,39 @@ end
 
 local function getCanonicalReaperResourcePath()
     local rp = PATH_HELPER and PATH_HELPER.getReaperResourcePath and PATH_HELPER.getReaperResourcePath(OS, PATH_SEP) or ""
-    if rp == "" then return nil end
+    if type(rp) ~= "string" or rp == "" then return nil, "canonical_resource_unavailable" end
     return canonicalizeDir(rp)
 end
 
 local function getCanonicalScriptsInstallPath()
     local canonical = PATH_HELPER and PATH_HELPER.getCanonicalInstallRoot and PATH_HELPER.getCanonicalInstallRoot(OS, PATH_SEP) or ""
-    if canonical == "" then return nil end
+    -- An unavailable lookup is not proof that the protected location is absent.
+    if canonical == "" then return nil, "canonical_scripts_unavailable" end
+    if type(canonical) ~= "string" then return nil, "canonical_scripts_invalid" end
+    local rp
+    if OS ~= "Windows" and PATH_HELPER and PATH_HELPER.joinPath and PATH_HELPER.getReaperResourcePath then
+        rp = PATH_HELPER.getReaperResourcePath(OS, PATH_SEP)
+        if type(rp) == "string" and rp:find("\\", 1, true)
+            and canonical == PATH_HELPER.joinPath(PATH_SEP, rp, "Scripts", "STEMwerk-reaper") then
+            -- The shared join treats backslashes as Windows separators. Preserve
+            -- literal POSIX bytes for this known canonical layout, locally only.
+            canonical = rp:gsub("/+$", "") .. "/Scripts/STEMwerk-reaper"
+        end
+    end
+    if pathExists(canonical) then return canonicalizeDir(canonical) end
+    if OS ~= "Windows" and rp ~= nil then
+        if type(rp) ~= "string" or rp == "" then return nil, "canonical_scripts_unavailable" end
+        local scriptsDir = rp:gsub("/+$", "") .. "/Scripts"
+        local expected = scriptsDir .. "/STEMwerk-reaper"
+        if normalizePathForSafety(canonical) == normalizePathForSafety(expected) and not pathExists(scriptsDir) then
+            local canonRp, err = canonicalizeDir(rp)
+            if not canonRp then return nil, err or "canonical_scripts_failed" end
+            local protected = canonRp:gsub("/+$", "") .. "/Scripts/STEMwerk-reaper"
+            return normalizePathForSafety(protected), nil
+        end
+    end
+    -- A genuinely absent leaf is safe to protect via its physical existing
+    -- parent. Failure to resolve that parent is never treated as absence.
     return canonicalizeParentAndJoin(canonical)
 end
 
@@ -6379,14 +6631,17 @@ local function validateCanonicalDeleteTarget(targetPath, expectedPath, label, al
         return false, "target_mismatch", targetCanon, expectedCanon
     end
     local homeCanon = canonicalizeDir(getHome())
+    if not homeCanon then return false, "canonical_home_failed", targetCanon, expectedCanon end
     if homeCanon and targetCanon == homeCanon then
         return false, "forbidden_home_path", targetCanon, expectedCanon
     end
     local resourceCanon = getCanonicalReaperResourcePath()
+    if not resourceCanon then return false, "canonical_resource_failed", targetCanon, expectedCanon end
     if resourceCanon and (targetCanon == resourceCanon or startsWithPath(targetCanon, resourceCanon)) then
         return false, "forbidden_resource_path", targetCanon, expectedCanon
     end
-    local scriptsCanon = getCanonicalScriptsInstallPath()
+    local scriptsCanon, scriptsErr = getCanonicalScriptsInstallPath()
+    if not scriptsCanon or scriptsErr then return false, "canonical_scripts_failed", targetCanon, expectedCanon end
     if scriptsCanon and (targetCanon == scriptsCanon or startsWithPath(targetCanon, scriptsCanon)) then
         return false, "forbidden_scripts_path", targetCanon, expectedCanon
     end
@@ -6409,21 +6664,193 @@ local function uniqueTrashPath(trashRoot, prefix)
     return nil, "trash_target_collision"
 end
 
-local function dirIsEmpty(path)
-    if not path or path == "" then return true end
-    local rc, out = execCapture("find " .. quoteArg(path) .. " -mindepth 1 -print -quit", 4000)
-    if rc ~= 0 then
-        return true
+-- H3 (Linux and macOS): Delete models / Delete runtime move the folder into a STEMwerk-owned
+-- trash folder in Lua (os.rename) and delete that trash in the background. reaper.ExecProcess
+-- runs no shell on either platform (see setupBackgroundCommand), and on macOS it does not
+-- search PATH either (a bare program name returns -999 and never starts). The old
+-- "rm -rf <trash> >/dev/null 2>&1 &" therefore ran rm in the FOREGROUND with the operators as
+-- extra operands and ExecProcess terminated it after 1 s on Linux (a big trash folder stayed
+-- half deleted), and on macOS rm never started at all (everything stayed behind). The launch
+-- below uses the ABSOLUTE /bin/sh with a constant script; the trash path, the audit log and
+-- the label are positional parameters, so no caller string is ever part of the script text.
+-- These are global functions on purpose: this file is at the 200-local limit.
+
+-- One argument for reaper.ExecProcess: it groups on double OR single quotes and processes no
+-- escapes, so the quote kind used must not occur in the text. nil = cannot be passed safely.
+function setupDeleteExecArg(text)
+    text = tostring(text or "")
+    if text == "" then return nil end
+    for i = 1, #text do
+        local b = text:byte(i)
+        if b < 32 or b == 127 then return nil end
     end
-    return trim(out or "") == ""
+    if not text:find('"', 1, true) then return '"' .. text .. '"' end
+    if not text:find("'", 1, true) then return "'" .. text .. "'" end
+    return nil
+end
+
+-- /bin/sh -c '<constant script>' sh <trash> <audit log> <label>. The script re-checks the
+-- trash name and that it is a plain directory (no symlink) at the moment it runs, deletes it
+-- in a detached background job and appends the real end of the deletion to the audit log.
+function setupTrashDeleteCommand(trashPath, auditPath, label, evidenceHome, workerPython, workerCode)
+    local pathArg = setupDeleteExecArg(trashPath)
+    local auditArg = setupDeleteExecArg(auditPath)
+    local labelArg = setupDeleteExecArg(label)
+    if not pathArg or not auditArg or not labelArg then return nil end
+    local script =
+        't=$1; a=$2; k=$3; '
+        .. 'case "$t" in */state/model-trash/models-*|*/.stemwerk-runtime-trash/runtime-*) ;; *) exit 2;; esac; '
+        .. 'if [ ! -d "$t" ] || [ -L "$t" ]; then exit 3; fi; '
+        .. '( rm -rf -- "$t"; r=$?; '
+        .. 'printf "%s Delete-%s background cleanup finished rc=%s\\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$k" "$r" >> "$a" ) '
+        .. '</dev/null >/dev/null 2>&1 &'
+    if evidenceHome then
+        local homeArg = setupDeleteExecArg(evidenceHome)
+        local pythonArg, codeArg = setupDeleteExecArg(workerPython), setupDeleteExecArg(workerCode)
+        if homeArg and pythonArg and codeArg then
+            -- Optional evidence is confined to a freshly allocated HOME diagnostic directory.
+            -- The H3 guards and its single rm primitive are unchanged. Parameters stay positional.
+            script = 't=$1; a=$2; k=$3; d=$4; '
+                .. 'case "$t" in */state/model-trash/models-*|*/.stemwerk-runtime-trash/runtime-*) ;; *) exit 2;; esac; '
+                .. 'if [ ! -d "$t" ] || [ -L "$t" ]; then exit 3; fi; '
+                .. '( i=$(ls -di -- "$t" 2>/dev/null); i=${i#"${i%%[![:space:]]*}"}; i=${i%% *}; '
+                .. 'if [ -n "$d" ]; then printf "U1B-CLEANUP\\n%s\\n%s\\n%s\\n" "$d" "$k" "$t" > "$d/start-tmp"; mv -- "$d/start-tmp" "$d/running"; fi; '
+                .. 'rm -rf -- "$t"; r=$?; gone=0; if [ ! -e "$t" ] && [ ! -L "$t" ]; then gone=1; fi; '
+                .. 'if [ -n "$d" ]; then printf "U1B-CLEANUP\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n" "$d" "$k" "$t" "$i" "$r" "$gone" > "$d/tmp"; mv -- "$d/tmp" "$d/result"; fi; '
+                .. 'printf "%s Delete-%s background cleanup finished rc=%s\\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$k" "$r" >> "$a" ) '
+                .. '</dev/null >/dev/null 2>&1 & if [ -n "$d" ]; then printf "U1B-JOB\\n%s\\n" "$d"; fi'
+            -- The Python keeper propagates this guarded shell's acknowledgement unchanged.
+            -- Its inherited lock protects the detached writer; cleanup is never signalled.
+            return [=[/bin/sh -c 'exec "$5" -I -S -B -c "$6" "$4" cleanup "$1" "$2" "$3" "$7"' sh ]=]
+                .. pathArg .. " " .. auditArg .. " " .. labelArg .. " " .. homeArg .. " " .. pythonArg .. " " .. codeArg .. " " .. setupDeleteExecArg(script)
+        end
+    end
+    return "/bin/sh -c '" .. script .. "' sh " .. pathArg .. " " .. auditArg .. " " .. labelArg
+end
+
+-- Preserve the legacy acknowledgement/rc returns; the third result is the evidence-based
+-- outcome. A nonzero ExecProcess acknowledgement does not prove that its child never ran.
+function setupStartTrashDelete(kind, trashPath, task, context)
+    local cmd = setupTrashDeleteCommand(trashPath, getHome() .. "/.stemwerk_setup_delete.log", kind)
+    if not cmd then return false, -1, "not_started" end
+    if not task and SETUP_MENU and SetupOperations then
+        task = SetupOperations.newCleanup({kind=kind, path=trashPath}, context or setupLeftoverTrashContext())
+    end
+    if task then
+        cmd = setupTrashDeleteCommand(trashPath, getHome() .. "/.stemwerk_setup_delete.log", kind, getHome(),
+            task.owner.workerPython or SetupOperations.python(task.owner.menu.runtime), SetupOperations.workerCode())
+    end
+    if task then task.dispatchAttempted = true end
+    local callOk, rc, out = pcall(exec, cmd, 10000)
+    if not callOk then rc, out = -1, "" end
+    local outcome = rc == 0 and "started" or "unknown"
+    if task then SetupOperations.launched(task, rc == 0, outcome, out) end
+    return rc == 0, rc, outcome
+end
+
+-- true = symlink, false = not a symlink, nil = could not be decided (callers refuse).
+-- Absolute /bin/sh, constant script, the path is a positional parameter (a bare "test" would
+-- never start on macOS).
+function setupPathIsSymlink(path)
+    local arg = setupDeleteExecArg(path)
+    if not arg then return nil end
+    local rc = exec("/bin/sh -c 'if [ -L \"$1\" ]; then exit 0; fi; exit 1' sh " .. arg, 5000)
+    if rc == 0 then return true end
+    if rc == 1 then return false end
+    return nil
+end
+
+-- Guard in front of every Linux trash delete. kind: "models" | "runtime"; sourceDir: the
+-- folder about to be moved into the trash; trashPath: where it will be moved (and then
+-- deleted). Pure string checks first, the one filesystem check (a symlink at the top level
+-- of sourceDir) last. Returns true, or false plus a reason code. Nothing is created or moved.
+function setupDeleteGuard(kind, sourceDir, trashPath, runtime)
+    local function norm(path)
+        local p = tostring(path or ""):gsub("/+", "/")
+        if #p > 1 then p = p:gsub("/$", "") end
+        return p
+    end
+    local function overlap(a, b)
+        return a == b or a:sub(1, #b + 1) == (b .. "/") or b:sub(1, #a + 1) == (a .. "/")
+    end
+    if kind ~= "models" and kind ~= "runtime" then return false, "bad_kind" end
+    if type(trashPath) ~= "string" or trashPath == "" or type(sourceDir) ~= "string" or sourceDir == "" then
+        return false, "empty_path"
+    end
+    for _, text in ipairs({ trashPath, sourceDir }) do
+        for i = 1, #text do
+            local b = text:byte(i)
+            if b < 32 or b == 127 then return false, "control_character" end
+        end
+        if text:find('"', 1, true) and text:find("'", 1, true) then return false, "unquotable_path" end
+    end
+    if setupForeignRuntimeBaseOrigin(OS, trashPath) or setupForeignRuntimeBaseOrigin(OS, sourceDir) then
+        return false, "foreign_os_path"
+    end
+    local target = norm(trashPath)
+    if target:sub(1, 1) ~= "/" or (target .. "/"):find("/%.%.?/") then return false, "not_absolute" end
+    if target == "/" then return false, "root_path" end
+    local home = norm(getHome())
+    if home ~= "" and (target == home or (overlap(target, home) and #target < #home)) then
+        return false, "home_path"
+    end
+    local resource = PATH_HELPER and PATH_HELPER.getReaperResourcePath and PATH_HELPER.getReaperResourcePath(OS, PATH_SEP) or ""
+    if resource == "" and reaper and reaper.GetResourcePath then resource = reaper.GetResourcePath() or "" end
+    resource = norm(resource)
+    if resource ~= "" and overlap(target, resource) then return false, "resource_path" end
+    if runtime and runtime.rejectedOverride then return false, "runtime_base_rejected" end
+    -- the STEMwerk-owned folder: the runtime base (runtime) / the folder that owns the model cache (models)
+    local ownedBase
+    if kind == "runtime" then
+        ownedBase = norm((getRuntimeBase()))
+    else
+        ownedBase = norm(getModelCacheDir()):match("^(.*)/[^/]+$") or ""
+    end
+    if ownedBase:match("[^/]+$") ~= "STEMwerk" then return false, "not_stemwerk_base" end
+    local trashParent, leaf = target:match("^(.*)/([^/]+)$")
+    local pattern = "^" .. kind .. "%-%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d"
+    if not leaf or not (leaf:match(pattern .. "$") or leaf:match(pattern .. "%-%d+$")) then
+        return false, "bad_trash_name"
+    end
+    local expectedParent
+    if kind == "runtime" then
+        expectedParent = (ownedBase:match("^(.*)/[^/]+$") or "") .. "/.stemwerk-runtime-trash"
+    else
+        expectedParent = ownedBase .. "/state/model-trash"
+    end
+    if trashParent ~= expectedParent then return false, "outside_owned_parent" end
+    if norm(sourceDir) ~= ((kind == "runtime") and ownedBase or (ownedBase .. "/models")) then
+        return false, "source_mismatch"
+    end
+    local link = setupPathIsSymlink(sourceDir)
+    if link == nil then return false, "symlink_check_failed" end
+    if link then return false, "source_is_symlink" end
+    return true
+end
+
+-- Text of one of the delete messages with <path> / <trash> / <reason> filled in.
+function setupDeleteText(key, fallback, values)
+    local text = setupText(key, fallback)
+    for name, value in pairs(values or {}) do
+        text = text:gsub("<" .. name .. ">", function() return tostring(value) end)
+    end
+    return text
+end
+
+local function dirIsEmpty(path)
+    if type(path) ~= "string" then return nil end
+    path = path:gsub("/+$", "")
+    local rc, out = setupPosixFilesystemCapture(
+        'case "$1" in /*) ;; *) set -- "./$1";; esac; [ -d "$1" ] && [ ! -L "$1" ] && '
+        .. 'find "$1" -mindepth 1 -print -quit && printf "\\ninspected"', path, 4000)
+    if rc ~= 0 or not out:match("\ninspected$") then return nil end
+    return out == "\ninspected"
 end
 
 local function estimateDirSize(path)
-    if not path or path == "" then return "unknown" end
-    local rc, out = execCapture("du -sh " .. quoteArg(path), 6000)
-    if rc ~= 0 then
-        return "unknown"
-    end
+    local rc, out = setupPosixFilesystemCapture(
+        'case "$1" in /*) ;; *) set -- "./$1";; esac; du -sh -- "$1"', path, 6000)
+    if rc ~= 0 then return "unknown" end
     local first = trim((out or ""):match("^(%S+)") or "")
     return first ~= "" and first or "unknown"
 end
@@ -6432,8 +6859,13 @@ local function appendDeleteAudit(line)
     local auditPath = getHome() .. "/.stemwerk_setup_delete.log"
     local f = io.open(auditPath, "a")
     if not f then return end
-    f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. tostring(line or "") .. "\n")
-    f:close()
+    local ok, err = pcall(function()
+        f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. tostring(line or "") .. "\n")
+    end)
+    pcall(function() f:close() end)
+    if not ok then
+        error(err, 0)
+    end
 end
 
 local function getModelsDeleteContext(runtime)
@@ -6514,8 +6946,13 @@ local function deleteDownloadedModels(runtime, opts)
         )
     end
 
-    local sizeText = estimateDirSize(modelDir)
+    local sizeText = opts.noDialogs and setupText("setup_unknown_plain", "unknown") or estimateDirSize(modelDir)
     local empty = dirIsEmpty(modelDir)
+    if empty == nil then
+        return fail(setupDeleteText("setup_delete_trash_refused",
+            "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
+            { path = modelDir, reason = "directory_inspection_failed" }), 16)
+    end
     appendSetupLog(runtime, "Delete-models exists: yes", false)
     appendSetupLog(runtime, "Delete-models empty: " .. tostring(empty), false)
     appendSetupLog(runtime, "Delete-models estimated size: " .. tostring(sizeText), false)
@@ -6547,27 +6984,54 @@ local function deleteDownloadedModels(runtime, opts)
     end
 
     local trashRoot = (runtime and runtime.runtimeState or (baseDir .. PATH_SEP .. "state")) .. PATH_SEP .. "model-trash"
-    ensureDir(trashRoot)
     local trashPath, trashErr = uniqueTrashPath(trashRoot, "models")
     if not trashPath then
         appendSetupLog(runtime, "Delete-models aborted: unable to allocate trash path (" .. tostring(trashErr) .. ")", false)
         appendDeleteAudit("Delete-models aborted trash reason=" .. tostring(trashErr))
         return fail("Unable to allocate a safe trash destination for models.\n\nNothing was deleted.", 16)
     end
+    local guardOk, guardReason = setupDeleteGuard("models", modelDir, trashPath, runtime)
+    if not guardOk then
+        appendSetupLog(runtime, "Delete-models refused by the delete guard: " .. tostring(guardReason), false)
+        appendDeleteAudit("Delete-models refused by the delete guard reason=" .. tostring(guardReason) .. " trash=" .. tostring(trashPath))
+        return fail(setupDeleteText("setup_delete_trash_refused",
+            "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
+            { path = modelDir, reason = guardReason }), 16)
+    end
+    if not ensureDir(trashRoot) then
+        return fail(setupDeleteText("setup_directory_creation_failed",
+            "Could not create or use the required directory:\n\n<path>\n\nCheck the path and write permissions. Setup stopped.",
+            { path = trashRoot }), 16)
+    end
 
     local moved = os.rename(modelDir, trashPath)
     if moved then
         appendSetupLog(runtime, "Delete-models moved to trash path: " .. tostring(trashPath), false)
         appendDeleteAudit("Delete-models moved to trash path=" .. tostring(trashPath))
-        ensureDir(modelDir)
-        exec("rm -rf " .. quoteArg(trashPath) .. " >/dev/null 2>&1 &", 1000)
+        if not ensureDir(modelDir) then
+            appendDeleteAudit("Delete-models: replacement cache directory could not be created")
+        end
+        -- ExecProcess runs no shell and (macOS) no PATH search: the background delete goes
+        -- through the absolute /bin/sh (see setupTrashDeleteCommand). Never say "deleted"
+        -- while it is still running.
+        local started, startRc, launchOutcome = setupStartTrashDelete("models", trashPath, nil, opts.context)
+        if not started then
+            if launchOutcome ~= "not_started" then
+                appendDeleteAudit("Delete-models background launch outcome unknown rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
+                return info(setupDeleteText("setup_leftover_trash_uncertain", "Cleanup launch outcome uncertain: <unknown>",
+                    { started = 0, count = 1, unknown = trashPath, not_started = "-", not_attempted = "-" }))
+            end
+            appendSetupLog(runtime, "Delete-models background cleanup could NOT be started (rc=" .. tostring(startRc) .. "); trash left at " .. tostring(trashPath), false)
+            appendDeleteAudit("Delete-models background cleanup could not be started rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
+            return info(setupDeleteText("setup_delete_bg_failed",
+                "The files were taken out of use, but STEMwerk could not start the background deletion.\n\nThe old files are still on disk and use space:\n<trash>\n\nThis folder can be deleted manually when it is no longer needed.",
+                { trash = trashPath }))
+        end
         appendSetupLog(runtime, "Delete-models background cleanup started", false)
         appendDeleteAudit("Delete-models background cleanup started")
-        return info(
-            "Downloaded models were removed.\n\n"
-                .. "Removed path: " .. tostring(modelDir) .. "\n\n"
-                .. "STEMwerk setup will now reopen with live progress."
-        )
+        return info(setupDeleteText("setup_delete_models_bg_done",
+            "Downloaded models were removed from STEMwerk.\n\nPath: <path>\n\nThe old files are still being deleted in the background. The disk space is freed when that has finished.",
+            { path = modelDir }))
     end
 
     appendSetupLog(runtime, "Delete-models move to trash failed; aborting safely", false)
@@ -6655,8 +7119,13 @@ local function deleteRuntimeBase(runtime, opts)
         )
     end
 
-    local sizeText = estimateDirSize(runtimeDir)
+    local sizeText = opts.noDialogs and setupText("setup_unknown_plain", "unknown") or estimateDirSize(runtimeDir)
     local empty = dirIsEmpty(runtimeDir)
+    if empty == nil then
+        return fail(setupDeleteText("setup_delete_trash_refused",
+            "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
+            { path = runtimeDir, reason = "directory_inspection_failed" }), 16)
+    end
     appendSetupLog(runtime, "Delete-runtime exists: yes", false)
     appendSetupLog(runtime, "Delete-runtime empty: " .. tostring(empty), false)
     appendSetupLog(runtime, "Delete-runtime estimated size: " .. tostring(sizeText), false)
@@ -6698,27 +7167,1262 @@ local function deleteRuntimeBase(runtime, opts)
     end
 
     local trashRoot = parent .. "/.stemwerk-runtime-trash"
-    ensureDir(trashRoot)
     local trashPath, trashErr = uniqueTrashPath(trashRoot, "runtime")
     if not trashPath then
         appendDeleteAudit("Delete-runtime aborted trash reason=" .. tostring(trashErr))
         return fail("Unable to allocate a safe trash destination for runtime.\n\nNothing was deleted.", 16)
     end
+    local guardOk, guardReason = setupDeleteGuard("runtime", runtimeDir, trashPath, runtime)
+    if not guardOk then
+        appendSetupLog(runtime, "Delete-runtime refused by the delete guard: " .. tostring(guardReason), false)
+        appendDeleteAudit("Delete-runtime refused by the delete guard reason=" .. tostring(guardReason) .. " trash=" .. tostring(trashPath))
+        return fail(setupDeleteText("setup_delete_trash_refused",
+            "Safety check blocked the deletion.\n\nTarget: <path>\nReason: <reason>\n\nNothing was deleted.",
+            { path = runtimeDir, reason = guardReason }), 16)
+    end
+    if not ensureDir(trashRoot) then
+        return fail(setupDeleteText("setup_directory_creation_failed",
+            "Could not create or use the required directory:\n\n<path>\n\nCheck the path and write permissions. Setup stopped.",
+            { path = trashRoot }), 16)
+    end
 
+    if opts.context and SetupOperations then
+        opts.context.workerPython = SetupOperations.captureMovedPython(runtime, runtimeDir, trashPath)
+    end
     local moved = os.rename(runtimeDir, trashPath)
     if moved then
         appendDeleteAudit("Delete-runtime moved to trash path=" .. tostring(trashPath))
-        exec("rm -rf " .. quoteArg(trashPath) .. " >/dev/null 2>&1 &", 1000)
+        -- see deleteDownloadedModels: no shell and no PATH search in ExecProcess, never claim
+        -- "deleted" while it runs
+        local started, startRc, launchOutcome = setupStartTrashDelete("runtime", trashPath, nil, opts.context)
+        if not started then
+            if launchOutcome ~= "not_started" then
+                appendDeleteAudit("Delete-runtime background launch outcome unknown rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
+                return info(setupDeleteText("setup_leftover_trash_uncertain", "Cleanup launch outcome uncertain: <unknown>",
+                    { started = 0, count = 1, unknown = trashPath, not_started = "-", not_attempted = "-" }))
+            end
+            appendDeleteAudit("Delete-runtime background cleanup could not be started rc=" .. tostring(startRc) .. " trash=" .. tostring(trashPath))
+            return info(setupDeleteText("setup_delete_bg_failed",
+                "The files were taken out of use, but STEMwerk could not start the background deletion.\n\nThe old files are still on disk and use space:\n<trash>\n\nThis folder can be deleted manually when it is no longer needed.",
+                { trash = trashPath }))
+        end
         appendDeleteAudit("Delete-runtime background cleanup started")
-        return info(
-            "Runtime was removed.\n\n"
-                .. "Removed path: " .. tostring(runtimeDir) .. "\n\n"
-                .. "STEMwerk setup will now reopen with live progress."
-        )
+        return info(setupDeleteText("setup_delete_runtime_bg_done",
+            "Runtime was removed from STEMwerk.\n\nPath: <path>\n\nThe old files are still being deleted in the background. The disk space is freed when that has finished.\n\nSTEMwerk setup will now reopen with live progress.",
+            { path = runtimeDir }))
     end
 
     appendDeleteAudit("Delete-runtime move to trash failed; no direct delete fallback")
     return fail("Failed to move runtime directory to a safe trash location.\n\nPath: " .. tostring(runtimeDir) .. "\n\nNothing was deleted.", 16)
+end
+
+if STEMWERK_SETUP_HEADLESS_TEST and type(STEMWERK_SETUP_TEST_HOOKS) == "table" then
+    STEMWERK_SETUP_TEST_HOOKS.deleteDownloadedModels = deleteDownloadedModels
+    STEMWERK_SETUP_TEST_HOOKS.deleteRuntimeBase = deleteRuntimeBase
+end
+
+-- H3b: leftover trash of the released delete defect. Delete models / Delete runtime of v2.3.1.x
+-- moved the old folder into a STEMwerk trash folder and then lost the 'rm' (Linux: cut off after
+-- 1 s, macOS: never started). Those folders are not used by anything and can hold many GB.
+-- At Setup start (Linux and macOS) they are DETECTED and ONE consent question is asked; nothing is
+-- ever removed without a Yes. Only the exact shapes the delete flows create qualify:
+--   <STEMwerk>/state/model-trash/models-YYYYMMDD-HHMMSS[-N]      (kind models)
+--   <parent of STEMwerk>/.stemwerk-runtime-trash/runtime-YYYYMMDD-HHMMSS[-N]   (kind runtime)
+-- Every candidate must pass setupDeleteGuard (the H3 guard, including the H2 rejected-runtime-base
+-- rule) and the cleanup reuses setupStartTrashDelete (the H3 guarded background launch, whose
+-- script re-checks name shape, plain directory and no symlink when it runs). Discovery is one
+-- non-recursive listing per trash parent; the interactive du runs in a read-only worker.
+-- Consent lifecycle (v2): a No is remembered for the exact set (path + directory identity); a Yes
+-- authorizes only the targets validated at that moment and is NEVER stored. A cleanup that is still
+-- running (a live H3 job process for that folder) is not offered again and never launched twice; a
+-- folder that is still there with no live job (launch failed, rm failed, job killed, REAPER or the
+-- machine restarted) simply counts as a fresh leftover and is offered again at the next Setup start.
+-- Global functions on purpose: this file is at the 200-local limit.
+
+function setupLeftoverTrashNorm(path)
+    local p = tostring(path or ""):gsub("/+", "/")
+    if #p > 1 then p = p:gsub("/$", "") end
+    return p
+end
+
+-- The two trash parents and the live source the delete guard expects for each kind.
+function setupLeftoverTrashLocations(runtime)
+    if OS ~= "Linux" and OS ~= "macOS" then return nil, "unsupported_os" end
+    if type(runtime) ~= "table" or runtime.rejectedOverride then return nil, "runtime_base_rejected" end
+    local base, rejected = getRuntimeBase()
+    if rejected then return nil, "runtime_base_rejected" end
+    local modelsOwned = setupLeftoverTrashNorm(getModelCacheDir()):match("^(.*)/[^/]+$") or ""
+    local runtimeOwned = setupLeftoverTrashNorm(base)
+    local runtimeParent = runtimeOwned:match("^(.*)/[^/]+$") or ""
+    local locations = {}
+    if modelsOwned ~= "" then
+        locations[#locations + 1] = { kind = "models", parent = modelsOwned .. "/state/model-trash", source = modelsOwned .. "/models" }
+    end
+    if runtimeParent ~= "" then
+        locations[#locations + 1] = { kind = "runtime", parent = runtimeParent .. "/.stemwerk-runtime-trash", source = runtimeOwned }
+    end
+    return locations
+end
+
+-- The eligible leftovers, sorted by path: { kind, path, inode }. Also returns the rejected
+-- candidates { path, reason } (diagnostics). The shell only PROPOSES names (constant script,
+-- positional parameters, one directory level, no symlink, no control character); Lua and the H3
+-- guard decide. Never deletes, never recurses.
+function setupLeftoverTrashDiscover(runtime)
+    local locations, why = setupLeftoverTrashLocations(runtime)
+    local found, rejected, seen = {}, {}, {}
+    if not locations then return found, rejected, why end
+    local script =
+        'd=$1; p=$2; if [ ! -d "$d" ] || [ -L "$d" ]; then exit 0; fi; '
+        .. 'for f in "$d"/"$p"-*; do case "$f" in *[[:cntrl:]]*) continue;; esac; '
+        .. 'if [ -d "$f" ] && [ ! -L "$f" ]; then QUOTING_STYLE=literal ls -di -- "$f" 2>/dev/null; fi; done; exit 0'
+    for _, loc in ipairs(locations) do
+        local parentArg = setupDeleteExecArg(loc.parent)
+        local kindArg = setupDeleteExecArg(loc.kind)
+        if parentArg and kindArg then
+            local rc, out = exec("/bin/sh -c '" .. script .. "' sh " .. parentArg .. " " .. kindArg, 5000)
+            if rc == 0 then
+                for line in tostring(out or ""):gmatch("[^\r\n]+") do
+                    local inode, path = line:match("^%s*(%d+) (/.+)$")
+                    if inode and path and path:sub(1, #loc.parent + 1) == (loc.parent .. "/") and not seen[path] then
+                        seen[path] = true
+                        local ok, reason = setupDeleteGuard(loc.kind, loc.source, path, runtime)
+                        if ok and not pathExists(path) then ok, reason = false, "missing" end
+                        if ok then
+                            found[#found + 1] = { kind = loc.kind, path = path, inode = inode }
+                        else
+                            rejected[#rejected + 1] = { path = path, reason = reason }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(found, function(a, b) return a.path < b.path end)
+    return found, rejected
+end
+
+-- Combined disk usage in KB, or nil ("unknown") unless the measurement is COMPLETE and EXACT: du must exit 0
+-- (a partly unreadable tree exits non-zero with a plausible smaller total), and its output must be exactly one
+-- well-formed line per folder of the set, nothing else. One bounded du (constant script, paths as positional
+-- parameters); the answer is matched against the known paths and never trusted for anything else.
+function setupLeftoverTrashMeasureKb(set)
+    if #set == 0 then return 0 end
+    local args = {}
+    for i, item in ipairs(set) do
+        args[i] = setupDeleteExecArg(item.path)
+        if not args[i] then return nil end
+    end
+    local rc, out = exec("/bin/sh -c 'du -sk -- \"$@\" 2>/dev/null' sh " .. table.concat(args, " "), 6000)
+    if rc ~= 0 then return nil end
+    return setupLeftoverTrashParseKb(set, out)
+end
+
+function setupLeftoverTrashParseKb(set, out)
+    local sizes, lines = {}, 0
+    for line in tostring(out or ""):gmatch("[^\r\n]+") do
+        local kb, path = line:match("^(%d+)%s+(/.+)$")
+        if not kb or sizes[path] then return nil end
+        sizes[path] = setupLeftoverTrashInteger(kb)
+        if not sizes[path] then return nil end
+        lines = lines + 1
+    end
+    if lines ~= #set then return nil end
+    local total = 0
+    for _, item in ipairs(set) do
+        if not sizes[item.path] then return nil end
+        total = total + sizes[item.path]
+        if total > 9007199254740990 then return nil end
+    end
+    return total
+end
+
+function setupLeftoverTrashFormatKb(kb)
+    if kb < 1024 then return string.format("%.0f KB", kb) end
+    if kb < 1024 * 1024 then return string.format("%.1f MB", kb / 1024) end
+    return string.format("%.1f GB", kb / (1024 * 1024))
+end
+
+-- Stable id of one trash folder for the refusal memory: its path AND its directory identity (inode), so a folder
+-- recreated at the same path is a different folder. The inode does not change while a folder is being emptied,
+-- so ordinary size changes never re-ask. Two small modular hashes (no bit library needed); a collision could
+-- only suppress a question, never cause a deletion.
+function setupLeftoverTrashId(item)
+    local text = tostring(item.path) .. "\n" .. tostring(item.inode)
+    local a, b = 5381, 52711
+    for i = 1, #text do
+        local c = text:byte(i)
+        a = (a * 33 + c) % 4294967291
+        b = (b * 131 + c + i) % 4294967279
+    end
+    return string.format("%08x%08x", a, b)
+end
+
+-- true when every folder (identity) of the set was part of a set the user already REFUSED. Only refusals are
+-- remembered; a Yes is never stored.
+function setupLeftoverTrashIsRefused(set)
+    local stored = getExt("leftoverTrashRefused")
+    if stored == "" or #set == 0 then return false end
+    local known = {}
+    for id in stored:gmatch("[0-9a-f]+") do known[id] = true end
+    for _, item in ipairs(set) do
+        if not known[setupLeftoverTrashId(item)] then return false end
+    end
+    return true
+end
+
+function setupLeftoverTrashRememberRefusal(set)
+    local ids = {}
+    for i, item in ipairs(set) do ids[i] = setupLeftoverTrashId(item) end
+    table.sort(ids)
+    setExt("leftoverTrashRefused", table.concat(ids, ","))
+end
+
+function setupLeftoverTrashSameSet(a, b)
+    if #a ~= #b then return false end
+    for i = 1, #a do
+        if a[i].path ~= b[i].path or a[i].kind ~= b[i].kind or a[i].inode ~= b[i].inode then return false end
+    end
+    return true
+end
+
+function setupLeftoverTrashFolderList(items)
+    local parents, seen = {}, {}
+    for _, item in ipairs(items) do
+        local path = type(item) == "table" and item.path or item
+        local parent = path:match("^(.*)/[^/]+$") or path
+        if not seen[parent] then
+            seen[parent] = true
+            parents[#parents + 1] = parent
+        end
+    end
+    return table.concat(parents, "\n")
+end
+
+-- Which folders of the set are being removed RIGHT NOW by an H3 background job? Evidence = a live process list
+-- (ps, absolute /bin/sh, constant script): the job's wrapper subshell (its command line carries the H3 script and
+-- `sh <folder> <audit log> <label>`) or its `rm -rf -- <folder>`. Returns { [path] = true }, or nil when it cannot
+-- be decided (ps failed / empty answer) - callers then neither ask nor launch (fail closed). The H3 audit line
+-- `finished rc=N` is deliberately not used for this: it names no folder and is shared with the other H3 deletes.
+function setupLeftoverTrashActive(set)
+    local rc, out = exec("/bin/sh -c 'ps -A -o args= 2>/dev/null' sh", 8000)
+    out = tostring(out or "")
+    if rc ~= 0 or not out:find("%S") then return nil end
+    local audit = getHome() .. "/.stemwerk_setup_delete.log"
+    local active = {}
+    for raw in out:gmatch("[^\r\n]+") do
+        local line = raw:gsub("^%s+", "")
+        for _, item in ipairs(set) do
+            local tail = "rm -rf -- " .. item.path
+            local isRm = line == tail or (line:sub(-#tail - 1) == (" " .. tail)) or (line:sub(-#tail - 1) == ("/" .. tail))
+            local isJob = line:find("background cleanup finished", 1, true) and line:find(" sh " .. item.path .. " " .. audit .. " ", 1, true)
+            if isRm or isJob then active[item.path] = true end
+        end
+    end
+    return active
+end
+
+-- The folders that may be offered or cleaned right now: the validated set minus the ones a live job is already
+-- removing. Returns pending, activeCount, set - or nil, reason when the job state cannot be decided. Without any
+-- leftover nothing but the listings runs.
+function setupLeftoverTrashPending(runtime)
+    local set = setupLeftoverTrashDiscover(runtime)
+    if #set == 0 then return {}, 0, set end
+    local active = setupLeftoverTrashActive(set)
+    if not active then return nil, "job_state_unknown" end
+    local pending, activeCount = {}, 0
+    for _, item in ipairs(set) do
+        if active[item.path] then activeCount = activeCount + 1 else pending[#pending + 1] = item end
+    end
+    return pending, activeCount, set
+end
+
+-- Capture once, before measurement or dispatch. false denotes the pre-window caller.
+function setupLeftoverTrashContext(context)
+    return context or { menu = SETUP_MENU or false }
+end
+
+function setupLeftoverTrashOwnsUi(context)
+    local m = context.menu
+    if not m then return not SETUP_MENU end
+    return SETUP_MENU == m and not m.closed
+end
+
+function setupLeftoverTrashCanReport(context)
+    if not setupLeftoverTrashOwnsUi(context) then return false end
+    local m = context.menu
+    return not m or not m.confirmModal or m.confirmModal == context.resultModal
+end
+
+function setupLeftoverTrashReport(text, isError, context)
+    context = setupLeftoverTrashContext(context)
+    if not setupLeftoverTrashCanReport(context) then return false end
+    local m = context.menu
+    if m and setupOpenConfirmModal then
+        local opened = setupOpenConfirmModal(m, {
+            id = "leftover-trash-result",
+            kind = "leftover-trash-info",
+            title = "STEMwerk Setup",
+            body = text,
+            onCancel = context.onDismiss,
+            replaceModal = m.confirmModal == context.resultModal,
+            buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+        })
+        if not opened then error("could not open leftover-trash-result modal", 0) end
+        context.resultModal = m.confirmModal
+        return true
+    end
+    msgBox("STEMwerk Setup", text, isError and 16 or 0)
+    return true
+end
+
+function setupLeftoverTrashReportSafe(text, isError, context)
+    context = setupLeftoverTrashContext(context)
+    local logOk = true
+    for attempt = 1, 2 do
+        if not setupLeftoverTrashCanReport(context) then break end
+        local ok, result = pcall(setupLeftoverTrashReport, text, isError, context)
+        if ok and result ~= false then return true end
+        logOk = pcall(function() appendDeleteAudit("Leftover-trash presentation failed: " .. tostring(result)) end) and logOk
+    end
+    -- Diagnostics retain the action outcome even when its window has gone away.
+    logOk = pcall(function() appendDeleteAudit("Leftover-trash result: " .. tostring(text)) end) and logOk
+    if setupLeftoverTrashCanReport(context) and context.menu then
+        local m = context.menu
+        if m.confirmModal == context.resultModal then m.confirmModal = nil end
+        local suffix = logOk and "" or " (audit log unavailable)"
+        m.noticeText = tostring(text or "Cleanup status could not be displayed.") .. suffix
+        m.noticeUntil = os.time() + 8
+    end
+    return false
+end
+
+-- Both values live in REAPER's shared, nonpersistent ExtState, not in one Lua VM.
+-- Issuance has no yield/ExecProcess between reading and publishing the serial. A restart
+-- clears the serial and lease together and destroys the callbacks that could own them.
+-- This does not provide a cross-process lock or remove H3b's check/launch race.
+function setupLeftoverTrashInteger(raw)
+    if type(raw) ~= "string" or not raw:match("^%d+$") then return nil end
+    local n = tonumber(raw)
+    if not n or n < 0 or n > 9007199254740990 or n % 1 ~= 0 then return nil end
+    if string.format("%.0f", n) ~= raw then return nil end
+    return n
+end
+
+function setupLeftoverTrashParseLease(raw)
+    local serial, since = tostring(raw or ""):match("^v4:(%d+):(%d+)$")
+    serial, since = setupLeftoverTrashInteger(serial), setupLeftoverTrashInteger(since)
+    if not serial or serial == 0 or not since then return nil end
+    return { raw = raw, serial = serial, since = since }
+end
+
+function setupLeftoverTrashLeaseFresh(lease)
+    local now = os.time()
+    return lease and type(now) == "number" and now == now and math.abs(now - lease.since) < 600
+end
+
+function setupLeftoverTrashAcquireLease()
+    if not (reaper and reaper.GetExtState and reaper.SetExtState) then return nil end
+    local raw = reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") or ""
+    local previous = setupLeftoverTrashParseLease(raw)
+    local legacy = setupLeftoverTrashInteger(raw)
+    if setupLeftoverTrashLeaseFresh(previous or (legacy and { since = legacy })) then return nil end
+    local sequence = reaper.GetExtState(EXT_SECTION, "leftoverTrashLeaseSerial") or ""
+    local serial = sequence == "" and 0 or setupLeftoverTrashInteger(sequence)
+    if not serial or serial >= 9007199254740990 then return nil end
+    local now = os.time()
+    if type(now) ~= "number" or now ~= now or now < 0 or now % 1 ~= 0 or now > 9007199254740990 then return nil end
+    local nextSerial = string.format("%.0f", serial + 1)
+    reaper.SetExtState(EXT_SECTION, "leftoverTrashLeaseSerial", nextSerial, false)
+    if reaper.GetExtState(EXT_SECTION, "leftoverTrashLeaseSerial") ~= nextSerial then return nil end
+    local lease = { serial = serial + 1, since = now, raw = "v4:" .. nextSerial .. ":" .. string.format("%.0f", now) }
+    reaper.SetExtState(EXT_SECTION, "leftoverTrashBusy", lease.raw, false)
+    if reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") ~= lease.raw then return nil end
+    return lease
+end
+
+function setupLeftoverTrashReleaseLease(lease, requireFresh)
+    local ok, released = pcall(function()
+        if not lease or not setupLeftoverTrashParseLease(lease.raw) then return false end
+        if requireFresh and not setupLeftoverTrashLeaseFresh(lease) then return false end
+        if reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") ~= lease.raw then return false end
+        reaper.SetExtState(EXT_SECTION, "leftoverTrashBusy", "", false)
+        return reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") == ""
+    end)
+    return ok and released == true
+end
+
+function setupLeftoverTrashMayLaunch(lease)
+    local ok, allowed = pcall(function()
+        return setupLeftoverTrashLeaseFresh(lease) and reaper.GetExtState(EXT_SECTION, "leftoverTrashBusy") == ""
+    end)
+    return ok and allowed == true
+end
+
+-- Four disjoint categories; acknowledged launch is never reported as completed deletion.
+function setupLeftoverTrashOutcomeText(p, fallbackOnly)
+    local key, fallback, outcome, vars
+    if #p.unknown > 0 or #p.notAttempted > 0 then
+        key, outcome = "setup_leftover_trash_uncertain", "unknown"
+        fallback = "The background cleanup was confirmed started for <started> of <count> folders.\n\nConfirmed not started:\n<not_started>\n\nLaunch outcome uncertain (may still be running in the background):\n<unknown>\n\nNot attempted:\n<not_attempted>\n\nSTEMwerk does not retry automatically. It checks running jobs and remaining folders the next time Setup starts."
+        vars = { started = p.started, count = p.count,
+            not_started = #p.notStarted > 0 and table.concat(p.notStarted, "\n") or "-",
+            unknown = #p.unknown > 0 and table.concat(p.unknown, "\n") or "-",
+            not_attempted = #p.notAttempted > 0 and table.concat(p.notAttempted, "\n") or "-" }
+    elseif #p.notStarted == 0 then
+        key, outcome = "setup_leftover_trash_started", "started"
+        fallback = "The background cleanup was started.\n\nFolders: <count>\n\nThe disk space is freed when it has finished."
+        vars = { count = p.started }
+    else
+        key, outcome = "setup_leftover_trash_partial", p.started > 0 and "partial" or "failed"
+        fallback = "The background cleanup could be started for <started> of <count> folders.\n\nNot started (still on disk and using space):\n<folders>\n\nSTEMwerk does not retry automatically. It asks again the next time Setup starts if these folders are still there. They can also be removed manually."
+        vars = { started = p.started, count = p.count, folders = table.concat(p.notStarted, "\n") }
+    end
+    if fallbackOnly then
+        return (fallback:gsub("<([%w_]+)>", function(k) return tostring(vars[k] or "-") end)), outcome
+    end
+    return setupDeleteText(key, fallback, vars), outcome
+end
+
+-- Consent granted: revalidate the EXACT consented set, then launch the H3 guarded background
+-- delete once per folder. A changed, missing or newly unsafe folder fails closed: nothing is
+-- launched and nothing is substituted. Returns "started" | "partial" | "failed" | "unknown" | "changed".
+function setupLeftoverTrashCleanup(runtime, consented, context, mayLaunch)
+    context = setupLeftoverTrashContext(context)
+    local okPending, current = pcall(function() return setupLeftoverTrashPending(runtime) end)
+    if not okPending then
+        pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(current)) end)
+        current = nil
+    end
+    local okSame, same = false, false
+    if current and #consented > 0 then
+        okSame, same = pcall(function() return setupLeftoverTrashSameSet(consented, current) end)
+        if not okSame then
+            pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(same)) end)
+            same = false
+        end
+    end
+    if not current or #consented == 0 or not same then
+        pcall(function() appendDeleteAudit("Leftover-trash cleanup refused: the set changed (or its job state could not be verified) after consent; nothing was removed") end)
+        setupLeftoverTrashReportSafe(setupText("setup_leftover_trash_changed",
+            "The leftover folders changed or could not be verified after you were asked, so nothing was removed.\n\nIf leftover folders are still there, STEMwerk asks again the next time Setup starts."), true, context)
+        return "changed"
+    end
+    local progress = { started = 0, count = #current, notStarted = {}, unknown = {}, notAttempted = {} }
+    context.progress = progress
+    local notStarted, unknown, notAttempted = progress.notStarted, progress.unknown, progress.notAttempted
+    for idx, item in ipairs(current) do
+        pcall(function() appendDeleteAudit("Leftover-trash cleanup requested kind=" .. item.kind .. " path=" .. item.path) end)
+        if mayLaunch and not mayLaunch() then
+            for rest = idx, #current do notAttempted[#notAttempted + 1] = current[rest].path end
+            break
+        end
+        local task = SetupOperations and SetupOperations.newCleanup(item, context)
+        local callOk, ok, rc, launchOutcome = pcall(function() return setupStartTrashDelete(item.kind, item.path, task) end)
+        if task and not task.dispatchAttempted then
+            SetupOperations.launched(task, callOk and ok, callOk and launchOutcome or "unknown")
+        end
+        local confirmedStarted = callOk and ok == true and (launchOutcome == nil or launchOutcome == "started")
+        local confirmedNotStarted = callOk and ok == false and launchOutcome == "not_started"
+        if not confirmedStarted and not confirmedNotStarted then
+            pcall(function() appendDeleteAudit("Leftover-trash launch outcome unknown: " .. tostring(callOk and rc or ok) .. " path=" .. item.path) end)
+            unknown[#unknown + 1] = item.path
+            for rest = idx + 1, #current do
+                notAttempted[#notAttempted + 1] = current[rest].path
+            end
+            break
+        elseif ok then
+            progress.started = progress.started + 1
+            pcall(function() appendDeleteAudit("Leftover-trash background cleanup started path=" .. item.path) end)
+        else
+            notStarted[#notStarted + 1] = item.path
+            pcall(function() appendDeleteAudit("Leftover-trash background cleanup could not be started rc=" .. tostring(rc) .. " path=" .. item.path) end)
+        end
+    end
+    local text, outcome = setupLeftoverTrashOutcomeText(progress)
+    setupLeftoverTrashReportSafe(text, outcome ~= "started", context)
+    return outcome
+end
+
+-- The question itself (consent, then the guarded cleanup). Only called with a non-empty set of pending folders that
+-- the user has not refused. A No is remembered; a Yes authorizes only what the cleanup re-validates now and is
+-- never stored (a failed or partial cleanup is therefore offered again at the next Setup start).
+function setupLeftoverTrashAsk(runtime, set, lease, measured)
+    local context = measured and measured.context or setupLeftoverTrashContext()
+    local kb
+    if measured then kb = measured.kb else kb = setupLeftoverTrashMeasureKb(set) end
+    local size = kb and setupLeftoverTrashFormatKb(kb)
+        or setupText("setup_leftover_trash_size_unknown", "unknown (could not be measured quickly)")
+    local body = setupDeleteText("setup_leftover_trash_prompt",
+        "STEMwerk found leftover folders from interrupted Delete models or Delete runtime actions of an older version.\n\nFolders: <count>\nDisk space used: <size>\n\nLocation:\n<folders>\n\nSTEMwerk does not use these folders. Removing them is optional and only frees disk space. Nothing is removed unless you answer Yes.\n\nRemove them now? The removal runs in the background.",
+        { count = #set, size = size, folders = setupLeftoverTrashFolderList(set) })
+    appendDeleteAudit("Leftover-trash offered count=" .. #set .. " size_kb=" .. tostring(kb or "unknown"))
+    local function reportChanged(detail)
+        local text = setupText("setup_leftover_trash_changed",
+            "The leftover folders changed or could not be verified after you were asked, so nothing was removed.\n\nIf leftover folders are still there, STEMwerk asks again the next time Setup starts.")
+        if detail then text = text .. "\n\nCleanup check failed: " .. tostring(detail) end
+        setupLeftoverTrashReportSafe(text, true, context)
+    end
+    local function acceptLeftoverTrash()
+        if not setupLeftoverTrashOwnsUi(context) or not setupLeftoverTrashReleaseLease(lease, true) then
+            pcall(function() appendDeleteAudit("Leftover-trash cleanup refused: busy lease expired, replaced, or could not be released; nothing was removed") end)
+            reportChanged()
+            return "changed"
+        end
+        appendDeleteAudit("Leftover-trash cleanup consent given count=" .. #set)
+        return setupLeftoverTrashCleanup(runtime, set, context, function()
+            return setupLeftoverTrashOwnsUi(context) and setupLeftoverTrashMayLaunch(lease)
+        end)
+    end
+    local function declineLeftoverTrash()
+        setupLeftoverTrashReleaseLease(lease, false)
+        -- Saving No does not depend on successful release or on optional diagnostics.
+        setupLeftoverTrashRememberRefusal(set)
+        pcall(function() appendDeleteAudit("Leftover-trash cleanup declined count=" .. #set) end)
+        return "declined"
+    end
+    local function acceptSafe()
+        local ok, result = pcall(acceptLeftoverTrash)
+        if ok then return result end
+        pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(result)) end)
+        if context.progress then
+            -- Preserve established outcomes even if translation/presentation itself failed.
+            local text = setupLeftoverTrashOutcomeText(context.progress, true)
+            setupLeftoverTrashReportSafe(text .. "\n\nCleanup check failed: " .. tostring(result), true, context)
+        else
+            reportChanged(result)
+        end
+        return "error"
+    end
+    if context.menu and setupLeftoverTrashOwnsUi(context) and setupOpenConfirmModal then
+        local opened = setupOpenConfirmModal(context.menu, {
+            id = "leftover-trash", kind = "leftover-trash", title = "STEMwerk Setup", body = body,
+            buttons = {
+                { id = "yes", label = setupText("yes", "Yes"), role = "confirm" },
+                { id = "no", label = setupText("no", "No"), role = "cancel" },
+            },
+            onConfirm = acceptSafe,
+            onCancel = function()
+                local ok, err = pcall(declineLeftoverTrash)
+                if not ok then
+                    local logOk = pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(err)) end)
+                    if setupLeftoverTrashCanReport(context) then
+                        local suffix = logOk and "" or " (audit log unavailable)"
+                        context.menu.noticeText = "Could not save refusal: " .. tostring(err) .. suffix
+                        context.menu.noticeUntil = os.time() + 8
+                    end
+                end
+            end,
+        })
+        if opened then return "modal" end
+        setupLeftoverTrashReleaseLease(lease, false)
+        return "busy"
+    end
+    if not setupLeftoverTrashOwnsUi(context) then return "busy" end
+    local answer = msgBox("STEMwerk Setup", body, 4)
+    if answer == 6 then return acceptSafe() end
+    return declineLeftoverTrash()
+end
+
+function setupLeftoverTrashOfferInner(runtime, options)
+    local set, activeCount, inventory = setupLeftoverTrashPending(runtime)
+    if not set then
+        appendDeleteAudit("Leftover-trash job state could not be determined (" .. tostring(activeCount) .. "): no question, nothing launched")
+        return "unknown"
+    end
+    if #set == 0 then
+        if activeCount > 0 then
+            if SETUP_MENU and SetupOperations then
+                SetupOperations.observeActive(SETUP_MENU, inventory)
+            end
+            appendDeleteAudit("Leftover-trash cleanup is still running for " .. activeCount .. " folder(s): no question, no second job")
+            return "active"
+        end
+        return "none"
+    end
+    if setupLeftoverTrashIsRefused(set) then return "refused" end
+    local lease = setupLeftoverTrashAcquireLease()
+    if not lease then return "busy" end
+    if SETUP_MENU and SetupOperations then
+        local ok, outcome = pcall(SetupOperations.measure, runtime, set, lease, inventory)
+        if not ok or outcome ~= "measuring" then setupLeftoverTrashReleaseLease(lease, false) end
+        if not ok then error(outcome, 0) end
+        return outcome
+    end
+    local measured = options and options.skipMeasurement and { context = setupLeftoverTrashContext() } or nil
+    local ok, outcome = pcall(setupLeftoverTrashAsk, runtime, set, lease, measured)
+    if outcome ~= "modal" then setupLeftoverTrashReleaseLease(lease, false) end
+    if not ok then error(outcome, 0) end
+    return outcome
+end
+
+-- Setup start (Linux and macOS): the single entry point. Existing-runtime menus use
+-- U1b asynchronous measurement; pre-window first-run consent deliberately skips measurement. No leftovers means no ownership writes or prompt. Failures never retry cleanup.
+function setupLeftoverTrashOffer(runtime, options)
+    if OS ~= "Linux" and OS ~= "macOS" then return "unsupported" end
+    local ok, result = pcall(setupLeftoverTrashOfferInner, runtime, options)
+    if not ok then
+        pcall(function() appendDeleteAudit("Leftover-trash check failed: " .. tostring(result)) end)
+        return "error"
+    end
+    return result
+end
+
+-- U1b: task observation is part of the owned menu tick, never another defer chain.
+-- Diagnostic directories are allocated atomically by mktemp under HOME. They carry
+-- no consent; keeping them after close is safe, and late writers cannot find a new owner.
+do
+SetupOperations = {}
+    local O = SetupOperations
+
+function O.python(runtime)
+    local path = runtime and (runtime.venvPython or (runtime.base and runtime.base .. "/.venv/bin/python")) or ""
+    return fileExists(path) and path or ""
+end
+
+-- Runtime deletion moves its interpreter too. Resolve the base executable before
+-- that move; an unavailable interpreter leaves the legacy guarded launch intact.
+function O.captureMovedPython(runtime, source, destination)
+    local candidate = O.python(runtime)
+    if candidate == "" then return "" end
+    local arg = setupDeleteExecArg(candidate)
+    local code = setupDeleteExecArg("import os,sys;print(os.path.realpath(sys._base_executable))")
+    local ok, rc, out = pcall(exec, arg .. " -I -S -B -c " .. code, 1000)
+    local resolved = ok and rc == 0 and tostring(out):match("^(/[^\r\n]+)\n?$")
+    if resolved and setupDeleteExecArg(resolved) then candidate = resolved end
+    if candidate:sub(1, #source + 1) == source .. "/" then
+        return destination .. candidate:sub(#source + 1)
+    end
+    return candidate
+end
+
+function O.workerSource()
+    return [==[
+# Embedded in Setup_Internal.lua; executed by the existing runtime's isolated Python.
+import errno
+import fcntl
+import json
+import math
+import os
+import re
+import secrets
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+WORK_SECONDS = 6.0
+GROUP_SECONDS = 8.0
+CLEANUP_RETENTION = 600.0
+STEP = 0.05
+VERSION = 2
+PREFIX = ".stemwerk-setup-"
+FILES = {
+    "measure": {"owner", "lock", "tmp", "sizes", "result"},
+    "cleanup": {"owner", "lock", "start-tmp", "running", "tmp", "result"},
+}
+NOFOLLOW = os.O_NOFOLLOW
+DIRECTORY = os.O_DIRECTORY
+def terminate_measurement_group(group, sig):
+    if os.getpgrp() != group or os.getsid(0) != group:
+        raise RuntimeError("measurement group is not owned by this caller")
+    os.killpg(group, sig)
+
+
+home, mode = sys.argv[1:3]
+if mode not in FILES or not os.path.isabs(home) or os.path.normpath(home) != home or home in ("/", "//"):
+    raise SystemExit(1)
+# Native Linux ExecProcess closes stdin. Reserve missing stdio before any internal
+# descriptor can occupy 0..2 and later be overwritten by daemon redirection.
+for fd in (0, 1, 2):
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        if exc.errno != errno.EBADF:
+            raise
+        null = os.open(os.devnull, os.O_RDWR)
+        try:
+            if null == fd:
+                os.set_inheritable(fd, True)
+            else:
+                os.dup2(null, fd)
+        finally:
+            if null != fd:
+                os.close(null)
+homefd = os.open(home, os.O_RDONLY | DIRECTORY | NOFOLLOW)
+
+
+def regular(fd, name):
+    s = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    return stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid() and s.st_nlink == 1
+
+
+def reclaim(name, minimum_age):
+    # A durable retired name binds directory identity even if a crash removes owner/lock.
+    retired = re.fullmatch(r"\.stemwerk-setup-retired\.(measure|cleanup)\.([0-9a-f]+)\.([0-9a-f]+)\.([0-9a-f]+)\.([0-9a-f]{16})", name)
+    normal = re.fullmatch(r"\.stemwerk-setup-(measure|cleanup)\.([0-9a-f]{16})", name)
+    if not retired and not normal:
+        return False
+    d = lock = None
+    try:
+        d = os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=homefd)
+        ident = os.fstat(d)
+        if ident.st_uid != os.getuid() or stat.S_IMODE(ident.st_mode) != 0o700:
+            return False
+        kind = (retired or normal).group(1)
+        if retired:
+            expected = tuple(int(retired.group(i), 16) for i in (2, 3, 4))
+            if expected != (ident.st_dev, ident.st_ino, ident.st_uid):
+                return False
+        else:
+            if not regular(d, "owner") or not regular(d, "lock"):
+                return False
+        if "lock" in os.listdir(d):
+            if not regular(d, "lock"):
+                return False
+            lock = os.open("lock", os.O_RDWR | NOFOLLOW, dir_fd=d)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not retired:
+            f = os.open("owner", os.O_RDONLY | NOFOLLOW, dir_fd=d)
+            try:
+                owner = json.loads(os.read(f, 4097))
+            finally:
+                os.close(f)
+            if owner.get("version") != VERSION or owner.get("dir") != home + "/" + name or owner.get("kind") != kind or owner.get("uid") != os.getuid():
+                return False
+            created = owner.get("created")
+            expires = owner.get("expires")
+            if not isinstance(created, (int, float)) or not math.isfinite(created) or created <= 0:
+                return False
+            if not isinstance(expires, (int, float)) or not math.isfinite(expires) or expires <= 0:
+                return False
+            if minimum_age > 0 and time.monotonic() < expires:
+                return False
+        names = os.listdir(d)
+        if not set(names).issubset(FILES[kind]) or not all(regular(d, n) for n in names):
+            return False
+        current = os.stat(name, dir_fd=homefd, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (ident.st_dev, ident.st_ino):
+            return False
+        if not retired:
+            tombstone = ".stemwerk-setup-retired.%s.%x.%x.%x.%s" % (kind, ident.st_dev, ident.st_ino, ident.st_uid, normal.group(2))
+            try:
+                os.stat(tombstone, dir_fd=homefd, follow_symlinks=False)
+                return False  # Never overwrite pre-existing or ambiguous retirement state.
+            except FileNotFoundError:
+                pass
+            os.rename(name, tombstone, src_dir_fd=homefd, dst_dir_fd=homefd)
+            name = tombstone
+        # Only fixed regular diagnostic files; lock goes last. No recursive deletion.
+        for n in sorted(FILES[kind] - {"lock"}) + ["lock"]:
+            if n in names:
+                try:
+                    os.unlink(n, dir_fd=d)
+                except FileNotFoundError:
+                    pass  # Another collector can only retire the same fixed files.
+        current = os.stat(name, dir_fd=homefd, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (ident.st_dev, ident.st_ino):
+            return False
+        os.rmdir(name, dir_fd=homefd)
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    finally:
+        if lock is not None:
+            os.close(lock)
+        if d is not None:
+            os.close(d)
+
+
+# Restart recovery never adopts results. An inherited flock protects every live writer.
+retired = 0
+for entry in os.scandir(homefd):
+    if entry.name.startswith(PREFIX):
+        age = GROUP_SECONDS if entry.name.startswith(PREFIX + "measure.") else CLEANUP_RETENTION
+        if reclaim(entry.name, age):
+            retired += 1
+            if retired >= 32:
+                break
+
+readpipe, writepipe = os.pipe()
+pid = os.fork()
+if pid:
+    os.close(writepipe)
+    os.close(homefd)
+    deadline = time.monotonic() + (0.8 if mode == "measure" else 9.0)
+    data = b""
+    while b"\n" not in data and len(data) <= 65536:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([readpipe], [], [], remaining)[0]:
+            raise SystemExit(1)
+        chunk = os.read(readpipe, 65537 - len(data))
+        if not chunk:
+            raise SystemExit(1)
+        data += chunk
+    ack = json.loads(data)
+    sys.stdout.write(ack[1])
+    raise SystemExit(ack[0] if 0 <= ack[0] <= 255 else 1)
+
+# Detached ownership is kernel-enforced: a private session/process group, never an external PID lookup.
+os.close(readpipe)
+os.setsid()
+group = os.getpgrp()
+null = os.open(os.devnull, os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(null, fd)
+os.close(null)
+started = time.monotonic()
+
+
+
+
+def until(deadline):
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(STEP, remaining))
+
+
+def notify(rc, text):
+    try:
+        os.write(writepipe, (json.dumps([rc, text]) + "\n").encode())
+    except OSError:
+        pass  # The UI may be gone; this never authorizes or retries an action.
+    os.close(writepipe)
+
+
+def retire_when_unlocked(deadline, minimum_age):
+    until(deadline)
+    for _ in range(40):
+        if reclaim(name, minimum_age) or not os.path.exists(dirpath):
+            return
+        time.sleep(STEP)
+
+
+# Arm the group bound before allocating artifacts or launching any descendant.
+if mode == "measure":
+    watchdog = os.fork()
+    if watchdog == 0:
+        os.close(writepipe)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            until(started + WORK_SECONDS)
+            terminate_measurement_group(group, signal.SIGTERM)
+            until(started + GROUP_SECONDS)
+        finally:
+            terminate_measurement_group(group, signal.SIGKILL)
+            os._exit(1)
+
+created_here = False
+dfd = lockfd = None
+try:
+    for attempt in range(16):
+        name = PREFIX + mode + "." + secrets.token_hex(8)
+        try:
+            os.mkdir(name, 0o700, dir_fd=homefd)
+            created_here = True
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise SystemExit(1)
+    dirpath = home + "/" + name
+    dfd = os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=homefd)
+    lockfd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600, dir_fd=dfd)
+    fcntl.flock(lockfd, fcntl.LOCK_EX)
+    f = os.open("owner", os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600, dir_fd=dfd)
+    try:
+        payload = json.dumps(dict(version=VERSION, dir=dirpath, kind=mode, uid=os.getuid(), created=time.time(), group=group, expires=started + (GROUP_SECONDS if mode == "measure" else CLEANUP_RETENTION))).encode()
+        if os.write(f, payload) != len(payload):
+            raise OSError("short artifact-owner write")
+    finally:
+        os.close(f)
+except BaseException:
+    # Only this invocation's just-created construction files; no writer has started.
+    try:
+        if created_here:
+            if dfd is not None:
+                for item in FILES[mode]:
+                    try:
+                        if regular(dfd, item):
+                            os.unlink(item, dir_fd=dfd)
+                    except FileNotFoundError:
+                        pass
+            os.rmdir(name, dir_fd=homefd)
+    except OSError:
+        pass  # Filesystem failures cannot justify broader deletion.
+    raise
+
+if mode == "measure":
+    # Reaper termination cannot remove the deadline. The watchdog is itself a member
+    # of the group it signals: while it lives, that group id cannot belong to anyone else.
+    try:
+        janitor = os.fork()
+    except BaseException:
+        os.close(lockfd)
+        reclaim(name, 0)
+        notify(1, "")
+        os._exit(1)
+    if janitor == 0:
+        os.close(writepipe)
+        os.close(lockfd)
+        os.close(dfd)
+        os.setsid()
+        try:
+            retire_when_unlocked(started + GROUP_SECONDS + STEP, 0)
+        finally:
+            os._exit(0)
+    notify(0, dirpath + "\n")
+    try:
+        p1, p2, *targets = sys.argv[3:]
+        # Same nonrecursive inventory and recursive du as v1, inside the bounded group.
+        script = ('p1=$1; p2=$2; shift 2; inventory() { printf "INVENTORY\\n"; '
+                  'for f in "$p1"/models-* "$p2"/runtime-*; do '
+                  'case "$f" in *[[:cntrl:]]*) continue;; esac; '
+                  'if [ -d "$f" ] && [ ! -L "$f" ]; then QUOTING_STYLE=literal ls -di -- "$f" 2>/dev/null; fi; '
+                  'done; printf "END\\n"; }; inventory; '
+                  'du -sk -- "$@" > sizes 2>/dev/null; r=$?; printf "SIZE\\n%s\\n" "$r"; '
+                  'cat sizes; printf "END\\n"; inventory')
+        os.fchdir(dfd)
+        with open("tmp", "w") as out:
+            out.write("U1B-MEASURE\n" + dirpath + "\n")
+            out.flush()
+            subprocess.run(["/bin/sh", "-c", script, "sh", p1, p2, *targets], stdout=out, stderr=subprocess.DEVNULL, pass_fds=(lockfd,), check=False)
+        os.rename("tmp", "result", src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os._exit(0)  # Watchdog owns residual descendants; janitor owns ephemeral artifacts.
+
+# Cleanup is never timed out or signalled. Only its diagnostic directory is retained.
+try:
+    target, audit, kind, script = sys.argv[3:]
+    proc = subprocess.Popen(["/bin/sh", "-c", script, "sh", target, audit, kind, dirpath], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=(lockfd,))
+    output, _ = proc.communicate()
+    notify(proc.returncode, output.decode("utf-8", errors="replace"))
+except BaseException:
+    try:
+        notify(1, "")
+    except OSError:
+        pass
+finally:
+    os.close(lockfd)
+    os.close(dfd)
+# The shell's detached deletion subshell inherits the lock. Never retire active evidence.
+while True:
+    try:
+        probe = os.open(dirpath + "/lock", os.O_RDWR | NOFOLLOW)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        finally:
+            os.close(probe)
+    except BlockingIOError:
+        time.sleep(STEP)
+    except OSError:
+        os._exit(0)
+retire_when_unlocked(time.monotonic() + CLEANUP_RETENTION, 0)
+os._exit(0)
+]==]
+end
+
+function O.workerCode()
+    -- Encode the readable constant only to cross ExecProcess's quote-only argv parser.
+    local hex = O.workerSource():gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    return 'exec(bytes.fromhex("' .. hex .. '")) # STEMWERK_SETUP_WORKER_V2'
+end
+
+function O.now()
+    if reaper and reaper.time_precise then return reaper.time_precise() end
+    return os.time()
+end
+
+function O.owns(task)
+    return not task.abandoned and setupLeftoverTrashOwnsUi(task.owner)
+end
+
+function O.newTask(kind, context)
+    local m = context.menu
+    if not m or not setupLeftoverTrashOwnsUi(context) then return nil end
+    m.setupTasks = m.setupTasks or {}
+    -- Bound per-frame observation work and retained UI state.
+    if #m.setupTasks >= 32 then return nil end
+    local task = { identity = {}, kind = kind, owner = context, state = "pending", startedAt = O.now() }
+    task.id = tostring(m.generation) .. ":" .. tostring(#m.setupTasks + 1)
+    m.setupTasks[#m.setupTasks + 1] = task
+    return task
+end
+
+function O.read(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local ok, text = pcall(function() return f:read(65537) end)
+    pcall(function() f:close() end)
+    if not ok or not text or #text > 65536 then return false end
+    return text
+end
+
+function O.cancel(task)
+    if task.kind ~= "measure" or task.settled then return end
+    task.settled, task.state = true, "cancelled"
+    setupLeftoverTrashReleaseLease(task.lease, false)
+end
+
+function O.invalidate(m)
+    for _, task in ipairs(m.setupTasks or {}) do
+        O.cancel(task)
+        task.abandoned = true
+    end
+end
+
+function O.inventory(text, expected)
+    local found = {}
+    for line in text:gmatch("[^\n]+") do
+        local inode, path = line:match("^%s*(%d+) (/.+)$")
+        if not inode then return false end
+        local parent, leaf = path:match("^(.*)/([^/]+)$")
+        local kind = parent and parent:match("/state/model%-trash$") and "models"
+            or parent and parent:match("/%.stemwerk%-runtime%-trash$") and "runtime"
+        if kind then
+            local pattern = "^" .. kind .. "%-%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d"
+            if leaf:match(pattern .. "$") or leaf:match(pattern .. "%-%d+$") then
+                found[#found + 1] = { path = path, kind = kind, inode = inode }
+            end
+        end
+    end
+    table.sort(found, function(a,b) return a.path < b.path end)
+    return setupLeftoverTrashSameSet(expected, found)
+end
+
+function O.measureResult(task, text)
+    if type(text) ~= "string" then return nil, false end
+    local id, before, rc, sizes, after = text:match("^U1B%-MEASURE\n([^\n]+)\nINVENTORY\n(.-)END\nSIZE\n(%d+)\n(.-)END\nINVENTORY\n(.-)END\n$")
+    if not id or id ~= task.dir then return nil, false end
+    if not O.inventory(before, task.inventory) or not O.inventory(after, task.inventory) then return nil, true end
+    if rc ~= "0" then return nil, false end
+    return setupLeftoverTrashParseKb(task.set, sizes), false
+end
+
+function O.finishMeasure(task, text, timedOut)
+    if task.settled or not O.owns(task) then return end
+    task.settled = true -- consume before formatting, modal callbacks, or any possible reentry
+    local kb, changed = O.measureResult(task, text)
+    local m = task.owner.menu
+    -- An unrelated modal on the same menu cannot be replaced by this result.
+    if m.confirmModal ~= task.modal then
+        task.state = "cancelled"
+        setupLeftoverTrashReleaseLease(task.lease, false)
+        return
+    end
+    m.confirmModal = nil
+    if changed then
+        task.state = "failed"
+        setupLeftoverTrashReleaseLease(task.lease, false)
+        setupLeftoverTrashReportSafe(setupText("setup_leftover_trash_changed", "The leftover folders changed; nothing was removed."), true, task.owner)
+        return
+    end
+    task.state = timedOut and "outcome_unknown" or "awaiting_consent"
+    local ok, result = pcall(setupLeftoverTrashAsk, task.runtime, task.set, task.lease, { kb = kb, context = task.owner })
+    if ok and result == "modal" and O.owns(task) and m.confirmModal and m.confirmModal.id == "leftover-trash" then
+        m.confirmModal.measurementTask = task
+        if task.missingPython then
+            m.confirmModal.body = m.confirmModal.body .. "\n\n" .. setupText("setup_task_python_unavailable", "Runtime Python is unavailable, so the size could not be measured. No cleanup has been started.")
+        end
+    end
+    if not ok or result ~= "modal" then
+        setupLeftoverTrashReleaseLease(task.lease, false)
+        task.state = "failed"
+        pcall(function() appendDeleteAudit("Measurement consent presentation failed: " .. tostring(result)) end)
+        setupLeftoverTrashReportSafe(setupText("setup_task_outcome_unknown", "Outcome unknown. No automatic retry."), true, task.owner)
+    end
+end
+
+function O.measure(runtime, set, lease, inventory)
+    local context = setupLeftoverTrashContext()
+    local task = O.newTask("measure", context)
+    if not task then return "busy" end
+    task.set, task.inventory, task.runtime, task.lease = {}, {}, runtime, lease
+    -- Freeze each identity; neither caller mutation nor display state changes the request.
+    for _, item in ipairs(set) do task.set[#task.set+1] = {path=item.path, kind=item.kind, inode=item.inode} end
+    for _, item in ipairs(inventory or set) do task.inventory[#task.inventory+1] = {path=item.path, kind=item.kind, inode=item.inode} end
+    task.deadline = O.now() + 6
+    local locations = setupLeftoverTrashLocations(runtime)
+    local args = { setupDeleteExecArg(getHome()), setupDeleteExecArg(locations[1].parent), setupDeleteExecArg(locations[2].parent) }
+    for _, item in ipairs(task.set) do args[#args+1] = setupDeleteExecArg(item.path) end
+    if #args ~= 3 + #set then O.cancel(task); return "error" end
+    -- The existing runtime provides portable POSIX process groups and inherited locks.
+    -- Code is constant; validated paths remain argv. No new production module is installed.
+    local pythonArg, codeArg = setupDeleteExecArg(O.python(runtime)), setupDeleteExecArg(O.workerCode())
+    if not codeArg then O.cancel(task); return "error" end
+    task.state = "measuring"
+    local opened = setupOpenConfirmModal(context.menu, {
+        id = "leftover-trash-measure", kind = "leftover-trash-measure", title = "STEMwerk Setup",
+        body = setupText("setup_task_measuring", "Measuring leftover folders… No files are changed. The read-only worker has a time limit. Cancel discards its result."),
+        buttons = {{ id = "cancel", label = setupText("cancel", "Cancel"), role = "cancel" }},
+        onCancel = function() O.cancel(task) end,
+    })
+    if not opened then O.cancel(task); return "busy" end
+    task.modal = context.menu.confirmModal
+    if not pythonArg then
+        task.missingPython = true
+        O.finishMeasure(task, false, true)
+        return "measuring"
+    end
+    local ok, rc, out = pcall(exec, pythonArg .. " -I -S -B -c " .. codeArg .. " " .. args[1] .. " measure " .. table.concat(args, " ", 2), 1000)
+    local dir = ok and rc == 0 and tostring(out):match("^([^\n]+)\n?$")
+    local prefix = getHome() .. "/.stemwerk-setup-measure."
+    if dir and dir:sub(1,#prefix) == prefix and dir:sub(#prefix+1):match("^%w+$") then
+        task.dir = dir
+    else
+        O.finishMeasure(task, false, true)
+    end
+    return "measuring"
+end
+
+function O.newCleanup(item, context)
+    local task = O.newTask("cleanup", context)
+    if not task then return nil end
+    task.path, task.targetKind, task.inode = item.path, item.kind, item.inode
+    task.deadline = O.now() + 600
+    local m = context.menu
+    for _, choice in ipairs(m.choices) do if choice.id == "task-status" then return task end end
+    table.insert(m.choices, #m.choices, {id="task-status", accent={0.22,0.62,0.70}})
+    return task
+end
+
+function O.observeActive(m, set)
+    local context = setupLeftoverTrashContext()
+    if context.menu ~= m then return end
+    for _, item in ipairs(set or {}) do
+        local task = O.newCleanup(item, context)
+        if task then
+            task.kind, task.state, task.settled = "cleanup_observation", "running", true
+        end
+    end
+    O.showStatus(m)
+end
+
+function O.launched(task, acknowledged, outcome, out)
+    if not task or task.settled then return end
+    task.launchOutcome = outcome
+    task.state = outcome == "started" and acknowledged == true and "dispatch_confirmed"
+        or outcome == "not_started" and "failed" or "outcome_unknown"
+    local dir = tostring(out or ""):match("^U1B%-JOB\n([^\n]+)\n$")
+    local prefix = getHome() .. "/.stemwerk-setup-cleanup."
+    if dir and dir:sub(1,#prefix) == prefix and dir:sub(#prefix+1):match("^%w+$") then task.dir = dir end
+    if outcome == "not_started" then task.settled = true end
+end
+
+function O.pollCleanup(task)
+    if O.now() >= task.deadline then
+        task.settled, task.state = true, "outcome_unknown"
+        return
+    end
+    if not task.dir then
+        task.settled, task.state = true, "outcome_unknown"
+        return
+    end
+    local text = O.read(task.dir .. "/result")
+    if text == nil then
+        local running = O.read(task.dir .. "/running")
+        if not O.owns(task) then return end
+        if running == "U1B-CLEANUP\n" .. task.dir .. "\n" .. task.targetKind .. "\n" .. task.path .. "\n" then
+            -- A job-specific start record establishes that work began; it does not
+            -- prove current process liveness. Keep dispatch confirmed without live evidence.
+            task.observedStart = true
+        elseif running ~= nil then
+            task.settled, task.state = true, "outcome_unknown"
+        end
+        return
+    end
+    local id, kind, path, inode, rc, removed
+    if type(text) == "string" then
+        id, kind, path, inode, rc, removed = text:match(
+            "^U1B%-CLEANUP\n([^\n]+)\n([^\n]+)\n([^\n]+)\n(%d+)\n(%d+)\n([01])\n$")
+    end
+    if not O.owns(task) then return end
+    task.settled = true
+    if not id or id ~= task.dir or kind ~= task.targetKind or path ~= task.path or (task.inode and inode ~= task.inode) then
+        task.state = "outcome_unknown"
+    elseif rc == "0" and removed == "1" then
+        task.state = "completed_successfully"
+    else
+        task.state = "failed"
+    end
+end
+
+function O.statusText(m)
+    local lines = {setupText("setup_task_cleanup_note", "Dispatched cleanup cannot be cancelled here. No operation is retried automatically.")}
+    for _, task in ipairs(m.setupTasks or {}) do
+        if (task.kind == "cleanup" or task.kind == "cleanup_observation") and O.owns(task) then
+            local activity = not task.settled and task.state == "dispatch_confirmed" and (" " .. ({"|", "/", "-", "\\"})[math.floor(O.now()*4)%4+1]) or ""
+            lines[#lines+1] = "\n" .. task.path .. "\n" .. setupText("setup_task_" .. task.state, task.state) .. activity
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
+function O.showStatus(m)
+    if SETUP_MENU ~= m or m.closed then return false end
+    local opened = setupOpenConfirmModal(m, {
+        id="setup-task-status", title="STEMwerk Setup", body=O.statusText(m),
+        buttons={{id="close",label=setupText("close","Close"),role="cancel"}},
+    })
+    if opened then m.taskStatusModal = m.confirmModal end
+    return opened
+end
+
+function O.present(m)
+    if m.closed or SETUP_MENU ~= m then return end
+    if m.taskStatusModal and m.confirmModal == m.taskStatusModal then
+        m.taskStatusModal.body = O.statusText(m)
+    end
+    for _, task in ipairs(m.setupTasks or {}) do
+        if task.kind == "measure" and not task.settled and m.confirmModal == task.modal then
+            task.modal.body = setupText("setup_task_measuring", "Measuring leftover folders… No files are changed. The read-only worker has a time limit. Cancel discards its result.")
+                .. " " .. ({"|", "/", "-", "\\"})[math.floor(O.now()*4)%4+1]
+        elseif task.kind == "cleanup" and O.owns(task) then
+            local context = task.owner
+            if context.resultModal and m.confirmModal == context.resultModal then
+                context.statusBase = context.statusBase or context.resultModal.body
+                context.resultModal.body = context.statusBase .. "\n\n" .. O.statusText(m)
+            end
+        end
+    end
+end
+
+function O.poll(m)
+    if m.closed or SETUP_MENU ~= m or m.pollingSetupTasks then return end
+    m.pollingSetupTasks = true
+    local tasks = m.setupTasks or {}
+    for _ = 1, math.min(4, #tasks) do
+        m.setupTaskCursor = (m.setupTaskCursor or 0) % #tasks + 1
+        local task = tasks[m.setupTaskCursor]
+        if O.owns(task) and not task.settled then
+            local ok, err = pcall(function()
+                if task.kind == "measure" then
+                    -- Deadline takes precedence over even a late, valid record.
+                    if O.now() >= task.deadline then O.finishMeasure(task)
+                    else
+                        local text = task.dir and O.read(task.dir .. "/result")
+                        if text ~= nil then O.finishMeasure(task, text, false) end
+                    end
+                elseif O.pollCleanup then O.pollCleanup(task) end
+            end)
+            if not ok then
+                task.settled, task.state = true, "outcome_unknown"
+                if task.kind == "measure" then
+                    setupLeftoverTrashReleaseLease(task.lease, false)
+                    if m.confirmModal == task.modal then m.confirmModal = nil end
+                end
+                pcall(function() appendDeleteAudit("Setup task observation failed: " .. tostring(err)) end)
+            end
+        end
+    end
+    pcall(O.present, m)
+    m.pollingSetupTasks = false
+end
 end
 
 local function clearTransientSetupState(runtime)
@@ -7019,7 +8723,7 @@ function buildCheckOnlyFinalMessage(checks, allOk, verdict, backend, drumsepStat
     -- so a Check never reads as if it just re-verified DrumSep/models.
     finalMessage[#finalMessage + 1] = "DrumSep: " .. tostring(drumsepStatus) .. " (from cached readiness state, not re-verified by this Check)"
     finalMessage[#finalMessage + 1] = "DKS supported: " .. tostring(dksSupported)
-    finalMessage[#finalMessage + 1] = "Normal Stems supported: " .. tostring(normalStemsSupported)
+    finalMessage[#finalMessage + 1] = "Stem Split supported: " .. tostring(normalStemsSupported)
     if verdict.isCheckOnly and verdict.staleProvenance and #verdict.staleProvenance > 0 then
         finalMessage[#finalMessage + 1] = ""
         finalMessage[#finalMessage + 1] = "Historical/stale (not used for the result above):"
@@ -7182,10 +8886,10 @@ startLinuxSetup = function(runtime, separatorScript, mode)
         -- of a separate English-only message: setupText() resolves through
         -- the same STEMwerk_I18N.lua/languages.lua dictionary, so EN/NL/DE
         -- all come from the existing translations, not a new Setup-only copy.
-        local title = setupText("drumsep_intel_mac_unsupported_title", "Drum Kit Split unavailable on Intel Mac")
+        local title = setupText("drumsep_intel_mac_unsupported_title", "Kit Split unavailable on Intel Mac")
         local body = setupText(
             "drumsep_intel_mac_unsupported_body",
-            "Drum Kit Split is not available on Intel Mac in this release. Normal CPU stem separation, including the normal six-stem mode, remains available."
+            "Kit Split and Direct Kit are not available on Intel Mac in this release. Stem Split on the CPU, including the six-stem model, remains available."
         )
         msgBox(title, body, 0)
         return
@@ -7197,17 +8901,16 @@ startLinuxSetup = function(runtime, separatorScript, mode)
     local pidFile = runtime.runtimeState .. PATH_SEP .. ((isDrumsepRuntime and "drumsep_runtime.pid") or (isDrumsepRocmRuntime and "drumsep_rocm_runtime.pid") or "bootstrap.pid")
     local capFile = runtime.runtimeState .. PATH_SEP .. "capabilities.env"
     local guardPath = PATH_HELPER.getBootstrapGuardPath(runtime.runtimeState, PATH_SEP)
-    ensureDir(runtime.runtimeState)
-    ensureDir(runtime.runtimeLogs)
+    if not setupPrepareRuntimeDirectories(runtime) then return false end
 
     clearTransientSetupState(runtime)
     if mode == "drumsep-runtime" then
-        appendSetupLog(runtime, "Drum Kit Split runtime setup started (" .. setupUiLabel() .. ")", true)
+        appendSetupLog(runtime, "Kit Split runtime setup started (" .. setupUiLabel() .. ")", true)
         appendSetupLog(runtime, "Mode: drumsep-runtime", false)
         appendSetupLog(runtime, "Target runtime: " .. tostring(runtime.base .. PATH_SEP .. ".venv-drumsep"), false)
         appendSetupLog(runtime, "Keeping main runtime unchanged: " .. tostring(runtime.venvDir), false)
     elseif mode == "drumsep-rocm-runtime" then
-        appendSetupLog(runtime, "Drum Kit Split ROCm runtime setup started (" .. setupUiLabel() .. ")", true)
+        appendSetupLog(runtime, "Kit Split ROCm runtime setup started (" .. setupUiLabel() .. ")", true)
         appendSetupLog(runtime, "Mode: drumsep-rocm-runtime", false)
         appendSetupLog(runtime, "Target runtime: " .. tostring(runtime.base .. PATH_SEP .. ".venv-drumsep-rocm"), false)
         appendSetupLog(runtime, "Keeping main runtime unchanged: " .. tostring(runtime.venvDir), false)
@@ -7314,23 +9017,41 @@ startLinuxSetup = function(runtime, separatorScript, mode)
         return
     end
 
-    local envPrefix = linuxEnvPrefix()
+    -- Linux-only environment prefix as literal argv tokens (empty elsewhere).
+    local envArgs = {}
+    for token in linuxEnvPrefix():gmatch("%S+") do
+        envArgs[#envArgs + 1] = token
+    end
     local cmd
     if fileExists(launcherPath) then
-        cmd = envPrefix .. '/bin/sh ' .. quoteArg(launcherPath)
-            .. " --runtime-base " .. quoteArg(runtime.base)
-            .. " --state-file " .. quoteArg(stateFile)
-            .. " --log-file " .. quoteArg(logFile)
-            .. " --mode " .. quoteArg(mode)
-            .. " --pid-file " .. quoteArg(pidFile)
-            .. " --bootstrap-script " .. quoteArg(scriptPath)
+        local argv = {}
+        for _, token in ipairs(envArgs) do argv[#argv + 1] = token end
+        for _, token in ipairs({ "/bin/sh", launcherPath,
+                "--runtime-base", runtime.base, "--state-file", stateFile, "--log-file", logFile,
+                "--mode", mode, "--pid-file", pidFile, "--bootstrap-script", scriptPath }) do
+            argv[#argv + 1] = token
+        end
+        cmd = setupPosixArgvCommand('exec "$@"', argv)
     else
-        cmd = envPrefix .. '/bin/sh ' .. quoteArg(scriptPath)
-            .. " --runtime-base " .. quoteArg(runtime.base)
-            .. " --state-file " .. quoteArg(stateFile)
-            .. " --log-file " .. quoteArg(logFile)
-            .. " --mode " .. quoteArg(mode)
-            .. " </dev/null >" .. quoteArg(logFile) .. " 2>&1 & echo $! > " .. quoteArg(pidFile)
+        local worker = {}
+        for _, token in ipairs(envArgs) do worker[#worker + 1] = token end
+        for _, token in ipairs({ "/bin/sh", scriptPath,
+                "--runtime-base", runtime.base, "--state-file", stateFile, "--log-file", logFile,
+                "--mode", mode }) do
+            worker[#worker + 1] = token
+        end
+        -- reaper.ExecProcess has no shell: the redirects and the pid capture need the wrapper
+        cmd = setupBackgroundCommand(worker, logFile, pidFile, false)
+    end
+    if not cmd then
+        PATH_HELPER.writeEnvFile(guardPath, {
+            STATUS = "failed",
+            REASON = "launch_encoding",
+            SCRIPT_PATH = scriptPath,
+            UPDATED_AT = os.time(),
+        })
+        msgBox("STEMwerk Setup", "Could not start the setup worker for this path:\n\n" .. tostring(runtime.base), 0)
+        return
     end
 
     PATH_HELPER.writeEnvFile(guardPath, {
@@ -7341,7 +9062,7 @@ startLinuxSetup = function(runtime, separatorScript, mode)
     })
     local launchPending = (OS == "macOS")
     if not launchPending then
-        exec(cmd, 20000)
+        setupPosixCapture(cmd, 20000)
     end
     gfx.init(setupWindowTitle(setupUiLabel()), SETUP_MENU_DEFAULT_W, SETUP_MENU_DEFAULT_H, 0, 120, 80)
     LINUX_SETUP = {
@@ -7378,12 +9099,544 @@ startLinuxSetup = function(runtime, separatorScript, mode)
     reaper.defer(linuxSetupTick)
 end
 
+-- Reusable in-window confirmation / information modal for SETUP_MENU (U1a).
+-- Scoped in an anonymous closure so the main chunk adds zero locals (200-local LuaJIT limit).
+(function()
+    local MODAL_KEYS = {
+        TAB = 9,
+        ENTER = 13,
+        ESC = 27,
+        SPACE = 32,
+        UP = 30064,
+        DOWN = 1685026670,
+        LEFT = 1818584692,
+        RIGHT = 1919379572,
+    }
+
+    local function modalDefaultFocusIndex(buttons)
+        if type(buttons) ~= "table" or #buttons == 0 then
+            return 1
+        end
+        for i = #buttons, 1, -1 do
+            if buttons[i].role == "cancel" then
+                return i
+            end
+        end
+        return #buttons
+    end
+
+    local function wrapModalTextByWidth(text, maxPixelW, fontName, fontSize)
+        local lines = {}
+        local raw = tostring(text or "")
+        gfx.setfont(1, fontName or "Arial", fontSize or linuxFontSize(12))
+        local limit = math.max(80, math.floor(tonumber(maxPixelW) or 80))
+
+        local function pushTokenBroken(token)
+            local chunk = ""
+            local idx = 1
+            local len = #token
+            while idx <= len do
+                local b = token:byte(idx) or 0
+                local charLen = 1
+                if b >= 0xF0 then charLen = 4
+                elseif b >= 0xE0 then charLen = 3
+                elseif b >= 0xC0 then charLen = 2 end
+                local ch = token:sub(idx, math.min(len, idx + charLen - 1))
+                local candidate = chunk .. ch
+                if chunk ~= "" and gfx.measurestr(candidate) > limit then
+                    lines[#lines + 1] = chunk
+                    chunk = ch
+                else
+                    chunk = candidate
+                end
+                idx = idx + charLen
+            end
+            return chunk
+        end
+
+        for paragraph in (raw .. "\n"):gmatch("(.-)\n") do
+            if paragraph == "" then
+                lines[#lines + 1] = ""
+            else
+                local current = ""
+                for word in paragraph:gmatch("%S+") do
+                    local candidate = (current == "") and word or (current .. " " .. word)
+                    if gfx.measurestr(candidate) <= limit then
+                        current = candidate
+                    else
+                        if current ~= "" then
+                            lines[#lines + 1] = current
+                        end
+                        if gfx.measurestr(word) <= limit then
+                            current = word
+                        else
+                            current = pushTokenBroken(word)
+                        end
+                    end
+                end
+                if current ~= "" then
+                    lines[#lines + 1] = current
+                end
+            end
+        end
+        if #lines == 0 then
+            lines[1] = ""
+        end
+        return lines
+    end
+
+    local menuTickCore = nil
+    local dispatchedMenu = nil
+    local dispatchedToken = nil
+    local nextMenuGeneration = 0
+
+    function setupRegisterMenuTickCore(fn)
+        menuTickCore = fn
+    end
+
+    function setupNextMenuGeneration()
+        nextMenuGeneration = nextMenuGeneration + 1
+        return nextMenuGeneration
+    end
+
+    function setupInvalidateMenu(m)
+        if not m then
+            return
+        end
+        if SetupOperations then SetupOperations.invalidate(m) end
+        m.closed = true
+        m.activeToken = nil
+        m.inTick = false
+        if SETUP_MENU == m then
+            SETUP_MENU = nil
+        end
+    end
+
+    function setupScheduleMenuTick(m)
+        if not m or m.closed or SETUP_MENU ~= m then
+            return false
+        end
+        if m.inModalCallback and not m.skipNextMenuDefer then
+            return false
+        end
+        if m.activeToken ~= nil then
+            return false
+        end
+        local token = (m.nextToken or 0) + 1
+        m.nextToken = token
+        m.activeToken = token
+        local invoked = false
+        local function ownedMenuTick()
+            if invoked then
+                return
+            end
+            invoked = true
+            if not m or m.closed or SETUP_MENU ~= m or m.activeToken ~= token or m.inTick then
+                return
+            end
+            dispatchedMenu = m
+            dispatchedToken = token
+            local ok, err = pcall(menuTickCore)
+            dispatchedMenu = nil
+            dispatchedToken = nil
+            m.inTick = false
+            if not ok then
+                error(err, 0)
+            end
+        end
+        m.tickFn = ownedMenuTick
+        existingRuntimeSetupMenuTick = ownedMenuTick
+        reaper.defer(existingRuntimeSetupMenuTick)
+        return true
+    end
+
+    function setupEnterOwnedMenuTick()
+        local m = dispatchedMenu
+        local token = dispatchedToken
+        dispatchedMenu = nil
+        dispatchedToken = nil
+        if not m or m.closed or SETUP_MENU ~= m or token == nil or m.activeToken ~= token or m.inTick then
+            return nil
+        end
+        m.activeToken = nil
+        m.inTick = true
+        return m, token
+    end
+
+    local function queryConfirmKeyState()
+        if not (gfx and type(gfx.getchar) == "function") then
+            return false, false
+        end
+        local okE, rawE = pcall(gfx.getchar, MODAL_KEYS.ENTER)
+        local okS, rawS = pcall(gfx.getchar, MODAL_KEYS.SPACE)
+        if not okE or not okS or type(rawE) ~= "number" or type(rawS) ~= "number" then
+            return false, false
+        end
+        if rawE < 0 or rawS < 0 then
+            return false, false
+        end
+        local anyDown = (rawE > 0) or (rawS > 0)
+        local bothReleased = (rawE == 0) and (rawS == 0)
+        return anyDown, bothReleased
+    end
+
+    local function isConfirmKeyDown()
+        local anyDown = queryConfirmKeyState()
+        return anyDown
+    end
+
+    function setupOpenConfirmModal(m, spec)
+        m = m or SETUP_MENU
+        if not m or m.closed or type(spec) ~= "table" then
+            return false
+        end
+        if m.confirmModal and not m.confirmModal.resolved and not spec.replaceModal then
+            return false
+        end
+        local buttons = spec.buttons
+        if type(buttons) ~= "table" or #buttons == 0 then
+            buttons = {
+                { id = "yes", label = setupText("yes", "Yes"), role = "confirm" },
+                { id = "no", label = setupText("no", "No"), role = "cancel" },
+            }
+        end
+        local defaultFocus = spec.defaultFocus or modalDefaultFocusIndex(buttons)
+        if defaultFocus < 1 or defaultFocus > #buttons then
+            defaultFocus = modalDefaultFocusIndex(buttons)
+        end
+        local mouseNow = ((gfx and gfx.mouse_cap or 0) & 1) == 1
+        local chNow = m.lastKey or 0
+        local keyNowDown = isConfirmKeyDown()
+        local fromConfirmKey = (spec.waitKeyRelease == true) or keyNowDown or (chNow == MODAL_KEYS.ENTER or chNow == MODAL_KEYS.SPACE)
+        m.confirmModal = {
+            id = spec.id or spec.kind or "confirm",
+            kind = spec.kind or spec.id or "confirm",
+            step = spec.step or 1,
+            modelId = spec.modelId,
+            runtimeDir = spec.runtimeDir,
+            sizeText = spec.sizeText,
+            title = tostring(spec.title or "STEMwerk Setup"),
+            body = tostring(spec.body or ""),
+            buttons = buttons,
+            defaultFocus = defaultFocus,
+            focusedIndex = defaultFocus,
+            scroll = 0,
+            resolved = false,
+            outcome = nil,
+            waitMouseRelease = (spec.waitMouseRelease == true) or mouseNow or (m.mouseWasDown == true),
+            waitKeyRelease = fromConfirmKey and true or false,
+            onConfirm = spec.onConfirm,
+            onCancel = spec.onCancel,
+        }
+        m.modalMouseWasDown = mouseNow
+        m.modalKeyWasDown = fromConfirmKey and true or false
+        return true
+    end
+
+    function setupRenderConfirmModal(m, modal, geom, theme)
+        local panelX, panelY, panelW, panelH = geom.panelX, geom.panelY, geom.panelW, geom.panelH
+        local bodyX, bodyY, bodyW = geom.bodyX, geom.bodyY, geom.bodyW
+
+        gfx.set(0, 0, 0, 0.62)
+        gfx.rect(panelX, panelY, panelW, panelH, 1)
+
+        local mw = math.min(panelW - 16, math.max(math.min(panelW - 16, 460), math.floor(bodyW * 0.76)))
+        mw = math.max(240, mw)
+        local padX = math.max(12, linuxLineHeight(14))
+        local padTop = math.max(12, linuxLineHeight(12))
+        local padBottom = math.max(12, linuxLineHeight(12))
+        local innerW = math.max(160, mw - (padX * 2))
+
+        local titleFontSize = linuxFontSize(15)
+        local titleLineH = linuxLineHeight(20)
+        local bodyFontSize = linuxFontSize(12)
+        local bodyLineH = linuxLineHeight(16)
+        local titleLines = wrapModalTextByWidth(modal.title, innerW, "Arial Bold", titleFontSize)
+        local bodyLines = wrapModalTextByWidth(modal.body, innerW, "Arial", bodyFontSize)
+
+        local btnFontSize = linuxFontSize(13)
+        local bH = math.max(28, linuxLineHeight(28))
+        local bGap = math.max(10, linuxLineHeight(10))
+        gfx.setfont(1, "Arial", btnFontSize)
+        local btnWidths = {}
+        local totalBtnW = 0
+        local maxBtnW = math.max(96, linuxLineHeight(88))
+        for i, btn in ipairs(modal.buttons) do
+            local label = tostring(btn.label or "")
+            local measured = gfx.measurestr(label) + math.max(24, linuxLineHeight(20))
+            local bw = math.max(maxBtnW, measured)
+            btnWidths[i] = bw
+            totalBtnW = totalBtnW + bw
+        end
+        if #modal.buttons > 1 then
+            totalBtnW = totalBtnW + bGap * (#modal.buttons - 1)
+        end
+        if totalBtnW > innerW and #modal.buttons > 0 then
+            local perW = math.max(60, math.floor((innerW - bGap * math.max(0, #modal.buttons - 1)) / #modal.buttons))
+            totalBtnW = 0
+            for i = 1, #modal.buttons do
+                btnWidths[i] = perW
+                totalBtnW = totalBtnW + perW
+            end
+            if #modal.buttons > 1 then
+                totalBtnW = totalBtnW + bGap * (#modal.buttons - 1)
+            end
+        end
+
+        local titleBlockH = (#titleLines * titleLineH) + math.max(8, linuxLineHeight(8))
+        local btnAreaH = math.max(12, linuxLineHeight(12)) + bH
+        local maxModalH = math.max(180, panelH - 16)
+        local maxBodyH = math.max(bodyLineH * 2, maxModalH - padTop - padBottom - titleBlockH - btnAreaH)
+        local maxVisibleLines = math.max(1, math.floor(maxBodyH / bodyLineH))
+        local visibleCount = math.min(#bodyLines, maxVisibleLines)
+        local needScroll = (#bodyLines > maxVisibleLines)
+        local maxScroll = math.max(0, #bodyLines - maxVisibleLines)
+        modal.scroll = math.max(0, math.min(maxScroll, tonumber(modal.scroll) or 0))
+        modal.maxScroll = maxScroll
+
+        local desiredH = padTop + titleBlockH + (visibleCount * bodyLineH) + btnAreaH + padBottom
+        local mh = math.max(math.min(maxModalH, 200), math.min(maxModalH, desiredH))
+        local mx = panelX + math.floor((panelW - mw) / 2)
+        local my = panelY + math.max(8, math.floor((panelH - mh) / 2))
+
+        local cardBg = theme.cardBg or { 0.12, 0.12, 0.13 }
+        local panelBorder = theme.accent or theme.border or { 0.30, 0.30, 0.32 }
+        local titleColor = theme.textPrimary or { 0.95, 0.95, 0.96 }
+        local bodyColor = theme.textSecondary or { 0.84, 0.86, 0.90 }
+        local accentColor = theme.accent or { 0.90, 0.63, 0.00 }
+
+        drawLinuxPanel(mx, my, mw, mh, { cardBg[1], cardBg[2], cardBg[3], 1 }, { panelBorder[1], panelBorder[2], panelBorder[3], 1 })
+        gfx.set(accentColor[1], accentColor[2], accentColor[3], 1)
+        gfx.rect(mx, my, mw, math.max(4, linuxLineHeight(4)), 1)
+
+        local tx = mx + padX
+        local ty = my + padTop
+        gfx.setfont(1, "Arial Bold", titleFontSize)
+        gfx.set(titleColor[1], titleColor[2], titleColor[3], 1)
+        for _, line in ipairs(titleLines) do
+            gfx.x = tx
+            gfx.y = ty
+            gfx.drawstr(line)
+            ty = ty + titleLineH
+        end
+        ty = ty + math.max(6, linuxLineHeight(6))
+
+        gfx.setfont(1, "Arial", bodyFontSize)
+        gfx.set(bodyColor[1], bodyColor[2], bodyColor[3], 1)
+        local firstLine = 1 + modal.scroll
+        local lastLine = math.min(#bodyLines, firstLine + visibleCount - 1)
+        for lineIndex = firstLine, lastLine do
+            gfx.x = tx
+            gfx.y = ty
+            gfx.drawstr(bodyLines[lineIndex])
+            ty = ty + bodyLineH
+        end
+        if needScroll then
+            gfx.setfont(1, "Arial", linuxFontSize(10))
+            gfx.set(bodyColor[1], bodyColor[2], bodyColor[3], 0.75)
+            gfx.x = tx
+            gfx.y = my + mh - padBottom - bH - linuxLineHeight(12)
+            gfx.drawstr(string.format("[%d-%d / %d]", firstLine, lastLine, #bodyLines))
+        end
+
+        local by = my + mh - bH - padBottom
+        local curX = mx + mw - padX - totalBtnW
+        local btnRects = {}
+        for i, btn in ipairs(modal.buttons) do
+            local bw = btnWidths[i]
+            local isFocused = (modal.focusedIndex == i)
+            local isHovered = isMouseIn(curX, by, bw, bH)
+            drawButton(btn.label, curX, by, bw, bH, isFocused and "primary" or nil)
+            if isFocused or isHovered then
+                local ring = isFocused and accentColor or { 0.85, 0.85, 0.88 }
+                gfx.set(ring[1], ring[2], ring[3], 1)
+                gfx.rect(curX - 1, by - 1, bw + 2, bH + 2, 0)
+                if isFocused then
+                    gfx.rect(curX - 2, by - 2, bw + 4, bH + 4, 0)
+                end
+            end
+            btnRects[i] = {
+                x = curX,
+                y = by,
+                w = bw,
+                h = bH,
+                id = btn.id,
+                role = btn.role,
+                label = btn.label,
+            }
+            curX = curX + bw + bGap
+        end
+
+        modal.rendered = {
+            mx = mx,
+            my = my,
+            mw = mw,
+            mh = mh,
+            innerW = innerW,
+            bodyFontSize = bodyFontSize,
+            titleLines = titleLines,
+            bodyLines = bodyLines,
+            visibleCount = visibleCount,
+            needScroll = needScroll,
+            buttons = btnRects,
+        }
+        return btnRects
+    end
+
+    local function invokeModalCallback(m, modal, reason, callback)
+        if not callback then
+            return
+        end
+        m.inModalCallback = true
+        local ok, err = pcall(callback, modal, reason)
+        m.inModalCallback = false
+        if not ok then
+            local logOk = pcall(function() appendDeleteAudit("Modal callback failed (" .. tostring(modal and modal.id or "unknown") .. "): " .. tostring(err)) end)
+            if SETUP_MENU == m and not m.closed and reason ~= "window-close" then
+                local suffix = logOk and "" or " (audit log unavailable)"
+                m.noticeText = "Action failed: " .. tostring(err) .. suffix
+                m.noticeUntil = os.time() + 8
+            end
+        end
+    end
+
+    local function dispatchModalOutcome(m, modal, reason, callback)
+        if modal.resolved then
+            m.confirmModal = nil
+            return reason == "window-close" and "closed" or "handled"
+        end
+        modal.resolved = true
+        modal.outcome = reason
+        m.confirmModal = nil
+        local mouseDown = ((gfx and gfx.mouse_cap or 0) & 1) == 1
+        m.mouseWasDown = mouseDown
+        m.modalMouseWasDown = mouseDown
+        if reason == "window-close" then
+            setupInvalidateMenu(m)
+            invokeModalCallback(m, modal, reason, callback)
+            if gfx and gfx.quit then gfx.quit() end
+            return "closed"
+        end
+        invokeModalCallback(m, modal, reason, callback)
+        return "handled"
+    end
+
+    function setupHandleConfirmModalInput(m, modal, ch, btnRects)
+        if not modal or modal.resolved then
+            m.confirmModal = nil
+            return "handled"
+        end
+        m.lastKey = ch
+
+        -- Window close NEVER implies Yes: always runs cancel/refusal path cleanly and shuts down window.
+        if ch < 0 then
+            return dispatchModalOutcome(m, modal, "window-close", modal.onCancel)
+        end
+
+        -- Escape ALWAYS cancels, even if waitKeyRelease is set or confirm button was focused.
+        if ch == MODAL_KEYS.ESC then
+            return dispatchModalOutcome(m, modal, "escape", modal.onCancel)
+        end
+
+        local mouseDown = ((gfx and gfx.mouse_cap or 0) & 1) == 1
+        if not mouseDown then
+            modal.waitMouseRelease = false
+        end
+        local lastModalMouse = m.modalMouseWasDown or false
+        m.modalMouseWasDown = mouseDown
+
+        -- R1: an empty character queue (ch == 0) is NOT proof of physical key release while Enter/Space
+        -- remains held down (gfx.getchar(13) > 0 or gfx.getchar(32) > 0), and non-zero navigation keys
+        -- (Tab / arrows) must never clear waitKeyRelease either. Invalid/non-numeric/negative key-state
+        -- queries fail closed (not treated as confirmed release).
+        local isConfirmChar = (ch == MODAL_KEYS.ENTER or ch == MODAL_KEYS.SPACE)
+        local keyPhysicallyDown, bothKeysReleased = queryConfirmKeyState()
+        local confirmKeyDown = isConfirmChar or keyPhysicallyDown
+        if not confirmKeyDown and ch == 0 and bothKeysReleased then
+            modal.waitKeyRelease = false
+        end
+        local lastModalKey = m.modalKeyWasDown or false
+        m.modalKeyWasDown = confirmKeyDown
+
+        local numButtons = #(modal.buttons or {})
+        if numButtons > 1 and not modal.waitKeyRelease then
+            if ch == MODAL_KEYS.TAB then
+                local shiftHeld = ((gfx and gfx.mouse_cap or 0) & 8) == 8
+                if shiftHeld then
+                    modal.focusedIndex = ((modal.focusedIndex - 2) % numButtons) + 1
+                else
+                    modal.focusedIndex = (modal.focusedIndex % numButtons) + 1
+                end
+            elseif ch == MODAL_KEYS.LEFT then
+                modal.focusedIndex = math.max(1, modal.focusedIndex - 1)
+            elseif ch == MODAL_KEYS.RIGHT then
+                modal.focusedIndex = math.min(numButtons, modal.focusedIndex + 1)
+            end
+        end
+
+        -- Scrollable long body text inside modal
+        if (modal.maxScroll or 0) > 0 then
+            if ch == MODAL_KEYS.UP then
+                modal.scroll = math.max(0, (modal.scroll or 0) - 1)
+            elseif ch == MODAL_KEYS.DOWN then
+                modal.scroll = math.min(modal.maxScroll, (modal.scroll or 0) + 1)
+            end
+        end
+
+        local activatedBtn = nil
+        if isConfirmChar and not modal.waitKeyRelease and not lastModalKey then
+            activatedBtn = modal.buttons[modal.focusedIndex]
+        elseif mouseDown and not lastModalMouse and not modal.waitMouseRelease and btnRects then
+            for i, rect in ipairs(btnRects) do
+                if isMouseIn(rect.x, rect.y, rect.w, rect.h) then
+                    modal.focusedIndex = i
+                    activatedBtn = modal.buttons[i]
+                    break
+                end
+            end
+        end
+
+        if activatedBtn then
+            if activatedBtn.role == "confirm" then
+                return dispatchModalOutcome(m, modal, activatedBtn.id or "yes", modal.onConfirm)
+            else
+                return dispatchModalOutcome(m, modal, activatedBtn.id or "no", modal.onCancel)
+            end
+        end
+        return "continue"
+    end
+end)()
+
 -- Deferred tick for the existing-runtime setup mode selection menu.
 -- Draws the window, handles input, and dispatches to verifyExistingSetup /
 -- startLinuxSetup / cancel. Never blocks the REAPER UI thread.
 function existingRuntimeSetupMenuTick()
-    if not SETUP_MENU then return end
-    local m = SETUP_MENU
+    local m = setupEnterOwnedMenuTick()
+    if not m then return end
+    local inputModal, ch = m.confirmModal, gfx.getchar()
+    local inputHandled = false
+    m.lastKey = ch
+    if inputModal and inputModal.measurementTask and not inputModal.firstVisible and (ch == 27 or ch < 0) then
+        local task = inputModal.measurementTask
+        inputModal.onCancel = function()
+            task.state = "cancelled"
+            setupLeftoverTrashReleaseLease(task.lease, false)
+        end
+        local status = setupHandleConfirmModalInput(m, inputModal, ch, nil)
+        if status == "closed" or m.closed or SETUP_MENU ~= m then return end
+        inputHandled = true
+    end
+    if not inputHandled and inputModal and inputModal.kind == "leftover-trash-measure" then
+        -- Visible measuring controls own this event. Unrendered controls are not armed;
+        -- window close/Escape still withdraw the read-only request immediately.
+        if inputModal.rendered or ch == 27 or ch < 0 then
+            local status = setupHandleConfirmModalInput(m, inputModal, ch, inputModal.rendered and inputModal.rendered.buttons)
+            if status == "closed" or m.closed or SETUP_MENU ~= m then return end
+        end
+        inputHandled = true
+    end
+    if SetupOperations then SetupOperations.poll(m) end
+    if m.closed or SETUP_MENU ~= m then return end
     refreshSetupMenuChoiceLabels(m)
     enforceSetupWindowMinimum(m)
     local w, h = gfx.w, gfx.h
@@ -7445,18 +9698,19 @@ function existingRuntimeSetupMenuTick()
         if id == "open-logs" then return setupSummaryLabel(id, "Open logs") end
         if id == "open-runtime" then return setupSummaryLabel(id, "Open runtime") end
         if id == "drumsep-runtime" then
-            -- macOS (linuxGpuCapability nil): unchanged "DrumKit CPU".
+            -- macOS (linuxGpuCapability nil): unchanged "Kit Split CPU".
             -- Linux: reflect what capabilities.env actually evidences;
             -- "unknown" gets the neutral generic label, never a guess.
             local cap = choice and choice.linuxGpuCapability
-            if cap == "cuda" then return setupText("setup_summary_drumkit_cuda", "DrumKit CUDA") end
-            if cap == "cpu" then return setupText("setup_summary_drumkit_cpu", "DrumKit CPU") end
-            if cap == "unknown" then return setupText("setup_summary_drumkit_generic", "DrumKit") end
-            return setupSummaryLabel(id, "DrumKit CPU")
+            if cap == "cuda" then return setupText("setup_summary_drumkit_cuda", "Kit Split CUDA") end
+            if cap == "cpu" then return setupText("setup_summary_drumkit_cpu", "Kit Split CPU") end
+            if cap == "unknown" then return setupText("setup_summary_drumkit_generic", "Kit Split") end
+            return setupSummaryLabel(id, "Kit Split CPU")
         end
-        if id == "drumsep-rocm-runtime" then return setupSummaryLabel(id, "DrumKit ROCm") end
-        if id == "drumsep-cuda-runtime" then return setupSummaryLabel(id, "DrumKit CUDA") end
-        if id == "drumsep-directml-runtime" then return setupSummaryLabel(id, "DrumKit DML") end
+        if id == "drumsep-rocm-runtime" then return setupSummaryLabel(id, "Kit Split ROCm") end
+        if id == "drumsep-cuda-runtime" then return setupSummaryLabel(id, "Kit Split CUDA") end
+        if id == "drumsep-directml-runtime" then return setupSummaryLabel(id, "Kit Split DML") end
+        if id == "optional-models" then return setupSummaryLabel(id, "Models") end
         if id == "delete-models" then return setupSummaryLabel(id, "Delete models") end
         if id == "delete-runtime" then return setupSummaryLabel(id, "Delete runtime") end
         if id == "cancel" then return setupSummaryLabel(id, "Cancel") end
@@ -7467,12 +9721,19 @@ function existingRuntimeSetupMenuTick()
     local wheel = gfx.mouse_wheel or 0
     local lastWheel = m.lastMouseWheel or 0
     if wheel ~= lastWheel then
-        local ctrlHeld = ((gfx.mouse_cap or 0) & 4) == 4
-        if ctrlHeld then
-            if wheel > lastWheel then
-                adjustLinuxSetupFontScale(LINUX_SETUP_FONT_SCALE_STEP)
-            else
-                adjustLinuxSetupFontScale(-LINUX_SETUP_FONT_SCALE_STEP)
+        if modal then
+            if (modal.maxScroll or 0) > 0 then
+                local delta = (wheel > lastWheel) and -1 or 1
+                modal.scroll = math.max(0, math.min(modal.maxScroll, (modal.scroll or 0) + delta))
+            end
+        else
+            local ctrlHeld = ((gfx.mouse_cap or 0) & 4) == 4
+            if ctrlHeld then
+                if wheel > lastWheel then
+                    adjustLinuxSetupFontScale(LINUX_SETUP_FONT_SCALE_STEP)
+                else
+                    adjustLinuxSetupFontScale(-LINUX_SETUP_FONT_SCALE_STEP)
+                end
             end
         end
         m.lastMouseWheel = wheel
@@ -7604,8 +9865,8 @@ function existingRuntimeSetupMenuTick()
         w = w - panelX,
         mx = gfx.mouse_x,
         my = gfx.mouse_y,
-        mouseDown = (gfx.mouse_cap & 1) == 1,
-        rightMouseDown = (gfx.mouse_cap & 2) == 2,
+        mouseDown = (not modal) and ((gfx.mouse_cap & 1) == 1),
+        rightMouseDown = (not modal) and ((gfx.mouse_cap & 2) == 2),
         state = utilityState,
         iconScale = 0.66,
         themeSize = utilitySize,
@@ -7946,6 +10207,14 @@ function existingRuntimeSetupMenuTick()
     end
 
     local headerBottom = math.max(y, midPanelY + midPanelH)
+    -- The Optional models card makes the grid ten cards or more (nine on Intel
+    -- macOS before). If the grid's rows no longer fit below the header (small
+    -- window at high text zoom), go from three to four columns: fewer rows.
+    if layout.cols == 3 and #choices > 9 and bodyW >= 900 and layout.btnY < headerBottom + headerGap then
+        layout = buildButtonLayout(4, showSubs)
+        local fewerRows = math.ceil(#choices / layout.cols)
+        layout.btnY = tooltipY - minButtonGap - ((fewerRows * layout.btnH) + ((fewerRows - 1) * btnGapY))
+    end
     -- Retain the footer-derived lower anchor as the available-space limit,
     -- then distribute the flexible space around the action grid instead of
     -- leaving one large void above it. A little less than half stays above
@@ -7966,7 +10235,7 @@ function existingRuntimeSetupMenuTick()
         local col = (i - 1) % layout.cols
         local bx = layout.gridX + col * (layout.btnW + btnGapX)
         local by = layout.btnY + row * (layout.btnH + btnGapY)
-        local hot = isMouseIn(bx, by, layout.btnW, layout.btnH)
+        local hot = (not modal) and isMouseIn(bx, by, layout.btnW, layout.btnH)
         if hot then hoveredChoice = c end
 
         local acc = c.accent
@@ -8069,42 +10338,60 @@ function existingRuntimeSetupMenuTick()
         end
     end
 
-    local modalYes = nil
-    local modalNo = nil
+    local modalBtnRects = nil
     if modal then
-        gfx.set(0, 0, 0, 0.60)
-        gfx.rect(panelX, panelY, panelW, panelH, 1)
+        modalBtnRects = setupRenderConfirmModal(m, modal, {
+            panelX = panelX,
+            panelY = panelY,
+            panelW = panelW,
+            panelH = panelH,
+            bodyX = bodyX,
+            bodyY = bodyY,
+            bodyW = bodyW,
+        }, {
+            cardBg = { 0.12, 0.12, 0.13 },
+            border = themeBorder,
+            accent = themeAccent,
+            textPrimary = themeText,
+            textSecondary = { 0.84, 0.86, 0.90 },
+        })
+    end
 
-        local mw = math.max(520, math.floor(bodyW * 0.74))
-        local mh = math.max(220, linuxLineHeight(210))
-        local mx = bodyX + math.floor((bodyW - mw) / 2)
-        local my = bodyY + math.max(20, math.floor((panelH - mh) / 2))
-        drawLinuxPanel(mx, my, mw, mh, { 0.12, 0.12, 0.13, 1 }, { 0.30, 0.30, 0.32, 1 })
-
-        local tx = mx + 14
-        local ty = my + 12
-        local isRuntime = modal.kind == "runtime"
-        local title
-        if modal.step == 1 then
-            title = isRuntime and setupText("setup_delete_runtime_title", "Delete runtime - Full reset?") or setupText("setup_delete_models_title", "Delete downloaded models?")
+    local function executeConfirmedDelete(confirmedModal)
+        local context = setupLeftoverTrashContext()
+        local ok, msg
+        if confirmedModal.kind == "models" then
+            ok, msg = deleteDownloadedModels(m.runtime, { skipConfirm = true, noDialogs = true, context = context })
         else
-            title = setupText("setup_final_confirmation", "Final confirmation")
+            ok, msg = deleteRuntimeBase(m.runtime, { skipConfirm = true, noDialogs = true, context = context })
         end
-        gfx.setfont(1, "Arial Bold", linuxFontSize(15))
-        gfx.set(0.95, 0.95, 0.96, 1)
-        gfx.x = tx
-        gfx.y = ty
-        gfx.drawstr(title)
-        ty = ty + linuxLineHeight(24)
+        m.confirmModal = nil
+        if SETUP_MENU ~= m or m.closed then return end
+        if confirmedModal.kind == "runtime" and ok then
+            context.onDismiss = function(_, reason)
+                if reason == "window-close" or not setupLeftoverTrashOwnsUi(context) then return end
+                gfx.quit()
+                setupInvalidateMenu(m)
+                verifyExistingSetup(m.runtime, m.separatorScript)
+            end
+        end
+        setupLeftoverTrashReportSafe(tostring(msg or "Delete action failed."), not ok, context)
+        m.mouseWasDown = true
+        m.skipNextMenuDefer = true
+        setupScheduleMenuTick(m)
+        return
+    end
 
-        gfx.setfont(1, "Arial", linuxFontSize(12))
-        gfx.set(0.84, 0.86, 0.90, 1)
+    local function openDeleteModal(kind, step, runtimeDir, sizeText, waitKeyRelease)
+        local isRuntime = (kind == "runtime")
+        local title
         local bodyLines = {
-            setupText("setup_path_label", "Path:") .. " " .. tostring(modal.runtimeDir or ""),
-            setupText("setup_estimated_size_label", "Estimated size:") .. " " .. tostring(modal.sizeText or setupText("setup_unknown_plain", "unknown")),
+            setupText("setup_path_label", "Path:") .. " " .. tostring(runtimeDir or ""),
+            setupText("setup_estimated_size_label", "Estimated size:") .. " " .. tostring(sizeText or setupText("setup_unknown_plain", "unknown")),
             "",
         }
-        if modal.step == 1 then
+        if step == 1 then
+            title = isRuntime and setupText("setup_delete_runtime_title", "Delete runtime - Full reset?") or setupText("setup_delete_models_title", "Delete downloaded models?")
             if isRuntime then
                 bodyLines[#bodyLines + 1] = setupText("setup_delete_runtime_warn_1", "This deletes runtime, .venv, state, logs, and downloaded models.")
                 bodyLines[#bodyLines + 1] = setupText("setup_delete_runtime_warn_2", "This cannot be undone.")
@@ -8113,6 +10400,7 @@ function existingRuntimeSetupMenuTick()
                 bodyLines[#bodyLines + 1] = setupText("setup_delete_models_warn_2", "Models will be downloaded again when needed.")
             end
         else
+            title = setupText("setup_final_confirmation", "Final confirmation")
             if isRuntime then
                 bodyLines[#bodyLines + 1] = setupText("setup_delete_runtime_now", "Delete runtime - Full reset now?")
             else
@@ -8120,74 +10408,51 @@ function existingRuntimeSetupMenuTick()
             end
             bodyLines[#bodyLines + 1] = setupText("setup_delete_reopen_notice", "Setup will reopen with live progress after deletion.")
         end
-        for _, line in ipairs(bodyLines) do
-            gfx.x = tx
-            gfx.y = ty
-            gfx.drawstr(line)
-            ty = ty + linuxLineHeight(16)
-        end
-
-        local bW = math.max(96, linuxLineHeight(88))
-        local bH = math.max(28, linuxLineHeight(26))
-        local bGap = 10
-        local by = my + mh - bH - 12
-        local bx2 = mx + mw - bW - 14
-        local bx1 = bx2 - bGap - bW
-        modalYes = { x = bx1, y = by, w = bW, h = bH }
-        modalNo = { x = bx2, y = by, w = bW, h = bH }
-        drawButton((modal.step == 1) and setupText("yes", "Yes") or setupText("setup_delete_button_label", "Delete"), modalYes.x, modalYes.y, modalYes.w, modalYes.h)
-        drawButton(setupText("cancel", "Cancel"), modalNo.x, modalNo.y, modalNo.w, modalNo.h)
+        local confirmLabel = (step == 1) and setupText("yes", "Yes") or setupText("setup_delete_button_label", "Delete")
+        setupOpenConfirmModal(m, {
+            id = "delete-" .. tostring(kind),
+            kind = kind,
+            step = step,
+            runtimeDir = runtimeDir,
+            sizeText = sizeText,
+            title = title,
+            body = table.concat(bodyLines, "\n"),
+            waitKeyRelease = waitKeyRelease,
+            buttons = {
+                { id = (step == 1) and "yes" or "delete", label = confirmLabel, role = "confirm" },
+                { id = "cancel", label = setupText("cancel", "Cancel"), role = "cancel" },
+            },
+            onConfirm = function(activeModal, reason)
+                if step == 1 then
+                    local keyActivated = ((m.lastKey or 0) == 13 or (m.lastKey or 0) == 32)
+                    openDeleteModal(kind, 2, runtimeDir, sizeText, keyActivated)
+                else
+                    executeConfirmedDelete(activeModal)
+                end
+            end,
+        })
     end
 
-    local ch = gfx.getchar()
-    if modal then
-        if ch < 0 or ch == 27 then
-            m.confirmModal = nil
-            gfx.update()
-            reaper.defer(existingRuntimeSetupMenuTick)
+    if modal or inputModal then
+        -- A poll-created successor renders this frame but cannot inherit its predecessor's event.
+        local status
+        local inputArmed = not modal or not modal.measurementTask or modal.firstVisible
+        if modal and not inputArmed then
+            modal.waitKeyRelease, modal.waitMouseRelease = true, true
+        end
+        if not inputHandled and modal == inputModal and inputArmed then
+            status = setupHandleConfirmModalInput(m, modal, ch, modalBtnRects)
+        end
+        if status == "closed" or m.closed or SETUP_MENU ~= m then
             return
         end
-
-        local mouseDown = (gfx.mouse_cap & 1) == 1
-        local lastModalMouse = m.modalMouseWasDown or false
-        if mouseDown and not lastModalMouse then
-            if modalYes and isMouseIn(modalYes.x, modalYes.y, modalYes.w, modalYes.h) then
-                if modal.step == 1 then
-                    modal.step = 2
-                else
-                    local ok, msg
-                    if modal.kind == "models" then
-                        ok, msg = deleteDownloadedModels(m.runtime, { skipConfirm = true, noDialogs = true })
-                    else
-                        ok, msg = deleteRuntimeBase(m.runtime, { skipConfirm = true, noDialogs = true })
-                    end
-                    m.confirmModal = nil
-                    if ok then
-                        if modal.kind == "models" then
-                            m.noticeText = msg or "Model cache deleted."
-                            m.noticeUntil = os.time() + 10
-                        else
-                            local runtime = m.runtime
-                            local separatorScript = m.separatorScript
-                            if msg and msg ~= "" then
-                                msgBox("STEMwerk Setup", tostring(msg), 0)
-                            end
-                            gfx.quit()
-                            SETUP_MENU = nil
-                            verifyExistingSetup(runtime, separatorScript)
-                        end
-                        return
-                    end
-                    m.noticeText = msg or "Delete action failed."
-                    m.noticeUntil = os.time() + 8
-                end
-            elseif modalNo and isMouseIn(modalNo.x, modalNo.y, modalNo.w, modalNo.h) then
-                m.confirmModal = nil
-            end
+        if m.skipNextMenuDefer then
+            m.skipNextMenuDefer = nil
+            return
         end
-        m.modalMouseWasDown = mouseDown
         gfx.update()
-        reaper.defer(existingRuntimeSetupMenuTick)
+        if modal and m.confirmModal == modal then modal.firstVisible = true end
+        setupScheduleMenuTick(m)
         return
     end
 
@@ -8220,46 +10485,44 @@ function existingRuntimeSetupMenuTick()
 
     gfx.update()
 
+    if chosen == "task-status" then
+        SetupOperations.showStatus(m)
+        setupScheduleMenuTick(m)
+        return
+    end
+
     if chosen == "open-logs" then
         openPath(m.runtime.runtimeLogs)
-        reaper.defer(existingRuntimeSetupMenuTick)
+        setupScheduleMenuTick(m)
         return
     end
 
     if chosen == "open-runtime" then
         openPath(m.runtime.base)
-        reaper.defer(existingRuntimeSetupMenuTick)
+        setupScheduleMenuTick(m)
         return
     end
 
     if chosen == "delete-runtime" then
         local ctx = getRuntimeDeleteContext(m.runtime)
-        m.confirmModal = {
-            step = 1,
-            kind = "runtime",
-            runtimeDir = ctx.runtimeDir,
-            sizeText = estimateDirSize(ctx.runtimeDir),
-        }
-        reaper.defer(existingRuntimeSetupMenuTick)
+        openDeleteModal("runtime", 1, ctx.runtimeDir, setupText("setup_unknown_plain", "unknown"), false)
+        setupScheduleMenuTick(m)
         return
     end
 
     if chosen == "delete-models" then
         local ctx = getModelsDeleteContext(m.runtime)
-        m.confirmModal = {
-            step = 1,
-            kind = "models",
-            runtimeDir = ctx.modelDir,
-            sizeText = estimateDirSize(ctx.modelDir),
-        }
-        reaper.defer(existingRuntimeSetupMenuTick)
+        openDeleteModal("models", 1, ctx.modelDir, setupText("setup_unknown_plain", "unknown"), false)
+        setupScheduleMenuTick(m)
         return
     end
 
     if chosen then
         local runtime = m.runtime
         local separatorScript = m.separatorScript
-        SETUP_MENU = nil
+        if chosen ~= "optional-models" or OS == "Windows" then
+            setupInvalidateMenu(m)
+        end
         if chosen == "verify" then
             if OS == "Windows" then
                 windowsVerifyStart(runtime, separatorScript, true)
@@ -8279,14 +10542,21 @@ function existingRuntimeSetupMenuTick()
             reaper.defer(function()
                 runSupportBundleAction()
             end)
+        elseif chosen == "optional-models" and OS ~= "Windows" then
+            OptionalModels.runFlow(runtime, separatorScript)
+            if SETUP_MENU == m and not m.closed then
+                setupScheduleMenuTick(m)
+            end
+            return
         elseif chosen == "cancel" then
             gfx.quit()
         end
         return
     end
 
-    reaper.defer(existingRuntimeSetupMenuTick)
+    setupScheduleMenuTick(m)
 end
+setupRegisterMenuTickCore(existingRuntimeSetupMenuTick)
 
 -- Linux Drum Kit Split labeling (2.3.1.1): "drumsep-runtime" always installs
 -- via the same generic torch wheel (see install_drumsep_runtime in
@@ -8387,6 +10657,780 @@ function resolveLinuxDrumsepGpuCapability(runtime, state)
     return "unknown"
 end
 
+-- ===========================================================================
+-- Optional models (P3b, Linux + macOS only).
+--
+-- The Setup menu's "Optional models" card lists every model the catalog flags
+-- as optional (asked of the shared provisioner, stemwerk_model_provision.py,
+-- never hard-coded here), shows its credit, size, source host and state, and
+-- installs one only after an explicit Yes in a consent dialog. The installer is
+-- the provisioner CLI, started by the bootstrap's `install-model` mode with
+-- `--consent <model id>`: this UI never downloads or hashes anything itself and
+-- has no path that skips the consent question. Repair never installs: it only
+-- re-verifies (reverifyAfterRepair). A failed or declined model never affects
+-- the runtime: it has its own state/pid files and never touches bootstrap.env,
+-- capabilities.env or the bootstrap guard.
+--
+-- Intel Macs are offered the De-Reverb model with a "CPU only, slow" note. That
+-- is a hardware fact of its own (isIntelMacCpuOnly): isIntelMacDksUnsupported()
+-- is the Drum Kit runtime policy and must never gate a model here.
+--
+-- Everything is a field of the single global table OptionalModels (pure
+-- helpers stay headlessly testable; no new top-level locals).
+-- ===========================================================================
+-- The do-block keeps the helper locals out of the (full, 200-slot) main chunk.
+do
+OptionalModels = {}
+local OM = OptionalModels
+
+OM.MODE = "install-model"
+OM.STATE_NAME = "optional_model_install.env"
+OM.PID_NAME = "optional_model_install.pid"
+OM.LOG_NAME = "optional_models.log"
+OM.RUN_MARKER = "=== optional model install started"
+
+function OM.isIntelMacCpuOnly()
+    return OS == "macOS" and tostring(MAC_ARCH or "") == "x86_64"
+end
+
+-- Exit code -> outcome. Mirrors the provisioner's contract (report 22 v2 table).
+-- 0/10 are success; every other code has its own message so the user can tell
+-- network, integrity, quarantine, space and filesystem problems apart.
+OM.OUTCOMES = {
+    [0]   = { name = "installed",                  kind = "success",   key = "optmodel_result_installed" },
+    [10]  = { name = "already_installed",          kind = "success",   key = "optmodel_result_already_installed" },
+    [20]  = { name = "declined_no_consent",        kind = "declined",  key = "optmodel_result_declined" },
+    [21]  = { name = "blocked_processing_context", kind = "blocked",   key = "optmodel_result_blocked" },
+    [30]  = { name = "network_error",              kind = "failure",   key = "optmodel_result_network" },
+    [31]  = { name = "verification_failed",        kind = "failure",   key = "optmodel_result_integrity" },
+    [32]  = { name = "quarantined",                kind = "failure",   key = "optmodel_result_quarantined" },
+    [33]  = { name = "insufficient_space",         kind = "failure",   key = "optmodel_result_space" },
+    [34]  = { name = "io_error",                   kind = "failure",   key = "optmodel_result_io" },
+    [130] = { name = "interrupted",                kind = "cancelled", key = "optmodel_result_cancelled" },
+}
+OM.UNEXPECTED = { name = "error", kind = "failure", key = "optmodel_result_error" }
+-- No terminal state, no result line and no sign of life: the worker is gone or hung.
+-- Deliberately NOT worded as "nothing was installed" (it may well still be running).
+OM.VANISHED = { name = "vanished", kind = "failure", key = "optmodel_result_vanished" }
+OM.LAUNCH_TIMEOUT_MS = 10000   -- the launch wrapper returns at once; this only bounds a broken launch
+OM.QUIET_GRACE_S = 30          -- a dead worker is only declared lost after this long without log activity
+
+function OM.outcomeForExit(code)
+    code = tonumber(code)
+    return (code and OM.OUTCOMES[code]) or OM.UNEXPECTED
+end
+
+-- "<token>" substitution. The implementation lives in the i18n module, which owns the localized
+-- text; this is the same single fill the stage preflight uses, so the two call sites cannot drift.
+function OM.fill(template, tokens)
+    return I18N.fill(template, tokens)
+end
+
+function OM.text(key, tokens)
+    return OM.fill(setupText(key, key), tokens)
+end
+
+function OM.formatSize(bytes)
+    local mb = math.floor((tonumber(bytes) or 0) / 1048576 + 0.5)
+    if mb < 1 then mb = 1 end
+    return tostring(mb) .. " MB"
+end
+
+-- --- minimal JSON reader (the provisioner prints one ASCII JSON object per line)
+local function utf8Char(cp)
+    if cp < 0x80 then return string.char(cp) end
+    if cp < 0x800 then return string.char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64) end
+    if cp < 0x10000 then
+        return string.char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+    end
+    return string.char(0xF0 + math.floor(cp / 262144), 0x80 + math.floor(cp / 4096) % 64,
+        0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+end
+
+function OM.decodeJson(text)
+    text = tostring(text or "")
+    local pos = 1
+    local parseValue
+    local escapes = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+
+    local function skip()
+        pos = text:find("[^ \t\r\n]", pos) or (#text + 1)
+    end
+
+    local function parseString()
+        local out = {}
+        pos = pos + 1
+        while true do
+            local c = text:sub(pos, pos)
+            if c == "" then error("unterminated string") end
+            if c == '"' then
+                pos = pos + 1
+                return table.concat(out)
+            end
+            if c == "\\" then
+                local e = text:sub(pos + 1, pos + 1)
+                if e == "u" then
+                    local hex = text:sub(pos + 2, pos + 5)
+                    if not hex:match("^%x%x%x%x$") then error("bad unicode escape") end
+                    local cp = tonumber(hex, 16)
+                    pos = pos + 6
+                    if cp >= 0xD800 and cp <= 0xDBFF and text:sub(pos, pos + 1) == "\\u" then
+                        local low = tonumber(text:sub(pos + 2, pos + 5), 16)
+                        if low and low >= 0xDC00 and low <= 0xDFFF then
+                            cp = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
+                            pos = pos + 6
+                        end
+                    end
+                    out[#out + 1] = utf8Char(cp)
+                elseif escapes[e] then
+                    out[#out + 1] = escapes[e]
+                    pos = pos + 2
+                else
+                    error("bad escape")
+                end
+            else
+                out[#out + 1] = c
+                pos = pos + 1
+            end
+        end
+    end
+
+    parseValue = function()
+        skip()
+        local c = text:sub(pos, pos)
+        if c == "{" then
+            local obj = {}
+            pos = pos + 1
+            skip()
+            if text:sub(pos, pos) == "}" then pos = pos + 1 return obj end
+            while true do
+                skip()
+                if text:sub(pos, pos) ~= '"' then error("object key expected") end
+                local key = parseString()
+                skip()
+                if text:sub(pos, pos) ~= ":" then error("colon expected") end
+                pos = pos + 1
+                obj[key] = parseValue()
+                skip()
+                local d = text:sub(pos, pos)
+                pos = pos + 1
+                if d == "}" then return obj end
+                if d ~= "," then error("comma expected") end
+            end
+        elseif c == "[" then
+            local arr = {}
+            pos = pos + 1
+            skip()
+            if text:sub(pos, pos) == "]" then pos = pos + 1 return arr end
+            while true do
+                arr[#arr + 1] = parseValue()
+                skip()
+                local d = text:sub(pos, pos)
+                pos = pos + 1
+                if d == "]" then return arr end
+                if d ~= "," then error("comma expected") end
+            end
+        elseif c == '"' then
+            return parseString()
+        elseif text:sub(pos, pos + 3) == "true" then
+            pos = pos + 4
+            return true
+        elseif text:sub(pos, pos + 4) == "false" then
+            pos = pos + 5
+            return false
+        elseif text:sub(pos, pos + 3) == "null" then
+            pos = pos + 4
+            return nil
+        end
+        local num = text:match("^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
+        if not num or num == "" then error("unexpected character") end
+        pos = pos + #num
+        return tonumber(num)
+    end
+
+    local ok, value = pcall(parseValue)
+    if not ok then return nil end
+    return value
+end
+
+-- JSON-lines text -> list of decoded objects (anything that is not a JSON object
+-- line, e.g. the provisioner's one-line stderr summary, is ignored).
+function OM.parseLines(text)
+    local events = {}
+    for line in tostring(text or ""):gmatch("[^\r\n]+") do
+        if line:match("^%s*{") then
+            local decoded = OM.decodeJson(line)
+            if type(decoded) == "table" then events[#events + 1] = decoded end
+        end
+    end
+    return events
+end
+
+function OM.lastResult(events)
+    for i = #events, 1, -1 do
+        if events[i].event == "result" then return events[i] end
+    end
+    return nil
+end
+
+-- --- talking to the provisioner (read-only modes only; never `install` from Lua)
+function OM.provisionerPath()
+    return RAW_SCRIPT_DIR .. "stemwerk_model_provision.py"
+end
+
+function OM.readOnlyCommand(runtime, mode)
+    local python = "python3"
+    if runtime and runtime.venvPython and fileExists(runtime.venvPython) then
+        python = runtime.venvPython
+    end
+    -- Literal positional argv: the venv python path and the provisioner path
+    -- are data, never re-parsed by a shell, on every platform. nil = the
+    -- command cannot be transported (refuse before any dispatch).
+    return setupPosixArgvCommand('exec "$@"',
+        { "env", "PYTHONDONTWRITEBYTECODE=1", python, "-I", "-B", OM.provisionerPath(), mode })
+end
+
+function OM.runReadOnly(runtime, mode)
+    if mode ~= "list" and mode ~= "status" then return {}, nil end
+    local cmd = OM.readOnlyCommand(runtime, mode)
+    if not cmd then return {}, nil end
+    -- One bounded dispatch, no shell fallback after an empty/failed/ambiguous
+    -- result: a nonzero exit is a failure even when the output parses.
+    local rc, out = setupPosixCapture(cmd, 60000)
+    if rc ~= 0 then return {}, nil end
+    local events = OM.parseLines(out)
+    return events, OM.lastResult(events)
+end
+
+-- One row per optional model: catalog facts from `list`, live state from `status`.
+function OM.query(runtime)
+    local listEvents, listResult = OM.runReadOnly(runtime, "list")
+    if not listResult or listResult.status ~= "ok" then
+        return { ok = false, reason = "list_failed" }
+    end
+    local statusEvents, statusResult = OM.runReadOnly(runtime, "status")
+    if not statusResult or statusResult.status ~= "ok" then
+        return { ok = false, reason = "status_failed" }
+    end
+    local live = {}
+    for _, e in ipairs(statusEvents) do
+        if e.event == "model" and e.model then live[e.model] = e end
+    end
+    local rows = {}
+    for _, e in ipairs(listEvents) do
+        if e.event == "model_info" and e.model then
+            local st = live[e.model]
+            local sources = type(e.sources) == "table" and e.sources or {}
+            rows[#rows + 1] = {
+                id = tostring(e.model),
+                name = tostring(e.display_name or e.model),
+                credit = tostring(e.credit or ""),
+                bytes = tonumber(e.disk_bytes) or 0,
+                host = tostring(sources[1] or ""),
+                state = st and tostring(st.state or "") or "",
+                dir = st and tostring(st.models_dir or "") or "",
+            }
+        end
+    end
+    return { ok = true, rows = rows }
+end
+
+function OM.statusWord(state)
+    if state == "installed" then return OM.text("optmodel_status_installed") end
+    if state == "invalid" then return OM.text("optmodel_status_damaged") end
+    return OM.text("optmodel_status_not_installed")
+end
+
+function OM.rowTokens(row)
+    return {
+        name = row.name, credit = row.credit, size = OM.formatSize(row.bytes), host = row.host,
+        dir = row.dir, status = OM.statusWord(row.state),
+        note = OM.isIntelMacCpuOnly() and ("\n\n" .. OM.text("optmodel_cpu_only_note")) or "",
+    }
+end
+
+function OM.detailsText(row)
+    return OM.text("optmodel_details_body", OM.rowTokens(row))
+end
+
+function OM.consentTitle(row)
+    return OM.text("optmodel_consent_title", OM.rowTokens(row))
+end
+
+function OM.consentText(row)
+    return OM.text(row.state == "invalid" and "optmodel_consent_reinstall_body" or "optmodel_consent_body", OM.rowTokens(row))
+end
+
+-- --- activity log (own file: never bootstrap.log, never replaced)
+function OM.logPath(runtime)
+    return runtime.runtimeLogs .. PATH_SEP .. OM.LOG_NAME
+end
+
+function OM.appendLog(runtime, line)
+    if not ensureDir(runtime.runtimeLogs) then return false end
+    local f = io.open(OM.logPath(runtime), "a")
+    if not f then return end
+    f:write(tostring(line or "") .. "\n")
+    f:close()
+end
+
+function OM.reopenMenu(runtime, separatorScript)
+    if startExistingRuntimeSetupMenu then
+        startExistingRuntimeSetupMenu(runtime, separatorScript)
+    end
+end
+
+-- Where Setup goes on once a model flow is over: the continuation of the first-run
+-- flow when there is one, otherwise back to the menu (the card's behaviour).
+function OM.after(runtime, separatorScript, cont)
+    if cont then
+        cont()
+    else
+        OM.reopenMenu(runtime, separatorScript)
+    end
+end
+
+-- The ONE consent question, shared by the card and the first-run flow: a plain
+-- Yes/No box (type 4) naming model, size and source host. Only an explicit Yes
+-- (6) is consent; No, a closed box or anything else changes nothing and only
+-- appends a log line.
+function OM.askConsent(runtime, row, origin)
+    local answer = msgBox(OM.consentTitle(row), OM.consentText(row), 4)
+    if answer == 6 then return true end
+    OM.appendLog(runtime, "Optional model " .. row.id .. ": not installed (declined in the " .. origin .. " consent dialog); nothing was downloaded")
+    return false
+end
+
+-- Card flow inside an open Setup window (U1a / F4): steps through catalog rows
+-- via the reusable in-window modal without destroying or recreating gfx.
+function OM.runMenuModal(runtime, separatorScript, query, index)
+    if not SETUP_MENU then return end
+    if not query.ok then
+        OM.appendLog(runtime, "Optional models: model tool unavailable (" .. tostring(query.reason) .. ")")
+        setupOpenConfirmModal(SETUP_MENU, {
+            id = "optional-model-unavailable",
+            kind = "optional-model-info",
+            title = OM.text("optmodel_title"),
+            body = OM.text("optmodel_unavailable_body", { log = OM.logPath(runtime) }),
+            buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+        })
+        return
+    end
+    if #query.rows == 0 then
+        setupOpenConfirmModal(SETUP_MENU, {
+            id = "optional-model-none",
+            kind = "optional-model-info",
+            title = OM.text("optmodel_title"),
+            body = OM.text("optmodel_none_body"),
+            buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+        })
+        return
+    end
+    if index > #query.rows then return end
+    local row = query.rows[index]
+    if row.state == "installed" then
+        setupOpenConfirmModal(SETUP_MENU, {
+            id = "optional-model-details",
+            kind = "optional-model-info",
+            modelId = row.id,
+            title = OM.text("optmodel_title"),
+            body = OM.detailsText(row),
+            buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+            onCancel = function(_, reason)
+                if reason ~= "window-close" then
+                    OM.runMenuModal(runtime, separatorScript, query, index + 1)
+                end
+            end,
+        })
+        return
+    end
+    setupOpenConfirmModal(SETUP_MENU, {
+        id = "optional-model-consent",
+        kind = "optional-model",
+        modelId = row.id,
+        title = OM.consentTitle(row),
+        body = OM.consentText(row),
+        buttons = {
+            { id = "yes", label = setupText("yes", "Yes"), role = "confirm" },
+            { id = "no", label = setupText("no", "No"), role = "cancel" },
+        },
+        onConfirm = function()
+            local pidFile = runtime.runtimeState .. PATH_SEP .. OM.PID_NAME
+            local logFile = OM.logPath(runtime)
+            if linuxPidAlive(pidFile) then
+                setupOpenConfirmModal(SETUP_MENU, {
+                    id = "optional-model-busy",
+                    kind = "optional-model-info",
+                    title = OM.text("optmodel_title"),
+                    body = OM.text("optmodel_busy_body"),
+                    buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+                })
+                return
+            end
+            local scriptPath = PATH_HELPER.getBootstrapScriptPath(INSTALL_ROOT, OS, PATH_SEP)
+            if not fileExists(scriptPath) then
+                OM.appendLog(runtime, "Optional model install not started: bootstrap script missing: " .. tostring(scriptPath))
+                setupOpenConfirmModal(SETUP_MENU, {
+                    id = "optional-model-unavailable",
+                    kind = "optional-model-info",
+                    title = OM.text("optmodel_title"),
+                    body = OM.text("optmodel_unavailable_body", { log = logFile }),
+                    buttons = { { id = "close", label = setupText("close", "Close"), role = "cancel" } },
+                })
+                return
+            end
+            if setupInvalidateMenu then
+                setupInvalidateMenu(SETUP_MENU)
+            else
+                SETUP_MENU = nil
+            end
+            if gfx and gfx.quit then gfx.quit() end
+            OM.startInstall(runtime, separatorScript, row, row.id)
+        end,
+        onCancel = function(_, reason)
+            OM.appendLog(runtime, "Optional model " .. row.id .. ": not installed (declined in the card consent dialog); nothing was downloaded")
+            if reason ~= "window-close" then
+                OM.runMenuModal(runtime, separatorScript, query, index + 1)
+            end
+        end,
+    })
+end
+
+-- The card's click handler. When a Setup menu window is open (U1a / F4), uses
+-- in-window modals without closing/recreating gfx; when called without a menu
+-- window (direct headless tests), preserves standalone dialogs.
+function OM.runFlow(runtime, separatorScript)
+    if OS == "Windows" then return end -- install/repair on Windows belongs to the installer
+    local title = OM.text("optmodel_title")
+    local query = OM.query(runtime)
+    if SETUP_MENU then
+        OM.runMenuModal(runtime, separatorScript, query, 1)
+        return
+    end
+    if not query.ok then
+        OM.appendLog(runtime, "Optional models: model tool unavailable (" .. tostring(query.reason) .. ")")
+        msgBox(title, OM.text("optmodel_unavailable_body", { log = OM.logPath(runtime) }), 16)
+        OM.reopenMenu(runtime, separatorScript)
+        return
+    end
+    if #query.rows == 0 then
+        msgBox(title, OM.text("optmodel_none_body"), 0)
+        OM.reopenMenu(runtime, separatorScript)
+        return
+    end
+    for _, row in ipairs(query.rows) do
+        if row.state == "installed" then
+            msgBox(title, OM.detailsText(row), 0)
+        else
+            if OM.askConsent(runtime, row, "card") then
+                OM.startInstall(runtime, separatorScript, row, row.id)
+                return
+            end
+        end
+    end
+    OM.reopenMenu(runtime, separatorScript)
+end
+
+-- First run: once the runtime is ready, one consent box per optional model that is
+-- not installed, in catalog order (default: nothing is installed). A Yes goes through
+-- exactly the card's road (askConsent -> startInstall -> bootstrap --consent ->
+-- provisioner); No or a closed box changes nothing and the next model is asked. When
+-- all are answered (and any started install is over) `cont` continues Setup.
+function OM.firstRunStep(runtime, separatorScript, rows, index, cont)
+    while index <= #rows do
+        local row = rows[index]
+        if OM.askConsent(runtime, row, "first-run") then
+            local nextIndex = index + 1
+            OM.startInstall(runtime, separatorScript, row, row.id, function()
+                OM.firstRunStep(runtime, separatorScript, rows, nextIndex, cont)
+            end)
+            return
+        end
+        index = index + 1
+    end
+    cont()
+end
+
+function OM.firstRunFlow(runtime, separatorScript, cont)
+    if OS == "Windows" then return cont() end
+    local query = OM.query(runtime)
+    if not query.ok then
+        OM.appendLog(runtime, "Optional models: first-run offer skipped (model tool unavailable: " .. tostring(query.reason) .. "); nothing was downloaded")
+        return cont()
+    end
+    local pending = {}
+    for _, row in ipairs(query.rows) do
+        if row.state ~= "installed" then pending[#pending + 1] = row end
+    end
+    OM.firstRunStep(runtime, separatorScript, pending, 1, cont)
+end
+
+-- Entry point of the first-setup hook: runs the first-run offer and guarantees that
+-- Setup continues exactly once, even if the offer fails unexpectedly.
+function OM.continueAfterSetup(runtime, separatorScript, cont)
+    local continued = false
+    local function goOn()
+        if continued then return end
+        continued = true
+        cont()
+    end
+    if not pcall(OM.firstRunFlow, runtime, separatorScript, goOn) then goOn() end
+end
+
+-- Starts the background install. `consent` is the model id, handed over only by
+-- runFlow after an explicit Yes; the provisioner re-checks it and refuses
+-- otherwise (exit 20).
+function OM.startInstall(runtime, separatorScript, row, consent, cont)
+    local id = tostring(row and row.id or "")
+    if not id:match("^[%w_%-]+$") or tostring(consent or "") ~= id then
+        OM.appendLog(runtime, "Optional model install refused: no valid consent for '" .. id .. "'; nothing was downloaded")
+        OM.after(runtime, separatorScript, cont)
+        return false
+    end
+    local stateFile = runtime.runtimeState .. PATH_SEP .. OM.STATE_NAME
+    local pidFile = runtime.runtimeState .. PATH_SEP .. OM.PID_NAME
+    local logFile = OM.logPath(runtime)
+    if not setupPrepareRuntimeDirectories(runtime) then
+        OM.after(runtime, separatorScript, cont)
+        return false
+    end
+
+    if linuxPidAlive(pidFile) then
+        msgBox(OM.text("optmodel_title"), OM.text("optmodel_busy_body"), 0)
+        OM.after(runtime, separatorScript, cont)
+        return false
+    end
+    local scriptPath = PATH_HELPER.getBootstrapScriptPath(INSTALL_ROOT, OS, PATH_SEP)
+    if not fileExists(scriptPath) then
+        OM.appendLog(runtime, "Optional model install not started: bootstrap script missing: " .. tostring(scriptPath))
+        msgBox(OM.text("optmodel_title"), OM.text("optmodel_unavailable_body", { log = logFile }), 16)
+        OM.after(runtime, separatorScript, cont)
+        return false
+    end
+
+    os.remove(pidFile)
+    local sf = io.open(stateFile, "w")
+    if sf then
+        sf:write("STATUS=running\nSTATUS_REASON=\nMODE=" .. OM.MODE .. "\nOPTIONAL_MODEL_ID=" .. id .. "\n")
+        sf:close()
+    end
+    OM.appendLog(runtime, OM.RUN_MARKER .. " " .. tostring(os.time()) .. " model=" .. id .. " ===")
+
+    -- Direct (launcher-less) form: the model id and the consent travel as explicit
+    -- positional arguments, so the launcher need not know them. The worker is
+    -- started through setupBackgroundCommand (reaper.ExecProcess has no shell,
+    -- see there): it returns at once, the worker keeps running and its pid lands
+    -- in the pid file. Every path travels byte-exact, however unusual it is.
+    local cmd = setupBackgroundCommand({
+        "/bin/sh", scriptPath,
+        "--runtime-base", runtime.base,
+        "--state-file", stateFile,
+        "--log-file", logFile,
+        "--mode", OM.MODE,
+        "--model", id,
+        "--consent", consent,
+    }, logFile, pidFile, true)
+    if not cmd then
+        OM.appendLog(runtime, "Optional model install not started: the launch arguments cannot be transported for: " .. tostring(runtime.base))
+        msgBox(OM.text("optmodel_title"), OM.text("optmodel_unavailable_body", { log = logFile }), 16)
+        OM.after(runtime, separatorScript, cont)
+        return false
+    end
+
+    local launchPending = (OS == "macOS")
+    local launchRc = nil
+    if not launchPending then
+        launchRc = setupPosixCapture(cmd, OM.LAUNCH_TIMEOUT_MS)
+        if launchRc ~= 0 then
+            OM.appendLog(runtime, "Optional model " .. id .. ": launch returned " .. tostring(launchRc))
+        end
+    end
+    gfx.init(OM.text("optmodel_progress_title", { name = row.name }), 560, 220, 0, 160, 120)
+    OPTIONAL_MODEL_INSTALL = {
+        runtime = runtime, separatorScript = separatorScript, row = row,
+        stateFile = stateFile, pidFile = pidFile, logFile = logFile,
+        launchCmd = cmd, launchPending = launchPending, launchRc = launchRc,
+        startedAt = os.time(), pidSeen = false, finished = false, cont = cont,
+        lastLogSize = nil, lastActivity = nil,
+    }
+    reaper.defer(OM.tick)
+    return true
+end
+
+-- Last progress event of THIS run (text after the final run marker).
+function OM.progressPercent(logText)
+    logText = tostring(logText or "")
+    local last = 1
+    while true do
+        local s, e = logText:find(OM.RUN_MARKER, last, true)
+        if not s then break end
+        last = e + 1
+    end
+    local percent = 0
+    for line in logText:sub(last):gmatch("[^\r\n]+") do
+        if line:find('"event": "progress"', 1, true) then
+            local bytes = tonumber(line:match('"bytes":%s*(%d+)'))
+            local total = tonumber(line:match('"total":%s*(%d+)'))
+            if bytes and total and total > 0 then
+                percent = math.max(0, math.min(100, math.floor(bytes * 100 / total)))
+            end
+        end
+    end
+    return percent
+end
+
+function OM.resultEventFromLog(logText)
+    logText = tostring(logText or "")
+    local last = 1
+    while true do
+        local s, e = logText:find(OM.RUN_MARKER, last, true)
+        if not s then break end
+        last = e + 1
+    end
+    return OM.lastResult(OM.parseLines(logText:sub(last)))
+end
+
+function OM.readFileText(path)
+    local f = io.open(path, "r")
+    if not f then return "" end
+    local content = f:read("*a") or ""
+    f:close()
+    return content
+end
+
+function OM.resultText(outcome, row, resultEvent, logFile)
+    local tokens = { name = row and row.name or "", log = logFile or "", dir = row and row.dir or "" }
+    local quarantined = resultEvent and resultEvent.quarantined
+    if type(quarantined) == "table" and quarantined[1] and quarantined[1].to then
+        tokens.file = tostring(quarantined[1].to):match("([^/\\]+)$") or tostring(quarantined[1].to)
+    else
+        tokens.file = "?"
+    end
+    tokens.need = resultEvent and resultEvent.needed_bytes and OM.formatSize(resultEvent.needed_bytes) or "?"
+    tokens.free = resultEvent and resultEvent.free_bytes and OM.formatSize(resultEvent.free_bytes) or "?"
+    local key = outcome.key
+    if outcome.name == "network_error" and resultEvent and resultEvent.reason == "certificate_error" then
+        key = "optmodel_result_certificate"
+    end
+    local body = OM.text(key, tokens)
+    if outcome.kind ~= "success" then
+        body = body .. "\n\n" .. OM.text("optmodel_result_footer", tokens)
+    end
+    return body
+end
+
+function OM.finish(state, reasonCrashed)
+    local s = OPTIONAL_MODEL_INSTALL
+    OPTIONAL_MODEL_INSTALL = nil
+    if gfx and gfx.quit then gfx.quit() end
+    local code = tonumber(state and state.OPTIONAL_MODEL_EXIT or "")
+    local outcome = OM.outcomeForExit(code)
+    if reasonCrashed and code == nil then outcome = OM.VANISHED end
+    local resultEvent = OM.resultEventFromLog(OM.readFileText(s.logFile))
+    OM.appendLog(s.runtime, "Optional model " .. tostring(s.row.id) .. ": finished with exit code " .. tostring(code or "none")
+        .. " (" .. outcome.name .. ")" .. (reasonCrashed and " [no result was reported]" or ""))
+    local mbType = (outcome.kind == "success") and 0 or 48
+    msgBox(OM.text("optmodel_title"), OM.resultText(outcome, s.row, resultEvent, s.logFile), mbType)
+    -- Non-fatal by construction: whatever happened, Setup goes on.
+    OM.after(s.runtime, s.separatorScript, s.cont)
+end
+
+function OM.tick()
+    local s = OPTIONAL_MODEL_INSTALL
+    if not s then return end
+    if s.launchPending then
+        -- Deferred macOS launch: the same bounded positional-argv dispatch as
+        -- the immediate path, exactly once, with its outcome logged.
+        local launchRc = setupPosixCapture(s.launchCmd, OM.LAUNCH_TIMEOUT_MS)
+        if launchRc ~= 0 then
+            OM.appendLog(s.runtime, "Optional model " .. tostring(s.row.id) .. ": launch returned " .. tostring(launchRc))
+        end
+        s.launchPending = false
+    end
+    local state = parseStateFile(s.stateFile)
+    local alive = linuxPidAlive(s.pidFile)
+    if alive then s.pidSeen = true end
+    local status = state.STATUS or ""
+    -- 1) the bootstrap's own terminal state is the verdict
+    if status == "ok" or status == "failed" then
+        return OM.finish(state, false)
+    end
+    local logText = OM.readFileText(s.logFile)
+    -- 2) the provisioner's result line of THIS run is the next-best truth: it also covers a
+    --    wrapper shell that died before it could write the state file (state stays "running")
+    local resultEvent = OM.resultEventFromLog(logText)
+    if resultEvent and tonumber(resultEvent.exit_code) ~= nil then
+        return OM.finish({ OPTIONAL_MODEL_EXIT = tostring(resultEvent.exit_code) }, false)
+    end
+    -- 3) no verdict yet: bytes still flowing (log growth) means the worker is working,
+    --    whatever its pid says; only a dead worker that has also been silent for
+    --    OM.QUIET_GRACE_S (and has no terminal state or result) is reported as lost
+    if s.lastLogSize ~= #logText then
+        if s.lastLogSize ~= nil then s.lastActivity = os.time() end
+        s.lastLogSize = #logText
+    end
+    local quietFor = os.time() - math.max(s.lastActivity or 0, s.startedAt)
+    if not alive and quietFor >= OM.QUIET_GRACE_S and (s.pidSeen or (os.time() - s.startedAt) >= 5) then
+        return OM.finish({}, true)
+    end
+
+    local percent = OM.progressPercent(logText)
+    local w, h = gfx.w or 560, gfx.h or 220
+    gfx.set(0.06, 0.06, 0.07, 1)
+    gfx.rect(0, 0, w, h, 1)
+    gfx.set(0.92, 0.92, 0.94, 1)
+    gfx.setfont(1, "Arial", 18)
+    gfx.x, gfx.y = 20, 20
+    gfx.drawstr(OM.text("optmodel_progress_title", { name = s.row.name }))
+    gfx.setfont(1, "Arial", 14)
+    gfx.x, gfx.y = 20, 60
+    gfx.drawstr(percent > 0 and OM.text("optmodel_progress_line", { pct = percent }) or OM.text("optmodel_progress_wait"))
+    gfx.set(0.2, 0.2, 0.22, 1)
+    gfx.rect(20, 100, w - 40, 16, 1)
+    gfx.set(0.22, 0.62, 0.70, 1)
+    gfx.rect(20, 100, math.floor((w - 40) * percent / 100), 16, 1)
+    gfx.set(0.6, 0.6, 0.64, 1)
+    gfx.x, gfx.y = 20, 140
+    gfx.drawstr(OM.text("optmodel_progress_hint"))
+    gfx.update()
+    if gfx.getchar() == -1 then
+        -- Closing the window only stops watching; the install keeps going in the background.
+        OPTIONAL_MODEL_INSTALL = nil
+        OM.appendLog(s.runtime, "Optional model progress window closed; the install continues in the background")
+        OM.after(s.runtime, s.separatorScript, s.cont)
+        return
+    end
+    reaper.defer(OM.tick)
+end
+
+-- Repair never downloads an optional model. After a successful Repair this only
+-- re-verifies what is installed (provisioner `status`, read-only) and, for a
+-- damaged model, says so and points at the card. Returns the list of damaged ids.
+function OM.reverifyAfterRepair(runtime)
+    if OS == "Windows" then return {} end
+    local query = OM.query(runtime)
+    local damaged = {}
+    if not query.ok then
+        appendSetupLog(runtime, "Optional models: could not re-verify (model tool unavailable)", false)
+        return damaged
+    end
+    for _, row in ipairs(query.rows) do
+        if row.state == "installed" then
+            appendSetupLog(runtime, "Optional model " .. row.id .. ": installed, verified", false)
+        elseif row.state == "invalid" then
+            damaged[#damaged + 1] = row
+            appendSetupLog(runtime, "Optional model " .. row.id .. ": DAMAGED; Repair does not download optional models; reinstall it from Setup > Optional models", false)
+        else
+            appendSetupLog(runtime, "Optional model " .. row.id .. ": not installed (optional)", false)
+        end
+    end
+    for _, row in ipairs(damaged) do
+        msgBox(OM.text("optmodel_repair_damaged_title"), OM.text("optmodel_repair_damaged_body", OM.rowTokens(row)), 48)
+    end
+    return damaged
+end
+end -- do (OptionalModels)
+
 -- Global (not local) and side-effect-free (no gfx, no ExtState, no file
 -- writes) specifically so the exact production policy -- what buttons this
 -- OS/machine is allowed to see -- is independently, headlessly testable.
@@ -8424,11 +11468,529 @@ function buildSetupMenuChoices(runtime, state)
         if OS == "Linux" and machineCapability == "rocm" then
             choices[#choices + 1] = { id = "drumsep-rocm-runtime", accent = { 0.16, 0.56, 0.78 } }
         end
+        -- Legacy Linux payloads retain the model menu. Modular payloads route
+        -- optional assets through the component policy.
+        if OS == "Linux" and not fileExists(RAW_SCRIPT_DIR .. "stemwerk_components.json") then
+            choices[#choices + 1] = { id = "optional-models", accent = { 0.62, 0.48, 0.90 } }
+        end
         choices[#choices + 1] = { id = "delete-models", accent = { 0.88, 0.28, 0.28 } }
         choices[#choices + 1] = { id = "delete-runtime", accent = { 0.82, 0.22, 0.22 } }
     end
     choices[#choices + 1] = { id = "cancel", accent = { 0.38, 0.38, 0.42 } }
     return choices
+end
+
+do
+    local function readComponentText(path, tail)
+        local file = io.open(path, "rb")
+        if not file then return nil end
+        if tail then
+            local size = file:seek("end") or 0
+            file:seek("set", math.max(0, size - tail))
+        end
+        local content = file:read("*a")
+        file:close()
+        return content
+    end
+
+    function startModularComponentSetup(runtime, separatorScript)
+        local function componentFileSize(path)
+            local file = io.open(path, "rb")
+            if not file then return 0 end
+            local size = file:seek("end") or 0
+            file:close()
+            return size
+        end
+        -- ExecProcess can transport one printable argv token, without escapes.
+        -- Redirecting the wrapper subshell to "$d/guard" detaches ExecProcess pipes
+        -- (preserving U1c) and binds /proc/$!/fd/1 to "$d/guard" for owned-PID checks.
+        local componentLaunch = [=[tool=$1; base=$2; shift 2; python="$base/python/bin/python3"; [ -x "$python" ] || python="${tool%/*}/../_bundled/macos/apple-silicon/python/bin/python3"; if [ ! -x "$python" ]; then python=$(command -v python3) || exit 1; fi; umask 077; d=$(mktemp -d "${TMPDIR:-/tmp}/stemwerk-components.XXXXXXXX") || exit 1; ( STEMWERK_COMPONENT_WHEEL_USAGE="$d/wheel-usage" "$python" -I -B "$tool" "$@" > "$d/events" 2> "$d/errors"; printf "%s\n" "$?" > "$d/done" ) </dev/null > "$d/guard" 2>&1 & printf "%s\n" "$!" > "$d/pid"; printf "%s\n" "$d"]=]
+        local componentTerminateOwned = [=[pid=$1; dir=$2; [ -n "$pid" ] && [ -n "$dir" ] && [ ! -e "$dir/done" ] || exit 0; if [ -d /proc ]; then [ "$(readlink "/proc/$pid/fd/1" 2>/dev/null)" = "$dir/guard" ] || exit 0; fi; pkill -TERM -P "$pid" 2>/dev/null || true; kill -TERM "$pid" 2>/dev/null || true]=]
+
+        local registry = OptionalModels.decodeJson(readComponentText(RAW_SCRIPT_DIR .. "stemwerk_components.json"))
+        local path = RAW_SCRIPT_DIR .. "STEMwerk_Setup_Components.lua"
+        local tool = RAW_SCRIPT_DIR .. "stemwerk_component_setup.py"
+
+        -- Windows has no POSIX shell: the helper writes its own job files and REAPER
+        -- only runs its read-only actions. The external installer makes every change.
+        local windowsHost = OS == "Windows"
+        local windowsJobs = 0
+        local function jobFile(job, name)
+            if job.prefix then return job.prefix .. "." .. name end
+            return job.dir .. "/" .. name
+        end
+        -- One argument under the Windows C runtime quoting rules.
+        local function windowsArg(value)
+            value = tostring(value or "")
+            if value:find('["%z\r\n]') then return nil end
+            return '"' .. value .. (value:match("(\\*)$") or "") .. '"'
+        end
+        local function windowsPython()
+            local candidate = runtime and runtime.venvPython or ""
+            if candidate == "" or not fileExists(candidate) then return nil end
+            -- python.exe opens a console window when REAPER starts it; pythonw.exe does not.
+            local windowless = candidate:gsub("python%.exe$", "pythonw.exe")
+            if fileExists(windowless) then return windowless end
+            return candidate
+        end
+        local function launchWindows(action, helperArgs)
+            if action ~= "inspect" and action ~= "plan" then return nil end
+            local python, temp = windowsPython(), os.getenv("TEMP") or os.getenv("TMP") or ""
+            if not python or temp == "" then return nil end
+            local folder = temp .. "\\STEMwerk-components"
+            if reaper.RecursiveCreateDirectory then reaper.RecursiveCreateDirectory(folder, 0) end
+            windowsJobs = windowsJobs + 1
+            local prefix = folder .. "\\" .. string.format("%x-%x-%d", os.time(), math.random(0, 0xffffff), windowsJobs)
+            local parts = {windowsArg(python), "-I", "-B", windowsArg(tool), "--job-prefix", windowsArg(prefix)}
+            for _, value in ipairs(helperArgs) do
+                local quoted = windowsArg(value)
+                if not quoted then return nil end
+                parts[#parts + 1] = quoted
+            end
+            reaper.ExecProcess(table.concat(parts, " "), -1)
+            return prefix
+        end
+        -- The installer keeps a copy of itself; without one (for example a ReaPack
+        -- install) the download page is the way to get it.
+        local function openWindowsInstaller()
+            local localAppData = os.getenv("LOCALAPPDATA") or ""
+            local saved = localAppData ~= "" and (localAppData .. "\\STEMwerk\\installer\\STEMwerk-Setup.exe") or ""
+            local target, result = "https://github.com/flarkflarkflark/STEMwerk-reaper/releases/latest", "download"
+            if saved ~= "" and fileExists(saved) then target, result = saved, "installer" end
+            if reaper.CF_ShellExecute then
+                reaper.CF_ShellExecute(target)
+            else
+                reaper.ExecProcess('explorer.exe "' .. target .. '"', -1)
+            end
+            return result
+        end
+        if not registry or registry.schema ~= 1 or not fileExists(tool) or not fileExists(path) then
+            msgBox("STEMwerk", T("components_generic_error"), 0)
+            return
+        end
+        local okPathInput, pathInput = pcall(dofile, RAW_SCRIPT_DIR .. "STEMwerk_UI_PathInput.lua")
+        local M = dofile(path)
+        local allowedReasons = {
+            local_source_required = true, local_source_invalid = true, insufficient_space = true,
+            operation_in_progress = true, verification_failed = true, runtime_provision_failed = true,
+            backend_unverified = true, probe_timeout = true, apply_timeout = true,
+            apply_interrupted = true, helper_failed = true, wheelcache_offline_miss = true, model_download_offline = true,
+            model_asset_missing = true, model_source_unavailable = true, model_download_invalid = true,
+            model_certificate_invalid = true, ffmpeg_missing = true, macos_version_unsupported = true,
+        }
+        local function reason(code)
+            local raw = tostring(code or "")
+            local baseCode = raw:match("^([^:]+)") or raw
+            if raw == "model_load_failed" or raw == "model_integrity_failed" or raw == "model_missing"
+                or raw == "pip_check_failed" or raw == "verify_failed" or raw == "python_missing"
+                or raw == "runtime_changed" or raw == "drum_runtime_missing" then
+                return T("components_verification_failed") .. " (" .. raw .. ")"
+            end
+            if baseCode == "package_install_failed" or baseCode == "cpu_torch_install_failed"
+                or baseCode == "rocm_torch_install_failed" or baseCode == "pip_upgrade_failed"
+                or baseCode == "venv_create_failed" or baseCode == "wheelcache_sdist_unsupported" then
+                return T("components_runtime_provision_failed") .. " (" .. raw .. ")"
+            end
+            if baseCode == "wheelcache_offline_miss" then
+                return T("components_wheelcache_offline_miss")
+            end
+            if baseCode == "model_asset_missing" then
+                -- The code carries the model registry identity and the asset file (`model_asset_missing:
+                -- <model>:<file>`, the stage preflight's machine-readable reason). Only the presentation is
+                -- localized: the key value holds tokens, filled with the code's own parts. A bare code has
+                -- no parts, so the plain copy stands. The i18n platform rule picks the copy, so this mapping
+                -- and the stage preflight show the same line on the same platform: on Windows the copy names
+                -- the installer, because Repair does not exist inside REAPER there.
+                local key = I18N.platformKey("components_model_asset_missing", OS)
+                local model, file = raw:match("^[^:]+:([^:]+):(.+)$")
+                if model then
+                    return OptionalModels.text(key, { model = model, file = file })
+                end
+                return T(key)
+            end
+            return T(allowedReasons[baseCode] and ("components_" .. baseCode) or "components_generic_error")
+        end
+        local function componentNow()
+            if reaper and type(reaper.time_precise) == "function" then
+                return reaper.time_precise()
+            end
+            return os.clock()
+        end
+        local function cleanupComponentJob(job, terminate)
+            if job and job.prefix then
+                if terminate and not fileExists(jobFile(job, "done")) then
+                    local pid = tonumber(trim(readComponentText(jobFile(job, "pid")) or ""))
+                    if pid and pid > 1 then
+                        reaper.ExecProcess("taskkill /PID " .. math.floor(pid) .. " /T /F", 5000)
+                    end
+                end
+                for _, name in ipairs({"events", "errors", "done", "pid"}) do
+                    os.remove(jobFile(job, name))
+                end
+                return
+            end
+            if not job or not job.dir then return end
+            if terminate and job.pid and job.pid > 1 then
+                local killCmd = setupPosixArgvCommand(componentTerminateOwned, { tostring(job.pid), tostring(job.dir) })
+                if killCmd then setupPosixCapture(killCmd, 2000) end
+            end
+            for _, file in ipairs({"events", "errors", "done", "pid", "guard", "wheel-usage"}) do
+                os.remove(job.dir .. "/" .. file)
+            end
+            os.remove(job.dir)
+        end
+        local function componentPidAlive(pid, dir)
+            if not pid or pid <= 1 then return false end
+            if dir and fileExists(dir .. "/done") then return false end
+            if OS == "Linux" then
+                if not fileExists("/proc/" .. tostring(pid) .. "/stat") then return false end
+                if not dir then return true end
+                local checkCmd = setupPosixArgvCommand(
+                    '[ "$(readlink "/proc/$1/fd/1" 2>/dev/null)" = "$2/guard" ] && printf alive',
+                    { tostring(pid), tostring(dir) }
+                )
+                if not checkCmd then return false end
+                local rc, out = setupPosixCapture(checkCmd, 1500)
+                return rc == 0 and trim(out) == "alive"
+            end
+            local checkCmd = setupPosixArgvCommand('kill -0 "$1" 2>/dev/null && printf alive', { tostring(pid) })
+            if not checkCmd then return false end
+            local rc, out = setupPosixCapture(checkCmd, 1500)
+            return rc == 0 and trim(out) == "alive"
+        end
+        -- The result of the last check is shown at once when the window opens, while a new check runs.
+        -- It only counts while the installation it describes is unchanged.
+        local lastViewPath = runtime and runtime.runtimeState and (runtime.runtimeState .. PATH_SEP .. "component_view.json")
+        local function installationMark()
+            local sum = 5381
+            for _, name in ipairs({ "components.json", "bootstrap.env", "installer_result.env" }) do
+                local content = readComponentText(runtime.runtimeState .. PATH_SEP .. name) or ""
+                for i = 1, #content do sum = (sum * 33 + content:byte(i)) % 4294967296 end
+                sum = (sum * 33 + #content) % 4294967296
+            end
+            return string.format("STEMWERK_COMPONENT_VIEW=1 %s %08x", tostring(SETUP_VERSION), sum)
+        end
+        local function saveLastView(eventsRaw)
+            local line
+            for candidate in tostring(eventsRaw or ""):gmatch("[^\r\n]+") do
+                if candidate:find('"event": "result"', 1, true) then line = candidate end
+            end
+            local file = line and lastViewPath and io.open(lastViewPath, "wb")
+            if not file then return end
+            file:write(installationMark(), "\n", line, "\n")
+            file:close()
+        end
+        local function readLastView()
+            local mark, line = tostring(lastViewPath and readComponentText(lastViewPath) or ""):match("^([^\n]+)\n([^\n]+)\n$")
+            if not mark or mark ~= installationMark() then return nil end
+            local ok, result = pcall(function() return OptionalModels.lastResult(OptionalModels.parseLines(line .. "\n")) end)
+            return ok and type(result) == "table" and result.ok == true and result or nil
+        end
+        local function summarizeProgress(events, action, job)
+            local previous = job and job.progress
+            local summary = previous and { stage = previous.stage, component = previous.component,
+                backend = previous.backend, model = previous.model } or {}
+            for i = 1, #events do
+                local ev = events[i]
+                if ev.event == "stage" then
+                    summary.stage = ev.stage
+                    summary.component = ev.component
+                    summary.backend = ev.backend
+                    summary.model = ev.model
+                    summary.bytes, summary.total = nil, nil
+                elseif ev.event == "model" then
+                    summary.stage = summary.stage or "model_download"
+                    summary.component = ev.component or summary.component
+                    summary.model = ev.model or summary.model
+                elseif ev.event == "runtime" then
+                    summary.stage = "runtime_install"
+                    summary.bytes, summary.total = nil, nil
+                    summary.component = ev.component or summary.component
+                    summary.backend = ev.backend or summary.backend
+                elseif ev.event == "progress" then
+                    summary.bytes, summary.total = tonumber(ev.bytes), tonumber(ev.total)
+                    summary.component = ev.component or summary.component
+                    summary.model = ev.model or summary.model
+                end
+            end
+            if action == "apply" and summary.stage == "runtime_install" and runtime and runtime.runtimeState then
+                local stateName = summary.component == "drum_separation" and "components-drum.env" or "bootstrap.env"
+                local statePath = runtime.runtimeState .. PATH_SEP .. stateName
+                local record = readComponentText(statePath)
+                local fresh = not job or record ~= job.stateAtLaunch[stateName]
+                local st = fresh and parseStateFile(statePath) or {}
+                local stepCur = tonumber(st.STEP_INDEX or st.STEP_CURRENT or st.DRUMSEP_STEP_INDEX or "")
+                local stepTot = tonumber(st.STEP_TOTAL or st.DRUMSEP_STEP_TOTAL or "")
+                if stepCur and stepTot and stepCur >= 1 and stepCur <= stepTot then
+                    summary.stepCurrent = stepCur
+                    summary.stepTotal = stepTot
+                    summary.stepLabel = st.STEP_LABEL or st.DRUMSEP_STEP_LABEL
+                end
+            end
+            return next(summary) and summary or nil
+        end
+        -- A cold model cache is hashed during the check; Windows gets more room for it.
+        local PROBE_TIMEOUT_S = windowsHost and 120 or 45
+        local WINDOWS_START_TIMEOUT_S = 30
+        local DEAD_QUIET_GRACE_S = 2.0
+        local function launch(action, selected, backend, source, verifyOnly, planId, drumRuntime)
+            local cache = os.getenv("AUDIO_SEPARATOR_MODEL_DIR")
+            if not cache or cache == "" then cache = getModelCacheDir() end
+            local args = {tool, runtime.base, action, "--base", runtime.base, "--models", cache,
+                "--selected", selected, "--backend", backend or "auto", "--progress-events"}
+            -- Only an explicit DrumSep runtime choice is passed; otherwise the saved choice applies.
+            if (action == "plan" or action == "apply") and (drumRuntime == "cpu" or drumRuntime == "cuda") then
+                args[#args + 1] = "--drum-runtime"
+                args[#args + 1] = drumRuntime
+            end
+            if action == "apply" then
+                if type(planId) ~= "string" or #planId ~= 64 or not planId:match("^[0-9a-f]+$") then return nil end
+                args[#args + 1] = "--consent"
+                args[#args + 1] = "--plan-id"
+                args[#args + 1] = planId
+                if verifyOnly then args[#args + 1] = "--verify-only" end
+            end
+            if source and (action == "inspect" or action == "plan" or action == "apply") then
+                args[#args + 1] = "--local-source"
+                args[#args + 1] = source
+            end
+            local stateAtLaunch = {}
+            if action == "apply" then
+                for _, name in ipairs({"bootstrap.env", "components-drum.env"}) do
+                    stateAtLaunch[name] = readComponentText(runtime.runtimeState .. PATH_SEP .. name)
+                end
+            end
+            local dir, prefix
+            if windowsHost then
+                -- args[1] and args[2] are the POSIX wrapper's own operands.
+                prefix = launchWindows(action, {table.unpack(args, 3)})
+                if not prefix then return nil end
+            else
+                local command = setupPosixArgvCommand(componentLaunch, args)
+                if not command then return nil end
+                local rc, output = setupPosixCapture(command, 5000)
+                dir = trim(output)
+                if rc ~= 0 or not dir:match("^/[^%c]*/stemwerk%-components%.%w+$") then return nil end
+            end
+            local nowTs = componentNow()
+            return {
+                action = action,
+                stateAtLaunch = stateAtLaunch,
+                dir = dir,
+                prefix = prefix,
+                pid = dir and tonumber(trim(readComponentText(dir .. "/pid") or "")) or nil,
+                startedAt = nowTs,
+                lastActivityAt = nowTs,
+                lastAliveCheckAt = nowTs,
+                deadSince = nil,
+                lastEventsSize = 0,
+                lastLogSize = 0,
+            }
+        end
+        local function poll(job)
+            local nowTs = componentNow()
+            if not job.pid then
+                job.pid = tonumber(trim(readComponentText(jobFile(job, "pid")) or ""))
+            end
+            local done = readComponentText(jobFile(job, "done"))
+            local eventsSize = componentFileSize(jobFile(job, "events"))
+            local eventsRaw = readComponentText(jobFile(job, "events"), 65536) or ""
+            local events = OptionalModels.parseLines(eventsRaw)
+            local summary = summarizeProgress(events, job.action, job)
+            job.progress = summary
+            if job.action == "apply" then
+                local usage = readComponentText(jobFile(job, "wheel-usage")) or ""
+                local wheels = 0
+                for count in usage:gmatch("(%d+)\n") do wheels = wheels + tonumber(count) end
+                if wheels > 0 then
+                    summary = summary or {}
+                    summary.wheelReuse = wheels
+                end
+            end
+            if eventsSize ~= job.lastEventsSize then
+                job.lastEventsSize = eventsSize
+                job.lastActivityAt = nowTs
+                job.deadSince = nil
+            end
+            if job.action == "apply" and runtime and runtime.runtimeLogs then
+                local logSize = componentFileSize(runtime.runtimeLogs .. PATH_SEP .. "components.log")
+                if logSize ~= job.lastLogSize then
+                    job.lastLogSize = logSize
+                    job.lastActivityAt = nowTs
+                    job.deadSince = nil
+                end
+            end
+            if done then
+                local exitCode = tonumber(trim(done))
+                local errTail = trim(readComponentText(jobFile(job, "errors"), 4096) or "")
+                local result = OptionalModels.lastResult(events)
+                cleanupComponentJob(job, false)
+                if not result then
+                    result = {
+                        ok = false,
+                        reason = job.action == "apply" and "runtime_provision_failed" or "helper_failed",
+                        exit_code = exitCode,
+                    }
+                end
+                if not result.ok and errTail ~= "" then
+                    result.detail = errTail
+                end
+                if result.ok and job.action == "inspect" then saveLastView(eventsRaw) end
+                return result, summary, true
+            end
+            -- Bounded watchdog applies only to local read-only probes (inspect/plan).
+            -- Live apply installations (multi-GB downloads / ROCm wheel extraction) are
+            -- never killed on wall-clock duration while the owned subprocess is alive.
+            if job.action ~= "apply" and (nowTs - job.startedAt) > PROBE_TIMEOUT_S then
+                local errTail = trim(readComponentText(jobFile(job, "errors"), 4096) or "")
+                cleanupComponentJob(job, true)
+                return { ok = false, reason = "probe_timeout", detail = errTail }, nil, true
+            end
+            if job.prefix and not job.pid and (nowTs - job.startedAt) > WINDOWS_START_TIMEOUT_S then
+                cleanupComponentJob(job, false)
+                return { ok = false, reason = "helper_failed" }, nil, true
+            end
+            if job.pid and (nowTs - (job.lastAliveCheckAt or 0)) >= 1.5 then
+                job.lastAliveCheckAt = nowTs
+                -- On Windows the done file and the timeout decide; a tasklist call would stall the UI.
+                if job.prefix or componentPidAlive(job.pid, job.dir) then
+                    job.deadSince = nil
+                else
+                    local lateDone = readComponentText(jobFile(job, "done"))
+                    if not lateDone then
+                        job.deadSince = job.deadSince or nowTs
+                        if (nowTs - job.deadSince) >= DEAD_QUIET_GRACE_S then
+                            local errTail = trim(readComponentText(jobFile(job, "errors"), 4096) or "")
+                            cleanupComponentJob(job, false)
+                            local code = job.action == "apply" and "apply_interrupted" or "helper_failed"
+                            return { ok = false, reason = code, detail = errTail }, nil, true
+                        end
+                    end
+                end
+            end
+            return nil, summary, false
+        end
+        -- Component Setup itself runs on Python: its own, the one in the bundled package, or that of the system.
+        -- A new Mac may have none: /usr/bin/python3 only offers Apple's developer tools then. The macOS
+        -- installation script needs no Python and brings its own, so it installs Stem Split first there.
+        local macReady = OS == "macOS"
+        if macReady then
+            local probe = setupPosixArgvCommand([=[[ -x "$1/python/bin/python3" ] || [ -x "${2%/*}/../_bundled/macos/apple-silicon/python/bin/python3" ] && exit 0; p=$(command -v python3) || exit 1; [ "$p" != /usr/bin/python3 ] || xcode-select -p >/dev/null 2>&1]=], { runtime.base, tool })
+            macReady = probe ~= nil and (setupPosixCapture(probe, 5000)) == 0
+        end
+        M.open({
+            registry = registry,
+            version = SETUP_VERSION,
+            internalDir = RAW_SCRIPT_DIR,
+            runtimeBase = runtime and runtime.base or "",
+            modelCacheDir = getModelCacheDir(),
+            allowed = function(entry)
+                return OS == "Linux" or windowsHost or entry.required or
+                    (macReady and (MAC_ARCH == "arm64" or MAC_ARCH == "aarch64"))
+            end,
+            text = T, reason = reason, size = linuxFontSize, color = setupThemeColor,
+            brand = drawStemwerkInline, button = drawButton, defer = reaper.defer,
+            uiControls = UI_CONTROLS, setLanguageFn = setLanguage,
+            saveSettings = saveSettings, updateTheme = updateTheme,
+            language = function() return SETTINGS.language end,
+            cycleLanguage = function()
+                setLanguage(({en = "nl", nl = "de", de = "en"})[SETTINGS.language] or "en")
+            end,
+            theme = function()
+                return getThemePresetLabel()
+            end,
+            cycleTheme = function()
+                if _G.FORCE_THEME_PRESET then return end
+                local presets = {"reaper_native", table.unpack(THEME_PRESET_ORDER)}
+                local labels = {}
+                for i, id in ipairs(presets) do
+                    local p = THEME_PRESETS[id]
+                    local lbl = p and p.nameKey and T(p.nameKey) or (p and p.label) or id
+                    local humanized = p and p.nameKey and p.nameKey:gsub("_", " ") or ""
+                    if lbl == "" or lbl == (p and p.nameKey) or lbl == humanized then
+                        lbl = (p and p.label) or id
+                    end
+                    labels[i] = (normalizeThemePreset(SETTINGS.themePreset) == id and "!" or "") .. lbl
+                end
+                if gfx and type(gfx.showmenu) == "function" then
+                    gfx.x, gfx.y = gfx.mouse_x, gfx.mouse_y
+                    local chosen = gfx.showmenu(table.concat(labels, "|"))
+                    if presets[chosen] then
+                        SETTINGS.themePreset = presets[chosen]
+                        updateTheme()
+                        saveSettings()
+                    end
+                else
+                    local cur = normalizeThemePreset(SETTINGS.themePreset)
+                    local idx = 1
+                    for i, id in ipairs(presets) do
+                        if id == cur then idx = i; break end
+                    end
+                    SETTINGS.themePreset = presets[(idx % #presets) + 1]
+                    updateTheme()
+                    saveSettings()
+                end
+            end,
+            appearance = function() return T(SETTINGS.darkMode and "components_dark" or "components_light") end,
+            toggleAppearance = function()
+                SETTINGS.darkMode = not SETTINGS.darkMode
+                updateTheme()
+                saveSettings()
+            end,
+            canApply = (OS == "Linux") or macReady, launch = launch, poll = poll,
+            platformNote = OS == "macOS" and "components_mac_first_install" or nil,
+            lastView = windowsHost and readLastView or nil,
+            initialSource = (function()
+                local saved = trim(getExt and getExt("lastLocalModelSource") or "")
+                if saved ~= "" and isDirectory and isDirectory(saved) then return saved end
+                return nil
+            end)(),
+            cancelJob = function(job)
+                if job and job.action ~= "apply" then
+                    cleanupComponentJob(job, true)
+                end
+            end,
+            -- Confirmation is integrated into the Setup window (no external Yes/No box).
+            supportBundle = function() runSupportBundleAction(true) end,
+            chooseSource = function(currentPath, manualOnly)
+                local seed = (currentPath and currentPath ~= "") and currentPath or trim(getExt and getExt("lastLocalModelSource") or "")
+                if not manualOnly and okPathInput and type(pathInput) == "table" and type(pathInput.hasBrowse) == "function" and pathInput.hasBrowse() then
+                    local browsed = pathInput.browseForFolder(seed or "")
+                    if browsed and browsed ~= "" and browsed:sub(1, 1) == "/" then
+                        if setExt then setExt("lastLocalModelSource", browsed, true) end
+                        return browsed
+                    end
+                    return nil
+                end
+                if not reaper.GetUserInputs then return nil end
+                local ok, value = reaper.GetUserInputs(T("components_source"), 1, T("components_source_path"), seed or "")
+                value = ok and trim(value) or ""
+                if ok and value == "" then
+                    if setExt then setExt("lastLocalModelSource", "", true) end
+                    return ""
+                end
+                if value:sub(1, 1) == "/" then
+                    if setExt then setExt("lastLocalModelSource", value, true) end
+                    return value
+                end
+                return nil
+            end,
+            platformNeedsInstall = function()
+                if windowsHost then return windowsPython() == nil end
+                -- Models, settings or logs that stayed behind are not an installation.
+                if OS == "macOS" then return not fileExists(runtime.venvPython) end
+                return not runtimeLooksPresent(runtime)
+            end,
+            openInstaller = windowsHost and openWindowsInstaller or nil,
+            legacy = function()
+                if OS ~= "macOS" and runtimeLooksPresent(runtime) then
+                    startExistingRuntimeSetupMenu(runtime, separatorScript)
+                else
+                    startLinuxSetup(runtime, separatorScript, "repair")
+                end
+            end,
+        })
+    end
 end
 
 do
@@ -8461,7 +12023,16 @@ do
         local choices = buildSetupMenuChoices(runtime, storedState)
         refreshSetupMenuChoiceLabels({ choices = choices })
 
+        if SETUP_MENU and setupInvalidateMenu then
+            setupInvalidateMenu(SETUP_MENU)
+        end
+
         SETUP_MENU = {
+            generation      = setupNextMenuGeneration and setupNextMenuGeneration() or 1,
+            closed          = false,
+            activeToken     = nil,
+            nextToken       = 0,
+            inTick          = false,
             runtime         = runtime,
             separatorScript = separatorScript,
             modelDir        = getModelCacheDir(),
@@ -8475,7 +12046,7 @@ do
             choices = choices,
         }
         gfx.init(setupWindowTitle(setupUiLabel()), SETUP_MENU_DEFAULT_W, SETUP_MENU_DEFAULT_H, 0, 120, 80)
-        reaper.defer(existingRuntimeSetupMenuTick)
+        setupScheduleMenuTick(SETUP_MENU)
         return choices
     end
 
@@ -8532,7 +12103,22 @@ do
         return
     end
 
-    local runtime = getRuntimePaths()
+
+    local runtime = getRuntimePaths(OS == "Linux" or OS == "macOS")
+    if runtime.rejectedOverride then
+        -- Issue #137: the saved runtime location belongs to another OS. Nothing is
+        -- created, installed or re-saved. The saved value is only removed after an
+        -- explicit Yes; any other answer leaves every setting exactly as it was.
+        if msgBox("STEMwerk Setup", setupRuntimeBaseRejectionPrompt(runtime), 4) ~= 6 then return end
+        if not (reaper and reaper.DeleteExtState) then return end
+        reaper.DeleteExtState(EXT_SECTION, "runtimeBase", true)
+        runtime = getRuntimePaths(OS == "Linux" or OS == "macOS")
+        if runtime.rejectedOverride then return end
+    end
+    if runtime.directoryWritable == false then
+        setupDirectoryCreationFailed(runtime.base)
+        return
+    end
     if OS ~= "macOS" then
         setExt("runtimeBase", runtime.base)
     end
@@ -8541,33 +12127,10 @@ do
         setExt("separatorScript", separatorScript)
     end
 
-    if OS == "Windows" then
-        startExistingRuntimeSetupMenu(runtime, separatorScript)
+    if OS == "Linux" or OS == "macOS" or OS == "Windows" then
+        startModularComponentSetup(runtime, separatorScript)
         return
     end
-
-    if OS == "Linux" or OS == "macOS" then
-        if runtimeLooksPresent(runtime) then
-            startExistingRuntimeSetupMenu(runtime, separatorScript)
-            return
-        end
-
-        if msgBox("STEMwerk Setup",
-            "Run this setup once in REAPER before using STEMwerk.lua.\n\n"
-            .. "STEMwerk will prepare a runtime in:\n  " .. runtime.base .. "\n\n"
-            .. "Downloaded models will be kept in:\n  " .. getModelCacheDir() .. "\n\n"
-            .. "Continue with first-time setup?", 4) ~= 6 then
-            return
-        end
-
-        if OS == "macOS" and showSkippedMacBootstrapFinalWindow(runtime, separatorScript) then
-            return
-        end
-
-        startLinuxSetup(runtime, separatorScript, "repair")
-        return
-    end
-
     finishBootstrapAndShow(runtime, separatorScript)
 end
 

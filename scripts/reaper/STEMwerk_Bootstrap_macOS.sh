@@ -1,6 +1,13 @@
 #!/bin/sh
 set -u
 
+# Issue #137: refuse to run on a system that is provably Linux, before any
+# argument is read and before any directory, log or state file is touched.
+if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+  echo "STEMwerk: STEMwerk_Bootstrap_macOS.sh is the macOS runtime setup, but this system is Linux. Nothing was changed. Run STEMwerk Setup from REAPER; it starts the Linux setup." >&2
+  exit 64
+fi
+
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 BUNDLED_CORE_DIR="${SCRIPT_DIR}/vendor/stemwerk-core"
 BUNDLED_PAYLOAD_DIR="${SCRIPT_DIR}/_bundled/macos/apple-silicon"
@@ -12,6 +19,8 @@ PINNED_NUMBA_VERSION="0.59.1"
 PINNED_LLVMLITE_VERSION="0.42.0"
 PINNED_AUDIO_SEPARATOR_VERSION="0.23.0"
 PINNED_SAMPLERATE_VERSION="0.1.0"
+PINNED_ONNX_VERSION=""
+PINNED_ONNX_VERSION_MONTEREY_INTEL="1.20.1"
 PINNED_ONNXRUNTIME_VERSION=""
 PINNED_PYTHON_MAJOR_MINOR="3.12"
 PINNED_TORCH_VERSION=""
@@ -30,6 +39,8 @@ RUNTIME_BASE=""
 STATE_FILE=""
 LOG_FILE=""
 MODE="repair"
+OPTIONAL_MODEL_ID=""
+OPTIONAL_MODEL_CONSENT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,6 +48,8 @@ while [ $# -gt 0 ]; do
     --state-file) STATE_FILE="$2"; shift 2 ;;
     --log-file) LOG_FILE="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
+    --model) OPTIONAL_MODEL_ID="${2:-}"; if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
+    --consent) OPTIONAL_MODEL_CONSENT="${2:-}"; if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
     *) shift ;;
   esac
 done
@@ -48,6 +61,95 @@ fi
 log() {
   if [ -n "${LOG_FILE}" ]; then
     printf "%s\n" "$*" >> "$LOG_FILE"
+  fi
+}
+
+# --- install-model mode (P3b) ------------------------------------------------
+# Self-contained early exit, identical in the Linux and macOS bootstraps: runs the
+# shared model provisioner (the single owner of download + verification) for ONE
+# optional model and records its exit code. It touches no venv, no runtime state
+# and no bootstrap.env; a failed model never affects the runtime. The consent is
+# an explicit --consent argument handed over by the Setup UI after a Yes; this
+# script never invents one, and the provisioner refuses without it (exit 20).
+optional_model_status_name() {
+  case "$1" in
+    0) echo "installed" ;;
+    10) echo "already_installed" ;;
+    20) echo "declined_no_consent" ;;
+    21) echo "blocked_processing_context" ;;
+    30) echo "network_error" ;;
+    31) echo "verification_failed" ;;
+    32) echo "quarantined" ;;
+    33) echo "insufficient_space" ;;
+    34) echo "io_error" ;;
+    130) echo "interrupted" ;;
+    *) echo "error" ;;
+  esac
+}
+
+write_optional_model_state() {
+  # $1 exit code, $2 status name
+  [ -n "${STATE_FILE}" ] || return 0
+  _om_status="failed"
+  case "$1" in 0|10) _om_status="ok" ;; esac
+  {
+    echo "STATUS=${_om_status}"
+    echo "STATUS_REASON=$2"
+    echo "MODE=install-model"
+    echo "OPTIONAL_MODEL_ID=${OPTIONAL_MODEL_ID}"
+    echo "OPTIONAL_MODEL_EXIT=$1"
+    echo "OPTIONAL_MODEL_STATUS=$2"
+  } > "${STATE_FILE}"
+}
+
+run_install_model_only() {
+  # The id is written to the state file and the log: accept only the id alphabet,
+  # never echo anything else (a hand-run call could otherwise forge state lines).
+  case "${OPTIONAL_MODEL_ID}" in
+    *[!A-Za-z0-9_-]*)
+      OPTIONAL_MODEL_ID=""
+      log "Optional model install not started: invalid model id"
+      write_optional_model_state 1 "error"
+      return 1
+      ;;
+  esac
+  log "Optional model install requested: model=${OPTIONAL_MODEL_ID:-none}"
+  _om_py=""
+  if [ -n "${RUNTIME_BASE}" ] && [ -x "${RUNTIME_BASE}/.venv/bin/python" ]; then
+    _om_py="${RUNTIME_BASE}/.venv/bin/python"
+  else
+    _om_py="$(command -v python3 2>/dev/null || true)"
+  fi
+  _om_tool="${SCRIPT_DIR}/_internal/stemwerk_model_provision.py"
+  if [ -z "${OPTIONAL_MODEL_ID}" ] || [ -z "${_om_py}" ] || [ ! -f "${_om_tool}" ]; then
+    log "Optional model install not started: missing model id, Python or model tool"
+    write_optional_model_state 1 "error"
+    return 1
+  fi
+  PYTHONDONTWRITEBYTECODE=1 "${_om_py}" -I -B "${_om_tool}" install \
+    --model "${OPTIONAL_MODEL_ID}" --consent "${OPTIONAL_MODEL_CONSENT}" >> "${LOG_FILE}" 2>&1
+  _om_rc=$?
+  _om_name="$(optional_model_status_name "${_om_rc}")"
+  log "Optional model install finished: exit=${_om_rc} status=${_om_name}"
+  write_optional_model_state "${_om_rc}" "${_om_name}"
+  case "${_om_rc}" in 0|10) return 0 ;; esac
+  return 1
+}
+
+if [ "${MODE}" = "install-model" ]; then
+  if [ "$(uname -m)" != "arm64" ]; then
+    exit 64
+  fi
+  run_install_model_only
+  exit $?
+fi
+# --- end install-model mode ----------------------------------------------------
+
+select_macos_onnx_version() {
+  _onnx_arch="${1:-}"
+  _onnx_macos_major="${2:-}"
+  if [ "${_onnx_arch}" = "x86_64" ] && [ "${_onnx_macos_major}" = "12" ]; then
+    printf "%s\n" "${PINNED_ONNX_VERSION_MONTEREY_INTEL}"
   fi
 }
 
@@ -293,6 +395,10 @@ ensure_core_model_cache() {
     log "core_model_prefetch_blocked=${CORE_MODEL_PREFETCH_REASON}"
     return 2
   fi
+  # Hundreds of MB follow; the screen would keep naming the step before it.
+  if [ -n "${STEP_INDEX:-}" ] && command -v set_progress >/dev/null 2>&1; then
+    set_progress "${STEP_INDEX}" "${STEP_TOTAL}" "Downloading models"
+  fi
   _prefetch_path="${PATH:-}"
   _prefetch_ffmpeg_path="${FFMPEG:-}"
   if [ -n "${_prefetch_ffmpeg_path}" ] && [ -x "${_prefetch_ffmpeg_path}" ]; then
@@ -515,6 +621,10 @@ imports = {
     "torchaudio": "torchaudio",
     "samplerate": "samplerate",
 }
+expected_onnx = "${PINNED_ONNX_VERSION}"
+if expected_onnx:
+    expected["onnx"] = expected_onnx
+    imports["onnx"] = "onnx"
 
 def core(value):
     return str(value).split("+", 1)[0]
@@ -549,9 +659,12 @@ for distribution, wanted in expected.items():
     if core(observed.get(distribution, "missing")) != wanted:
         mismatch.append(distribution + ":" + observed.get(distribution, "missing"))
 
+summary_names = ["python", "architecture", "audio-separator", "numpy", "numba", "llvmlite", "torch", "torchaudio", "samplerate"]
+if expected_onnx:
+    summary_names.append("onnx")
 summary = ";".join(
     key + "=" + str(observed.get(key, "missing")).replace("\n", " ")
-    for key in ("python", "architecture", "audio-separator", "numpy", "numba", "llvmlite", "torch", "torchaudio", "samplerate")
+    for key in summary_names
 )
 if broken:
     print("broken|" + summary + ";errors=" + ",".join(item.replace("\n", " ") for item in broken))
@@ -984,6 +1097,7 @@ expected_torch = "${PINNED_TORCH_VERSION}"
 expected_torchvision = "${PINNED_TORCHVISION_VERSION}"
 expected_torchaudio = "${PINNED_TORCHAUDIO_VERSION}"
 expected_audio_separator = "${PINNED_AUDIO_SEPARATOR_VERSION}"
+expected_onnx = "${PINNED_ONNX_VERSION}"
 expected_onnxruntime = "${PINNED_ONNXRUNTIME_VERSION}"
 expected_profile = "${PINNED_TORCH_STACK_LABEL}"
 mac_arch = "${MAC_ARCH}"
@@ -1036,6 +1150,9 @@ try:
     _, torchvision_ver = import_module_version("torchvision")
     _, torchaudio_ver = import_module_version("torchaudio")
     audio_separator_ver = distribution_version("audio-separator")
+    onnx_ver = ""
+    if expected_onnx:
+        _, onnx_ver = import_module_version("onnx")
     _, onnxruntime_ver = import_module_version("onnxruntime")
 
     mps_backend = getattr(getattr(torch_mod, "backends", None), "mps", None) if torch_mod is not None else None
@@ -1063,10 +1180,12 @@ try:
         add_failure("torchaudio", expected_torchaudio, torchaudio_ver or "missing")
     if core(audio_separator_ver) != expected_audio_separator:
         add_failure("audio-separator", expected_audio_separator, audio_separator_ver or "missing")
+    if expected_onnx and core(onnx_ver) != expected_onnx:
+        add_failure("onnx", expected_onnx, onnx_ver or "missing")
     if core(onnxruntime_ver) != expected_onnxruntime:
         add_failure("onnxruntime", expected_onnxruntime, onnxruntime_ver or "missing")
 
-    ordered_names = (
+    ordered_names = [
         "mac_arch",
         "numpy",
         "numba",
@@ -1075,10 +1194,10 @@ try:
         "torchvision",
         "torchaudio",
         "audio-separator",
-        "onnxruntime",
-        "mps_built",
-        "mps_available",
-    )
+    ]
+    if expected_onnx:
+        ordered_names.append("onnx")
+    ordered_names.extend(("onnxruntime", "mps_built", "mps_available"))
     summary = "; ".join(f"{name}={details.get(name, 'missing')}" for name in ordered_names)
     if failures:
         print("bad|profile=" + expected_profile + "; failures=" + "; ".join(failures) + "; " + summary)
@@ -1122,7 +1241,7 @@ log_final_dependency_versions() {
   "${_venv_py}" - <<'PY' >> "${LOG_FILE}" 2>&1 || true
 from importlib.metadata import PackageNotFoundError, version
 
-for name in ("torch", "torchvision", "torchaudio", "audio-separator", "onnxruntime", "samplerate"):
+for name in ("torch", "torchvision", "torchaudio", "audio-separator", "onnx", "onnxruntime", "samplerate"):
     try:
         print(f"{name}={version(name)}")
     except PackageNotFoundError:
@@ -1451,6 +1570,12 @@ log "Selected torch stack versions: torch==${PINNED_TORCH_VERSION} torchvision==
 # laatste cp312 x86_64-mac-wheel = 1.23.2. audio-separator 0.23.0 eist onnxruntime>=1.17.
 MACOS_VERSION_MAJOR="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)"
 case "${MACOS_VERSION_MAJOR}" in ''|*[!0-9]*) MACOS_VERSION_MAJOR="0" ;; esac
+PINNED_ONNX_VERSION="$(select_macos_onnx_version "${MAC_ARCH}" "${MACOS_VERSION_MAJOR}")"
+if [ -n "${PINNED_ONNX_VERSION}" ]; then
+  log "Selected ONNX pin: onnx==${PINNED_ONNX_VERSION} (macOS major ${MACOS_VERSION_MAJOR}, arch ${MAC_ARCH})"
+else
+  log "Selected ONNX policy: audio-separator resolver default (macOS major ${MACOS_VERSION_MAJOR}, arch ${MAC_ARCH})"
+fi
 MACOS_MIN_SUPPORTED="12"
 if [ "${MAC_ARCH}" = "x86_64" ]; then
   MACOS_MIN_SUPPORTED="11"
@@ -1739,12 +1864,18 @@ numba==${PINNED_NUMBA_VERSION}
 samplerate==${PINNED_SAMPLERATE_VERSION}
 audio-separator==${PINNED_AUDIO_SEPARATOR_VERSION}
 onnxruntime==${PINNED_ONNXRUNTIME_VERSION}"
+  _pf_onnx_binary_option=""
+  if [ -n "${PINNED_ONNX_VERSION}" ]; then
+    _pf_plan="${_pf_plan}
+onnx==${PINNED_ONNX_VERSION}"
+    _pf_onnx_binary_option="--only-binary=onnx"
+  fi
   _pf_req="$(mktemp "${TMPDIR:-/tmp}/stemwerk-macos-preflight-req.XXXXXX")" || return 1
   printf "%s\n" ${_pf_plan} > "${_pf_req}"
   if [ -n "${BUNDLED_WHEELS_DIR:-}" ] && [ -d "${BUNDLED_WHEELS_DIR}" ]; then
     log "Preflight: offline contract check of bundled wheelhouse via ${_pf_py} (pip install --dry-run --no-index)"
     "${_pf_py}" -m pip install --dry-run --no-index --find-links "${BUNDLED_WHEELS_DIR}" \
-      -c "${MACOS_CONSTRAINTS_FILE}" -r "${_pf_req}" >> "${LOG_FILE}" 2>&1
+      ${_pf_onnx_binary_option} -c "${MACOS_CONSTRAINTS_FILE}" -r "${_pf_req}" >> "${LOG_FILE}" 2>&1
     _pf_rc=$?
     if [ "${_pf_rc}" -ne 0 ]; then
       # Bundled wheelhouse kan het plan niet offline resolven → val terug op het online-pad
@@ -1753,9 +1884,10 @@ onnxruntime==${PINNED_ONNXRUNTIME_VERSION}"
       BUNDLED_WHEELS_DIR=""
       if [ -n "${MANAGED_WHEELS_DIR:-}" ] && [ -d "${MANAGED_WHEELS_DIR}" ]; then
         "${_pf_py}" -m pip install --dry-run --find-links "${MANAGED_WHEELS_DIR}" \
-          -c "${MACOS_CONSTRAINTS_FILE}" -r "${_pf_req}" >> "${LOG_FILE}" 2>&1
+          ${_pf_onnx_binary_option} -c "${MACOS_CONSTRAINTS_FILE}" -r "${_pf_req}" >> "${LOG_FILE}" 2>&1
       else
-        "${_pf_py}" -m pip install --dry-run -c "${MACOS_CONSTRAINTS_FILE}" -r "${_pf_req}" >> "${LOG_FILE}" 2>&1
+        "${_pf_py}" -m pip install --dry-run ${_pf_onnx_binary_option} \
+          -c "${MACOS_CONSTRAINTS_FILE}" -r "${_pf_req}" >> "${LOG_FILE}" 2>&1
       fi
       _pf_rc=$?
       if [ "${_pf_rc}" -eq 0 ]; then
@@ -1766,11 +1898,12 @@ onnxruntime==${PINNED_ONNXRUNTIME_VERSION}"
   elif [ -n "${MANAGED_WHEELS_DIR:-}" ] && [ -d "${MANAGED_WHEELS_DIR}" ]; then
     log "Preflight: online contract check with managed wheelhouse overlay via ${_pf_py} (pip install --dry-run)"
     "${_pf_py}" -m pip install --dry-run --find-links "${MANAGED_WHEELS_DIR}" \
-      -c "${MACOS_CONSTRAINTS_FILE}" -r "${_pf_req}" >> "${LOG_FILE}" 2>&1
+      ${_pf_onnx_binary_option} -c "${MACOS_CONSTRAINTS_FILE}" -r "${_pf_req}" >> "${LOG_FILE}" 2>&1
     _pf_rc=$?
   else
     log "Preflight: online contract check via ${_pf_py} (pip install --dry-run)"
-    "${_pf_py}" -m pip install --dry-run -c "${MACOS_CONSTRAINTS_FILE}" -r "${_pf_req}" >> "${LOG_FILE}" 2>&1
+    "${_pf_py}" -m pip install --dry-run ${_pf_onnx_binary_option} \
+      -c "${MACOS_CONSTRAINTS_FILE}" -r "${_pf_req}" >> "${LOG_FILE}" 2>&1
     _pf_rc=$?
   fi
   rm -f "${_pf_req}" >/dev/null 2>&1 || true
@@ -2009,19 +2142,46 @@ else
       "llvmlite==${PINNED_LLVMLITE_VERSION}" "numba==${PINNED_NUMBA_VERSION}" >> "${LOG_FILE}" 2>&1 || \
       log "WARN: numba/llvmlite wheel install failed; continuing with audio-separator install"
 
+    _audio_install_required="no"
     if ! "${VENV_PY}" -m pip show audio-separator >/dev/null 2>&1; then
+      _audio_install_required="yes"
+    fi
+    _onnx_package_observed=""
+    if [ -n "${PINNED_ONNX_VERSION}" ]; then
+      _onnx_package_observed="$("${VENV_PY}" -c 'from importlib.metadata import version; print(version("onnx"))' 2>/dev/null || true)"
+      if [ "${_onnx_package_observed}" != "${PINNED_ONNX_VERSION}" ]; then
+        _audio_install_required="yes"
+      fi
+    fi
+
+    if [ "${_audio_install_required}" = "yes" ]; then
         _audio_tmp_log="${RUNTIME_BASE}/logs/audio_separator_install.log"
         : > "${_audio_tmp_log}" || true
         if [ -f "${MACOS_CONSTRAINTS_FILE}" ]; then
           log "Installing ${PACKAGE} with macOS constraints from ${MACOS_CONSTRAINTS_FILE}"
-          install_with_optional_bundled_wheels "${VENV_PY}" -c "${MACOS_CONSTRAINTS_FILE}" "${PACKAGE}" >> "${_audio_tmp_log}" 2>&1
+          if [ -n "${PINNED_ONNX_VERSION}" ]; then
+            log "Requiring binary ONNX wheel: onnx==${PINNED_ONNX_VERSION} (observed: ${_onnx_package_observed:-missing})"
+            install_with_optional_bundled_wheels "${VENV_PY}" --only-binary=onnx \
+              -c "${MACOS_CONSTRAINTS_FILE}" "${PACKAGE}" "onnx==${PINNED_ONNX_VERSION}" >> "${_audio_tmp_log}" 2>&1
+          else
+            install_with_optional_bundled_wheels "${VENV_PY}" -c "${MACOS_CONSTRAINTS_FILE}" "${PACKAGE}" >> "${_audio_tmp_log}" 2>&1
+          fi
         else
-          install_with_optional_bundled_wheels "${VENV_PY}" "${PACKAGE}" >> "${_audio_tmp_log}" 2>&1
+          if [ -n "${PINNED_ONNX_VERSION}" ]; then
+            log "Requiring binary ONNX wheel: onnx==${PINNED_ONNX_VERSION} (observed: ${_onnx_package_observed:-missing})"
+            install_with_optional_bundled_wheels "${VENV_PY}" --only-binary=onnx \
+              "${PACKAGE}" "onnx==${PINNED_ONNX_VERSION}" >> "${_audio_tmp_log}" 2>&1
+          else
+            install_with_optional_bundled_wheels "${VENV_PY}" "${PACKAGE}" >> "${_audio_tmp_log}" 2>&1
+          fi
         fi
         _audio_rc=$?
         cat "${_audio_tmp_log}" >> "${LOG_FILE}" 2>/dev/null || true
         if [ "${_audio_rc}" -ne 0 ]; then
-          if grep -Eiq "No matching distribution found for torch|no matching distributions available for your environment.*torch|depends on torch" "${_audio_tmp_log}" 2>/dev/null; then
+          if [ -n "${PINNED_ONNX_VERSION}" ] && grep -Eiq "No matching distribution found for onnx|Could not find a version that satisfies the requirement onnx" "${_audio_tmp_log}" 2>/dev/null; then
+            log "audio-separator install failed: compatible binary ONNX wheel unavailable for Intel macOS Monterey"
+            set_status "deps_failed" "onnx_binary_wheel_unavailable_macos12_intel"
+          elif grep -Eiq "No matching distribution found for torch|no matching distributions available for your environment.*torch|depends on torch" "${_audio_tmp_log}" 2>/dev/null; then
             if [ "$(uname -m)" = "x86_64" ]; then
               log "audio-separator install failed: PyTorch wheels unavailable for this Intel macOS/Python combination"
               set_status "deps_failed" "audio_separator_torch_unavailable_macos_intel"
@@ -2118,7 +2278,7 @@ log "MACOS_FFMPEG_VALIDATED=${FFMPEG_VALIDATED}"
 log "MACOS_FFMPEG_VALIDATION_REASON=${FFMPEG_VALIDATION_REASON}"
 
 if [ "${MAC_ARCH}" != "x86_64" ]; then
-  set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"
+  set_progress "5" "${STEP_TOTAL}" "Preparing Kit Split runtime"
 fi
 
 if [ -n "${VENV_PY}" ] && [ -x "${VENV_PY}" ]; then

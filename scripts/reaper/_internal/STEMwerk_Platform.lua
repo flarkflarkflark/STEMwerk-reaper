@@ -50,9 +50,23 @@ function M.quote(arg)
     if arg == nil then arg = "" end
     arg = tostring(arg)
     if M.isWindows() then
-        -- Always wrap in double quotes, double internal quotes
-        local quoted = arg:gsub('"', '""')
-        return '"' .. quoted .. '"'
+        if arg:find("%z") or arg:find("[\r\n]") then return nil end
+        local out = { '"' }
+        local slashes = 0
+        for i = 1, #arg do
+            local c = arg:sub(i, i)
+            if c == "\\" then
+                slashes = slashes + 1
+            elseif c == '"' then
+                out[#out + 1] = string.rep("\\", slashes * 2 + 1) .. '"'
+                slashes = 0
+            else
+                out[#out + 1] = string.rep("\\", slashes) .. c
+                slashes = 0
+            end
+        end
+        out[#out + 1] = string.rep("\\", slashes * 2) .. '"'
+        return table.concat(out)
     else
         -- Always wrap in single quotes, escape internal single quotes
         if arg == "" then return "''" end
@@ -85,9 +99,23 @@ function M.spawn(opts)
         if type(opts.cmd) ~= "string" or opts.cmd == "" then return end
         if opts.mode ~= "fire-and-forget" and opts.mode ~= "capture" then return end
         local args = opts.args or {}
-        local quoted = {M.quote(opts.cmd)}
+        if type(args) ~= "table" then
+            result.stderr = "invalid process arguments"
+            return
+        end
+        local quotedCmd = M.quote(opts.cmd)
+        if not quotedCmd then
+            result.stderr = "invalid process executable"
+            return
+        end
+        local quoted = {quotedCmd}
         for i = 1, #args do
-            quoted[#quoted + 1] = M.quote(args[i])
+            local quotedArg = M.quote(args[i])
+            if not quotedArg then
+                result.stderr = "invalid process argument at index " .. tostring(i)
+                return
+            end
+            quoted[#quoted + 1] = quotedArg
         end
         local fullCmd = table.concat(quoted, " ")
         if type(opts.onLog) == "function" then
@@ -102,14 +130,27 @@ function M.spawn(opts)
                 result.stdout = nil
             end
         elseif opts.mode == "capture" then
-            local handle = io.popen(fullCmd, "r")
-            if handle then
-                local out = handle:read("*a") or ""
-                handle:close()
-                result.ok = true
-                result.mechanism = "io.popen"
-                result.exitCode = 0
-                result.stdout = out
+            if platform == "windows" then
+                if reaper and reaper.ExecProcess then
+                    local raw = reaper.ExecProcess(fullCmd, 8000)
+                    if type(raw) == "string" then
+                        local firstLine, rest = raw:match("^([^\r\n]*)\r?\n?(.*)$")
+                        result.exitCode = tonumber(firstLine)
+                        result.ok = result.exitCode ~= nil
+                        result.mechanism = result.ok and "ExecProcess" or "none"
+                        result.stdout = result.ok and (rest or "") or raw
+                    end
+                end
+            else
+                local handle = io.popen(fullCmd, "r")
+                if handle then
+                    local out = handle:read("*a") or ""
+                    handle:close()
+                    result.ok = true
+                    result.mechanism = "io.popen"
+                    result.exitCode = 0
+                    result.stdout = out
+                end
             end
         end
         if type(opts.onLog) == "function" then

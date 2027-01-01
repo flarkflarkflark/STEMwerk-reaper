@@ -1,0 +1,931 @@
+{
+  "source": "LI-02B 20261210T070757",
+  "runtime": ".venv",
+  "marker_environment": {
+    "sys_platform": "linux",
+    "platform_machine": "x86_64",
+    "python_version": "3.12"
+  },
+  "distributions": [
+    {
+      "name": "absl-py",
+      "version": "2.5.1",
+      "requires": []
+    },
+    {
+      "name": "audio-separator",
+      "version": "0.23.0",
+      "requires": [
+        "beartype (>=0.18.5,<0.19.0)",
+        "diffq (>=0.2)",
+        "einops (>=0.7)",
+        "julius (>=0.2)",
+        "librosa (>=0.10)",
+        "ml_collections",
+        "numpy (>=1.23,<2)",
+        "onnx (>=1.14)",
+        "onnx2torch (>=1.5)",
+        "onnxruntime (>=1.17) ; extra == \"cpu\"",
+        "onnxruntime-gpu (>=1.17) ; extra == \"gpu\"",
+        "pydub (>=0.25)",
+        "pyyaml",
+        "requests (>=2)",
+        "resampy (>=0.4)",
+        "rotary-embedding-torch (>=0.6.1,<0.7.0)",
+        "samplerate (==0.1.0)",
+        "scipy (>=1.13.0,<2.0.0)",
+        "six (>=1.16)",
+        "torch",
+        "tqdm"
+      ]
+    },
+    {
+      "name": "audioread",
+      "version": "3.1.0",
+      "requires": [
+        "pygobject (>=3.54.2,<4.0.0) ; extra == \"gi\"",
+        "pymad[mad] (>=0.11.3,<0.12.0) ; extra == \"mad\"",
+        "pytest (>=8.4.2) ; extra == \"test\"",
+        "pytest-cov (>=7.0.0) ; extra == \"test\"",
+        "standard-aifc ; python_version >= \"3.13\"",
+        "standard-sunau ; python_version >= \"3.13\""
+      ]
+    },
+    {
+      "name": "beartype",
+      "version": "0.18.5",
+      "requires": [
+        "typing-extensions >=3.10.0.0 ; extra == 'all'",
+        "coverage >=5.5 ; extra == 'dev'",
+        "equinox ; extra == 'dev'",
+        "pandera ; extra == 'dev'",
+        "typing-extensions >=3.10.0.0 ; extra == 'dev'",
+        "pytest >=4.0.0 ; extra == 'dev'",
+        "tox >=3.20.1 ; extra == 'dev'",
+        "sphinx <6.0.0,>=4.2.0 ; extra == 'dev'",
+        "pydata-sphinx-theme <=0.7.2 ; extra == 'dev'",
+        "autoapi >=0.9.0 ; extra == 'dev'",
+        "sphinxext-opengraph >=0.7.5 ; extra == 'dev'",
+        "mypy >=0.800 ; (platform_python_implementation != \"PyPy\") and extra == 'dev'",
+        "sphinx ; (python_version >= \"3.8.0\") and extra == 'dev'",
+        "numpy ; (sys_platform != \"darwin\" and platform_python_implementation != \"PyPy\") and extra == 'dev'",
+        "sphinx <6.0.0,>=4.2.0 ; extra == 'doc-rtd'",
+        "pydata-sphinx-theme <=0.7.2 ; extra == 'doc-rtd'",
+        "autoapi >=0.9.0 ; extra == 'doc-rtd'",
+        "sphinxext-opengraph >=0.7.5 ; extra == 'doc-rtd'",
+        "equinox ; extra == 'test-tox'",
+        "pandera ; extra == 'test-tox'",
+        "typing-extensions >=3.10.0.0 ; extra == 'test-tox'",
+        "pytest >=4.0.0 ; extra == 'test-tox'",
+        "coverage >=5.5 ; extra == 'test-tox-coverage'",
+        "mypy >=0.800 ; (platform_python_implementation != \"PyPy\") and extra == 'test-tox'",
+        "sphinx ; (python_version >= \"3.8.0\") and extra == 'test-tox'",
+        "numpy ; (sys_platform != \"darwin\" and platform_python_implementation != \"PyPy\") and extra == 'test-tox'"
+      ]
+    },
+    {
+      "name": "certifi",
+      "version": "2026.11.20",
+      "requires": []
+    },
+    {
+      "name": "cffi",
+      "version": "2.1.1",
+      "requires": [
+        "pycparser; implementation_name != \"PyPy\""
+      ]
+    },
+    {
+      "name": "charset-normalizer",
+      "version": "3.5.3",
+      "requires": []
+    },
+    {
+      "name": "cloudpickle",
+      "version": "3.1.3",
+      "requires": []
+    },
+    {
+      "name": "Cython",
+      "version": "3.3.2",
+      "requires": []
+    },
+    {
+      "name": "decorator",
+      "version": "5.3.2",
+      "requires": []
+    },
+    {
+      "name": "diffq",
+      "version": "0.2.4",
+      "requires": [
+        "Cython",
+        "numpy",
+        "torch",
+        "coverage; extra == \"dev\"",
+        "flake8; extra == \"dev\"",
+        "pdoc3; extra == \"dev\"",
+        "torchvision; extra == \"dev\""
+      ]
+    },
+    {
+      "name": "einops",
+      "version": "0.8.2",
+      "requires": []
+    },
+    {
+      "name": "filelock",
+      "version": "4.2.4",
+      "requires": []
+    },
+    {
+      "name": "flatbuffers",
+      "version": "25.12.19",
+      "requires": []
+    },
+    {
+      "name": "fsspec",
+      "version": "2026.9.0",
+      "requires": [
+        "adlfs; extra == 'abfs'",
+        "adlfs; extra == 'adl'",
+        "pyarrow>=1; extra == 'arrow'",
+        "dask; extra == 'dask'",
+        "distributed; extra == 'dask'",
+        "pre-commit; extra == 'dev'",
+        "ruff>=0.5; extra == 'dev'",
+        "numpydoc; extra == 'doc'",
+        "sphinx; extra == 'doc'",
+        "sphinx-design; extra == 'doc'",
+        "sphinx-rtd-theme; extra == 'doc'",
+        "yarl; extra == 'doc'",
+        "dropbox; extra == 'dropbox'",
+        "dropboxdrivefs; extra == 'dropbox'",
+        "requests; extra == 'dropbox'",
+        "adlfs; extra == 'full'",
+        "aiohttp!=4.0.0a0,!=4.0.0a1; extra == 'full'",
+        "dask; extra == 'full'",
+        "distributed; extra == 'full'",
+        "dropbox; extra == 'full'",
+        "dropboxdrivefs; extra == 'full'",
+        "fusepy; extra == 'full'",
+        "gcsfs>=2026.4.0; extra == 'full'",
+        "libarchive-c; extra == 'full'",
+        "ocifs; extra == 'full'",
+        "panel; extra == 'full'",
+        "paramiko; extra == 'full'",
+        "pyarrow>=1; extra == 'full'",
+        "pygit2; extra == 'full'",
+        "requests; extra == 'full'",
+        "s3fs>=2026.6.0; extra == 'full'",
+        "smbprotocol; extra == 'full'",
+        "tqdm; extra == 'full'",
+        "fusepy; extra == 'fuse'",
+        "gcsfs>=2026.4.0; extra == 'gcs'",
+        "pygit2; extra == 'git'",
+        "requests; extra == 'github'",
+        "gcsfs>=2026.4.0; extra == 'gs'",
+        "panel; extra == 'gui'",
+        "pyarrow>=1; extra == 'hdfs'",
+        "aiohttp!=4.0.0a0,!=4.0.0a1; extra == 'http'",
+        "libarchive-c; extra == 'libarchive'",
+        "ocifs; extra == 'oci'",
+        "s3fs>=2026.6.0; extra == 's3'",
+        "paramiko; extra == 'sftp'",
+        "smbprotocol; extra == 'smb'",
+        "paramiko; extra == 'ssh'",
+        "aiohttp!=4.0.0a0,!=4.0.0a1; extra == 'test'",
+        "numpy; extra == 'test'",
+        "pytest; extra == 'test'",
+        "pytest-asyncio!=0.22.0; extra == 'test'",
+        "pytest-benchmark; extra == 'test'",
+        "pytest-cov; extra == 'test'",
+        "pytest-mock; extra == 'test'",
+        "pytest-recording; extra == 'test'",
+        "pytest-rerunfailures; extra == 'test'",
+        "requests; extra == 'test'",
+        "aiobotocore<3.0.0,>=2.5.4; extra == 'test-downstream'",
+        "dask[dataframe,test]; extra == 'test-downstream'",
+        "moto[server]<5,>4; extra == 'test-downstream'",
+        "pytest-timeout; extra == 'test-downstream'",
+        "xarray; extra == 'test-downstream'",
+        "zarr; extra == 'test-downstream'",
+        "adlfs; extra == 'test-full'",
+        "aiohttp!=4.0.0a0,!=4.0.0a1; extra == 'test-full'",
+        "backports-zstd; (python_version < '3.14') and extra == 'test-full'",
+        "cloudpickle; extra == 'test-full'",
+        "dask; extra == 'test-full'",
+        "distributed; extra == 'test-full'",
+        "dropbox; extra == 'test-full'",
+        "dropboxdrivefs; extra == 'test-full'",
+        "fastparquet; extra == 'test-full'",
+        "fusepy; extra == 'test-full'",
+        "gcsfs>=2026.4.0; extra == 'test-full'",
+        "jinja2; extra == 'test-full'",
+        "kerchunk; extra == 'test-full'",
+        "libarchive-c; extra == 'test-full'",
+        "lz4; extra == 'test-full'",
+        "notebook; extra == 'test-full'",
+        "numpy; extra == 'test-full'",
+        "ocifs; extra == 'test-full'",
+        "pandas<3.0.0; extra == 'test-full'",
+        "panel; extra == 'test-full'",
+        "paramiko; extra == 'test-full'",
+        "pyarrow>=1; extra == 'test-full'",
+        "pyftpdlib; extra == 'test-full'",
+        "pygit2; extra == 'test-full'",
+        "pytest; extra == 'test-full'",
+        "pytest-asyncio!=0.22.0; extra == 'test-full'",
+        "pytest-benchmark; extra == 'test-full'",
+        "pytest-cov; extra == 'test-full'",
+        "pytest-mock; extra == 'test-full'",
+        "pytest-recording; extra == 'test-full'",
+        "pytest-rerunfailures; extra == 'test-full'",
+        "python-snappy; extra == 'test-full'",
+        "requests; extra == 'test-full'",
+        "s3fs>=2026.6.0; extra == 'test-full'",
+        "smbprotocol; extra == 'test-full'",
+        "tqdm; extra == 'test-full'",
+        "urllib3; extra == 'test-full'",
+        "zarr<3.2.0; extra == 'test-full'",
+        "zstandard; (python_version < '3.14') and extra == 'test-full'",
+        "tqdm; extra == 'tqdm'"
+      ]
+    },
+    {
+      "name": "idna",
+      "version": "3.20",
+      "requires": [
+        "ruff >= 0.16.0 ; extra == \"all\"",
+        "mypy >= 1.11.2 ; extra == \"all\"",
+        "ty >= 0.0.37 ; extra == \"all\"",
+        "pytest >= 8.3.2 ; extra == \"all\"",
+        "hypothesis >= 6.141.1 ; extra == \"all\"",
+        "coverage >= 7.10.0 ; extra == \"all\""
+      ]
+    },
+    {
+      "name": "Jinja2",
+      "version": "3.1.6",
+      "requires": [
+        "MarkupSafe>=2.0",
+        "Babel>=2.7 ; extra == \"i18n\""
+      ]
+    },
+    {
+      "name": "joblib",
+      "version": "1.6.0",
+      "requires": [
+        "cloudpickle>=3.0",
+        "distributed; extra == \"test\"",
+        "lz4; extra == \"test\"",
+        "numpy; extra == \"test\"",
+        "memory_profiler; extra == \"test\"",
+        "pytest; extra == \"test\"",
+        "pytest-asyncio; extra == \"test\"",
+        "pytest-cov; extra == \"test\"",
+        "pytest-run-parallel; extra == \"test\"",
+        "pytest-timeout; extra == \"test\"",
+        "threadpoolctl; extra == \"test\"",
+        "distributed; extra == \"docs\"",
+        "lz4; extra == \"docs\"",
+        "numpy; extra == \"docs\"",
+        "numpydoc; extra == \"docs\"",
+        "matplotlib; extra == \"docs\"",
+        "pandas; extra == \"docs\"",
+        "psutil; extra == \"docs\"",
+        "sphinx; extra == \"docs\"",
+        "pydata-sphinx-theme; extra == \"docs\"",
+        "sphinx-gallery; extra == \"docs\"",
+        "sphinx-copybutton; extra == \"docs\"",
+        "sphinx-design; extra == \"docs\"",
+        "tqdm; extra == \"docs\""
+      ]
+    },
+    {
+      "name": "julius",
+      "version": "0.2.8",
+      "requires": [
+        "torch>=1.13.0",
+        "coverage>=7.0; extra == 'dev'",
+        "flake8>=5.0; extra == 'dev'",
+        "mypy>=1.0; extra == 'dev'",
+        "numpy>=1.21; extra == 'dev'",
+        "onnx>=1.13; extra == 'dev'",
+        "onnxruntime<1.20,>=1.16; (python_version < '3.10') and extra == 'dev'",
+        "onnxruntime>=1.16; (python_version >= '3.10') and extra == 'dev'",
+        "pdoc3>=0.10; extra == 'dev'",
+        "resampy==0.4.3; extra == 'dev'"
+      ]
+    },
+    {
+      "name": "lazy-loader",
+      "version": "0.6",
+      "requires": [
+        "packaging",
+        "pytest>=8.0; extra == \"test\"",
+        "pytest-cov>=5.0; extra == \"test\"",
+        "coverage[toml]>=7.2; extra == \"test\"",
+        "pre-commit==4.3.0; extra == \"lint\"",
+        "changelist==0.5; extra == \"dev\"",
+        "spin==0.15; extra == \"dev\""
+      ]
+    },
+    {
+      "name": "librosa",
+      "version": "0.11.0",
+      "requires": [
+        "audioread>=2.1.9",
+        "numba>=0.51.0",
+        "numpy>=1.22.3",
+        "scipy>=1.6.0",
+        "scikit-learn>=1.1.0",
+        "joblib>=1.0",
+        "decorator>=4.3.0",
+        "soundfile>=0.12.1",
+        "pooch>=1.1",
+        "soxr>=0.3.2",
+        "typing_extensions>=4.1.1",
+        "lazy_loader>=0.1",
+        "msgpack>=1.0",
+        "standard-aifc; python_version >= \"3.13\"",
+        "standard-sunau; python_version >= \"3.13\"",
+        "numpydoc; extra == \"docs\"",
+        "sphinx!=1.3.1; extra == \"docs\"",
+        "sphinx_rtd_theme>=1.2.0; extra == \"docs\"",
+        "numba>=0.51; extra == \"docs\"",
+        "matplotlib>=3.5.0; extra == \"docs\"",
+        "sphinx-multiversion>=0.2.3; extra == \"docs\"",
+        "sphinx-gallery>=0.7; extra == \"docs\"",
+        "mir_eval>=0.5; extra == \"docs\"",
+        "ipython>=7.0; extra == \"docs\"",
+        "sphinxcontrib-svg2pdfconverter; extra == \"docs\"",
+        "sphinxcontrib-googleanalytics>=0.4; extra == \"docs\"",
+        "presets; extra == \"docs\"",
+        "sphinx-copybutton>=0.5.2; extra == \"docs\"",
+        "matplotlib>=3.5.0; extra == \"tests\"",
+        "packaging>=20.0; extra == \"tests\"",
+        "pytest-mpl; extra == \"tests\"",
+        "pytest-cov; extra == \"tests\"",
+        "pytest; extra == \"tests\"",
+        "samplerate; extra == \"tests\"",
+        "resampy>=0.2.2; extra == \"tests\"",
+        "types-decorator; extra == \"tests\"",
+        "matplotlib>=3.5.0; extra == \"display\""
+      ]
+    },
+    {
+      "name": "llvmlite",
+      "version": "0.42.0",
+      "requires": []
+    },
+    {
+      "name": "MarkupSafe",
+      "version": "3.0.3",
+      "requires": []
+    },
+    {
+      "name": "ml_collections",
+      "version": "1.1.0",
+      "requires": [
+        "absl-py",
+        "PyYAML",
+        "pytest ; extra == \"dev\"",
+        "pytest-xdist ; extra == \"dev\"",
+        "pylint>=2.6.0 ; extra == \"dev\"",
+        "pyink ; extra == \"dev\""
+      ]
+    },
+    {
+      "name": "ml_dtypes",
+      "version": "0.5.4",
+      "requires": [
+        "numpy>=1.21",
+        "numpy>=1.21.2; python_version >= \"3.10\"",
+        "numpy>=1.23.3; python_version >= \"3.11\"",
+        "numpy>=1.26.0; python_version >= \"3.12\"",
+        "numpy>=2.1.0; python_version >= \"3.13\"",
+        "absl-py; extra == \"dev\"",
+        "pytest; extra == \"dev\"",
+        "pytest-xdist; extra == \"dev\"",
+        "pylint>=2.6.0; extra == \"dev\"",
+        "pyink; extra == \"dev\""
+      ]
+    },
+    {
+      "name": "mpmath",
+      "version": "1.3.0",
+      "requires": [
+        "pytest (>=4.6) ; extra == 'develop'",
+        "pycodestyle ; extra == 'develop'",
+        "pytest-cov ; extra == 'develop'",
+        "codecov ; extra == 'develop'",
+        "wheel ; extra == 'develop'",
+        "sphinx ; extra == 'docs'",
+        "gmpy2 (>=2.1.0a4) ; (platform_python_implementation != \"PyPy\") and extra == 'gmpy'",
+        "pytest (>=4.6) ; extra == 'tests'"
+      ]
+    },
+    {
+      "name": "msgpack",
+      "version": "1.2.4",
+      "requires": []
+    },
+    {
+      "name": "narwhals",
+      "version": "2.29.0",
+      "requires": [
+        "cudf-cu12>=24.10.0 ; sys_platform == 'linux' and extra == 'cudf'",
+        "dask[dataframe]>=2024.8 ; extra == 'dask'",
+        "duckdb>=1.1 ; extra == 'duckdb'",
+        "ibis-framework>=6.0.0 ; extra == 'ibis'",
+        "packaging>=21.3 ; extra == 'ibis'",
+        "pyarrow-hotfix>=0.7 ; extra == 'ibis'",
+        "modin>=0.22.0 ; extra == 'modin'",
+        "pandas>=1.3.4 ; extra == 'pandas'",
+        "polars>=0.20.4 ; extra == 'polars'",
+        "pyarrow>=13.0.0 ; extra == 'pyarrow'",
+        "pyspark>=3.5.0 ; extra == 'pyspark'",
+        "pyspark[connect]>=3.5.0 ; extra == 'pyspark-connect'",
+        "narwhals[duckdb] ; extra == 'sql'",
+        "sqlparse>=0.5.5 ; extra == 'sql'",
+        "sqlframe>=3.22.0,!=3.39.3 ; extra == 'sqlframe'"
+      ]
+    },
+    {
+      "name": "networkx",
+      "version": "3.7",
+      "requires": [
+        "asv>=0.6.5; extra == \"benchmarking\"",
+        "py-rattler<0.22,>=0.21; extra == \"benchmarking\"",
+        "virtualenv; extra == \"benchmarking\"",
+        "numpy>=2.2; extra == \"default\"",
+        "scipy>=1.15; extra == \"default\"",
+        "matplotlib>=3.10; extra == \"default\"",
+        "pandas>=2.3; extra == \"default\"",
+        "pre-commit>=4.1; extra == \"developer\"",
+        "mypy>=1.15; extra == \"developer\"",
+        "sphinx>=8.0; extra == \"doc\"",
+        "pydata-sphinx-theme>=0.16; extra == \"doc\"",
+        "sphinx-gallery>=0.18; extra == \"doc\"",
+        "numpydoc>=1.8.0; extra == \"doc\"",
+        "pillow>=10; extra == \"doc\"",
+        "texext>=0.6.7; extra == \"doc\"",
+        "myst-nb>=1.1; extra == \"doc\"",
+        "intersphinx-registry; extra == \"doc\"",
+        "osmnx>=2.0.0; extra == \"example\"",
+        "momepy>=0.7.2; extra == \"example\"",
+        "contextily>=1.6; extra == \"example\"",
+        "seaborn>=0.13; extra == \"example\"",
+        "cairocffi>=1.7; extra == \"example\"",
+        "igraph>=0.11; extra == \"example\"",
+        "scikit-learn>=1.6; extra == \"example\"",
+        "iplotx>=0.9.0; extra == \"example\"",
+        "hiveplotlib>=0.28; extra == \"example\"",
+        "lxml>=4.6; extra == \"extra\"",
+        "pygraphviz>=2.0; extra == \"extra\"",
+        "pydot>=3.0.1; extra == \"extra\"",
+        "sympy>=1.10; extra == \"extra\"",
+        "build>=0.10; extra == \"release\"",
+        "twine>=4.0; extra == \"release\"",
+        "wheel>=0.40; extra == \"release\"",
+        "changelist==0.5; extra == \"release\"",
+        "pytest>=7.2; extra == \"test\"",
+        "pytest-cov>=4.0; extra == \"test\"",
+        "pytest-xdist>=3.0; extra == \"test\"",
+        "pytest-mpl; extra == \"test-extras\"",
+        "pytest-randomly; extra == \"test-extras\""
+      ]
+    },
+    {
+      "name": "numba",
+      "version": "0.59.1",
+      "requires": [
+        "llvmlite <0.43,>=0.42.0dev0",
+        "numpy <1.27,>=1.22"
+      ]
+    },
+    {
+      "name": "numpy",
+      "version": "1.26.4",
+      "requires": []
+    },
+    {
+      "name": "onnx",
+      "version": "1.22.0",
+      "requires": [
+        "numpy>=1.23.2",
+        "protobuf>=4.25.1",
+        "typing_extensions>=4.15.0",
+        "ml_dtypes>=0.5.4",
+        "Pillow; extra == \"reference\""
+      ]
+    },
+    {
+      "name": "onnx2torch",
+      "version": "1.5.15",
+      "requires": [
+        "numpy >=1.16.4",
+        "onnx >=1.9.0",
+        "torch >=1.8.0",
+        "torchvision >=0.9.0",
+        "pytest ; extra == 'dev'",
+        "black ; extra == 'dev'",
+        "isort ; extra == 'dev'",
+        "pylint ; extra == 'dev'",
+        "pre-commit ; extra == 'dev'",
+        "onnxruntime ; extra == 'dev'",
+        "Pillow ; extra == 'dev'",
+        "requests ; extra == 'dev'",
+        "googledrivedownloader ; extra == 'dev'"
+      ]
+    },
+    {
+      "name": "onnxruntime",
+      "version": "1.29.0",
+      "requires": [
+        "flatbuffers",
+        "numpy>=1.21.6",
+        "packaging",
+        "protobuf>=4.25.8",
+        "sympy; extra == \"symbolic\"",
+        "ml_dtypes; extra == \"quantization\""
+      ]
+    },
+    {
+      "name": "packaging",
+      "version": "26.4",
+      "requires": []
+    },
+    {
+      "name": "pillow",
+      "version": "13.0.0",
+      "requires": [
+        "furo; extra == \"docs\"",
+        "olefile; extra == \"docs\"",
+        "sphinx>=8.2; extra == \"docs\"",
+        "sphinx-autobuild; extra == \"docs\"",
+        "sphinx-copybutton; extra == \"docs\"",
+        "sphinx-inline-tabs; extra == \"docs\"",
+        "sphinxext-opengraph; extra == \"docs\"",
+        "olefile; extra == \"fpx\"",
+        "olefile; extra == \"mic\"",
+        "arro3-compute; extra == \"test-arrow\"",
+        "arro3-core; extra == \"test-arrow\"",
+        "nanoarrow; extra == \"test-arrow\"",
+        "pyarrow; extra == \"test-arrow\"",
+        "coverage>=7.4.2; extra == \"tests\"",
+        "defusedxml; extra == \"tests\"",
+        "markdown2; extra == \"tests\"",
+        "olefile; extra == \"tests\"",
+        "packaging; extra == \"tests\"",
+        "psutil; (sys_platform == \"linux\" or sys_platform == \"darwin\") and extra == \"tests\"",
+        "pytest; extra == \"tests\"",
+        "pytest-cov; extra == \"tests\"",
+        "pytest-timeout; extra == \"tests\"",
+        "pytest-xdist; extra == \"tests\"",
+        "setuptools; extra == \"tests\"",
+        "trove-classifiers>=2024.10.12; extra == \"tests\"",
+        "defusedxml; extra == \"xmp\""
+      ]
+    },
+    {
+      "name": "pip",
+      "version": "26.3",
+      "requires": []
+    },
+    {
+      "name": "platformdirs",
+      "version": "4.14.9",
+      "requires": []
+    },
+    {
+      "name": "pooch",
+      "version": "1.9.0",
+      "requires": [
+        "platformdirs>=2.5.0",
+        "packaging>=20.0",
+        "requests>=2.19.0",
+        "tqdm<5.0.0,>=4.41.0; extra == \"progress\"",
+        "paramiko>=2.7.0; extra == \"sftp\"",
+        "xxhash>=1.4.3; extra == \"xxhash\"",
+        "pytest-httpserver; extra == \"test\"",
+        "pytest-localftpserver; extra == \"test\""
+      ]
+    },
+    {
+      "name": "protobuf",
+      "version": "7.36.2",
+      "requires": []
+    },
+    {
+      "name": "pycparser",
+      "version": "3.12",
+      "requires": []
+    },
+    {
+      "name": "pydub",
+      "version": "0.25.1",
+      "requires": []
+    },
+    {
+      "name": "PyYAML",
+      "version": "6.0.4",
+      "requires": []
+    },
+    {
+      "name": "requests",
+      "version": "2.34.2",
+      "requires": [
+        "charset_normalizer<4,>=2",
+        "idna<4,>=2.5",
+        "urllib3<3,>=1.26",
+        "certifi>=2023.5.7",
+        "PySocks!=1.5.7,>=1.5.6; extra == \"socks\"",
+        "chardet<8,>=3.0.2; extra == \"use-chardet-on-py3\""
+      ]
+    },
+    {
+      "name": "resampy",
+      "version": "0.4.3",
+      "requires": [
+        "numpy >=1.17",
+        "numba >=0.53",
+        "importlib-resources ; python_version < \"3.9\"",
+        "optuna >=2.10.0 ; extra == 'design'",
+        "numpydoc ; extra == 'docs'",
+        "sphinx !=1.3.1 ; extra == 'docs'",
+        "pytest <8 ; extra == 'tests'",
+        "pytest-cov ; extra == 'tests'",
+        "scipy >=1.1 ; extra == 'tests'"
+      ]
+    },
+    {
+      "name": "rotary-embedding-torch",
+      "version": "0.6.5",
+      "requires": [
+        "einops >=0.7",
+        "torch >=2.0"
+      ]
+    },
+    {
+      "name": "samplerate",
+      "version": "0.1.0",
+      "requires": [
+        "cffi (>=1.0.0)",
+        "numpy"
+      ]
+    },
+    {
+      "name": "scikit-learn",
+      "version": "1.9.1",
+      "requires": [
+        "numpy>=1.24.1",
+        "scipy>=1.10.0",
+        "joblib>=1.4.0",
+        "narwhals>=2.0.1",
+        "threadpoolctl>=3.5.0"
+      ]
+    },
+    {
+      "name": "scipy",
+      "version": "1.17.1",
+      "requires": [
+        "numpy<2.7,>=1.26.4",
+        "pytest>=8.0.0; extra == \"test\"",
+        "pytest-cov; extra == \"test\"",
+        "pytest-timeout; extra == \"test\"",
+        "pytest-xdist; extra == \"test\"",
+        "asv; extra == \"test\"",
+        "mpmath; extra == \"test\"",
+        "gmpy2; extra == \"test\"",
+        "threadpoolctl; extra == \"test\"",
+        "scikit-umfpack; extra == \"test\"",
+        "pooch; extra == \"test\"",
+        "hypothesis>=6.30; extra == \"test\"",
+        "array-api-strict>=2.3.1; extra == \"test\"",
+        "Cython; extra == \"test\"",
+        "meson; extra == \"test\"",
+        "ninja; sys_platform != \"emscripten\" and extra == \"test\"",
+        "sphinx<8.2.0,>=5.0.0; extra == \"doc\"",
+        "intersphinx_registry; extra == \"doc\"",
+        "pydata-sphinx-theme>=0.15.2; extra == \"doc\"",
+        "sphinx-copybutton; extra == \"doc\"",
+        "sphinx-design>=0.4.0; extra == \"doc\"",
+        "matplotlib>=3.5; extra == \"doc\"",
+        "numpydoc; extra == \"doc\"",
+        "jupytext; extra == \"doc\"",
+        "myst-nb>=1.2.0; extra == \"doc\"",
+        "pooch; extra == \"doc\"",
+        "jupyterlite-sphinx>=0.19.1; extra == \"doc\"",
+        "jupyterlite-pyodide-kernel; extra == \"doc\"",
+        "linkify-it-py; extra == \"doc\"",
+        "tabulate; extra == \"doc\"",
+        "click<8.3.0; extra == \"dev\"",
+        "spin; extra == \"dev\"",
+        "mypy==1.10.0; extra == \"dev\"",
+        "typing_extensions; extra == \"dev\"",
+        "types-psutil; extra == \"dev\"",
+        "pycodestyle; extra == \"dev\"",
+        "ruff>=0.12.0; extra == \"dev\"",
+        "cython-lint>=0.12.2; extra == \"dev\""
+      ]
+    },
+    {
+      "name": "setuptools",
+      "version": "78.1.0",
+      "requires": [
+        "pytest!=8.1.*,>=6; extra == \"test\"",
+        "virtualenv>=13.0.0; extra == \"test\"",
+        "wheel>=0.44.0; extra == \"test\"",
+        "pip>=19.1; extra == \"test\"",
+        "packaging>=24.2; extra == \"test\"",
+        "jaraco.envs>=2.2; extra == \"test\"",
+        "pytest-xdist>=3; extra == \"test\"",
+        "jaraco.path>=3.7.2; extra == \"test\"",
+        "build[virtualenv]>=1.0.3; extra == \"test\"",
+        "filelock>=3.4.0; extra == \"test\"",
+        "ini2toml[lite]>=0.14; extra == \"test\"",
+        "tomli-w>=1.0.0; extra == \"test\"",
+        "pytest-timeout; extra == \"test\"",
+        "pytest-perf; sys_platform != \"cygwin\" and extra == \"test\"",
+        "jaraco.develop>=7.21; (python_version >= \"3.9\" and sys_platform != \"cygwin\") and extra == \"test\"",
+        "pytest-home>=0.5; extra == \"test\"",
+        "pytest-subprocess; extra == \"test\"",
+        "pyproject-hooks!=1.1; extra == \"test\"",
+        "jaraco.test>=5.5; extra == \"test\"",
+        "sphinx>=3.5; extra == \"doc\"",
+        "jaraco.packaging>=9.3; extra == \"doc\"",
+        "rst.linker>=1.9; extra == \"doc\"",
+        "furo; extra == \"doc\"",
+        "sphinx-lint; extra == \"doc\"",
+        "jaraco.tidelift>=1.4; extra == \"doc\"",
+        "pygments-github-lexers==0.0.5; extra == \"doc\"",
+        "sphinx-favicon; extra == \"doc\"",
+        "sphinx-inline-tabs; extra == \"doc\"",
+        "sphinx-reredirects; extra == \"doc\"",
+        "sphinxcontrib-towncrier; extra == \"doc\"",
+        "sphinx-notfound-page<2,>=1; extra == \"doc\"",
+        "pyproject-hooks!=1.1; extra == \"doc\"",
+        "towncrier<24.7; extra == \"doc\"",
+        "packaging>=24.2; extra == \"core\"",
+        "more_itertools>=8.8; extra == \"core\"",
+        "jaraco.text>=3.7; extra == \"core\"",
+        "importlib_metadata>=6; python_version < \"3.10\" and extra == \"core\"",
+        "tomli>=2.0.1; python_version < \"3.11\" and extra == \"core\"",
+        "wheel>=0.43.0; extra == \"core\"",
+        "platformdirs>=4.2.2; extra == \"core\"",
+        "jaraco.functools>=4; extra == \"core\"",
+        "more_itertools; extra == \"core\"",
+        "pytest-checkdocs>=2.4; extra == \"check\"",
+        "pytest-ruff>=0.2.1; sys_platform != \"cygwin\" and extra == \"check\"",
+        "ruff>=0.8.0; sys_platform != \"cygwin\" and extra == \"check\"",
+        "pytest-cov; extra == \"cover\"",
+        "pytest-enabler>=2.2; extra == \"enabler\"",
+        "pytest-mypy; extra == \"type\"",
+        "mypy==1.14.*; extra == \"type\"",
+        "importlib_metadata>=7.0.2; python_version < \"3.10\" and extra == \"type\"",
+        "jaraco.develop>=7.21; sys_platform != \"cygwin\" and extra == \"type\""
+      ]
+    },
+    {
+      "name": "six",
+      "version": "1.17.0",
+      "requires": []
+    },
+    {
+      "name": "soundfile",
+      "version": "0.14.0",
+      "requires": [
+        "cffi >=1.0",
+        "numpy",
+        "typing-extensions"
+      ]
+    },
+    {
+      "name": "soxr",
+      "version": "1.1.0",
+      "requires": [
+        "numpy",
+        "sphinx; extra == \"docs\"",
+        "sphinx-book-theme; extra == \"docs\"",
+        "myst-parser; extra == \"docs\"",
+        "linkify-it-py; extra == \"docs\"",
+        "pytest; extra == \"test\""
+      ]
+    },
+    {
+      "name": "stemwerk-core",
+      "version": "0.1.1",
+      "requires": [
+        "soundfile"
+      ]
+    },
+    {
+      "name": "sympy",
+      "version": "1.14.0",
+      "requires": [
+        "mpmath<1.4,>=1.1.0",
+        "pytest>=7.1.0; extra == \"dev\"",
+        "hypothesis>=6.70.0; extra == \"dev\""
+      ]
+    },
+    {
+      "name": "threadpoolctl",
+      "version": "3.8.0",
+      "requires": []
+    },
+    {
+      "name": "torch",
+      "version": "2.10.0+rocm7.0",
+      "requires": [
+        "filelock",
+        "typing-extensions>=4.10.0",
+        "setuptools; python_version >= \"3.12\"",
+        "sympy>=1.13.3",
+        "networkx>=2.5.1",
+        "jinja2",
+        "fsspec>=0.8.5",
+        "triton-rocm==3.6.0; platform_system == \"Linux\"",
+        "optree>=0.13.0; extra == \"optree\"",
+        "opt-einsum>=3.3; extra == \"opt-einsum\"",
+        "pyyaml; extra == \"pyyaml\""
+      ]
+    },
+    {
+      "name": "torchaudio",
+      "version": "2.10.0+rocm7.0",
+      "requires": [
+        "torch==2.10.0"
+      ]
+    },
+    {
+      "name": "torchvision",
+      "version": "0.25.0+rocm7.0",
+      "requires": [
+        "numpy",
+        "torch (==2.10.0)",
+        "pillow (!=8.3.*,>=5.3.0)",
+        "gdown (>=4.7.3) ; extra == 'gdown'",
+        "scipy ; extra == 'scipy'"
+      ]
+    },
+    {
+      "name": "tqdm",
+      "version": "4.70.1",
+      "requires": [
+        "colorama; platform_system == \"Windows\"",
+        "requests; extra == \"discord\"",
+        "envwrap; extra == \"discord\"",
+        "slack-sdk; extra == \"slack\"",
+        "envwrap; extra == \"slack\"",
+        "requests; extra == \"telegram\"",
+        "envwrap; extra == \"telegram\"",
+        "ipywidgets>=6; extra == \"notebook\""
+      ]
+    },
+    {
+      "name": "triton-rocm",
+      "version": "3.6.0",
+      "requires": [
+        "importlib-metadata; python_version < \"3.10\"",
+        "cmake<4.0,>=3.20; extra == \"build\"",
+        "lit; extra == \"build\"",
+        "autopep8; extra == \"tests\"",
+        "isort; extra == \"tests\"",
+        "numpy; extra == \"tests\"",
+        "pytest; extra == \"tests\"",
+        "pytest-forked; extra == \"tests\"",
+        "pytest-xdist; extra == \"tests\"",
+        "scipy>=1.7.1; extra == \"tests\"",
+        "llnl-hatchet; extra == \"tests\"",
+        "matplotlib; extra == \"tutorials\"",
+        "pandas; extra == \"tutorials\"",
+        "tabulate; extra == \"tutorials\""
+      ]
+    },
+    {
+      "name": "typing_extensions",
+      "version": "4.16.0",
+      "requires": []
+    },
+    {
+      "name": "urllib3",
+      "version": "2.8.0",
+      "requires": [
+        "brotli>=1.2.0; (platform_python_implementation == 'CPython') and extra == 'brotli'",
+        "brotlicffi>=1.2.0.0; (platform_python_implementation != 'CPython') and extra == 'brotli'",
+        "h2<5,>=4; extra == 'h2'",
+        "pysocks!=1.5.7,<2.0,>=1.5.6; extra == 'socks'",
+        "backports-zstd>=1.0.0; (python_version < '3.14') and extra == 'zstd'"
+      ]
+    },
+    {
+      "name": "wheel",
+      "version": "0.48.0",
+      "requires": [
+        "packaging >= 24.0"
+      ]
+    }
+  ]
+}

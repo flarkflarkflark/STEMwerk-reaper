@@ -1,6 +1,13 @@
 #!/bin/sh
 set -u
 
+# Issue #137: refuse to run on a system that is provably macOS, before any
+# argument is read and before any directory, log or state file is touched.
+if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+  echo "STEMwerk: STEMwerk_Bootstrap_Linux_Launcher.sh is the Linux runtime setup, but this system is macOS. Nothing was changed. Run STEMwerk Setup from REAPER; it starts the macOS setup." >&2
+  exit 64
+fi
+
 RUNTIME_BASE=""
 STATE_FILE=""
 LOG_FILE=""

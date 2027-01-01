@@ -422,14 +422,24 @@ local function refreshRuntimeState()
 end
 
 function M.ensureWritableDir(path)
-    if not path or path == "" then return false end
+    if type(path) ~= "string" or path == "" or path:find("%z") or path:find("[\r\n]") then return false end
 
     if C.SW_LOG and C.SW_LOG.ensureDir then
-        C.SW_LOG.ensureDir(path)
+        if not C.SW_LOG.ensureDir(path) then return false end
     else
-        local quoted = (type(C.quoteArg) == "function" and C.quoteArg(path)) or ('"' .. tostring(path) .. '"')
+        local quoted
+        if type(C.quoteArg) == "function" then
+            quoted = C.quoteArg(path)
+            if not quoted then return false end
+        else
+            quoted = '"' .. tostring(path) .. '"'
+        end
         if isWindowsPlatform() then
-            os.execute("mkdir " .. quoted .. " 2>nul")
+            if not (reaper and reaper.RecursiveCreateDirectory) then return false end
+            local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+            local probe = io.open(path .. (C.PATH_SEP or "\\") .. ".", "r")
+            if probe then probe:close() end
+            if not ok or type(result) ~= "number" or result <= 0 or not probe then return false end
         elseif supportsInReaperSetup() then
             os.execute("mkdir -p " .. quoted .. " 2>/dev/null")
         else
@@ -446,13 +456,79 @@ function M.ensureWritableDir(path)
     return true
 end
 
+-- Issue #137: a saved runtimeBase that carries another operating system's
+-- signature (a macOS ".../Library/Application Support" home path, a Linux
+-- ".../.local/share" home path, a Windows drive/UNC path) can never work here.
+-- Only these proven signatures are refused; every other path, including ones
+-- that merely contain "Application Support", stays honored. The same rule lives
+-- in STEMwerk_Setup_Internal.lua (setupForeignRuntimeBaseOrigin); keep them equal.
+-- Returns the owning OS name of a proven foreign path, otherwise nil.
+function M.foreignRuntimeBaseOrigin(osName, path)
+    if osName ~= "Windows" and osName ~= "macOS" and osName ~= "Linux" then return nil end
+    local p = tostring(path or "")
+    if osName ~= "Windows" and (p:match("^%a:[/\\]") or p:match("^\\\\")) then return "Windows" end
+    local slashed = p .. "/"
+    if osName ~= "macOS" and slashed:match("^/Users/[^/]+/Library/Application Support/") then return "macOS" end
+    if osName ~= "Linux" and slashed:match("^/home/[^/]+/%.local/share/") then return "Linux" end
+    return nil
+end
+
+local function runtimeBaseText(key, fallback, rejection)
+    local text = fallback
+    if type(C.T) == "function" then
+        local ok, value = pcall(C.T, key)
+        if ok and type(value) == "string" and value ~= "" and value ~= key and value ~= key:gsub("_", " ") then
+            text = value
+        end
+    end
+    text = text:gsub("<os>", rejection.os):gsub("<origin>", rejection.origin)
+    text = text:gsub("<path>", function() return rejection.value end)
+    return text
+end
+
+-- Diagnostic for a refused saved runtime location (no side effects).
+function M.runtimeBaseRejectedText(rejection)
+    return runtimeBaseText("rtbase_foreign_body",
+        "The saved STEMwerk runtime location belongs to another operating system and cannot be used on <os>:\n\n  <path>\n\nIt looks like a <origin> location. This usually happens when REAPER settings were copied from, or shared with, another computer.",
+        rejection)
+        .. "\n\n" .. runtimeBaseText("rtbase_runtime_hint",
+        "Nothing was changed. Run STEMwerk Setup from REAPER (STEMwerk-SETUP.lua): it can remove the saved location after you confirm.",
+        rejection)
+end
+
+-- Issue #128: Windows Setup always installs in %LOCALAPPDATA%\STEMwerk. A location saved by an
+-- older version can be out of date, or damaged where the user name has a letter such as "ñ".
+-- It then holds no runtime while the default one does, so the default one is used.
+-- The same rule lives in STEMwerk_Setup_Internal.lua (setupStaleWindowsRuntimeBase); keep them equal.
+function M.staleWindowsRuntimeBase(osName, saved, exists)
+    local localAppData = os.getenv("LOCALAPPDATA") or ""
+    if osName ~= "Windows" or localAppData == "" or tostring(saved or "") == "" then return false end
+    local python = "\\.venv\\Scripts\\python.exe"
+    return not exists(tostring(saved):gsub("[/\\]+$", "") .. python) and exists(localAppData .. "\\STEMwerk" .. python)
+end
+
 function M.getRuntimeBase(readOnly)
     local isAbsolutePath = C.isAbsolutePath
     local getExtStateValue = C.getExtStateValue
     local getHome = C.getHome
 
     local override = (type(getExtStateValue) == "function") and getExtStateValue("runtimeBase") or nil
-    if override ~= nil and type(isAbsolutePath) == "function" and isAbsolutePath(override) then
+    if M.staleWindowsRuntimeBase(C.OS, override, fileExists) then
+        debugLog("saved runtimeBase holds no runtime, using the default location: " .. tostring(override))
+        override = nil
+    end
+    local rejected = nil
+    local origin = (override ~= nil and override ~= "") and M.foreignRuntimeBaseOrigin(C.OS, override) or nil
+    if origin then
+        -- Refused, never rewritten: the saved value stays untouched and nothing is
+        -- created or persisted for it; the default below is only reported.
+        rejected = { value = tostring(override), origin = origin, os = C.OS }
+        readOnly = true
+        if M.lastRejectedRuntimeBase ~= override then
+            M.lastRejectedRuntimeBase = override
+            debugLog("runtimeBase override refused (" .. origin .. " location on " .. tostring(C.OS) .. "): " .. tostring(override))
+        end
+    elseif override ~= nil and type(isAbsolutePath) == "function" and isAbsolutePath(override) then
         return override
     end
 
@@ -474,7 +550,7 @@ function M.getRuntimeBase(readOnly)
 
     for _, base in ipairs(candidates) do
         if readOnly then
-            return base
+            return base, rejected
         elseif M.ensureWritableDir(base) then
             if type(C.setExtStateValue) == "function" then
                 C.setExtStateValue("runtimeBase", tostring(base))
@@ -483,11 +559,11 @@ function M.getRuntimeBase(readOnly)
         end
     end
 
-    return candidates[1] or (home .. PATH_SEP .. ".STEMwerk")
+    return candidates[1] or (home .. PATH_SEP .. ".STEMwerk"), rejected
 end
 
 function M.getRuntimePaths(readOnly)
-    local base = M.getRuntimeBase(readOnly)
+    local base, rejectedOverride = M.getRuntimeBase(readOnly)
     local PATH_SEP = C.PATH_SEP or "/"
     local OS = C.OS
     local runtimeRoot = base
@@ -497,6 +573,7 @@ function M.getRuntimePaths(readOnly)
     local venvDir = base .. PATH_SEP .. ".venv"
     return {
         base = base,
+        rejectedOverride = rejectedOverride,
         runtimeRoot = runtimeRoot,
         runtimeBin = base .. PATH_SEP .. "bin",
         runtimePython = base .. PATH_SEP .. "python",
@@ -574,7 +651,13 @@ function M.resolveCommandPath(cmd)
 
     local execProcess = C.execProcess
     local quoteArg = C.quoteArg
-    local q = type(quoteArg) == "function" and quoteArg(cmd) or ('"' .. tostring(cmd) .. '"')
+    local q
+    if type(quoteArg) == "function" then
+        q = quoteArg(cmd)
+        if not q then return nil end
+    else
+        q = '"' .. tostring(cmd) .. '"'
+    end
     if C.OS == "Windows" then
         if type(execProcess) == "function" then
             local rc, out = execProcess("where " .. q, 8000)
@@ -688,7 +771,14 @@ allow_rocm7_gfx1201 = (
     and cuda_count > 0
     and ("rx 9070" in dev_text or "gfx1201" in dev_text)
 )
-if (tmj > 2 or (tmj == 2 and tmn >= 6)) and not allow_rocm7_gfx1201:
+allow_cuda = False
+try:
+    sys.path.insert(0, sys.argv[1])
+    from stemwerk_component_setup import cuda_stack_available
+    allow_cuda = cuda_stack_available(require_device=False)
+except Exception:
+    pass
+if (tmj > 2 or (tmj == 2 and tmn >= 6)) and not (allow_rocm7_gfx1201 or allow_cuda):
     print("torch_too_new:" + t)
     sys.exit(2)
 try:
@@ -716,7 +806,7 @@ print("ok")
     end
     wf:write(script)
     wf:close()
-    local cmd = commandQuote(pythonPath) .. " " .. commandQuote(tmpPy)
+    local cmd = commandQuote(pythonPath) .. " " .. commandQuote(tmpPy) .. " " .. commandQuote((C.script_path or "") .. "_internal")
     local rc, out = execCommandWithOutput(cmd, 15000)
     pcall(os.remove, tmpPy)
     local text = trim(out or "")
@@ -884,6 +974,313 @@ function M.verifyRuntimeAfterBootstrap()
         logExec("runtime_verify_failed", -1, table.concat(errors, ","))
     end
     return (#errors == 0), errors
+end
+
+local componentReadinessCache = nil
+local drumReadinessCache = nil
+
+function M.invalidateComponentReadinessCache()
+    componentReadinessCache = nil
+    drumReadinessCache = nil
+end
+
+local function inspectAssetFile(path, expectedSize, kind)
+    if type(path) ~= "string" or path == "" then return "missing" end
+    local f = io.open(path, "rb")
+    if not f then return "missing" end
+    local head = f:read(16) or ""
+    local size = f:seek("end") or 0
+    f:close()
+    if size ~= tonumber(expectedSize) then
+        return "corrupt"
+    end
+    if kind == "zip" then
+        if head:sub(1, 4) ~= "PK\3\4" then return "corrupt" end
+    elseif kind == "onnx" then
+        if #head < 8 or head:sub(1, 4) ~= "\8\7\18\7" then return "corrupt" end
+    elseif kind == "yaml" then
+        if #head == 0 or not head:match("[%w_:]") then return "corrupt" end
+    end
+    return "ok"
+end
+
+local function extractJsonSection(raw, key)
+    local startPos = raw:find('"' .. key .. '"%s*:%s*{')
+    if not startPos then return "" end
+    local braceStart = raw:find("{", startPos)
+    if not braceStart then return "" end
+    local depth = 0
+    for i = braceStart, #raw do
+        local ch = raw:sub(i, i)
+        if ch == "{" then depth = depth + 1
+        elseif ch == "}" then
+            depth = depth - 1
+            if depth == 0 then
+                return raw:sub(braceStart, i)
+            end
+        end
+    end
+    return ""
+end
+
+local function drumVerificationBackendOk(drumSection, backendKey)
+    local sub = extractJsonSection(drumSection, backendKey)
+    if sub == "" then return false end
+    return sub:match('"status"%s*:%s*"([^"]+)"') == "ok"
+end
+
+local function componentVerificationFailed(raw, cid)
+    local compSection = extractJsonSection(raw, "component_verification")
+    if compSection == "" then return false end
+    local sub = extractJsonSection(compSection, cid)
+    if sub == "" then return false end
+    return sub:match('"status"%s*:%s*"([^"]+)"') == "failed"
+end
+
+local function readEnvKv(path)
+    local kv = {}
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local text = f:read(65536) or ""
+    f:close()
+    for line in text:gmatch("[^\r\n]+") do
+        local k, v = line:match("^([^=]+)=(.*)$")
+        if k then kv[k] = v end
+    end
+    return kv
+end
+
+local COMPONENT_ASSET_SPECS = {
+    normal_stems = {
+        { name = "955717e8-8726e21a.th", size = 84141911, kind = "zip" },
+        { name = "htdemucs.yaml", size = 21, kind = "yaml" },
+    },
+    drum_separation = {
+        { name = "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt", size = 437652699, kind = "zip" },
+        { name = "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.yaml", size = 2417, kind = "yaml" },
+    },
+    vocals_hq = {
+        { name = "model_bs_roformer_ep_317_sdr_12.9755.ckpt", size = 639331213, kind = "zip" },
+        { name = "model_bs_roformer_ep_317_sdr_12.9755.yaml", size = 2273, kind = "yaml" },
+    },
+    vocal_dereverb = {
+        { name = "model_bs_roformer_ep_317_sdr_12.9755.ckpt", size = 639331213, kind = "zip" },
+        { name = "model_bs_roformer_ep_317_sdr_12.9755.yaml", size = 2273, kind = "yaml" },
+        { name = "Reverb_HQ_By_FoxJoy.onnx", size = 66780123, kind = "onnx" },
+    },
+}
+
+function M.getComponentReadiness(component)
+    local cid = (component and component ~= "") and component or "normal_stems"
+    local isMandatory = (cid == "normal_stems")
+    local now = os.time()
+    if componentReadinessCache and (now - (componentReadinessCache.at or 0)) <= 1 and componentReadinessCache.byId[cid] then
+        return componentReadinessCache.byId[cid]
+    end
+
+    local isWin = (C.OS == "Windows")
+    local runtime = M.getRuntimePaths(isWin)
+    if not runtime or not runtime.runtimeState then
+        return { mandatory = isMandatory, selected = isMandatory, installed = false, verified = false, ready = false, reason = "runtime_unavailable" }
+    end
+    local sep = C.PATH_SEP or package.config:sub(1, 1)
+    local runtimeBase = runtime.base or runtime.runtimeBase or (runtime.runtimeState:gsub("[/\\]state$", ""))
+    local statePath = runtime.runtimeState .. sep .. "components.json"
+    local f = io.open(statePath, "rb")
+    local hasComponentsJson = (f ~= nil)
+    local raw = ""
+    if f then
+        raw = f:read(65536) or ""
+        f:close()
+    end
+
+    local venvRel = isWin and (".venv" .. sep .. "Scripts" .. sep .. "python.exe") or (".venv" .. sep .. "bin" .. sep .. "python")
+    local mainPython = runtimeBase .. sep .. venvRel
+    local mainPythonOk = fileExists(mainPython)
+        or (type(C.getPythonPath) == "function" and (C.getPythonPath() or "") ~= "" and fileExists(C.getPythonPath()))
+
+    local bootstrapEnv = readEnvKv(runtime.runtimeState .. sep .. "bootstrap.env")
+    local readyEnv = readEnvKv(runtime.runtimeState .. sep .. "ready_to_go.env")
+    local bootstrapOk = true
+    if bootstrapEnv then
+        if bootstrapEnv.STATUS and bootstrapEnv.STATUS ~= "ok" then
+            bootstrapOk = false
+        elseif bootstrapEnv.PYTHON_PATH == "" then
+            bootstrapOk = false
+        end
+    end
+
+    -- macOS without components.json retains native/legacy availability while still
+    -- verifying Normal Stems runtime presence. Windows keeps that for Normal Stems
+    -- only: optional workflows there are checked against their real files below.
+    if C.OS ~= "Linux" and not hasComponentsJson and (isMandatory or not isWin) then
+        if isMandatory then
+            local hasLegacyRuntime = mainPythonOk and bootstrapOk
+            return {
+                mandatory = true,
+                selected = true,
+                installed = mainPythonOk,
+                verified = hasLegacyRuntime,
+                ready = hasLegacyRuntime,
+                reason = hasLegacyRuntime and "ready" or (mainPythonOk and "runtime_unverified" or "runtime_missing"),
+            }
+        end
+        return { mandatory = false, selected = true, installed = true, verified = true, ready = true, reason = "platform_legacy" }
+    end
+
+    if not hasComponentsJson then
+        local hasLegacy = (readyEnv ~= nil) or (bootstrapEnv ~= nil)
+        if not hasLegacy then
+            return {
+                mandatory = isMandatory,
+                selected = isMandatory,
+                installed = false,
+                verified = false,
+                ready = false,
+                reason = isMandatory and (mainPythonOk and "runtime_unverified" or "runtime_missing") or "components_state_missing",
+            }
+        end
+    end
+
+    local selectedRaw = raw:match('"selected"%s*:%s*%[([^%]]*)%]') or ""
+    local selectedMap = { normal_stems = true }
+    for entryCid in selectedRaw:gmatch('"([^"]+)"') do
+        selectedMap[entryCid] = true
+    end
+
+    local envModelDir = os.getenv("AUDIO_SEPARATOR_MODEL_DIR")
+    local modelDir = (envModelDir and envModelDir ~= "" and envModelDir)
+        or (type(C.getDefaultModelCacheDir) == "function" and C.getDefaultModelCacheDir())
+        or (runtimeBase .. sep .. "models")
+    local function checkComponentModels(targetCid)
+        local specs = COMPONENT_ASSET_SPECS[targetCid] or {}
+        for _, spec in ipairs(specs) do
+            local st = inspectAssetFile(modelDir .. sep .. spec.name, spec.size, spec.kind)
+            if st == "corrupt" then
+                return false, "model_corrupt"
+            elseif st ~= "ok" then
+                return false, "models_missing"
+            end
+        end
+        return true, nil
+    end
+
+    local isAppleSilicon = (C.OS == "macOS") and (C.ARCH == "arm64" or C.ARCH == "aarch64")
+    local drumSection = extractJsonSection(raw, "drum_verification")
+    local drumRocmPy = runtimeBase .. sep .. ".venv-drumsep-rocm" .. sep .. (isWin and "Scripts\\python.exe" or "bin/python")
+    local drumCpuPy = runtimeBase .. sep .. ".venv-drumsep" .. sep .. (isWin and "Scripts\\python.exe" or "bin/python")
+    local drumCudaPy = runtimeBase .. sep .. ".venv-drumsep-cuda" .. sep .. (isWin and "Scripts\\python.exe" or "bin/python")
+    local drumDmlPy = runtimeBase .. sep .. ".venv-drumsep-directml" .. sep .. "Scripts\\python.exe"
+    local drumInstalled = (isAppleSilicon and mainPythonOk)
+        or fileExists(drumRocmPy) or fileExists(drumCpuPy)
+        or ((C.OS == "Linux" or isWin) and fileExists(drumCudaPy))
+        or (isWin and fileExists(drumDmlPy))
+
+    local function drumVerified()
+        if isAppleSilicon then
+            if not mainPythonOk then return false end
+            local mpsOk = drumVerificationBackendOk(drumSection, "mps")
+            -- Both use the same runtime, and MPS is only verified when the CPU works too.
+            local cpuOk = mpsOk or drumVerificationBackendOk(drumSection, "cpu")
+            if mpsOk or cpuOk then
+                return true, { mps = mpsOk, cpu = cpuOk }
+            end
+            return false
+        end
+        if C.OS == "Linux" then
+            local helper = (C.script_path or "") .. "_internal/stemwerk_component_setup.py"
+            if not fileExists(mainPython) or not fileExists(helper) then return false end
+            local cache = os.getenv("AUDIO_SEPARATOR_MODEL_DIR")
+            if not cache or cache == "" then cache = modelDir end
+            -- A full identity walks the installed metadata. Keep that process
+            -- off the normal frame loop and refresh immediately on dispatch.
+            if drumReadinessCache and drumReadinessCache.raw == raw
+                and drumReadinessCache.cache == cache and drumReadinessCache.python == mainPython
+                and now - drumReadinessCache.at < 30 then
+                return next(drumReadinessCache.ready) ~= nil, drumReadinessCache.ready
+            end
+            local args = {mainPython, "-I", "-B", helper, "drum-status", "--base", runtimeBase, "--models", cache}
+            for i, arg in ipairs(args) do args[i] = commandQuote(arg) end
+            local rc, out = execCommandWithOutput(table.concat(args, " "), 4000)
+            local ready = {}
+            if rc == 0 then
+                for backend in tostring(out or ""):gmatch("%S+") do
+                    if backend == "cpu" or backend == "rocm" or backend == "cuda" then
+                        ready[backend] = true
+                    end
+                end
+            end
+            drumReadinessCache = { raw = raw, cache = cache, python = mainPython, at = now, ready = ready }
+            return next(ready) ~= nil, ready
+        end
+        if isWin and ((drumVerificationBackendOk(drumSection, "directml") and fileExists(drumDmlPy))
+                or (drumVerificationBackendOk(drumSection, "cuda") and fileExists(drumCudaPy))) then
+            return true
+        end
+        return (drumVerificationBackendOk(drumSection, "rocm") and fileExists(drumRocmPy))
+            or (drumVerificationBackendOk(drumSection, "cpu") and (fileExists(drumCpuPy) or fileExists(drumRocmPy)))
+    end
+
+    local function evalComponent(targetCid)
+        local mandatoryFlag = (targetCid == "normal_stems")
+        local isSelected = (not hasComponentsJson) or (selectedMap[targetCid] == true)
+        if hasComponentsJson and not isSelected then
+            return { mandatory = mandatoryFlag, selected = false, installed = false, verified = false, ready = false, reason = "component_not_selected" }
+        end
+        if (C.OS ~= "Linux" or targetCid ~= "drum_separation") and componentVerificationFailed(raw, targetCid) then
+            return { mandatory = mandatoryFlag, selected = isSelected, installed = mainPythonOk, verified = false, ready = false, reason = "verification_failed" }
+        end
+        if targetCid == "normal_stems" then
+            if not mainPythonOk then
+                return { mandatory = true, selected = true, installed = false, verified = false, ready = false, reason = "runtime_missing" }
+            end
+            if not bootstrapOk then
+                return { mandatory = true, selected = true, installed = true, verified = false, ready = false, reason = "runtime_unverified" }
+            end
+            local modelsOk, modelReason = checkComponentModels("normal_stems")
+            if not modelsOk then
+                return { mandatory = true, selected = true, installed = true, verified = false, ready = false, reason = modelReason }
+            end
+            return { mandatory = true, selected = true, installed = true, verified = true, ready = true, reason = "ready" }
+        elseif targetCid == "drum_separation" then
+            local modelsOk, modelReason = checkComponentModels("drum_separation")
+            if not modelsOk then
+                return { mandatory = false, selected = isSelected, installed = drumInstalled, verified = false, ready = false, reason = modelReason }
+            end
+            if hasComponentsJson then
+                local verified, backends = drumVerified()
+                if not verified then
+                    return { mandatory = false, selected = isSelected, installed = drumInstalled, verified = false, ready = false, reason = "runtime_unverified" }
+                end
+                return { mandatory = false, selected = isSelected, installed = true, verified = true,
+                    ready = true, reason = "ready", backends = backends }
+            elseif not drumInstalled then
+                return { mandatory = false, selected = isSelected, installed = false, verified = false, ready = false, reason = "runtime_missing" }
+            end
+            return { mandatory = false, selected = isSelected, installed = true, verified = true, ready = true, reason = "ready" }
+        elseif targetCid == "vocals_hq" or targetCid == "vocal_dereverb" then
+            local modelsOk, modelReason = checkComponentModels(targetCid)
+            if not modelsOk then
+                return { mandatory = false, selected = isSelected, installed = mainPythonOk, verified = false, ready = false, reason = modelReason }
+            end
+            if not mainPythonOk or not bootstrapOk then
+                return { mandatory = false, selected = isSelected, installed = mainPythonOk, verified = false, ready = false, reason = mainPythonOk and "runtime_unverified" or "runtime_missing" }
+            end
+            return { mandatory = false, selected = isSelected, installed = true, verified = true, ready = true, reason = "ready" }
+        end
+        return { mandatory = false, selected = isSelected, installed = true, verified = true, ready = true, reason = "unknown" }
+    end
+
+    if not componentReadinessCache or now - (componentReadinessCache.at or 0) > 1 then
+        componentReadinessCache = { at = now, byId = {} }
+    end
+    local result = evalComponent(cid)
+    componentReadinessCache.byId[cid] = result
+    return result
+end
+
+function M.componentAllowed(component)
+    return M.getComponentReadiness(component).ready == true
 end
 
 function M.resolveRuntimePythonPath()
@@ -1091,6 +1488,15 @@ function M.ensureDependenciesInteractive()
     end
 
     local runtime = M.getRuntimePaths()
+    if runtime.rejectedOverride then
+        -- Issue #137: never offer to create a runtime for a refused saved location.
+        if state.prompted then return false end
+        state.prompted = true
+        setDepState("failed", "runtime_base_rejected")
+        logExec("runtime_base_rejected", -1, runtime.rejectedOverride.value)
+        C.showMessageBox("STEMwerk Setup", M.runtimeBaseRejectedText(runtime.rejectedOverride), 0)
+        return false
+    end
     local msg =
         "STEMwerk is missing required runtime components:\n\n- " .. table.concat(missing, "\n- ") ..
         "\n\nSTEMwerk can open setup/repair now and create or repair the runtime at:\n" .. tostring(runtime.base) ..
@@ -1117,6 +1523,14 @@ function M.ensureDependenciesInteractive()
     setDepState("running", "bootstrap_running")
     local bootstrapOk = M.runSetup()
     setBootstrapActive(false)
+
+    -- The component window runs asynchronously. Runtime discovery happens on
+    -- the next workflow invocation after the user finishes Setup.
+    if bootstrapOk and C.OS == "Linux"
+        and fileExists((C.script_path or "") .. "_internal/stemwerk_components.json") then
+        setDepState("unknown")
+        return false
+    end
 
     if not bootstrapOk then
         setDepState("failed", "setup_failed")

@@ -1,6 +1,6 @@
 # THIRD_PARTY_NOTICES
 
-Last updated: 2026-08-26
+Last updated: 2026-12-25
 
 This file lists third-party components used or redistributed by STEMwerk builds.
 
@@ -27,6 +27,26 @@ recorded by `tools/macos_ffmpeg.py`; see `tools/macos-ffmpeg/PROVENANCE.md`. The
 verified source is prepared as the accompanying release artifact `ffmpeg-8.0.3.tar.xz` with
 SHA-256 `6136812ea6d4e68bdba27e33c2a94382711cdf4f8602ffef056ff792bd6f9818`.
 
+## Vocals HQ and Vocals De-Reverb Models (Downloaded By Setup)
+
+STEMwerk does not include or redistribute these model files. When the user selects Vocals HQ or
+Vocals De-Reverb, Setup downloads them to the user's computer from the publisher's own location,
+or copies them from a folder the user chooses.
+
+| File | Model by | Downloaded from |
+| --- | --- | --- |
+| `model_bs_roformer_ep_317_sdr_12.9755.ckpt` | ViperX (BS-Roformer-Viperx-1297) | https://github.com/TRvlvr/model_repo |
+| `model_bs_roformer_ep_317_sdr_12.9755.yaml` | Ultimate Vocal Remover project (configuration) | https://github.com/TRvlvr/application_data |
+| `Reverb_HQ_By_FoxJoy.onnx` | FoxJoy (Reverb HQ) | https://github.com/TRvlvr/model_repo |
+
+Credit: Ultimate Vocal Remover and its developers (https://github.com/Anjok07/ultimatevocalremovergui),
+ViperX and FoxJoy.
+
+License: no license is stated for these model files (checked 2026-12-25). The Ultimate Vocal
+Remover code is MIT licensed; its README says that license does not cover the models, which keep
+their authors' own terms. The `TRvlvr` repositories contain no license file. STEMwerk claims no
+rights to these files.
+
 ## Python Ecosystem Components (Installed by Bootstrap)
 
 STEMwerk bootstrap installs Python packages (online or from bundled wheels in offline installers).
@@ -47,6 +67,8 @@ Examples of installed components include:
 - pydub
 - tqdm
 - samplerate
+- msvc-runtime, only when Windows has no working Visual C++ files: the runtime files of Microsoft Corporation, under
+  Microsoft's own terms
 
 Exact package set can differ by backend (CPU, CUDA, DirectML) and installer flavor.
 

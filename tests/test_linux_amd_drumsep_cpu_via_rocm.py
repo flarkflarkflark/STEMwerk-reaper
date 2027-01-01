@@ -23,6 +23,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 AUDIO_PROCESS = ROOT / "scripts" / "reaper" / "audio_separator_process.py"
 
@@ -298,10 +300,10 @@ def test_direct_kit_and_kit_split_both_call_shared_resolver():
     text = AUDIO_PROCESS.read_text(encoding="utf-8")
     extract_idx = text.index("_is_extract_dks_source(args.workflow_mode, args.workflow_source)")
     direct_idx = text.index("_is_direct_dks_source(args.workflow_mode, args.workflow_source)")
-    extract_block = text[extract_idx : extract_idx + 3000]
-    direct_block = text[direct_idx : direct_idx + 3000]
-    assert "_select_drumsep_runtime(device_preference)" in extract_block, "Kit Split must use the shared resolver"
-    assert "_select_drumsep_runtime(device_preference)" in direct_block, "Direct Kit must use the shared resolver"
+    extract_block = text[extract_idx : extract_idx + 3800]
+    direct_block = text[text.index('print(f"backend_device_arg={device_preference}"', direct_idx) :][:3000]
+    assert "_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir))" in extract_block, "Kit Split must use the shared resolver"
+    assert "_select_drumsep_runtime(device_preference, model_cache=Path(model_cache_dir))" in direct_block, "Direct Kit must use the shared resolver"
 
 
 # ===========================================================================
@@ -479,3 +481,122 @@ def test_rocm_namespace_disambiguation_is_scoped_to_linux_explicit_cuda_branch()
     # returns before explicit_cuda is ever evaluated.
     darwin_idx = text.index("if _is_darwin_arm64() and normalized_request in")
     assert darwin_idx < linux_idx, "macOS's mps-preferring branch must be evaluated before the Linux cuda:N branch"
+
+
+def test_modular_dispatch_uses_receipt_source_and_blocks_explicit_gpu_fallback(tmp_path, monkeypatch):
+    module = _load_audio_process()
+    _set_linux(module, monkeypatch)
+    setup = module._load_internal_module("test_modular_setup", "stemwerk_component_setup.py")
+    monkeypatch.setattr(module, "_load_internal_module", lambda *_: setup)
+    base = tmp_path / "runtime"
+    cache = tmp_path / "models"
+    cache.mkdir()
+    python = _make_fake_python(setup.drum_python(base, "rocm"))
+    (base / "state").mkdir()
+    setup.drum_marker_path(base, "rocm").write_text(
+        f"STATUS=ok\nDRUMSEP_ROCM_MODEL_STATUS=ok\nDRUMSEP_ROCM_PYTHON={python}\n"
+    )
+    identity = setup.drum_identity(base, cache, "rocm")
+    state = {"schema": 1, "selected": ["normal_stems", "drum_separation"],
+             "drum_verification": {backend: {"status": "ok", "source": "rocm", "identity": identity}
+                                   for backend in ("cpu", "rocm")}}
+    setup.save_state(base, state)
+    monkeypatch.setattr(module, "_main_torch_gpu_build", lambda: "rocm")
+    monkeypatch.setattr(module, "get_available_devices", lambda: [{"id": "cuda:0", "name": "AMD Radeon RX 9070"}])
+    monkeypatch.setattr(setup, "run_probe", lambda *_: {"drum": {"cpu": True, "rocm": True}})
+    for request, backend in (("cpu", "cpu"), ("cuda:0", "rocm"), ("cuda", "rocm"), ("auto", "rocm")):
+        selected, kind, _ = module._select_drumsep_runtime(request, base, model_cache=cache)
+        assert (selected, kind) == (python, backend)
+
+    state["drum_verification"]["rocm"]["identity"] = "0" * 64
+    setup.save_state(base, state)
+    selected, kind, details = module._select_drumsep_runtime("cuda:0", base, model_cache=cache)
+    assert (selected, kind, details["rocm_detail"]) == (None, "broken", "runtime_changed")
+    selected, kind, _ = module._select_drumsep_runtime("auto", base, model_cache=cache)
+    assert (selected, kind) == (python, "cpu")
+
+
+def test_modular_nvidia_dispatch_binds_selected_adapter_and_refuses_cpu_fallback(tmp_path, monkeypatch):
+    module = _load_audio_process()
+    _set_linux(module, monkeypatch)
+    setup = module._load_internal_module("test_cuda_modular_setup", "stemwerk_component_setup.py")
+    monkeypatch.setattr(module, "_load_internal_module", lambda *_: setup)
+    gpu = {"device": "cuda:1", "uuid": "gpu-nvidia-fixture", "name": "NVIDIA GeForce RTX 3060 Laptop GPU"}
+    monkeypatch.setattr(module, "_main_torch_gpu_build", lambda: "cuda")
+    monkeypatch.setattr(module, "get_available_devices", lambda: [
+        {"id": "cuda:0", "name": "NVIDIA GeForce other fixture"},
+        {"id": "cuda:1", "name": gpu["name"]},
+    ])
+    base = tmp_path / "runtime"
+    cache = tmp_path / "models"
+    cache.mkdir()
+    python = _make_fake_python(setup.drum_python(base, "cuda"))
+    (base / "state").mkdir()
+    setup.drum_marker_path(base, "cuda").write_text(
+        f"STATUS=ok\nDRUMSEP_MODEL_STATUS=ok\nDRUMSEP_PYTHON={python}\n"
+    )
+    identity = setup.drum_identity(base, cache, "cuda")
+    setup.save_state(base, {"schema": 1, "selected": ["normal_stems", "drum_separation"],
+                            "drum_verification": {key: {"status": "ok", "source": "cuda", "identity": identity}
+                                                  for key in ("cpu", "cuda")}})
+    monkeypatch.setattr(setup, "run_probe", lambda *_: {
+        "drum": {"cpu": True, "cuda": True},
+        "evidence": {"cuda_adapters": [gpu]},
+    })
+    probes = []
+    def isolation(runtime, *, cuda_uuid):
+        probes.append((runtime, cuda_uuid))
+        return True, "ok", ""
+    monkeypatch.setattr(module, "_probe_cuda_helper_isolation", isolation)
+
+    bound_gpu = {**gpu, "uuid": "GPU-nvidia-fixture"}
+    for request in ("auto", "cuda:1", "cuda"):
+        selected, kind, evidence = module._select_drumsep_runtime(request, base, model_cache=cache)
+        assert (selected, kind, evidence["cuda_adapter"]) == (python, "cuda", bound_gpu)
+    assert probes == [(python, bound_gpu["uuid"])] * 3
+    selected, kind, _ = module._select_drumsep_runtime("cpu", base, model_cache=cache)
+    assert (selected, kind) == (python, "cpu")
+    selected, kind, details = module._select_drumsep_runtime("cuda:0", base, model_cache=cache)
+    assert (selected, kind, details["cuda_detail"]) == (
+        None, "cuda_unavailable", "requested_nvidia_adapter_unavailable"
+    )
+
+    monkeypatch.setattr(module, "_probe_cuda_helper_isolation",
+                        lambda *_args, **_kw: (False, "cuda_helper_probe_failed", "fixture"))
+    assert module._select_drumsep_runtime("cuda:1", base, model_cache=cache)[:2] == (None, "cuda_unavailable")
+    selected, kind, evidence = module._select_drumsep_runtime("auto", base, model_cache=cache)
+    assert (selected, kind, evidence["fallback_reason"]) == (python, "cpu", "cuda_helper_probe_failed")
+
+
+@pytest.mark.parametrize("build,names,backend", [
+    ("rocm", [], "rocm"),
+    ("cuda", [], "cuda"),
+    (None, [{"id": "cuda:0", "name": "AMD Radeon RX 9070"}], "rocm"),
+    (None, [{"id": "cuda:0", "name": "NVIDIA GeForce RTX 3060 Laptop GPU"}], "cuda"),
+])
+def test_explicit_gpu_selector_backend_follows_the_main_runtime_build(monkeypatch, build, names, backend):
+    # PyTorch names AMD and NVIDIA adapters cuda:N. The build decides, so a hidden adapter keeps its vendor.
+    module = _load_audio_process()
+    monkeypatch.setattr(module, "_main_torch_gpu_build", lambda: build)
+    monkeypatch.setattr(module, "get_available_devices", lambda: names)
+    for request in ("cuda:0", "cuda"):
+        assert module._explicit_gpu_selector_backend(request) == backend
+
+
+@pytest.mark.parametrize("build,reason", [("rocm", "drumsep_runtime_broken"), ("cuda", "drumsep_cuda_unavailable")])
+def test_unavailable_explicit_gpu_reports_its_own_vendor(tmp_path, monkeypatch, build, reason):
+    # An explicit RX 9070 (cuda:0) without a visible adapter must not be reported as NVIDIA CUDA.
+    module = _load_audio_process()
+    _set_linux(module, monkeypatch)
+    setup = module._load_internal_module("test_vendor_modular_setup", "stemwerk_component_setup.py")
+    monkeypatch.setattr(module, "_load_internal_module", lambda *_: setup)
+    monkeypatch.setattr(module, "_main_torch_gpu_build", lambda: build)
+    monkeypatch.setattr(module, "get_available_devices", lambda: [])
+    base = tmp_path / "runtime"
+    cache = tmp_path / "models"
+    cache.mkdir()
+    (base / "state").mkdir(parents=True)
+    setup.save_state(base, {"schema": 1, "selected": ["normal_stems", "drum_separation"], "drum_verification": {}})
+    selected, kind, info = module._select_drumsep_runtime("cuda:0", base, model_cache=cache)
+    assert selected is None
+    assert module._drumsep_runtime_unavailable_reason(kind, info, "cuda:0") == reason

@@ -104,7 +104,19 @@ def test_windows_and_linux_and_macos_setup_menu_policy_headless() -> None:
         "PASS linux-foreign-profile-is-neutral",
         "PASS linux-correct-neutral-fallback-dispatches-to-no-gpu-choice",
         "PASS linux-uncertain-capability-uses-neutral-fallback",
-        "PASS macos-choices-and-labels-are-unchanged",
+        "PASS macos-apple-silicon-choices-and-labels-unchanged",
+        "PASS macos-intel-hides-drumsep-runtime",
+        "PASS macos-arch-detection-route-honors-real-uname-probe",
+        # The four real-probe-route cases are the harness's most valuable ones
+        # (full production-route probe lifecycle); before the MAC_ARCH arch
+        # injection, a failing macOS assertion aborted the script before they
+        # ran, and their absence here made that skip invisible. They are
+        # required markers now so a future abort can never silently skip them
+        # again.
+        "PASS real-probe-route-publishes-cuda-rocm-cpu-only-after-validation",
+        "PASS real-probe-route-success-then-failure-exception-partial-is-neutral",
+        "PASS real-probe-route-replaces-success-and-keeps-persisted-state-crosscheck-only",
+        "PASS real-probe-route-menu-reopen-without-new-check-is-neutral",
         "ALL PASS run_setup_ui_policy_2311_headless",
     ):
         assert marker in result.stdout, f"missing expected marker {marker!r} in:\n{result.stdout}"
@@ -462,7 +474,7 @@ def test_installer_finished_page_no_longer_offers_check_or_repair_in_reaper() ->
     assert "LText('- Use STEMwerk: Setup to check the runtime (Check only). " in section
     assert "re-run this STEMwerk installer to repair it." in section, "EN finished-page text must point to the external installer for repair"
     assert "voer deze STEMwerk-installer opnieuw uit om te herstellen." in section, "NL finished-page text must point to the external installer for repair"
-    assert "fuehre diesen STEMwerk-Installer erneut aus, um sie zu reparieren." in section, "DE finished-page text must point to the external installer for repair"
+    assert "führe diesen STEMwerk-Installer erneut aus, um sie zu reparieren." in section, "DE finished-page text must point to the external installer for repair"
 
 
 def test_windows_guide_still_correctly_points_repair_at_the_installer() -> None:
@@ -487,10 +499,10 @@ def test_stemwerk_lua_windows_product_copy_points_to_the_installer_not_reaper_ac
     text = _read(STEMWERK_LUA)
 
     # 1) Drum Kit Split runtime-missing/broken guidance.
-    idx = text.index('local runtimeGuidance = "Run Setup/Repair Drum Kit Split runtime.\\n"')
+    idx = text.index('local runtimeGuidance = "Run Setup/Repair Kit Split runtime.\\n"')
     section = text[idx:idx + 500]
     assert 'elseif OS == "Windows" then' in section
-    assert 'runtimeGuidance = "Re-run the STEMwerk installer to repair the Drum Kit Split runtime.\\n"' in section
+    assert 'runtimeGuidance = "Re-run the STEMwerk installer to repair the Kit Split runtime.\\n"' in section
 
     # 2) Required-model-missing block message.
     idx = text.index("B0_MODEL_BLOCK_MESSAGE")

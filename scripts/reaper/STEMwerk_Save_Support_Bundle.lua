@@ -1,11 +1,14 @@
 -- @description Stemwerk: Save Support Bundle
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.3.1.3
+-- @version 2.4.0.0
 -- @changelog
 --   Collects a read-only STEMwerk support bundle with runtime diagnostics, logs, and temp-folder inventory.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
 
+pcall(dofile, (debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "") .. "_internal/STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
+
 local EXT_SECTION = "STEMwerk"
+local PROVISIONING
 
 local function msgBox(title, text, boxType)
     if reaper and reaper.ShowMessageBox then
@@ -141,22 +144,41 @@ end
 local function pathExists(path)
     if not path or path == "" then return false end
     local ok, _, code = os.rename(path, path)
-    if ok then return true end
-    return tonumber(code) == 13
+    if ok or tonumber(code) == 13 then return true end
+    -- Inside REAPER on Windows the rename probe can miss an existing folder
+    -- (seen with %TEMP%); the shared check also lists it through REAPER.
+    if package.config:sub(1, 1) ~= "\\" then return false end
+    -- Cached outside this chunk, which is close to Lua's limit of 200 locals.
+    local system = package.loaded["stemwerk.bundle.system"]
+    if system == nil then
+        local loaded, module = pcall(dofile, SCRIPT_DIR .. "_internal/STEMwerk_System.lua")
+        system = loaded and type(module) == "table" and module or false
+        package.loaded["stemwerk.bundle.system"] = system
+    end
+    return system and system.directoryExists and system.directoryExists(path) or false
 end
 
 local function ensureDir(path)
-    if not path or path == "" then return false end
+    if type(path) ~= "string" or path == "" or path:find("%z") then return false end
+    if OS == "Windows" and path:find("[\r\n]") then return false end
+    local function exists()
+        -- The "/." probe is inverted on a Windows host; use the shared check there.
+        if package.config:sub(1, 1) == "\\" then
+            local ok, system = pcall(function() return dofile(SCRIPT_DIR .. "_internal/STEMwerk_System.lua") end)
+            if ok then return system.directoryExists(path) end
+        end
+        local f = io.open(path .. "/.", "r")
+        if f then f:close(); return true end
+        return false
+    end
+    if exists() then return true end
     if reaper and reaper.RecursiveCreateDirectory then
-        reaper.RecursiveCreateDirectory(path, 0)
-        return pathExists(path)
+        local ok, result = pcall(reaper.RecursiveCreateDirectory, path, 0)
+        return ok and type(result) == "number" and result > 0 and exists()
     end
-    if OS == "Windows" then
-        os.execute('mkdir "' .. tostring(path):gsub('"', '""') .. '" 2>nul')
-    else
-        os.execute("mkdir -p " .. "'" .. tostring(path):gsub("'", "'\\''") .. "' >/dev/null 2>&1")
-    end
-    return pathExists(path)
+    if OS == "Windows" then return false end
+    os.execute("mkdir -p " .. "'" .. tostring(path):gsub("'", "'\\''") .. "' >/dev/null 2>&1")
+    return exists()
 end
 
 local function readFile(path, mode)
@@ -186,16 +208,36 @@ end
 local function quoteArg(arg)
     arg = tostring(arg or "")
     if OS == "Windows" then
-        return '"' .. arg:gsub('"', '""') .. '"'
+        if arg:find("%z") or arg:find("[\r\n]") then return nil end
+        local out = { '"' }
+        local slashes = 0
+        for i = 1, #arg do
+            local c = arg:sub(i, i)
+            if c == "\\" then
+                slashes = slashes + 1
+            elseif c == '"' then
+                out[#out + 1] = string.rep("\\", slashes * 2 + 1) .. '"'
+                slashes = 0
+            else
+                out[#out + 1] = string.rep("\\", slashes) .. c
+                slashes = 0
+            end
+        end
+        out[#out + 1] = string.rep("\\", slashes * 2) .. '"'
+        return table.concat(out)
     end
     if arg == "" then return "''" end
     return "'" .. arg:gsub("'", "'\\''") .. "'"
 end
 
 local function buildCommand(exe, args)
-    local parts = { quoteArg(exe) }
+    local quotedExe = quoteArg(exe)
+    if not quotedExe then return nil, "invalid process executable" end
+    local parts = { quotedExe }
     for i = 1, #(args or {}) do
-        parts[#parts + 1] = quoteArg(args[i])
+        local quotedArg = quoteArg(args[i])
+        if not quotedArg then return nil, "invalid process argument at index " .. tostring(i) end
+        parts[#parts + 1] = quotedArg
     end
     return table.concat(parts, " ")
 end
@@ -233,6 +275,7 @@ local function execCapture(cmd, timeoutMs)
         local rc, out = parseExecProcessResult(reaper.ExecProcess(cmd, timeoutMs or 8000))
         return tonumber(rc) or -1, out or ""
     end
+    if OS == "Windows" then return -1, "" end
     return execCapturePipe(cmd)
 end
 
@@ -246,7 +289,8 @@ local function buildShellCommand(cmd, timeoutMs)
 end
 
 local function execCommand(exe, args, timeoutMs)
-    local cmd = buildCommand(exe, args or {})
+    local cmd, commandError = buildCommand(exe, args or {})
+    if not cmd then return -1, commandError or "invalid process command" end
     if OS ~= "Windows" then
         local shellCmd = buildShellCommand(cmd, timeoutMs)
         local rc, out = execCapturePipe(shellCmd)
@@ -255,7 +299,9 @@ local function execCommand(exe, args, timeoutMs)
         end
         if reaper and reaper.ExecProcess then
             local sh = fileExists("/bin/sh") and "/bin/sh" or "sh"
-            return execCapture(buildCommand(sh, {"-lc", shellCmd}), timeoutMs)
+            local fallbackCmd, fallbackError = buildCommand(sh, {"-lc", shellCmd})
+            if not fallbackCmd then return -1, fallbackError or "invalid fallback command" end
+            return execCapture(fallbackCmd, timeoutMs)
         end
         return rc, out
     end
@@ -267,18 +313,23 @@ local function execPowerShell(script, timeoutMs)
 end
 
 local function openPath(path)
-    if not path or path == "" then return end
+    if not path or path == "" then return false end
     if reaper and reaper.CF_ShellExecute then
         reaper.CF_ShellExecute(path)
-        return
+        return true
     end
+    local rc, out
     if OS == "Windows" then
-        execCommand("explorer.exe", {path}, 1000)
+        -- With a time limit REAPER starts it hidden and ends it again; without SWS nothing appeared.
+        if path:find('["%z\r\n]') or not (reaper and reaper.ExecProcess) then return false end
+        reaper.ExecProcess('explorer.exe "' .. path .. '"', -1)
+        return true
     elseif OS == "macOS" then
-        execCommand("open", {path}, 1000)
+        rc, out = execCommand("open", {path}, 1000)
     else
-        execCommand("xdg-open", {path}, 1000)
+        rc, out = execCommand("xdg-open", {path}, 1000)
     end
+    return rc ~= -1, out
 end
 
 local function basename(path)
@@ -289,18 +340,6 @@ end
 local function dirname(path)
     local clean = stripTrailingSep(path)
     return clean:match("^(.*)[/\\][^/\\]+$") or ""
-end
-
-local function sanitizePathValue(path)
-    local value = trim(path)
-    if value == "" then return "missing" end
-    return value
-end
-
-local function sanitizeUserFolder(path)
-    local value = trim(path)
-    if value == "" then return "not set" end
-    return basename(value) .. " (sanitized)"
 end
 
 local MEDIA_PATH_EXTENSIONS = {
@@ -323,11 +362,64 @@ local function classifyMediaArtifact(pathLower)
     return nil
 end
 
+local function classifyHomeRoot(pathLower)
+    -- Redact the active runtime home (HOME / USERPROFILE / HOMEDRIVE+HOMEPATH) as well as
+    -- recognized standard home roots across Linux, macOS and Windows. Matched on the
+    -- lowercased path with normalized separators and strict path-component boundaries so
+    -- custom roots (/root, /var/home/<user>, /srv/..., C:\Profiles\...) never leak while
+    -- sibling names (/rootkit, /srv/users/alice2) are not over-redacted.
+    local pathNorm = pathLower:gsub("\\", "/")
+    local runtimeHomes = {}
+    local function addHome(raw)
+        if type(raw) ~= "string" then return end
+        local trimmed = raw:gsub("^%s+", ""):gsub("%s+$", ""):gsub("[/\\]+$", "")
+        local norm = trimmed:lower():gsub("\\", "/")
+        if norm == "" or norm == "/" or norm == "/tmp" or norm:match("^[a-z]:$") then
+            return
+        end
+        runtimeHomes[#runtimeHomes + 1] = norm
+    end
+    addHome(os.getenv("HOME"))
+    addHome(os.getenv("USERPROFILE"))
+    if STEMWERK_WINDOWS_NAMES then addHome(STEMWERK_WINDOWS_NAMES.raw("USERPROFILE")) end  -- older logs hold it in ANSI
+    local homeDrive = os.getenv("HOMEDRIVE")
+    local homePath = os.getenv("HOMEPATH")
+    if type(homeDrive) == "string" and homeDrive ~= "" and type(homePath) == "string" and homePath ~= "" then
+        addHome(homeDrive .. homePath)
+    end
+    local bestNorm = nil
+    for i = 1, #runtimeHomes do
+        local norm = runtimeHomes[i]
+        if pathNorm == norm or pathNorm:sub(1, #norm + 1) == norm .. "/" then
+            if not bestNorm or #norm > #bestNorm then
+                bestNorm = norm
+            end
+        end
+    end
+    if bestNorm then
+        return pathLower:sub(1, #bestNorm)
+    end
+    for _, pattern in ipairs({
+        "^(/var/home/[^/\\]+)",
+        "^(/home/[^/\\]+)",
+        "^(/users/[^/\\]+)",
+        "^([a-z]:[/\\]users[/\\][^/\\]+)"
+    }) do
+        local root = pathLower:match(pattern)
+        if root then return root end
+    end
+    if pathNorm == "/root" or pathNorm:sub(1, 6) == "/root/" then
+        return pathLower:sub(1, 5)
+    end
+    return nil
+end
+
 local function sanitizeAbsolutePathToken(token)
     local suffix = token:match("([,%);%]%}]+)$") or ""
     local core = suffix ~= "" and token:sub(1, #token - #suffix) or token
     local lower = core:lower()
     local artifactKind = classifyMediaArtifact(lower)
+    local homeRoot = classifyHomeRoot(lower)
     local tempRoot, tempRest = core:match("^(.*[/\\]STEMwerk_[^/\\%s\"']+)(.*)$")
     local isTempPath = tempRoot ~= nil
 
@@ -340,50 +432,237 @@ local function sanitizeAbsolutePathToken(token)
     if artifactKind == "media" then
         return (isTempPath and "[TEMP_AUDIO_FILE]" or "[MEDIA_FILE]") .. suffix
     end
-    if lower:match("%.rpp$") then
+    if lower:match("%.rpp$") or lower:match("%.rpp%-bak$") then
         return "[PROJECT_FILE]" .. suffix
     end
     if isTempPath then
         return "[STEMWERK_TEMP_DIR]" .. (tempRest or "") .. suffix
     end
+    if homeRoot then
+        -- Keep the nested remainder so the diagnostic stays readable; only the
+        -- home root (including the username segment) is replaced.
+        return "[HOME_DIR]" .. core:sub(#homeRoot + 1) .. suffix
+    end
     return token
+end
+
+local function sanitizePathValue(path)
+    local value = trim(path)
+    if value == "" then return "missing" end
+    return sanitizeAbsolutePathToken(value)
+end
+
+local function sanitizeUserFolder(path)
+    local value = trim(path)
+    if value == "" then return "not set" end
+    return basename(sanitizeAbsolutePathToken(value)) .. " (sanitized)"
+end
+
+-- Generated reports are written from live paths, so they need the same protection as
+-- copied logs. Only the home root and the computer name are replaced: media names,
+-- relative bundle paths and the rest of the report stay readable. A home root also
+-- counts in the middle of a token, as in PATH lists, file:// URLs and C:\\ escapes.
+local function redactIdentity(text, ownHomeOnly)
+    local result = tostring(text or "")
+    -- JSON writes "ö" as \u00f6. Read those letters first: the name in a path is not recognized otherwise.
+    if result:find("\\u%x%x%x%x") then
+        local high
+        result = result:gsub("(\\+)u(%x%x%x%x)()", function(slashes, hex, last)
+            local code = tonumber(hex, 16)
+            if code < 0x80 then return nil end
+            local kept = slashes:sub(#slashes % 2 == 0 and 3 or 2) -- two backslashes: JSON inside JSON
+            if code >= 0xD800 and code < 0xDC00 and result:find("^\\+u[Dd][C-Fc-f]%x%x", last) then
+                high = code
+                return kept
+            elseif code >= 0xDC00 and code < 0xE000 and high then
+                code, high = 0x10000 + (high - 0xD800) * 0x400 + (code - 0xDC00), nil
+            elseif code >= 0xD800 and code < 0xE000 then
+                return nil
+            end
+            return kept .. utf8.char(code)
+        end)
+    end
+    local function replaceHome(pattern)
+        result = result:gsub("()(" .. pattern .. ")()", function(first, found, last)
+            local before, after = result:sub(first - 1, first - 1), result:sub(last, last)
+            if (first > 1 and before:match("[%w._%-]")) or after:match("[%w_%-\128-\255]")
+                or (after == "." and result:sub(last + 1, last + 1):match("[%w_%-]")) then
+                return nil
+            end
+            return "[HOME_DIR]"
+        end)
+    end
+    local homes = { os.getenv("HOME"), os.getenv("USERPROFILE") }
+    if STEMWERK_WINDOWS_NAMES then homes[#homes + 1] = STEMWERK_WINDOWS_NAMES.raw("USERPROFILE") end
+    if os.getenv("HOMEPATH") then homes[#homes + 1] = (os.getenv("HOMEDRIVE") or "") .. os.getenv("HOMEPATH") end
+    for _, name in pairs(homes) do
+        local home = trim(name):gsub("[/\\]+$", "")
+        if #home > 1 and home ~= "/tmp" and not home:match("^%a:$") then
+            -- One leading separator only, so file:///home keeps its own two.
+            -- Some programs write a path in lower case, so upper and lower case are the same here.
+            local pattern, at = home:match("^[/\\]") or "", home:match("^[/\\]") and 2 or 1
+            while at <= #home do
+                local part = home:match("^[/\\]+", at)
+                if part then
+                    pattern = pattern .. "[/\\]+"
+                else
+                    part = home:match("^[\128-\255]+", at)
+                    if part then
+                        -- Any encoding: UTF-8, the ANSI or the console code page, and the letters or
+                        -- question marks that a program puts there when it does not know them.
+                        pattern = pattern .. "[%w?\128-\255]+"
+                    else
+                        part = home:sub(at, at)
+                        pattern = pattern .. (part:match("%a") and "[" .. part:lower() .. part:upper() .. "]" or part:gsub("%W", "%%%0"))
+                    end
+                end
+                at = at + #part
+            end
+            replaceHome(pattern)
+        end
+    end
+    if ownHomeOnly then return result end
+    replaceHome("/var/home/[^/\\%s\"'<>:;,]+")
+    replaceHome("/home/[^/\\%s\"'<>:;,]+")
+    replaceHome("/Users/[^/\\%s\"'<>:;,]+")
+    replaceHome("%a:[/\\]+[Uu][Ss][Ee][Rr][Ss][/\\]+[^/\\%s\"'<>:;,]+")
+    -- Titles of tracks and items in STEMwerk's own log, written with %q.
+    for _, key in ipairs({"source_track_name", "source_item_name"}) do
+        result = result:gsub("(" .. key .. "=\")([^\r\n]*)", function(start, rest)
+            if rest:sub(1, 1) == '"' then return nil end
+            return start .. "[MEDIA_NAME]" .. (rest:gsub('\\\\', "/"):gsub('\\"', "'"):match('^[^"]*(".*)$') or "")
+        end)
+    end
+    -- Lua shortens a long script path to its last 57 characters, in the middle of the user name:
+    -- "...lark/.config/REAPER/Scripts/". What stands before these folders is never needed.
+    for _, folder in ipairs({"Scripts", "%.config", "%.local", "Library", "AppData"}) do
+        result = result:gsub("%.%.%.[^%s/\\%[.][^/\\\r\n:<>|*\"']*([/\\]+" .. folder .. "[/\\])", "...%1")
+        result = result:gsub("%.%.%.[^%s\\/%[.][^\r\n:<>|*\"'%[]-([/\\]+" .. folder .. "[/\\])", "...%1")
+        result = result:gsub("%.%.%.[/\\][^\r\n:<>|*\"'%[]-([/\\]+" .. folder .. "[/\\])", "...%1")
+    end
+    -- The computer name as printed by `uname -a` and by audio-separator's platform line.
+    result = result:gsub("(System: %S+ Node: )%S+( Release: )", "%1[HOST_NAME]%2")
+    result = result:gsub("(Linux )%S+( %d+%.%d+%S* #)", "%1[HOST_NAME]%2")
+    result = result:gsub("(Darwin )%S+( %d+%.%d+%S* Darwin Kernel)", "%1[HOST_NAME]%2")
+    return result
 end
 
 local function sanitizeTextContent(text)
     local sanitized = tostring(text or "")
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Ww][Aa][Vv])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Ff][Ll][Aa][Cc])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Mm][Pp]3)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Aa][Ii][Ff][Ff]?)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Mm]4[Aa])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Oo][Gg][Gg])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Oo][Pp][Uu][Ss])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Mm][Pp]4)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+%.[Mm][Oo][Vv])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Ww][Aa][Vv])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Ff][Ll][Aa][Cc])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Mm][Pp]3)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Aa][Ii][Ff][Ff]?)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Mm]4[Aa])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Oo][Gg][Gg])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Oo][Pp][Uu][Ss])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Mm][Pp]4)", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub("(/[^%s\"'<>]+%.[Mm][Oo][Vv])", sanitizeAbsolutePathToken)
-    sanitized = sanitized:gsub('"([A-Za-z]:[/\\][^"\r\n]+)"', function(path)
-        return '"' .. sanitizeAbsolutePathToken(path) .. '"'
-    end)
-    sanitized = sanitized:gsub('"(/[^"\r\n]+)"', function(path)
-        return '"' .. sanitizeAbsolutePathToken(path) .. '"'
-    end)
-    sanitized = sanitized:gsub("'([A-Za-z]:[/\\][^'\r\n]+)'", function(path)
-        return "'" .. sanitizeAbsolutePathToken(path) .. "'"
-    end)
-    sanitized = sanitized:gsub("'(/[^'\r\n]+)'", function(path)
-        return "'" .. sanitizeAbsolutePathToken(path) .. "'"
-    end)
+    -- Quoted paths first: the quotes say exactly where each one ends.
+    local function quotedPaths(quote)
+        for _, start in ipairs({"[A-Za-z]:[/\\]", "\\\\", "/"}) do
+            sanitized = sanitized:gsub(quote .. "(" .. start .. "[^" .. quote .. "\r\n]+)" .. quote, function(path)
+                return quote .. sanitizeAbsolutePathToken(path) .. quote
+            end)
+        end
+    end
+    quotedPaths('"')
+    quotedPaths("'")
+    -- Without quotes a path may still hold spaces, apostrophes and brackets, so a media or
+    -- project file is hidden from where its path starts to where its extension ends.
+    local endings = {"rpp%-bak", "rpp"}
+    for i = 1, #MEDIA_PATH_EXTENSIONS do endings[#endings + 1] = MEDIA_PATH_EXTENSIONS[i] end
+    local function nextStart(line, from)
+        for i = from, #line do
+            local c, before = line:sub(i, i), i > 1 and line:sub(i - 1, i - 1) or " "
+            if (c:match("%a") and line:find("^:[/\\]", i + 1) and not before:match("%w"))
+                or (before:match("[%s=:%(%[{,]")
+                    and (line:find("^\\\\[^\\%s]", i) or line:find("^/+[^/%s]", i))) then
+                return i
+            end
+        end
+    end
+    local function hidePaths(line)
+        local lower, out, done = line:lower(), {}, 1
+        local named = lower:find(".rpp", 1, true)
+        for i = 1, #MEDIA_PATH_EXTENSIONS do
+            named = named or lower:find("." .. MEDIA_PATH_EXTENSIONS[i], 1, true)
+        end
+        if not named then return line end -- Most log lines name no such file.
+        local first = nextStart(line, 1)
+        while first do
+            -- This path cannot reach past the next one, a command option or a character no name has here.
+            local limit = #line
+            for _, stop in ipairs({"%s+/[^/%s]", "%s+%a:[/\\]", "%s+\\\\", "%s+%-%-%a", "%s+%->", "[<>\"|*]"}) do
+                local at = line:find(stop, first + 1)
+                if at and at - 1 < limit then limit = at - 1 end
+            end
+            local segment, last = lower:sub(1, limit), nil
+            for _, ending in ipairs(endings) do
+                local from = first
+                while true do
+                    local at, stop = segment:find("%." .. ending .. "%f[^%w]", from)
+                    if not at then break end
+                    if not last or stop > last then last = stop end
+                    from = stop + 1
+                end
+            end
+            if last then
+                for _, extra in ipairs({"^%.ffmpeg%.log", "^%.reapeaks"}) do
+                    local _, stop = lower:find(extra, last + 1)
+                    if stop then last = stop end
+                end
+                out[#out + 1] = line:sub(done, first - 1) .. sanitizeAbsolutePathToken(line:sub(first, last))
+                done = last + 1
+            end
+            first = nextStart(line, last and last + 1 or first + 1)
+        end
+        out[#out + 1] = line:sub(done)
+        return table.concat(out)
+    end
+    sanitized = sanitized:gsub("[^\r\n]+", hidePaths)
+    -- Handle unquoted occurrences of a runtime home root that contains whitespace
+    -- (for example "D:\Custom Profiles\Jane Doe\..."), which whitespace-delimited
+    -- token matching below would otherwise split before classifyHomeRoot sees it.
+    local spacedHomes = {}
+    local function addSpacedHome(raw)
+        if type(raw) ~= "string" then return end
+        local trimmed = raw:gsub("^%s+", ""):gsub("%s+$", ""):gsub("[/\\]+$", "")
+        local norm = trimmed:lower():gsub("\\", "/")
+        if norm == "" or norm == "/" or norm == "/tmp" or norm:match("^[a-z]:$") or not norm:find("%s") then
+            return
+        end
+        spacedHomes[#spacedHomes + 1] = norm
+    end
+    addSpacedHome(os.getenv("HOME"))
+    addSpacedHome(os.getenv("USERPROFILE"))
+    if STEMWERK_WINDOWS_NAMES then addSpacedHome(STEMWERK_WINDOWS_NAMES.raw("USERPROFILE")) end
+    local hd, hp = os.getenv("HOMEDRIVE"), os.getenv("HOMEPATH")
+    if type(hd) == "string" and hd ~= "" and type(hp) == "string" and hp ~= "" then
+        addSpacedHome(hd .. hp)
+    end
+    for i = 1, #spacedHomes do
+        local target = spacedHomes[i]
+        local lowerNorm = sanitized:lower():gsub("\\", "/")
+        local outParts = {}
+        local cursor = 1
+        local tLen = #target
+        while cursor <= #sanitized do
+            local sPos = lowerNorm:find(target, cursor, true)
+            if not sPos then
+                outParts[#outParts + 1] = sanitized:sub(cursor)
+                break
+            end
+            local prevCh = sPos > 1 and sanitized:sub(sPos - 1, sPos - 1) or ""
+            local nextCh = sanitized:sub(sPos + tLen, sPos + tLen)
+            local validStart = prevCh == "" or prevCh:match("[%s=\"':,(%[]") ~= nil
+            local validEnd = nextCh == "" or nextCh == "/" or nextCh == "\\" or nextCh:match("[%s\"'<>%),%]}]") ~= nil
+            if validStart and validEnd then
+                outParts[#outParts + 1] = sanitized:sub(cursor, sPos - 1) .. "[HOME_DIR]"
+                cursor = sPos + tLen
+            else
+                outParts[#outParts + 1] = sanitized:sub(cursor, sPos)
+                cursor = sPos + 1
+            end
+        end
+        sanitized = table.concat(outParts)
+    end
+    -- Before paths are read up to the first space, which would leave the second half of a name.
+    sanitized = redactIdentity(sanitized, true)
     sanitized = sanitized:gsub("([A-Za-z]:[/\\][^%s\"'<>]+)", sanitizeAbsolutePathToken)
     sanitized = sanitized:gsub("(/[^%s\"'<>]+)", sanitizeAbsolutePathToken)
-    return sanitized
+    return redactIdentity(sanitized)
 end
 
 local function humanBytes(bytes)
@@ -466,31 +745,6 @@ local function readVersionHeader(path)
     return ""
 end
 
-local function readAppVersionConstant(path)
-    local f = io.open(path, "r")
-    if not f then return "" end
-    for _ = 1, 140 do
-        local line = f:read("*l")
-        if not line then break end
-        local version = line:match('local%s+APP_VERSION%s*=%s*"([^"]+)"')
-        if version and version ~= "" then
-            f:close()
-            return version
-        end
-    end
-    f:close()
-    return ""
-end
-
-local function readPackageVersion(rootPath, mainVersion)
-    local versionFile = joinPath(rootPath, "VERSION")
-    local raw = readFile(versionFile, "rb")
-    if raw and trim(raw) ~= "" then
-        return trim(raw)
-    end
-    return mainVersion or ""
-end
-
 local function loadPathHelper()
     local ok, mod = pcall(dofile, SCRIPT_DIR .. "_internal/STEMwerk_Path_Helper.lua")
     if ok and type(mod) == "table" then
@@ -551,6 +805,13 @@ end
 
 local function detectRuntimeBase()
     local override = trim(extStateValue("runtimeBase"))
+    if OS == "Windows" and override ~= "" then
+        -- Issue #128: the same choice as STEMwerk itself makes; the report says that it was made.
+        local python, installed = "\\.venv\\Scripts\\python.exe", (os.getenv("LOCALAPPDATA") or "") .. "\\STEMwerk"
+        if not pathExists(override .. python) and pathExists(installed .. python) then
+            return installed, "default_saved_is_stale"
+        end
+    end
     if override ~= "" and isAbsolutePath(override) then
         return override, "extstate"
     end
@@ -598,10 +859,15 @@ local function getModelCacheDir()
     local home = getHome()
     if OS == "Windows" then
         local localAppData = os.getenv("LOCALAPPDATA") or ""
-        if localAppData ~= "" then
-            return localAppData .. "\\STEMwerk\\models"
+        if localAppData == "" then localAppData = home .. "\\AppData\\Local" end
+        -- A model folder chosen in Windows Setup is recorded here.
+        local f = io.open(localAppData .. "\\STEMwerk\\state\\model_dir.txt", "rb")
+        if f then
+            local saved = (f:read(4096) or ""):gsub("^\239\187\191", ""):gsub("^%s+", ""):gsub("%s+$", "")
+            f:close()
+            if saved ~= "" then return saved end
         end
-        return home .. "\\AppData\\Local\\STEMwerk\\models"
+        return localAppData .. "\\STEMwerk\\models"
     elseif OS == "macOS" then
         return home .. "/Library/Application Support/STEMwerk/models"
     else
@@ -611,6 +877,15 @@ local function getModelCacheDir()
         end
         return home .. "/.local/share/STEMwerk/models"
     end
+end
+
+-- The model folder: the value ready_to_go.env published, else the platform default.
+local function resolveModelDir(readyState)
+    local modelDir = trim((readyState and readyState.CORE_MODEL_CACHE_DIR) or "")
+    if modelDir == "" then
+        modelDir = getModelCacheDir()
+    end
+    return modelDir
 end
 
 local function resolveCommandOnPath(name)
@@ -879,7 +1154,9 @@ local function copySupportTextFile(src, dst, maxBytes)
         local tail = ""
         if tailBytes > 0 and size > tailBytes then
             f:seek("end", -tailBytes)
-            tail = f:read("*a") or ""
+            -- It starts somewhere in a line, maybe inside a path or a title, where a name is not
+            -- recognized any more. So that first line is left out.
+            tail = (f:read("*a") or ""):gsub("^[^\r\n]*", "", 1)
         end
         data = table.concat({
             "[STEMwerk support bundle] File truncated to keep the bundle small.\n",
@@ -1008,7 +1285,8 @@ local function maybeInferSingleNormalStemOutputs(entry, jobDir, stdoutData, sepD
     if tonumber(entry.jobs or 0) ~= 1 then return end
     local workflowSource = trim(entry.workflow_source or ""):lower()
     local workflowMode = trim(entry.workflow_mode or ""):lower()
-    if workflowSource == "dks_direct" or workflowSource == "dks_extract" or workflowMode == "drumkit" then
+    if workflowSource == "dks_direct" or workflowSource == "dks_extract"
+        or (workflowMode ~= "" and workflowMode ~= "unknown" and workflowMode ~= "stems") then
         return
     end
 
@@ -1072,22 +1350,12 @@ local function currentRunHasRocmEvidence(entry)
     local runtimeSelected = trim(presentValue(e.runtime_selected) or presentValue(e.backend_runtime) or ""):lower()
     if runtimeSelected == "rocm" then return true end
     if trim(presentValue(e.drumsep_helper_backend_runtime) or ""):lower() == "rocm" then return true end
-    local hip = trim(presentValue(e.torch_hip_version) or presentValue(e.hip_version) or ""):lower()
-    if hip ~= "" and hip ~= "null" and hip ~= "none" and hip ~= "missing" then
-        return true
-    end
-    local name = trim(presentValue(e.device_name) or presentValue(e.deviceName) or ""):lower()
-    if name ~= "" and (name:find("amd", 1, true) or name:find("radeon", 1, true) or name:find("rx ", 1, true)
-        or name:find("rx9", 1, true) or name:find("gfx1", 1, true)) then
-        return true
-    end
     return false
 end
 
 local function friendlyDeviceLabel(rawDevice, runtimeState, entry)
     local raw = trim(rawDevice)
     local lower = raw:lower()
-    local state = runtimeState or {}
     local runtimeSelected = trim(presentValue(entry and entry.runtime_selected) or presentValue(entry and entry.backend_runtime) or ""):lower()
     if lower == "" then return "unknown" end
     if lower == "cpu" then return "CPU" end
@@ -1103,28 +1371,11 @@ local function friendlyDeviceLabel(rawDevice, runtimeState, entry)
     local isRocm = runtimeSelected == "rocm" or lower == "rocm"
         or (looksLikeCuda and currentRunHasRocmEvidence(entry))
     if isRocm then
-        -- Prefer this run's own device name; only fall back to the shared
-        -- global runtimeState for a cosmetic display name (classification
-        -- above is already decided from run-scoped evidence only).
         local entryName = trim((entry and (entry.device_name or entry.deviceName)) or "")
         if entryName ~= "" then
             local short = shortRuntimeGpuName(entryName)
             if short ~= "" then
                 return "AMD ROCm (" .. short .. ")"
-            end
-        end
-        local candidates = {
-            trim(state.ROCM_DETECTED_DEVICES or ""),
-            trim(state.DRUMSEP_ROCM_DEVICE_NAMES or ""),
-            trim(state.DRUMSEP_DEVICE_NAMES or ""),
-            trim(state.ROCM_SELECTED_DEVICE or ""),
-        }
-        for _, candidate in ipairs(candidates) do
-            if candidate ~= "" then
-                local short = shortRuntimeGpuName(candidate)
-                if short ~= "" then
-                    return "AMD ROCm (" .. short .. ")"
-                end
             end
         end
         return "AMD ROCm"
@@ -1152,7 +1403,15 @@ local function workflowSummaryLabel(entry)
     local mode = trim((entry and entry.workflow_mode) or ""):lower()
     if source == "dks_direct" then return "Direct Kit" end
     if source == "dks_extract" then return "Kit Split" end
-    if mode == "drumkit" then return "Drum Kit" end
+    if mode == "drumkit" then return "Kit Split" end
+    if mode == "vocals_hq" then return "Vocals HQ" end
+    if mode == "vocal_dereverb" then return "Vocals De-Reverb" end
+    if mode == "dereverb" then return "De-Reverb" end
+    if mode == "mixed" then return "Mixed workflows" end
+    local model = tostring((entry and entry.model) or ""):lower():gsub("%.yaml$", "")
+    if model == "htdemucs" then return "Fast" end
+    if model == "htdemucs_ft" then return "Quality" end
+    if model == "htdemucs_6s" then return "6-Stem" end
     return "Stems"
 end
 
@@ -1180,6 +1439,10 @@ local function semanticModelLabel(entry)
         local stage1 = trim((entry and entry.model) or "") ~= "" and entry.model or "unknown"
         local stage2 = drumsepSemanticModel(entry)
         return "stage1:" .. tostring(stage1) .. " -> stage2:" .. tostring(stage2) .. " (DrumSep)"
+    end
+    if entry and entry.workflow_mode == "vocal_dereverb" then
+        return "stage1:" .. tostring(entry.model or "unknown")
+            .. " -> stage2:" .. tostring(entry.stage2_model or "unknown")
     end
     return tostring((entry and entry.model) or "unknown")
 end
@@ -1215,6 +1478,9 @@ end
 
 local function requestedDeviceSummaryLabel(entry, runtimeState)
     local requested = requestedDeviceRaw(entry)
+    if entry and (entry.workflow_mode == "vocals_hq" or entry.workflow_mode == "vocal_dereverb") then
+        requested = presentValue(entry.requested_device) or presentValue(entry.ui_device_selected_before_run) or ""
+    end
     local lower = requested:lower()
     if lower == "" or lower == "unknown" then return "unknown" end
     if lower == "auto" then return "Auto" end
@@ -1238,7 +1504,6 @@ local function effectiveDeviceRaw(entry)
         or presentValue(entry and entry.drumsep_helper_device)
         or presentValue(entry and entry.backend_runtime)
         or presentValue(entry and entry.runtime_selected)
-        or presentValue(entry and entry.device)
         or ""
 end
 
@@ -1251,14 +1516,8 @@ end
 
 local function summaryDeviceLabel(entry, runtimeState)
     local effective = effectiveDeviceRaw(entry)
-    if effective ~= "" and effective:lower() ~= "unknown" then
-        return friendlyDeviceLabel(effective, runtimeState, entry)
-    end
-    local requested = requestedDeviceRaw(entry)
-    if requested ~= "" and requested:lower() ~= "unknown" then
-        return friendlyDeviceLabel(requested, runtimeState, entry)
-    end
-    return tostring((entry and entry.friendly_device) or "unknown")
+    if effective == "" then return "unknown" end
+    return friendlyDeviceLabel(effective, runtimeState, entry)
 end
 
 local function outputCountSummaryLabel(entry)
@@ -1300,6 +1559,7 @@ local function appendLatestRunSummary(lines, entry, runtimeState)
     lines[#lines + 1] = "Backend runtime: " .. tostring(entry.backend_runtime or "unknown")
     lines[#lines + 1] = "Effective device: " .. effectiveDeviceSummaryLabel(entry, runtimeState)
     lines[#lines + 1] = "Outputs: " .. outputCountSummaryLabel(entry)
+    lines[#lines + 1] = "Imported outputs: " .. tostring(entry.imported_output_count or "unknown")
     lines[#lines + 1] = "Exit code: " .. tostring(entry.exit_code or "unknown")
     lines[#lines + 1] = "Output validation: " .. tostring(entry.output_validation_reason or "unknown")
     local fallback = cpuFallbackSummaryLabel(entry)
@@ -1316,21 +1576,19 @@ local function extBool(key)
     return trim(extStateValue(key)) == "1"
 end
 
-local mainScriptPath = joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "STEMwerk.lua")
-local setupScriptPath = joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "STEMwerk-SETUP.lua")
-local packageVersion = readPackageVersion(INSTALL.root or SCRIPT_DIR, readVersionHeader(mainScriptPath))
-local mainHeaderVersion = readVersionHeader(mainScriptPath)
-local mainAppVersion = readAppVersionConstant(mainScriptPath)
-local setupVersion = readVersionHeader(setupScriptPath)
+local packageVersion, mainHeaderVersion, setupVersion
+do
+    local mainScriptPath = joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "STEMwerk.lua")
+    local setupScriptPath = joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "STEMwerk-SETUP.lua")
+    packageVersion = PATH_HELPER and PATH_HELPER.resolveVersion(SCRIPT_DIR) or readVersionHeader(mainScriptPath)
+    mainHeaderVersion = readVersionHeader(mainScriptPath)
+    setupVersion = readVersionHeader(setupScriptPath)
+end
 
 local runtimeBase, runtimeBaseSource = detectRuntimeBase()
 local runtimePaths = getRuntimePaths(runtimeBase)
-local bootstrapEnvPath = joinPath(runtimePaths.runtimeState, "bootstrap.env")
-local capabilitiesEnvPath = joinPath(runtimePaths.runtimeState, "capabilities.env")
-local bootstrapPidPath = joinPath(runtimePaths.runtimeState, "bootstrap.pid")
-local bootstrapGuardPath = joinPath(runtimePaths.runtimeState, "bootstrap.guard")
-local runtimeState = readEnvFile(bootstrapEnvPath)
-local capabilityState = readEnvFile(capabilitiesEnvPath)
+local runtimeState = readEnvFile(joinPath(runtimePaths.runtimeState, "bootstrap.env"))
+local capabilityState = readEnvFile(joinPath(runtimePaths.runtimeState, "capabilities.env"))
 local capabilityBootstrapStatus = trim(capabilityState.BOOTSTRAP_STATUS or "")
 local runtimeBootstrapStatus = trim(runtimeState.STATUS or "")
 local capabilityVerification = trim(capabilityState.VERIFICATION or "")
@@ -1358,28 +1616,34 @@ local function resolvedCapabilityValue(key, fallback)
     return trim(fallback or "")
 end
 
-local pythonPathCandidates = {
-    capabilityState.PYTHON_PATH,
-    runtimeState.PYTHON_PATH,
-    runtimeState.VENV_PYTHON,
-    extStateValue("pythonPath"),
-    runtimePaths.venvPython,
-}
-if OS ~= "Windows" then
-    pythonPathCandidates[#pythonPathCandidates + 1] = resolveCommandOnPath("python3")
-    pythonPathCandidates[#pythonPathCandidates + 1] = resolveCommandOnPath("python")
+local detectedPythonPath
+do
+    local pythonPathCandidates = {
+        capabilityState.PYTHON_PATH or "",
+        runtimeState.PYTHON_PATH or "",
+        runtimeState.VENV_PYTHON or "",
+        extStateValue("pythonPath"),
+        runtimePaths.venvPython,
+    }
+    if OS ~= "Windows" then
+        pythonPathCandidates[#pythonPathCandidates + 1] = resolveCommandOnPath("python3")
+        pythonPathCandidates[#pythonPathCandidates + 1] = resolveCommandOnPath("python")
+    end
+    detectedPythonPath = firstUsablePath(pythonPathCandidates)
 end
-local detectedPythonPath = firstUsablePath(pythonPathCandidates)
 
-local ffmpegPathCandidates = {
-    capabilityState.FFMPEG_PATH,
-    runtimeState.FFMPEG_PATH,
-    extStateValue("ffmpegPath"),
-}
-if OS ~= "Windows" then
-    ffmpegPathCandidates[#ffmpegPathCandidates + 1] = resolveCommandOnPath("ffmpeg")
+local detectedFfmpegPath
+do
+    local ffmpegPathCandidates = {
+        capabilityState.FFMPEG_PATH or "",
+        runtimeState.FFMPEG_PATH or "",
+        extStateValue("ffmpegPath"),
+    }
+    if OS ~= "Windows" then
+        ffmpegPathCandidates[#ffmpegPathCandidates + 1] = resolveCommandOnPath("ffmpeg")
+    end
+    detectedFfmpegPath = firstUsablePath(ffmpegPathCandidates)
 end
-local detectedFfmpegPath = firstUsablePath(ffmpegPathCandidates)
 
 local function detectReaPackVersion(resourcePath)
     local direct = reaper and reaper.ReaPack_GetVersion
@@ -1616,6 +1880,24 @@ local function runPythonProbe(bundleDir, pythonPath)
         "    emit('torch_import_error', f'{type(exc).__name__}: {exc}')",
         "",
         "try:",
+        "    sys.path.insert(0, sys.argv[1])",
+        "    from stemwerk_component_setup import cuda_stack_available",
+        "    emit('cuda_stack_qualified', cuda_stack_available())",
+        "    emit('cuda_stack_identity', cuda_stack_available(require_device=False))",
+        "except Exception:",
+        "    emit('cuda_stack_qualified', 'unknown')",
+        "    emit('cuda_stack_identity', 'unknown')",
+        "try:",
+        "    import torch",
+        "    version = tuple(int(x) for x in str(torch.__version__).split('+', 1)[0].split('.')[:2])",
+        "    hip = getattr(getattr(torch, 'version', None), 'hip', None)",
+        "    live = bool(torch.cuda.is_available())",
+        "    names = '|'.join(str(torch.cuda.get_device_name(i)) for i in range(torch.cuda.device_count()) if live).lower()",
+        "    emit('rocm_gfx1201_compatible', version == (2, 10) and bool(hip) and live and ('rx 9070' in names or 'gfx1201' in names))",
+        "except Exception:",
+        "    emit('rocm_gfx1201_compatible', 'unknown')",
+        "",
+        "try:",
         "    import onnxruntime as ort",
         "    emit('onnxruntime_providers', ort.get_available_providers())",
         "except Exception as exc:",
@@ -1636,7 +1918,7 @@ local function runPythonProbe(bundleDir, pythonPath)
     }, "\n")
 
     writeFile(probeScriptPath, probeScript, "wb")
-    local rc, out = execCommand(pythonPath, {probeScriptPath}, 15000)
+    local rc, out = execCommand(pythonPath, {probeScriptPath, joinPath(INSTALL.scriptsDir or SCRIPT_DIR, "_internal")}, 15000)
     result.rawOutput = out or ""
     result.data = parseKeyValueText(result.rawOutput)
     result.status = (rc == 0 and next(result.data) ~= nil) and "ok" or "failed"
@@ -1707,7 +1989,7 @@ local function readTailText(path, maxBytes)
     local data = f:read("*a") or ""
     f:close()
     if size > cap then
-        data = "(tail excerpt; file truncated)\n" .. data
+        data = "(tail excerpt; file truncated)\n" .. data:gsub("^[^\r\n]*", "", 1) -- without the cut line
     end
     return data
 end
@@ -1804,6 +2086,10 @@ local function appendDrumsepRuntimeBlock(lines, title, runtimePython, stateData,
     appendKey(lines, "python_exists", fileExists(runtimePython) and "yes" or "no")
     appendKey(lines, "runtime_status", trim(stateData.STATUS or stateData.DRUMSEP_CUDA_RUNTIME_STATUS or stateData.DRUMSEP_DIRECTML_RUNTIME_STATUS or stateData.DRUMSEP_RUNTIME_STATUS or stateData.DRUMSEP_ROCM_RUNTIME_STATUS) ~= "" and trim(stateData.STATUS or stateData.DRUMSEP_CUDA_RUNTIME_STATUS or stateData.DRUMSEP_DIRECTML_RUNTIME_STATUS or stateData.DRUMSEP_RUNTIME_STATUS or stateData.DRUMSEP_ROCM_RUNTIME_STATUS) or "unknown")
     appendKey(lines, "runtime_reason", trim(stateData.STATUS_REASON or stateData.DRUMSEP_CUDA_RUNTIME_DETAIL or stateData.DRUMSEP_DIRECTML_RUNTIME_DETAIL or stateData.DRUMSEP_RUNTIME_DETAIL or stateData.DRUMSEP_ROCM_RUNTIME_DETAIL) ~= "" and trim(stateData.STATUS_REASON or stateData.DRUMSEP_CUDA_RUNTIME_DETAIL or stateData.DRUMSEP_DIRECTML_RUNTIME_DETAIL or stateData.DRUMSEP_RUNTIME_DETAIL or stateData.DRUMSEP_ROCM_RUNTIME_DETAIL) or "unknown")
+    local failureDetail = trim(stateData.DRUMSEP_FAILURE_DETAIL or stateData.DRUMSEP_ROCM_FAILURE_DETAIL or "")
+    if failureDetail ~= "" then
+        appendKey(lines, "runtime_failure_detail", failureDetail)
+    end
     if probe and probe.data then
         appendKey(lines, "audio_separator_version", probe.data.audio_separator or "unknown")
         appendKey(lines, "numpy_version", probe.data.numpy or "unknown")
@@ -2058,10 +2344,7 @@ local function buildDrumsepRuntimeDiagnostics(runtimeBase, runtimeStateDir, runt
     local lines = {}
     local readyStatePath = joinPath(runtimeStateDir, "ready_to_go.env")
     local readyState = readEnvFile(readyStatePath)
-    local modelDir = trim(readyState.CORE_MODEL_CACHE_DIR or "")
-    if modelDir == "" then
-        modelDir = getModelCacheDir()
-    end
+    local modelDir = resolveModelDir(readyState)
     local modelFile = joinPath(modelDir, "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt")
     local modelYaml = joinPath(modelDir, "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.yaml")
 
@@ -2181,10 +2464,6 @@ local function buildDrumsepRuntimeDiagnostics(runtimeBase, runtimeStateDir, runt
     return lines
 end
 
-local function psLiteral(text)
-    return "'" .. tostring(text or ""):gsub("'", "''") .. "'"
-end
-
 local function tryCreateZipWithPython(bundleParent, bundleDir, zipPath, pythonPath)
     if trim(pythonPath) == "" or not fileExists(pythonPath) then
         return false, "Python runtime unavailable for zip", "python"
@@ -2232,6 +2511,9 @@ end
 local function tryCreateZipWithPowerShell(bundleDir, zipPath)
     if OS ~= "Windows" then
         return false, "PowerShell zip is Windows-only", "powershell"
+    end
+    local function psLiteral(text)
+        return "'" .. tostring(text or ""):gsub("'", "''") .. "'"
     end
     local script = table.concat({
         "$src = " .. psLiteral(bundleDir),
@@ -2316,7 +2598,10 @@ local function updateZipTimingFile(zipPath, bundleDir, timingPath, pythonPath)
     local bundleParent = tostring(bundleDir or ""):match("^(.*)[/\\][^/\\]+$") or ""
     local scriptPath = joinPath(bundleParent, "_support_bundle_zip_update_" .. tostring(os.time()) .. ".py")
     local script = table.concat({
+        "import copy",
         "import os",
+        "import shutil",
+        "import tempfile",
         "import sys",
         "import zipfile",
         "",
@@ -2328,8 +2613,21 @@ local function updateZipTimingFile(zipPath, bundleDir, timingPath, pythonPath)
         "timing_path = os.path.abspath(sys.argv[3])",
         "parent = os.path.dirname(bundle_dir)",
         "arcname = normalize_arcname(os.path.relpath(timing_path, parent))",
-        "with zipfile.ZipFile(zip_path, 'a', compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:",
-        "    zf.write(timing_path, arcname)",
+        "fd, replacement = tempfile.mkstemp(dir=os.path.dirname(zip_path), suffix='.zip')",
+        "os.close(fd)",
+        "try:",
+        "    with zipfile.ZipFile(zip_path) as original, zipfile.ZipFile(",
+        "            replacement, 'w', compression=zipfile.ZIP_DEFLATED, allowZip64=True) as updated:",
+        "        updated.comment = original.comment",
+        "        for member in original.infolist():",
+        "            if member.filename != arcname:",
+        "                with original.open(member) as source, updated.open(copy.copy(member), 'w') as target:",
+        "                    shutil.copyfileobj(source, target)",
+        "        updated.write(timing_path, arcname)",
+        "    os.replace(replacement, zip_path)",
+        "finally:",
+        "    if os.path.exists(replacement):",
+        "        os.remove(replacement)",
     }, "\n")
     if not writeFile(scriptPath, script, "wb") then
         return false, "helper_write_failed"
@@ -2400,16 +2698,17 @@ local function collectStateFiles(runtimeDir, bundleDir, copiedFiles)
     ensureDir(destDir)
     local readyToGoEnvPath = joinPath(runtimeDir, "ready_to_go.env")
 
-    collectExpectedFileStatus(statusLines, "bootstrap.env", bootstrapEnvPath)
-    collectExpectedFileStatus(statusLines, "capabilities.env", capabilitiesEnvPath)
+    collectExpectedFileStatus(statusLines, "bootstrap.env", joinPath(runtimeDir, "bootstrap.env"))
+    collectExpectedFileStatus(statusLines, "capabilities.env", joinPath(runtimeDir, "capabilities.env"))
     collectExpectedFileStatus(statusLines, "ready_to_go.env", readyToGoEnvPath)
-    collectExpectedFileStatus(statusLines, "bootstrap.pid", bootstrapPidPath)
-    collectExpectedFileStatus(statusLines, "bootstrap.guard", bootstrapGuardPath)
+    collectExpectedFileStatus(statusLines, "bootstrap.pid", joinPath(runtimeDir, "bootstrap.pid"))
+    collectExpectedFileStatus(statusLines, "bootstrap.guard", joinPath(runtimeDir, "bootstrap.guard"))
 
     for _, name in ipairs(enumerateFiles(runtimeDir)) do
         local src = joinPath(runtimeDir, name)
         local class = classifyFileForBundle(name)
-        if class == "text" or class == "other" then
+        -- Provisioning receipts have their own bounded, path-checked collector.
+        if (class == "text" or class == "other") and not name:match("^provisioning_") then
             local dst = joinPath(destDir, basename(src))
             local ok, mode = copySupportTextFile(src, dst, 1024 * 1024)
             if ok then
@@ -2434,7 +2733,10 @@ local function collectRuntimeLogs(runtimeDir, bundleDir, copiedFiles)
         found = true
         local src = joinPath(runtimeDir, name)
         local dst = joinPath(destDir, basename(src))
-        local ok, mode = copySupportTextFile(src, dst, 1024 * 1024)
+        local ok, mode = false, "unsafe_provisioning_log"
+        if name ~= "components.log" or PROVISIONING.safeFile(src) then
+            ok, mode = copySupportTextFile(src, dst, 1024 * 1024)
+        end
         appendLine(lines, string.format("- %s: %s", basename(src), ok and mode or "missing"))
         if ok then
             copiedFiles[#copiedFiles + 1] = "runtime_logs/" .. basename(src) .. " (" .. mode .. ")"
@@ -2448,10 +2750,10 @@ end
 
 local CURRENT_EVIDENCE_PHASES = {
     { id = "verify", label = "Verify / Check existing setup" },
-    { id = "online_normal", label = "Online Normal Stems" },
+    { id = "online_normal", label = "Online Stem Split" },
     { id = "online_drum", label = "Online Direct Kit or Kit Split" },
     { id = "bundled_recovery", label = "Bundled recovery or rebuild" },
-    { id = "post_bundled_normal", label = "Post-bundled Normal Stems" },
+    { id = "post_bundled_normal", label = "Post-bundled Stem Split" },
     { id = "post_bundled_drum", label = "Post-bundled Direct Kit or Kit Split" },
 }
 
@@ -2537,7 +2839,463 @@ end
 -- real timestamp can accidentally evaluate either way depending on the
 -- malformed text's leading characters, which is not proof of anything.
 local function isValidIsoUtcTimestamp(value)
-    return type(value) == "string" and value:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$") ~= nil
+    if type(value) ~= "string" then return false end
+    local y, m, d, h, n, s = value:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)Z$")
+    y, m, d, h, n, s = tonumber(y), tonumber(m), tonumber(d), tonumber(h), tonumber(n), tonumber(s)
+    if not y or y < 1970 or m < 1 or m > 12 or h > 23 or n > 59 or s > 59 then return false end
+    local leap = y % 4 == 0 and (y % 100 ~= 0 or y % 400 == 0)
+    local days = {31, leap and 29 or 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+    return d >= 1 and d <= days[m]
+end
+
+-- Provisioning receipts are bounded provenance, independent of inference evidence.
+PROVISIONING = { maxReceiptBytes = 65536, maxAttempts = 128, maxDepth = 32,
+    maxTotalBytes = 2 * 1024 * 1024, maxEdges = 512 }
+-- The names Component Setup writes (stemwerk_component_setup.py).
+PROVISIONING.backends = {cpu=true, cuda=true, rocm=true, directml=true, mps=true}
+PROVISIONING.drumModes = {["drumsep-runtime"]=true, ["drumsep-rocm-runtime"]=true,
+    ["drumsep-cuda-runtime"]=true, ["drumsep-directml-runtime"]=true}
+
+function PROVISIONING.validId(id)
+    return type(id) == "string" and #id == 32 and not id:find("[^0-9a-f]")
+end
+
+PROVISIONING.sourceFiles = {
+    SOURCE_SHA256 = OS == "Windows" and "STEMwerk_Bootstrap_Windows.ps1"
+        or OS == "macOS" and "STEMwerk_Bootstrap_macOS.sh" or "STEMwerk_Bootstrap_Linux.sh",
+    SETUP_SOURCE_SHA256 = "_internal/stemwerk_component_setup.py",
+    POLICY_SOURCE_SHA256 = "_internal/stemwerk_components.json",
+    WHEEL_CACHE_SOURCE_SHA256 = "_internal/stemwerk_wheel_cache.py",
+    DEVICES_SOURCE_SHA256 = "vendor/stemwerk-core/src/stemwerk_core/devices.py",
+}
+
+-- Starting PowerShell takes up to a second, and the receipts below need dozens of answers. On Windows
+-- one start answers them all; anything it did not answer is still asked one by one.
+function PROVISIONING.readAhead()
+    PROVISIONING.known = false
+    if OS ~= "Windows" or trim(runtimeBase or "") == "" then return end
+    local function literal(path) return "'" .. path:gsub("'", "''") .. "'" end
+    local script = { "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $ErrorActionPreference = 'SilentlyContinue'; $t = [string][char]9;" }
+    for _, folder in ipairs({ { "provisioning_*.env", "state" }, { "bootstrap.env", "state" },
+        { "*.env", "state", "provisioning_attempts" }, { "components.log", "logs" } }) do
+        script[#script + 1] = "Get-ChildItem -LiteralPath " .. literal(joinPath(runtimeBase, table.unpack(folder, 2)))
+            .. " -Filter " .. literal(folder[1]) .. " | Where-Object { -not $_.PSIsContainer } | Select-Object -First 1000 | ForEach-Object { "
+            .. "if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { 'LINK' + $t + $_.FullName } else { 'FILE' + $t + $_.FullName } };"
+    end
+    for key, name in pairs(PROVISIONING.sourceFiles) do
+        script[#script + 1] = "$h = (Get-FileHash -Algorithm SHA256 -LiteralPath "
+            .. literal(joinPath(INSTALL.scriptsDir or SCRIPT_DIR, name)) .. ").Hash; if ($h) { 'HASH' + $t + '" .. key .. "' + $t + $h };"
+    end
+    script[#script + 1] = "'END'"
+    -- This start once hung for the full 20 seconds, after which every answer was asked one by one
+    -- (29 Dec 2026). A second start costs a second; together they still wait 20 seconds at most.
+    local out
+    for attempt, limit in ipairs({ 6000, 14000 }) do
+        local rc, answer = execPowerShell(table.concat(script, " "), limit)
+        if rc == 0 and ("\n" .. tostring(answer)):match("\nEND%s*$") then
+            out, PROVISIONING.readAheadResult = answer, "ok, start " .. attempt
+            break
+        end
+        PROVISIONING.readAheadResult = "failed, last exit " .. tostring(rc)
+    end
+    if not out then return end
+    local known = { files = {}, hashes = {} }
+    for line in tostring(out):gmatch("[^\r\n]+") do
+        local kind, first, second = line:match("^(%u+)\t([^\t]+)\t?(%x*)$")
+        if kind == "FILE" or kind == "LINK" then known.files[normalizePath(first)] = kind == "FILE"
+        elseif kind == "HASH" then known.hashes[first] = second:lower() end
+    end
+    PROVISIONING.known = known
+end
+
+function PROVISIONING.safeFile(path)
+    -- Compare the fully resolved path with the expected absolute path. Symlinked
+    -- state directories, receipts and logs are never followed into the bundle.
+    if OS == "Windows" then
+        if PROVISIONING.known == nil then PROVISIONING.readAhead() end
+        local answers = PROVISIONING.known and PROVISIONING.known.files or {}
+        local known = answers[normalizePath(path)]
+        if known ~= nil then return known end
+        if not fileExists(path) then return false end
+        local literal = path:gsub("'", "''")
+        -- UTF-8 out: a hidden console would otherwise return a name like Jörg in the OEM code page.
+        local rc, out = execPowerShell("[Console]::OutputEncoding = [Text.Encoding]::UTF8; " ..
+            "$p = Get-Item -LiteralPath '" .. literal .. "' -ErrorAction Stop; " ..
+            "$f = $p.FullName; while ($p) { if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }; $p = $p.Parent }; Write-Output $f", 5000)
+        return rc == 0 and normalizePath(trim(out)) == normalizePath(path)
+    end
+    local rc, out
+    if OS == "macOS" then
+        -- realpath there knows no -e, and older versions have no realpath, so Setup's log and receipts
+        -- were left out of every bundle from a Mac.
+        rc, out = execCommand("/bin/sh", {"-c",
+            '[ -f "$1" ] && [ ! -L "$1" ] && d=$(cd "${1%/*}" && pwd -P) && printf "%s/%s" "$d" "${1##*/}"', "sh", path}, 5000)
+    else
+        rc, out = execCommand("realpath", {"-e", "--", path}, 5000)
+    end
+    return rc == 0 and normalizePath(trim(out)) == normalizePath(path)
+end
+
+function PROVISIONING.read(path, context)
+    if not context.safeFile(path) then return nil, "missing_or_unsafe_receipt" end
+    local f = io.open(path, "rb")
+    if not f then return nil, "missing_receipt" end
+    local raw = f:read(PROVISIONING.maxReceiptBytes + 1) or ""
+    f:close()
+    if #raw > PROVISIONING.maxReceiptBytes then return nil, "oversized_receipt" end
+    local receipt = {}
+    for line in raw:gmatch("[^\n]+") do
+        local key, value = line:match("^([A-Z_0-9]+)=([^\r\n]*)\r?$")
+        if not key or receipt[key] ~= nil then return nil, "invalid_receipt_encoding" end
+        receipt[key] = value
+    end
+    return receipt, nil, raw
+end
+
+function PROVISIONING.context(runtimeBase)
+    if OS == "Windows" and PROVISIONING.known == nil then PROVISIONING.readAhead() end
+    local context = { sources = {}, safeFile = PROVISIONING.safeFile,
+        now = os.date("!%Y-%m-%dT%H:%M:%SZ"), runtimeBase = runtimeBase }
+    local root = INSTALL.scriptsDir or SCRIPT_DIR
+    for key, name in pairs(PROVISIONING.sourceFiles) do
+        local path = joinPath(root, name)
+        local rc, out
+        local known = PROVISIONING.known and PROVISIONING.known.hashes[key]
+        if known then
+            rc, out = 0, known
+        elseif OS == "Windows" then
+            rc, out = execPowerShell("(Get-FileHash -Algorithm SHA256 -LiteralPath '" .. path:gsub("'", "''") .. "').Hash", 5000)
+        elseif OS == "macOS" then
+            rc, out = execCommand("shasum", {"-a", "256", path}, 5000)
+        else
+            rc, out = execCommand("sha256sum", {"--", path}, 5000)
+        end
+        local hash = rc == 0 and trim(out):lower():match("^([0-9a-f]+)") or ""
+        context.sources[key] = #hash == 64 and hash or ""
+    end
+    return context
+end
+
+function PROVISIONING.references(receipt)
+    local refs = {}
+    for _, key in ipairs({"CHILD_ATTEMPT_ID", "PARENT_ATTEMPT_ID", "PREVIOUS_ATTEMPT_ID", "SUPERSEDES_ATTEMPT_ID"}) do
+        if receipt[key] and receipt[key] ~= "" then refs[#refs + 1] = { key = key, id = receipt[key] } end
+    end
+    if receipt.CHILD_ATTEMPT_IDS and receipt.CHILD_ATTEMPT_IDS ~= "" then
+        -- No empty entries or trailing separators; IDs never become paths until validated.
+        if receipt.CHILD_ATTEMPT_IDS:find(",,") or receipt.CHILD_ATTEMPT_IDS:match("^,") or receipt.CHILD_ATTEMPT_IDS:match(",$") then
+            return nil
+        end
+        local seen = {}
+        for id in receipt.CHILD_ATTEMPT_IDS:gmatch("[^,]+") do
+            if seen[id] then return nil end
+            seen[id] = true
+            refs[#refs + 1] = { key = "CHILD_ATTEMPT_IDS", id = id }
+        end
+        if receipt.CHILD_ATTEMPT_ID and not seen[receipt.CHILD_ATTEMPT_ID] then return nil end
+    end
+    for _, ref in ipairs(refs) do if not PROVISIONING.validId(ref.id) then return nil end end
+    return refs
+end
+
+function PROVISIONING.uint(value)
+    if type(value) ~= "string" or not value:match("^%d+$") then return nil end
+    local n = tonumber(value)
+    return n and n <= 9007199254740991 and n or nil
+end
+
+function PROVISIONING.validate(receipt, context, runtimeState, component, seen, depth)
+    depth = depth or 0
+    seen = seen or {}
+    local id = receipt.ATTEMPT_ID
+    if not PROVISIONING.validId(id) or receipt.SCHEMA ~= "1" then return "invalid_receipt" end
+    if depth > PROVISIONING.maxDepth then return "attempt_chain_limit" end
+    if seen[id] then return "cyclic_attempt_chain" end
+    context.validatedCount = (context.validatedCount or 0) + 1
+    if context.validatedCount > PROVISIONING.maxAttempts then return "attempt_chain_limit" end
+    seen[id] = true
+    local allowed = {normal_stems=true, drum_separation=true, vocals_hq=true, vocal_dereverb=true}
+    if not allowed[receipt.COMPONENT] or (component and receipt.COMPONENT ~= component) then return "component_identity_mismatch" end
+    if not PROVISIONING.backends[receipt.BACKEND] then return "invalid_backend" end
+    local mode, status = receipt.MODE, receipt.STATUS
+    if not (({["component-apply"]=true, ["component-verify"]=true, ["component-main"]=true,
+        ["component-deselected"]=true})[mode] or PROVISIONING.drumModes[mode]) then return "invalid_mode" end
+    if (mode == "component-main" and receipt.COMPONENT ~= "normal_stems")
+        or (PROVISIONING.drumModes[mode] and receipt.COMPONENT ~= "drum_separation") then
+        return "component_identity_mismatch"
+    end
+    local historicalSource = false
+    for _, key in ipairs({"SOURCE_SHA256", "SETUP_SOURCE_SHA256", "POLICY_SOURCE_SHA256", "WHEEL_CACHE_SOURCE_SHA256", "DEVICES_SOURCE_SHA256"}) do
+        if context.sources[key] == nil or context.sources[key] == "" or receipt[key] ~= context.sources[key] then
+            historicalSource = true
+        end
+    end
+    local started, finished = receipt.STARTED_UTC, receipt.FINISHED_UTC
+    if not isValidIsoUtcTimestamp(started) or started > context.now then return "invalid_timestamp" end
+    if status == "running" then return "incomplete_attempt" end
+    if not isValidIsoUtcTimestamp(finished) or finished < started or finished > context.now then return "invalid_terminal_timestamp" end
+    local first, last = PROVISIONING.uint(receipt.LOG_START_BYTES), PROVISIONING.uint(receipt.LOG_END_BYTES)
+    if receipt.LOG_NAME ~= "components.log" or not first or not last or last < first then return "invalid_log_bounds" end
+    local log = joinPath(context.runtimeBase, "logs", receipt.LOG_NAME)
+    local size = context.safeFile(log) and fileSizeBytes(log) or nil
+    if not size or last > size then return "unavailable_log_bounds" end
+    if not receipt.STATUS_REASON or receipt.STATUS_REASON == "" then return "missing_terminal_reason" end
+    if status == "ok" or status == "superseded" then
+        if receipt.EXIT_CODE ~= "0" then return "conflicting_terminal_status" end
+    elseif status == "failed" or status == "interrupted" then
+        if receipt.EXIT_CODE == "0" or (receipt.EXIT_CODE ~= "unknown" and not tostring(receipt.EXIT_CODE):match("^%-?%d+$")) then
+            return "conflicting_terminal_status"
+        end
+    else return "unknown_terminal_status" end
+    if (mode == "component-deselected") ~= (status == "superseded") then return "conflicting_terminal_status" end
+    if status == "superseded" and not receipt.SUPERSEDES_ATTEMPT_ID then return "missing_superseded_attempt" end
+    if receipt.BOOTSTRAP_STATUS and ((status == "ok" and receipt.BOOTSTRAP_STATUS ~= "ok")
+        or ((status == "failed" or status == "interrupted") and mode == "component-main" and receipt.BOOTSTRAP_STATUS == "ok")) then
+        return "conflicting_bootstrap_status"
+    end
+    local refs = PROVISIONING.references(receipt)
+    if not refs then return "invalid_attempt_reference" end
+    if mode ~= "component-apply" and mode ~= "component-verify"
+        and (receipt.CHILD_ATTEMPT_ID or receipt.CHILD_ATTEMPT_IDS) then return "invalid_parent_child_relationship" end
+    local children, childSeen = {}, {}
+    for _, ref in ipairs(refs) do
+        if ref.id == id then return "cyclic_attempt_chain" end
+        local path = joinPath(context.runtimeBase, "state", "provisioning_attempts", ref.id .. ".env")
+        local linked = PROVISIONING.read(path, context)
+        if not linked then return "missing_or_invalid_referenced_attempt" end
+        if linked.ATTEMPT_ID ~= ref.id or linked.SCHEMA ~= "1" or linked.COMPONENT ~= receipt.COMPONENT then return "referenced_identity_mismatch" end
+        if ref.key == "CHILD_ATTEMPT_ID" or ref.key == "CHILD_ATTEMPT_IDS" then
+            if not childSeen[ref.id] then children[#children+1] = linked; childSeen[ref.id] = true end
+            if linked.PARENT_ATTEMPT_ID ~= id or not (linked.MODE == "component-main" or PROVISIONING.drumModes[linked.MODE])
+                or (linked.BACKEND ~= receipt.BACKEND and not (receipt.COMPONENT == "drum_separation" and receipt.BACKEND == "rocm" and linked.BACKEND == "cpu")) then
+                return "invalid_parent_child_relationship"
+            end
+            if not isValidIsoUtcTimestamp(linked.STARTED_UTC) or not isValidIsoUtcTimestamp(linked.FINISHED_UTC)
+                or linked.STARTED_UTC < started or linked.FINISHED_UTC > finished then return "invalid_child_timestamps" end
+            local cf, cl = PROVISIONING.uint(linked.LOG_START_BYTES), PROVISIONING.uint(linked.LOG_END_BYTES)
+            if not cf or not cl or cf < first or cl > last then return "invalid_child_log_bounds" end
+            if not seen[ref.id] then
+                local reason = PROVISIONING.validate(linked, context, runtimeState, receipt.COMPONENT, seen, depth + 1)
+                if reason then return reason end
+            end
+            if status == "ok" and linked.STATUS ~= "ok" then return "conflicting_child_status" end
+        elseif ref.key == "PARENT_ATTEMPT_ID" then
+            -- Reciprocal edges are checked without recursing back into the parent.
+            local parentRefs = PROVISIONING.references(linked)
+            local reciprocal = false
+            for _, edge in ipairs(parentRefs or {}) do
+                if (edge.key == "CHILD_ATTEMPT_ID" or edge.key == "CHILD_ATTEMPT_IDS") and edge.id == id then reciprocal = true end
+            end
+            if not reciprocal then return "invalid_parent_child_relationship" end
+            if linked.MODE ~= "component-apply" and linked.MODE ~= "component-verify" then return "invalid_parent_child_relationship" end
+            if linked.STATUS == "running" then return "incomplete_parent_attempt" end
+            if not seen[ref.id] and linked.STATUS ~= "ok" and status == "ok" then return "conflicting_parent_status" end
+            if not isValidIsoUtcTimestamp(linked.STARTED_UTC) or not isValidIsoUtcTimestamp(linked.FINISHED_UTC)
+                or linked.STARTED_UTC > started or linked.FINISHED_UTC < finished then return "invalid_parent_timestamps" end
+            local pf, pl = PROVISIONING.uint(linked.LOG_START_BYTES), PROVISIONING.uint(linked.LOG_END_BYTES)
+            if not pf or not pl or pf > first or pl < last then return "invalid_parent_log_bounds" end
+            if not seen[ref.id] then
+                local reason = PROVISIONING.validate(linked, context, runtimeState, receipt.COMPONENT, seen, depth + 1)
+                if reason then return reason end
+            end
+        else
+            if not isValidIsoUtcTimestamp(linked.FINISHED_UTC) or linked.FINISHED_UTC > started then return "invalid_previous_timestamps" end
+        end
+    end
+    if mode == "component-main" then
+        local bootstrapId = trim((runtimeState or {}).PROVISIONING_ATTEMPT_ID or "")
+        if bootstrapId == "" then return "missing_bootstrap_identity" end
+        if bootstrapId ~= id then return "historical_identity_mismatch" end
+        if not receipt.BOOTSTRAP_STATUS or receipt.BOOTSTRAP_STATUS ~= runtimeState.STATUS
+            or (receipt.BOOTSTRAP_STATUS_REASON or "") ~= (runtimeState.STATUS_REASON or "") then return "conflicting_bootstrap_status" end
+    end
+    if historicalSource then return "historical_source_mismatch" end
+    seen[id] = nil
+    return nil
+end
+
+local function classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, component, context)
+    context = context or PROVISIONING.context(runtimeBase)
+    local stateDir = joinPath(runtimeBase, "state")
+    local path = joinPath(stateDir, component and ("provisioning_latest_" .. component .. ".env") or "provisioning_attempt.env")
+    local receipt, problem, raw = PROVISIONING.read(path, context)
+    local verdict = { status = "not_collected", currentFailure = false, source = path, receipt = receipt or {} }
+    if not receipt then
+        if fileExists(path) then verdict.status = problem
+        elseif trim((runtimeState or {}).STATUS or "") == "deps_failed" then verdict.status = "cached_failed_unlinked" end
+        return verdict
+    end
+    local id = receipt.ATTEMPT_ID
+    if not PROVISIONING.validId(id) then verdict.status = "invalid_receipt"; return verdict end
+    local history = joinPath(stateDir, "provisioning_attempts", id .. ".env")
+    verdict.history = history
+    local retained, _, retainedRaw = PROVISIONING.read(history, context)
+    if not retained or raw ~= retainedRaw then verdict.status = "unlinked_receipt"; return verdict end
+    context.validatedCount = 0
+    local reason = PROVISIONING.validate(receipt, context, runtimeState, component)
+    if reason then verdict.status = reason
+    elseif isValidIsoUtcTimestamp(sessionStartedUtc) and receipt.STARTED_UTC < sessionStartedUtc then verdict.status = "historical"
+    elseif receipt.STATUS == "superseded" then verdict.status = "historical_unselected"
+    elseif receipt.STATUS == "failed" or receipt.STATUS == "interrupted" then verdict.status = "failed"; verdict.currentFailure = true
+    else verdict.status = "provisioned_not_inference_verified" end
+    return verdict
+end
+
+function PROVISIONING.collect(context, roots, destinationRoot, copiedFiles, summary)
+    local historyDir = joinPath(destinationRoot, "provisioning_attempts")
+    ensureDir(historyDir)
+    local manifest = {"schema=1", "scope=provisioning_receipt_history", "inference_verified=no"}
+    local complete, count, bytes, edges = true, 0, 0, 0
+    local queue, queued, cursor = {}, {}, 1
+    local byteLimit, edgeLimit = PROVISIONING.maxTotalBytes, PROVISIONING.maxEdges
+    local redactedCopies, verbatimCopies = 0, 0
+    local function note(key, value) manifest[#manifest + 1] = key .. "=" .. tostring(value) end
+    local function omit(reason, value)
+        complete = false
+        note("omission." .. reason, value)
+    end
+    -- An export copy is not the stored original. Receipt values are rebuilt through the
+    -- same engine that already redacts copied text content, so a home path inside a prose
+    -- value (STATUS_REASON is str(exc), FAILURE_DETAIL masks URL userinfo only) cannot
+    -- travel into the bundle. Key order, line structure and identity fields are preserved
+    -- exactly as read, and the stored receipt is never rewritten.
+    local function exportReceiptValues(raw)
+        local out, changed, pos = {}, false, 1
+        while pos <= #raw do
+            local first, last, line, eol = raw:find("([^\r\n]*)(\r?\n)", pos)
+            if not first then line, eol, last = raw:sub(pos), "", pos + #raw - 1 end
+            local key, value = line:match("^([^=]+)=(.*)$")
+            if key then
+                local sanitized = sanitizeTextContent(value)
+                if sanitized ~= value then changed = true end
+                out[#out + 1] = key .. "=" .. sanitized .. eol
+            else out[#out + 1] = line .. eol end
+            pos = last + 1
+        end
+        return table.concat(out), changed
+    end
+    -- Copy mode comes from the bytes actually written, so a changed copy is never
+    -- claimed verbatim; only the receipt copies are counted here, not the manifest itself.
+    local function copyMode(changed)
+        if changed then redactedCopies = redactedCopies + 1 else verbatimCopies = verbatimCopies + 1 end
+        return changed and "redacted" or "full"
+    end
+    local function enqueue(id, depth)
+        if queued[id] then return end
+        if #queue >= PROVISIONING.maxAttempts then omit("attempt_limit", id); return end
+        if depth > PROVISIONING.maxDepth then omit("depth_limit", id); return end
+        queued[id] = true
+        queue[#queue + 1] = {id=id, depth=depth}
+    end
+    for key, hash in pairs(context.sources) do note("candidate." .. key, hash) end
+    note("collected_utc", context.now)
+    note("read_ahead", PROVISIONING.readAheadResult or "not used")
+    note("limits.attempts", PROVISIONING.maxAttempts)
+    note("limits.receipt_bytes", PROVISIONING.maxReceiptBytes)
+    note("limits.total_receipt_bytes", byteLimit)
+    note("limits.edges", edgeLimit)
+    note("limits.depth", PROVISIONING.maxDepth)
+    for _, root in ipairs(roots) do
+        note("root." .. root.name .. ".classification", root.verdict.status)
+        local receipt, problem, raw = PROVISIONING.read(root.verdict.source, context)
+        if receipt then
+            local name = root.name .. ".env"
+            local exported, changed = exportReceiptValues(raw)
+            if writeFile(joinPath(destinationRoot, name), exported) then
+                local mode = copyMode(changed)
+                copiedFiles[#copiedFiles + 1] = "current_session_evidence/" .. name .. " (" .. mode .. ")"
+                note("root." .. root.name .. ".copy_mode", mode)
+            else omit("write_failed", name) end
+            if PROVISIONING.validId(receipt.ATTEMPT_ID) then
+                note("root." .. root.name .. ".attempt_id", receipt.ATTEMPT_ID)
+                enqueue(receipt.ATTEMPT_ID, 0)
+                local retained, _, retainedRaw = PROVISIONING.read(joinPath(context.runtimeBase, "state", "provisioning_attempts", receipt.ATTEMPT_ID .. ".env"), context)
+                if not retained or retainedRaw ~= raw then omit("pointer_conflict_or_missing_history", root.name) end
+                -- Also retain references from a conflicting pointer. Preserve both
+                -- artifacts and disclose the conflict instead of choosing one.
+                local refs = PROVISIONING.references(receipt)
+                if not refs then omit("invalid_reference", receipt.ATTEMPT_ID)
+                else
+                    for _, ref in ipairs(refs) do enqueue(ref.id, 1) end
+                end
+            else omit("invalid_root_identity", root.name) end
+        elseif fileExists(root.verdict.source) then omit(problem or "unreadable_root", root.name) end
+    end
+    while cursor <= #queue do
+        local item = queue[cursor]; cursor = cursor + 1
+        local path = joinPath(context.runtimeBase, "state", "provisioning_attempts", item.id .. ".env")
+        local receipt, problem, raw = PROVISIONING.read(path, context)
+        if not receipt then omit(problem or "missing_reference", item.id)
+        elseif receipt.ATTEMPT_ID ~= item.id then omit("referenced_identity_mismatch", item.id)
+        else
+            local exported, changed = exportReceiptValues(raw)
+            if bytes + #exported > byteLimit then omit("byte_limit", item.id)
+            else
+                local name = item.id .. ".env"
+                if writeFile(joinPath(historyDir, name), exported) then
+                    local mode = copyMode(changed)
+                    count, bytes = count + 1, bytes + #exported
+                    copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_attempts/" .. name .. " (" .. mode .. ")"
+                    note("attempt." .. item.id .. ".copy_mode", mode)
+                    note("attempt." .. item.id .. ".selection", item.depth == 0 and "latest_pointer" or "historical_reference")
+                    note("attempt." .. item.id .. ".component", receipt.COMPONENT or "unknown")
+                    note("attempt." .. item.id .. ".status", receipt.STATUS or "unknown")
+                else omit("write_failed", item.id) end
+            end
+            local refs = PROVISIONING.references(receipt)
+            if not refs then omit("invalid_reference", item.id)
+            else
+                for _, ref in ipairs(refs) do
+                    edges = edges + 1
+                    if edges > edgeLimit then omit("edge_limit", item.id); break end
+                    note("edge", item.id .. ":" .. ref.key .. ":" .. ref.id)
+                    enqueue(ref.id, item.depth + 1)
+                end
+            end
+        end
+    end
+    -- Keep bootstrap identity and byte-offset interpretation independently
+    -- available even when general runtime log collection truncates its copy.
+    local bootstrap = joinPath(context.runtimeBase, "state", "bootstrap.env")
+    if context.safeFile(bootstrap) then
+        local _, problem, raw = PROVISIONING.read(bootstrap, context)
+        if raw then
+            local exported, changed = exportReceiptValues(raw)
+            if writeFile(joinPath(destinationRoot, "provisioning_bootstrap.env"), exported) then
+                local mode = copyMode(changed)
+                copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_bootstrap.env (" .. mode .. ")"
+                note("bootstrap.copy_mode", mode)
+                note("bootstrap_snapshot", "copied")
+            else omit(problem or "bootstrap_copy_failed", "bootstrap.env"); note("bootstrap_snapshot", "unavailable") end
+        else omit(problem or "bootstrap_copy_failed", "bootstrap.env"); note("bootstrap_snapshot", "unavailable") end
+    else note("bootstrap_snapshot", "missing_or_unsafe") end
+    local log = joinPath(context.runtimeBase, "logs", "components.log")
+    local logComplete = false
+    if context.safeFile(log) then
+        local size = fileSizeBytes(log)
+        note("log.components.log.original_bytes", size or "unknown")
+        local ok, mode = copySupportTextFile(log, joinPath(destinationRoot, "provisioning_components.log"), 1024 * 1024)
+        if ok then
+            copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_components.log (" .. tostring(mode) .. ")"
+            note("log.components.log.copy_mode", mode or "unknown")
+            logComplete = size ~= nil and size <= 1024 * 1024
+        else note("log.components.log.copy_mode", "missing_or_copy_failed") end
+    else note("log.components.log.copy_mode", "missing_or_unsafe") end
+    if count == 0 then omit("no_receipts_exported", "none") end
+    note("receipt_chain_complete", complete and "yes" or "no")
+    note("receipt_attempts_exported", count)
+    note("receipt_bytes_exported", bytes)
+    note("export_copies_redacted", redactedCopies)
+    note("export_copies_verbatim", verbatimCopies)
+    -- The byte totals and any checksum computed from them describe the bytes actually
+    -- exported, so a copy that changed is disclosed as not the original.
+    note("export_copies_redacted_not_verbatim", redactedCopies > 0 and "yes" or "no")
+    note("log_content_complete", logComplete and "yes" or "no")
+    local ok = writeFile(joinPath(destinationRoot, "provisioning_history.env"), table.concat(manifest, "\n") .. "\n")
+    if ok then copiedFiles[#copiedFiles + 1] = "current_session_evidence/provisioning_history.env (full)" end
+    appendKey(summary, "provisioning_history_complete", complete and ok and "yes" or "no")
+    appendKey(summary, "provisioning_history_attempts_exported", tostring(count))
+    appendKey(summary, "provisioning_log_content_complete", logComplete and "yes" or "no")
 end
 
 local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLogDir, bundleDir, copiedFiles, runtimeState, workerHealth)
@@ -2690,6 +3448,36 @@ local function collectCurrentSessionEvidence(runtimeBase, runtimeLogDir, cacheLo
     -- current acceptance phase and can never be overridden by older or
     -- cached healthy state.
     if worker.status == "failed" then currentFatalErrors = currentFatalErrors + 1 end
+    local provisioningContext = PROVISIONING.context(runtimeBase)
+    local provisioning = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, nil, provisioningContext)
+    local provisioningFatalErrors = provisioning.currentFailure and 1 or 0
+    local seenAttempts = { [provisioning.receipt.ATTEMPT_ID or ""] = true }
+    local provisioningRoots = {{name="provisioning_attempt", verdict=provisioning}}
+    -- An optional success must not hide a still-failing main provisioning attempt.
+    for _, component in ipairs({"normal_stems", "drum_separation", "vocals_hq", "vocal_dereverb"}) do
+        local item = classifyProvisioningAttempt(runtimeBase, sessionStartedUtc, runtimeState, component, provisioningContext)
+        appendKey(lines, "provisioning_" .. component .. "_health", item.status)
+        appendKey(lines, "provisioning_" .. component .. "_attempt_id", item.receipt.ATTEMPT_ID or "none")
+        appendKey(lines, "provisioning_" .. component .. "_reason", item.receipt.BOOTSTRAP_STATUS_REASON or item.receipt.STATUS_REASON or "none")
+        if trim(item.receipt.FAILURE_DETAIL or "") ~= "" then
+            appendKey(lines, "provisioning_" .. component .. "_detail", trim(item.receipt.FAILURE_DETAIL))
+        end
+        local id = item.receipt.ATTEMPT_ID or ""
+        if item.currentFailure and not seenAttempts[id] then provisioningFatalErrors = provisioningFatalErrors + 1 end
+        seenAttempts[id] = true
+        provisioningRoots[#provisioningRoots + 1] = {name="provisioning_latest_" .. component, verdict=item}
+    end
+    currentFatalErrors = currentFatalErrors + provisioningFatalErrors
+    appendKey(lines, "provisioning_health", provisioning.status)
+    appendKey(lines, "provisioning_attempt_id", provisioning.receipt.ATTEMPT_ID or "none")
+    appendKey(lines, "provisioning_status", provisioning.receipt.STATUS or "unknown")
+    appendKey(lines, "provisioning_reason", provisioning.receipt.STATUS_REASON or "none")
+    appendKey(lines, "provisioning_source", provisioning.source)
+    appendKey(lines, "provisioning_log", provisioning.receipt.LOG_NAME or "none")
+    appendKey(lines, "provisioning_log_start_bytes", provisioning.receipt.LOG_START_BYTES or "unknown")
+    appendKey(lines, "provisioning_log_end_bytes", provisioning.receipt.LOG_END_BYTES or "unknown")
+    appendKey(lines, "current_provisioning_fatal_error_count", tostring(provisioningFatalErrors))
+    PROVISIONING.collect(provisioningContext, provisioningRoots, destinationRoot, copiedFiles, lines)
     appendLine(lines, "")
     appendLine(lines, "[error classification]")
     appendKey(lines, "onnxruntime_silicon_lookup_failed", onnx.lookupFailed and "yes" or "no")
@@ -3060,7 +3848,8 @@ local function parseSupportRunText(entry, text)
             entry._sawProgressComplete = (entry._sawProgressComplete or 0) + 1
             entry._positiveHints = (entry._positiveHints or 0) + 1
         end
-        if lower:find("user_cancel", 1, true) then
+        if lower:find("user_cancel", 1, true) or lower == "cancelled"
+            or lower:match("^stemwerk_error_class=vocal[%w_]*_cancelled$") then
             entry._sawUserCancel = (entry._sawUserCancel or 0) + 1
         end
         local key, value = parseKeyValueLine(raw)
@@ -3087,6 +3876,19 @@ local function parseSupportRunText(entry, text)
                 kvAssignLast(entry, "workflow_mode", value)
             elseif key == "workflow_source" then
                 kvAssignLast(entry, "workflow_source", value)
+            elseif key == "vocal_dereverb_stage1_runtime" or key == "vocal_dereverb_stage2_runtime"
+                or key == "vocal_dereverb_stage1_device" or key == "vocal_dereverb_stage2_device" then
+                kvAssignLast(entry, key:gsub("^vocal_dereverb_", ""), value)
+            elseif key == "vocals_hq_model_loading" then
+                if value == "local_only_pinned" then kvAssignLast(entry, "plus_viperx", "ViperX RoFormer") end
+            elseif key == "dereverb_model" then
+                kvAssignLast(entry, "stage2_model", value)
+            elseif key == "vocal_dereverb_foxjoy_inference" then
+                kvAssignLast(entry, "stage2_inference", value)
+            elseif key == "dks_imported_track_count" or key == "plus_imported_track_count" then
+                if value:match("^%d+$") then kvAssignLast(entry, "imported_output_count", value) end
+            elseif key == "normal_workflow_backend_seen_device_request" then
+                kvAssignIfUnknown(entry, "requested_device", value)
             elseif key == "backend" then
                 kvAssignIfUnknown(entry, "backend", value)
             elseif key == "backend_runtime" then
@@ -3174,10 +3976,12 @@ local function parseSupportRunText(entry, text)
                 if rc == 0 then
                     entry._sawExitZero = (entry._sawExitZero or 0) + 1
                 elseif rc == 143 then
-                    entry._sawUserCancel = (entry._sawUserCancel or 0) + 1
-                    kvAssignLast(entry, "error_reason", "user_cancel")
+                    -- SIGTERM identifies how the process stopped, without
+                    -- establishing who stopped it or why.
+                    kvAssignIfUnknown(entry, "error_reason", "worker_terminated_143")
+                    entry._exitNonZero = (entry._exitNonZero or 0) + 1
                     entry._clearFailures = (entry._clearFailures or 0) + 1
-                    setRunResult(entry, "cancelled", 5)
+                    setRunResult(entry, "fail", 4)
                 else
                     kvAssignLast(entry, "error_reason", "exit_code: " .. tostring(value))
                     entry._exitNonZero = (entry._exitNonZero or 0) + 1
@@ -3194,7 +3998,8 @@ local function parseSupportRunText(entry, text)
             end
         end
 
-        local modelFromFlag = raw:match("%-%-model%s+\"?([%w%._%-]+)\"?")
+        local modelFromFlag = raw:match("%-%-model%s+['\"]?([%w%._%-]+)")
+            or raw:match("^STEMWERK_DIAG%s+torch_weights_only_compat=.-%smodel=([%w._%-]+)")
         if modelFromFlag then
             kvAssignIfUnknown(entry, "model", modelFromFlag)
         end
@@ -3350,6 +4155,10 @@ local function parseSupportRunText(entry, text)
         if stage2Runtime then kvAssignLast(entry, "stage2_runtime", stage2Runtime) end
         local stage2Device = raw:match("dks_extract_stage2_device=([%w_:%-]+)")
         if stage2Device then kvAssignLast(entry, "stage2_device", stage2Device) end
+        local stage1Backend = raw:match("^dks_extract_stage1_effective_runtime=([%w_:%-]+)")
+        if stage1Backend then kvAssignLast(entry, "stage1_effective_backend", stage1Backend) end
+        local stage1Actual = raw:match("^dks_extract_stage1_effective_device=([%w_:%-]+)")
+        if stage1Actual then kvAssignLast(entry, "stage1_effective_device", stage1Actual) end
 
         if lower:find("traceback", 1, true) then
             entry._clearFailures = (entry._clearFailures or 0) + 1
@@ -3418,7 +4227,7 @@ local function finalizeRunClassification(entry)
     local strongSuccess = (hasExitZero and hasDoneSuccess)
         or (hasExitZero and hasProgressComplete)
         or (hasDoneSuccess and hasStemsOutput)
-    strongSuccess = strongSuccess and not hasAnyClearFailure
+    strongSuccess = strongSuccess and not hasAnyClearFailure and not hasCancel
 
     if strongSuccess then
         setRunResult(entry, "success", 100)
@@ -3489,11 +4298,20 @@ local function updateRunFromTimingJson(entry, path, stat)
                 entry._clearFailures = (entry._clearFailures or 0) + 1
             end
         end
+        local created = parseJsonNumberField(line, "created")
+        if created and created >= 0 and created % 1 == 0 and entry._workerContext
+            and parseJsonStringField(line, "event") == "import_end"
+            and parseJsonStringField(line, "run_id") == entry._workerContext.run_id
+            and parseJsonStringField(line, "job_id") == entry._workerContext.job_id then
+            entry.imported_output_count = created
+        end
         local audioDur = parseJsonNumberField(line, "audio_dur")
         if audioDur then
             stat.audioDurByJob = stat.audioDurByJob or {}
             local jobId = parseJsonStringField(line, "job_id") or tostring(parseJsonNumberField(line, "job_index") or "")
-            if jobId ~= "" and not stat.audioDurByJob[jobId] then
+            if jobId ~= "" and audioDur > 0 and audioDur < math.huge and not stat.audioDurByJob[jobId]
+                and (not entry._workerContext or (jobId == entry._workerContext.job_id
+                    and parseJsonStringField(line, "run_id") == entry._workerContext.run_id)) then
                 stat.audioDurByJob[jobId] = audioDur
                 stat.totalAudioDur = (stat.totalAudioDur or 0) + audioDur
             end
@@ -3564,7 +4382,8 @@ local function parseRunStemwerkLogSummary(bundleDir, capabilityState, runtimeSta
         timestamp = "unknown",
         result = "unknown",
         model = "unknown",
-        backend = trim(capabilityState.BACKEND or runtimeState.BACKEND or "") ~= "" and trim(capabilityState.BACKEND or runtimeState.BACKEND or "") or "unknown",
+        backend = "unknown",
+        installed_runtime_backend = presentValue(capabilityState.BACKEND) or presentValue(runtimeState.BACKEND),
         profile = trim(capabilityState.PROFILE or runtimeState.PROFILE or "") ~= "" and trim(capabilityState.PROFILE or runtimeState.PROFILE or "") or "unknown",
         device = "unknown",
         mode = "unknown",
@@ -3641,7 +4460,8 @@ local function parseRuntimeStemwerkLogByRun(bundleDir, capabilityState, runtimeS
                 timestamp = "unknown",
                 result = "unknown",
                 model = "unknown",
-                backend = trim(capabilityState.BACKEND or runtimeState.BACKEND or "") ~= "" and trim(capabilityState.BACKEND or runtimeState.BACKEND or "") or "unknown",
+                backend = "unknown",
+                installed_runtime_backend = presentValue(capabilityState.BACKEND) or presentValue(runtimeState.BACKEND),
                 profile = trim(capabilityState.PROFILE or runtimeState.PROFILE or "") ~= "" and trim(capabilityState.PROFILE or runtimeState.PROFILE or "") or "unknown",
                 device = "unknown",
                 mode = "unknown",
@@ -3753,7 +4573,8 @@ local function parseTimingSummaryEntry(bundleDir, capabilityState, runtimeState)
         timestamp = "unknown",
         result = "unknown",
         model = "unknown",
-        backend = trim(capabilityState.BACKEND or runtimeState.BACKEND or "") ~= "" and trim(capabilityState.BACKEND or runtimeState.BACKEND or "") or "unknown",
+        backend = "unknown",
+        installed_runtime_backend = presentValue(capabilityState.BACKEND) or presentValue(runtimeState.BACKEND),
         profile = trim(capabilityState.PROFILE or runtimeState.PROFILE or "") ~= "" and trim(capabilityState.PROFILE or runtimeState.PROFILE or "") or "unknown",
         device = "unknown",
         mode = "unknown",
@@ -4248,10 +5069,10 @@ function SW_RUNCTX.readHelperIdentity(rawText)
     return { run_id = runId, job_id = jobId }
 end
 
--- The 4 lifecycle statuses SW_LOG.writeCurrentProcessingState ever writes.
+-- Lifecycle statuses published by SW_LOG.writeCurrentProcessingState.
 -- Anything else is an invalid/unsupported record, rejected like malformed
 -- JSON rather than guessed at.
-SW_RUNCTX.VALID_STATUSES = { running = true, completed = true, failed = true, cancelled = true }
+SW_RUNCTX.VALID_STATUSES = { running = true, completed = true, partial = true, failed = true, cancelled = true }
 
 -- Reads and fully validates one current_processing/<run_id>.json record.
 -- Returns nil on any deviation (malformed/truncated JSON, wrong/missing
@@ -4276,6 +5097,11 @@ function SW_RUNCTX.readCurrentProcessingRecord(rawText)
         status = status,
         started_utc = startedUtc or "",
         updated_utc = updatedUtc or "",
+        job_count = type(obj.job_count) == "number" and obj.job_count >= 1 and obj.job_count % 1 == 0 and obj.job_count or nil,
+        imported_output_count = type(obj.imported_output_count) == "number"
+            and obj.imported_output_count >= 0 and obj.imported_output_count % 1 == 0 and obj.imported_output_count or nil,
+        wall_clock_total = type(obj.wall_clock_total) == "number" and obj.wall_clock_total > 0
+            and obj.wall_clock_total < math.huge and obj.wall_clock_total or nil,
     }
 end
 
@@ -4367,6 +5193,9 @@ local function probeWorkerJobEvidence(jobDir, runName, jobName)
     if doneData then parseSupportRunText(probe, doneData) end
     local exitData = readFile(joinPath(jobDir, "exit_code.txt"), "rb")
     if exitData then parseSupportRunText(probe, "exit_code: " .. tostring(trim(exitData))) end
+
+    SW_RUNCTX.plusOutputEvidence(probe, stdoutData, sepData, exitData)
+    finalizeRunClassification(probe)
 
     -- Strict PER-JOB run identity: collect EVERY explicit identity-bearing
     -- marker production actually writes (the JSON "job_dir" field in
@@ -4630,6 +5459,7 @@ local function classifyWorkerJob(job)
     local validationLower = validation and validation:lower() or nil
     local validationFailed = validationLower ~= nil
         and (validationLower:find("fail", 1, true) ~= nil or validationLower:find("error", 1, true) ~= nil)
+    if result == "cancelled" then return "unproven", "job_cancelled" end
     local explicitFailure = (job.exitCode ~= nil and job.exitCode ~= 0)
         or tonumber(probe._clearFailures or 0) > 0
         or tonumber(probe._exitNonZero or 0) > 0
@@ -4685,9 +5515,12 @@ local function classifyWorkerJob(job)
     -- for named evidence of the canonical stem set -- production always
     -- logs the actual stem names for a genuinely complete run, so the
     -- absence of any names is itself proof of nothing.
+    local plusNames = SW_RUNCTX.plusRequiredStems(workflowMode)
     local outputsComplete
     local outputsReason = "missing_required_stems"
-    if isDrumkitFlow then
+    if plusNames then
+        outputsComplete = job.foundNames and stemSetCovers(job.foundNames, splitStemNameSet(table.concat(plusNames, ",")))
+    elseif isDrumkitFlow then
         -- Direct Kit / Kit Split: the FINAL DrumSep child stems must all be
         -- present BY NAME. For Kit Split these only exist after stage 2, so
         -- stage-1 completion alone can never satisfy this. The required set
@@ -4732,7 +5565,7 @@ local function classifyWorkerJob(job)
     -- neutral there (their contract is output completeness + exit 0 +
     -- DONE), while a reported non-ok value still blocks proof.
     local validationOk
-    if isDrumkitFlow then
+    if isDrumkitFlow or plusNames then
         validationOk = validationLower == "ok"
     else
         validationOk = validation == nil or validationLower == "ok"
@@ -4744,14 +5577,11 @@ local function classifyWorkerJob(job)
     if not outputsComplete then
         return "unproven", outputsReason
     end
-    if isDrumkitFlow and validation == nil then
+    if (isDrumkitFlow or plusNames) and validation == nil then
         return "unproven", "missing_required_validation"
     end
     if not validationOk then
         return "unproven", "validation_not_ok"
-    end
-    if result == "cancelled" then
-        return "unproven", "job_cancelled"
     end
     return "success", "job_success_contract_met"
 end
@@ -4787,11 +5617,11 @@ end
 -- persisted (or was cleaned up), is rejected outright rather than
 -- trusted. Malformed/unreadable/mismatched files are skipped, never
 -- guessed at.
-local function readCurrentProcessingRecords(cacheLogDir)
+local function readCurrentProcessingRecords(cacheLogDir, runsRoot)
     local records = {}
     local dir = joinPath(cacheLogDir, "current_processing")
     if not pathExists(dir) then return records end
-    local runsRoot = joinPath(cacheLogDir, "runs")
+    runsRoot = runsRoot or joinPath(cacheLogDir, "runs")
     for _, fileName in ipairs(enumerateFiles(dir)) do
         local filenameRunId = fileName:match("^(.*)%.json$")
         if filenameRunId then
@@ -5098,12 +5928,13 @@ local function deriveCurrentWorkerRunHealth(runsRoot, nowEpoch, sessionStartedUt
                 -- never prove final success (job-level failure still
                 -- surfaces, since the worker has already observably
                 -- failed even if the writer has not yet transitioned the
-                -- state file), and a failed/cancelled record is a current
-                -- failure outright -- stale successful job evidence can
-                -- never override an explicit failed/cancelled write.
+                -- state file). A terminal non-success status takes priority over
+                -- worker success when project import or cancellation intervened.
                 if isCurrent and selectedRecord then
-                    if selectedRecord.status == "failed" or selectedRecord.status == "cancelled" then
-                        verdict, reason = "failed", "current_processing_state_" .. selectedRecord.status
+                    if selectedRecord.status == "failed" then
+                        verdict, reason = "failed", "current_processing_state_failed"
+                    elseif selectedRecord.status == "cancelled" or selectedRecord.status == "partial" then
+                        verdict, reason = "unproven", "current_processing_state_" .. selectedRecord.status
                     elseif selectedRecord.status == "running" and verdict == "ok" then
                         verdict, reason = "unproven", "current_processing_state_running"
                     end
@@ -5174,6 +6005,83 @@ local function deriveCurrentWorkerRunHealth(runsRoot, nowEpoch, sessionStartedUt
     return result
 end
 
+-- The Plus workers publish one final JSON object. Their exact completion
+-- marker attests validation, independently of which stems REAPER imports.
+function SW_RUNCTX.plusRequiredStems(mode)
+    if mode == "vocals_hq" then
+        return {"vocals", "instrumental"}, "PROGRESS:100:Vocals HQ: outputs validated"
+    elseif mode == "vocal_dereverb" then
+        return {"dry_vocal", "vocal_reverb", "instrumental"},
+            "PROGRESS:100:Stage 2/2 - De-Reverb: three outputs validated and published"
+    end
+end
+
+function SW_RUNCTX.plusOutputEvidence(entry, stdout, logs, exit)
+    local expected, completed = SW_RUNCTX.plusRequiredStems(entry.workflow_mode)
+    if not expected then return nil end
+    entry.expected_stems = table.concat(expected, ",")
+    entry.model = entry.plus_viperx or entry.model
+    for line in tostring(stdout or ""):gmatch("[^\r\n]+") do
+        if line == completed then
+            entry.plus_output_validated = true
+        elseif entry.plus_output_validated and line:match("^%s*{") then
+            local output = SW_RUNCTX.strictParseJson(line)
+            if type(output) == "table" then
+                local found, keyCount = {}, 0
+                for _ in pairs(output) do keyCount = keyCount + 1 end
+                for _, name in ipairs(expected) do
+                    if type(output[name]) == "string" and output[name] ~= "" then found[#found + 1] = name end
+                end
+                if #found > 0 then entry.found_stems = table.concat(found, ",") end
+                if #found == #expected and keyCount == #expected and tonumber(exit) == 0
+                    and (entry._sawUserCancel or 0) == 0 and (entry._clearFailures or 0) == 0 then
+                    entry.output_validation_reason = "ok"
+                end
+            end
+        end
+    end
+    if entry.workflow_mode == "vocal_dereverb" then
+        local err, limit = tostring(logs or ""):match(
+            "vocal_dereverb_reconstruction_max_abs=([%d.eE+%-]+)%s+tolerance=([%d.eE+%-]+)")
+        err, limit = tonumber(err), tonumber(limit)
+        if err and limit and err >= 0 and limit >= 0 and err < math.huge and limit < math.huge then
+            entry.reconstruction_validation = err <= limit and "ok" or "failed"
+        end
+        local s1, s2 = presentValue(entry.stage1_runtime), presentValue(entry.stage2_runtime)
+        if s1 and s2 and s2 ~= "skipped_digital_silence" then
+            local d1, d2 = presentValue(entry.stage1_device), presentValue(entry.stage2_device)
+            if s1 ~= s2 then
+                entry.runtime_selected, entry.backend_runtime, entry.effective_device = "mixed", "mixed", "mixed"
+            elseif d1 and d2 and d1 ~= d2 then
+                entry.effective_device = "mixed"
+            elseif d1 and d2 then
+                entry.effective_device = d2
+            end
+        end
+    end
+    return #expected
+end
+
+-- Early single-item Plus logs can have their identity only in the nested
+-- temp-log snapshot. This corroborates the operation for the historical
+-- summary. Current-worker health still requires the runtime job's identity.
+function SW_RUNCTX.readArchivedSingleWorkerContext(bundleDir, runName)
+    local root = joinPath(bundleDir, "temp_logs", runName)
+    local worker
+    for _, dir in ipairs(enumerateSubdirs(root)) do
+        if dir:match("^vocals_hq_[%w_]+$") or dir:match("^vocal_dereverb_[%w_]+$") then
+            local path = joinPath(root, dir, "worker_context.json")
+            if pathExists(path) then
+                local candidate = SW_RUNCTX.readWorkerContext(readFile(path, "rb"))
+                if not candidate or candidate.job_id ~= "single" or candidate.run_dir_name ~= runName
+                    or (worker and worker.run_id ~= candidate.run_id) then return nil end
+                worker = candidate
+            end
+        end
+    end
+    return worker
+end
+
 local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
     local out = {}
     local runsRoot = joinPath(bundleDir, "runtime_runs")
@@ -5182,6 +6090,10 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
         return tostring(a) > tostring(b)
     end)
 
+    local processingById = {}
+    for _, record in ipairs(readCurrentProcessingRecords(bundleDir, runsRoot)) do
+        processingById[record.run_id] = record
+    end
     local maxRuns = math.min(16, #runNames)
     for i = 1, maxRuns do
         local runName = runNames[i]
@@ -5197,7 +6109,8 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
             timestamp = runName,
             result = "unknown",
             model = "unknown",
-            backend = trim(capabilityState.BACKEND or runtimeState.BACKEND or "") ~= "" and trim(capabilityState.BACKEND or runtimeState.BACKEND or "") or "unknown",
+            backend = "unknown",
+            installed_runtime_backend = presentValue(capabilityState.BACKEND) or presentValue(runtimeState.BACKEND),
             profile = trim(capabilityState.PROFILE or runtimeState.PROFILE or "") ~= "" and trim(capabilityState.PROFILE or runtimeState.PROFILE or "") or "unknown",
             device = "unknown",
             requested_device = "unknown",
@@ -5305,17 +6218,6 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
 
             maybeInferSingleNormalStemOutputs(entry, jobDir, stdoutData, sepData)
 
-            local ownFound, ownValidation = jobOwnOutputEvidence(jobDir)
-            if ownFound then
-                stat.aggFoundTotal = (stat.aggFoundTotal or 0) + ownFound
-                stat.aggFoundJobs = (stat.aggFoundJobs or 0) + 1
-            end
-            if ownValidation then
-                local ok = trim(ownValidation):lower() == "ok"
-                stat.aggValidationSeen = (stat.aggValidationSeen or 0) + 1
-                if ok then stat.aggValidationOkJobs = (stat.aggValidationOkJobs or 0) + 1 end
-            end
-
             -- This job's own identity/model/backend/device record, parsed
             -- from only this job's own files into a fresh table (never the
             -- shared run-level `entry`), so a second job's evidence can
@@ -5356,6 +6258,17 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
                 hip_version = "unknown",
                 _resultPriority = 0,
             }
+            local identityPath = joinPath(jobDir, "worker_context.json")
+            local workerIdentity = SW_RUNCTX.readWorkerContext(readFile(identityPath, "rb"))
+            if not workerIdentity and jobName == "single" and #jobNames == 1 and not pathExists(identityPath) then
+                workerIdentity = SW_RUNCTX.readArchivedSingleWorkerContext(bundleDir, runName)
+            end
+            if workerIdentity and workerIdentity.run_dir_name == runName and workerIdentity.job_id == jobName then
+                jobEntry._workerContext = workerIdentity
+                jobEntry.run_id = workerIdentity.run_id
+                if not stat.operationId then stat.operationId = workerIdentity.run_id
+                elseif stat.operationId ~= workerIdentity.run_id then stat.identityConflict = true end
+            end
             local jobStatOnly = { minTime = nil, maxTime = nil, totalAudioDur = 0, doneOk = 0, exitErr = 0 }
             updateRunFromTimingJson(jobEntry, timingPath, jobStatOnly)
             updateRunFromTimingJson(jobEntry, phasePath, jobStatOnly)
@@ -5363,6 +6276,56 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
             if stdoutData then parseSupportRunText(jobEntry, stdoutData) end
             if doneData then parseSupportRunText(jobEntry, doneData) end
             if exitData then parseSupportRunText(jobEntry, "exit_code: " .. tostring(trim(exitData))) end
+            if jobEntry.workflow_source == "dks_extract" then
+                jobEntry.stage1_device = jobEntry.stage1_effective_device or jobEntry.stage1_device
+                jobEntry.stage2_effective_backend = presentValue(jobEntry.drumsep_helper_backend_runtime)
+                local stage1, stage2 = jobEntry.stage1_effective_backend, jobEntry.stage2_effective_backend
+                if stage1 and stage2 and stage1 ~= stage2 then
+                    jobEntry.runtime_selected, jobEntry.backend_runtime, jobEntry.effective_device = "mixed", "mixed", "mixed"
+                end
+            end
+            local ownFound, ownValidation = jobOwnOutputEvidence(jobDir)
+            local plusCount = SW_RUNCTX.plusOutputEvidence(jobEntry, stdoutData, sepData, exitData and trim(exitData))
+            if plusCount then
+                ownFound = countDelimitedValues(jobEntry.found_stems)
+                ownValidation = presentValue(jobEntry.output_validation_reason)
+                if #jobNames == 1 then
+                    entry.expected_stems = jobEntry.expected_stems
+                    entry.found_stems = jobEntry.found_stems or "unknown"
+                    entry.output_validation_reason = ownValidation or "unknown"
+                else
+                    stat.plusJobs = (stat.plusJobs or 0) + 1
+                    stat.plusExpected = (stat.plusExpected or 0) + plusCount
+                end
+            end
+            if ownFound then
+                stat.aggFoundTotal = (stat.aggFoundTotal or 0) + ownFound
+                stat.aggFoundJobs = (stat.aggFoundJobs or 0) + 1
+            end
+            if ownValidation then
+                local ok = trim(ownValidation):lower() == "ok"
+                stat.aggValidationSeen = (stat.aggValidationSeen or 0) + 1
+                if ok then stat.aggValidationOkJobs = (stat.aggValidationOkJobs or 0) + 1 end
+            end
+
+            if jobEntry._workerContext == nil and pathExists(joinPath(jobDir, "worker_context.json")) then
+                stat.identityConflict = true
+            end
+            if (jobStatOnly.totalAudioDur or 0) <= 0 and jobEntry.workflow_mode ~= "vocals_hq"
+                and jobEntry.workflow_mode ~= "vocal_dereverb" and jobEntry.workflow_source ~= "dks_direct" then
+                -- Historic Normal / Kit Split logs record the duration of the audio passed into Demucs.
+                local duration = tostring(sepData or ""):match("common_separator %- Audio duration is [^\r\n]+%(([%d.]+) seconds%)")
+                jobStatOnly.totalAudioDur = tonumber(duration) or 0
+            end
+            if jobStatOnly.totalAudioDur > 0 then
+                stat.linkedAudio = (stat.linkedAudio or 0) + jobStatOnly.totalAudioDur
+                stat.linkedAudioJobs = (stat.linkedAudioJobs or 0) + 1
+            end
+            finalizeRunClassification(jobEntry)
+            if jobEntry.imported_output_count then
+                stat.importedCount = (stat.importedCount or 0) + tonumber(jobEntry.imported_output_count)
+                stat.importedJobs = (stat.importedJobs or 0) + 1
+            end
             jobEntries[#jobEntries + 1] = jobEntry
         end
 
@@ -5385,6 +6348,8 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
             "mps_experimental", "mps_segment_size", "mps_segment_policy",
             "mps_fallback_used", "mps_fallback_reason",
             "stage1_runtime", "stage1_device", "stage2_runtime", "stage2_device",
+            "stage1_effective_backend", "stage2_effective_backend",
+            "stage2_model", "stage2_inference", "reconstruction_validation",
             "torch_hip_version", "hip_version",
         }
         local function aggregateJobField(fieldName)
@@ -5415,10 +6380,36 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
         -- run-level outputs/validation as "unknown" (which reads as a
         -- failure) when every job actually produced and validated output.
         local jobCount = #jobNames
+        entry.imported_output_count = not stat.identityConflict and stat.importedJobs == jobCount and stat.importedCount or nil
+        local operation = not stat.identityConflict and processingById[stat.operationId or ""] or nil
+        if operation and (operation.run_dir_name ~= runName
+            or (operation.job_count and operation.job_count < jobCount)) then operation = nil end
+        entry.operation_id = not stat.identityConflict and stat.operationId or nil
+        if operation and operation.job_count then entry.jobs = tostring(operation.job_count) end
+        if operation then
+            if operation.imported_output_count ~= nil then
+                if entry.imported_output_count == nil or entry.imported_output_count == operation.imported_output_count then
+                    entry.imported_output_count = operation.imported_output_count
+                else
+                    entry.imported_output_count = nil
+                end
+            end
+            local updated = SW_RUNCTX.isoUtcToEpoch(operation.updated_utc ~= "" and operation.updated_utc or operation.started_utc)
+            if operation.status == "running" then
+                if stat.doneOk == jobCount or not updated or os.time() - updated > CURRENT_WORKER_CONTEXT_WINDOW_SECONDS then
+                    entry.processing_marker = "stale_running"
+                else
+                    entry.processing_marker = "running"
+                end
+            else
+                entry.processing_marker = operation.status
+            end
+        end
         if jobCount > 1 then
             local wfSource = trim(entry.workflow_source or ""):lower()
             local wfMode = trim(entry.workflow_mode or ""):lower()
-            local isStemsFlow = wfSource ~= "dks_direct" and wfSource ~= "dks_extract" and wfMode ~= "drumkit"
+            local isStemsFlow = wfSource ~= "dks_direct" and wfSource ~= "dks_extract"
+                and (wfMode == "" or wfMode == "unknown" or wfMode == "stems")
             local haveAllJobsFound = (stat.aggFoundJobs or 0) == jobCount
             if haveAllJobsFound then
                 -- Every job's own evidence was found and summed. This is
@@ -5441,7 +6432,10 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
                 )
                 entry.found_files = "unknown"
             end
-            if isStemsFlow and (stat.aggFoundJobs or 0) > 0
+            if stat.plusJobs == jobCount then
+                entry.expected_stems = tostring(stat.plusExpected)
+                if not stat.aggFoundJobs then entry.found_stems, entry.found_files = "unknown", "unknown" end
+            elseif isStemsFlow and (stat.aggFoundJobs or 0) > 0
                 and (haveAllJobsFound or tostring(entry.expected_stems or "unknown") == "unknown") then
                 entry.expected_stems = tostring(#expectedNormalStemNamesForModel(entry.model) * jobCount)
             elseif not isStemsFlow and (stat.aggFoundJobs or 0) > 0 then
@@ -5479,7 +6473,8 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
                 else
                     entry.output_validation_reason = "partial"
                 end
-            elseif stat.doneOk == jobCount and stat.exitErr == 0 and (stat.aggFoundJobs or 0) == jobCount then
+            elseif not stat.plusJobs and stat.doneOk == jobCount and stat.exitErr == 0
+                and (stat.aggFoundJobs or 0) == jobCount then
                 entry.output_validation_reason = "ok"
             elseif (stat.aggFoundJobs or 0) > 0 then
                 entry.output_validation_reason = "partial"
@@ -5491,19 +6486,37 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
             end
         end
 
-        if stat.minTime and stat.maxTime and stat.maxTime >= stat.minTime then
-            local wall = math.max(0, stat.maxTime - stat.minTime)
-            entry.wall_clock_total = string.format("%.1fs", wall)
-            if wall > 0 and (stat.totalAudioDur or 0) > 0 then
-                entry.total_source_duration = string.format("%.1fs", stat.totalAudioDur)
-                entry.realtime_factor = string.format("%.2fx", (stat.totalAudioDur / wall))
-            end
-        elseif (stat.totalAudioDur or 0) > 0 then
-            entry.total_source_duration = string.format("%.1fs", stat.totalAudioDur)
+        local wall = operation and operation.wall_clock_total
+        if not wall and stat.minTime and stat.maxTime and stat.maxTime > stat.minTime then
+            wall = stat.maxTime - stat.minTime
+        end
+        if wall then entry.wall_clock_total = string.format("%.1fs", wall) end
+        if not stat.identityConflict and stat.linkedAudioJobs == tonumber(entry.jobs) then
+            entry.total_source_duration = string.format("%.1fs", stat.linkedAudio)
+            if wall then entry.realtime_factor = string.format("%.2fx", stat.linkedAudio / wall) end
         end
 
         deriveRunResultFromJobs(entry, stat)
         finalizeRunClassification(entry)
+        if stat.doneOk > 0 and stat.doneOk < jobCount and stat.exitErr > 0 and entry.result ~= "cancelled" then
+            setRunResult(entry, "partial", 101)
+        end
+        if operation then
+            if operation.status == "cancelled" then
+                setRunResult(entry, "cancelled", 110)
+                entry.error_reason = "user_cancel"
+            elseif operation.status == "partial" then
+                setRunResult(entry, "partial", 110)
+            elseif operation.status == "failed" then
+                setRunResult(entry, "fail", 110)
+                if entry.error_reason == "unknown" or entry.error_reason == "user_cancel" then
+                    entry.error_reason = "operation_failed"
+                end
+            elseif operation.status == "completed" then
+                setRunResult(entry, "success", 110)
+                entry.error_reason = "unknown"
+            end
+        end
         out[#out + 1] = entry
     end
 
@@ -5521,6 +6534,7 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
         local entry = out[i]
         local stemLog = stemwerkByRun[tostring(entry.run_name or "")]
         if stemLog then
+            if stemLog.imported_output_count then entry.imported_output_count = stemLog.imported_output_count end
             if tostring(entry.model or "unknown") == "unknown" and tostring(stemLog.model or "unknown") ~= "unknown" then entry.model = stemLog.model end
             if tostring(entry.device or "unknown") == "unknown" and tostring(stemLog.device or "unknown") ~= "unknown" then entry.device = stemLog.device end
             if tostring(entry.mode or "unknown") == "unknown" and tostring(stemLog.mode or "unknown") ~= "unknown" then entry.mode = stemLog.mode end
@@ -5540,7 +6554,9 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
         local first = out[1]
         local firstFromRuntimeRuns = tostring(first.log_path or ""):find("runtime_runs/", 1, true) ~= nil
         if not firstFromRuntimeRuns then
-            if tostring(timingSummaryEntry.result or "unknown") ~= "unknown" then first.result = timingSummaryEntry.result end
+            if (first._resultPriority or 0) < 110 and tostring(timingSummaryEntry.result or "unknown") ~= "unknown" then
+                first.result = timingSummaryEntry.result
+            end
             if tostring(timingSummaryEntry.model or "unknown") ~= "unknown" then first.model = timingSummaryEntry.model end
             if tostring(timingSummaryEntry.device or "unknown") ~= "unknown" then first.device = timingSummaryEntry.device end
             if tostring(timingSummaryEntry.mode or "unknown") ~= "unknown" then first.mode = timingSummaryEntry.mode end
@@ -5570,20 +6586,6 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
 
     for i = 1, #out do
         local entry = out[i]
-        if tostring(entry.workflow_mode or "unknown") == "unknown" and trim(tostring(entry.runtime_selected or "")):lower() == "cpu" then
-            local foundCount = countDelimitedValues(entry.found_stems) or countDelimitedValues(entry.found_files)
-            if foundCount == 6 then
-                entry.workflow_mode = "drumkit"
-            end
-        end
-        -- The active/effective backend actually used by the worker (once
-        -- known) must win over a merely requested/probed device: use the
-        -- same effective-device precedence as the "Latest run summary"
-        -- block (effective_device/backend_runtime/runtime_selected before
-        -- raw device evidence, and raw device before requested-only
-        -- evidence) rather than the raw requested/probed `entry.device`
-        -- value alone, so e.g. an MPS request that actually fell back to
-        -- CPU execution is never shown as the active device.
         entry.friendly_device = summaryDeviceLabel(entry, runtimeState)
     end
 
@@ -5606,6 +6608,17 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
         lines[#lines + 1] = "run: " .. tostring(entry.run_name or "unknown")
         lines[#lines + 1] = "timestamp: " .. tostring(entry.timestamp or "unknown")
         lines[#lines + 1] = "result: " .. tostring(entry.result or "unknown")
+        lines[#lines + 1] = "operation_id: " .. tostring(entry.operation_id or "unknown")
+        if entry.processing_marker then
+            lines[#lines + 1] = "processing_marker: " .. entry.processing_marker
+        end
+        for _, job in ipairs(entry._jobEntries or {}) do
+            lines[#lines + 1] = "job: " .. tostring(job.job_id) .. " | result=" .. tostring(job.result or "unknown")
+                .. " | backend=" .. tostring(presentValue(job.backend_runtime) or presentValue(job.runtime_selected) or "unknown")
+                .. " | stage1=" .. tostring(presentValue(job.stage1_effective_backend) or presentValue(job.stage1_runtime) or "unknown")
+                .. " | stage2=" .. tostring(presentValue(job.stage2_effective_backend) or presentValue(job.stage2_runtime) or "unknown")
+                .. " | imported=" .. tostring(job.imported_output_count or "unknown")
+        end
         local wfSourceForModel = trim(entry.workflow_source or ""):lower()
         -- Direct Kit only ever runs DrumSep: the generic user-visible
         -- "model:" line must represent that DrumSep semantic model, never
@@ -5637,9 +6650,20 @@ local function buildProcessingSummary(bundleDir, capabilityState, runtimeState)
             lines[#lines + 1] = "stage2_model: " .. drumsepSemanticModel(entry)
             lines[#lines + 1] = "stage2_runtime: " .. tostring(entry.stage2_runtime or "unknown")
             lines[#lines + 1] = "stage2_device: " .. friendlyDeviceLabel(entry.stage2_device, runtimeState, entry)
+            lines[#lines + 1] = "stage1_effective_backend: " .. tostring(entry.stage1_effective_backend or "unknown")
+            lines[#lines + 1] = "stage2_effective_backend: " .. tostring(entry.stage2_effective_backend or "unknown")
         end
+        if entry.workflow_mode == "vocal_dereverb" then
+            lines[#lines + 1] = "stage1_model: " .. tostring(entry.model or "unknown")
+            for _, key in ipairs({"stage1_runtime", "stage1_device", "stage2_model", "stage2_runtime",
+                                  "stage2_device", "stage2_inference", "reconstruction_validation"}) do
+                lines[#lines + 1] = key .. ": " .. tostring(entry[key] or "unknown")
+            end
+        end
+        lines[#lines + 1] = "imported_output_count: " .. tostring(entry.imported_output_count or "unknown")
+        lines[#lines + 1] = "installed_runtime_backend: " .. tostring(entry.installed_runtime_backend or "unknown")
         lines[#lines + 1] = "backend: " .. tostring(entry.backend or "unknown")
-        lines[#lines + 1] = "profile: " .. tostring(entry.profile or "unknown")
+        lines[#lines + 1] = "installed_runtime_profile: " .. tostring(entry.profile or "unknown")
         lines[#lines + 1] = "device: " .. tostring(entry.device or "unknown")
         lines[#lines + 1] = "friendly_device: " .. tostring(entry.friendly_device or "unknown")
         lines[#lines + 1] = "requested_device: " .. tostring(entry.requested_device or "unknown")
@@ -5993,14 +7017,35 @@ local function collectTempInventory(bundleDir, copiedFiles)
     }
 end
 
+-- The model-ownership inventory (decision register OD-7) is deferred and has to be restored before
+-- release; see docs/planning/OD-7_MODEL_OWNERSHIP_INVENTORY.md. Until then the bundle only says so.
+-- Nothing is launched, the model folder is not read, and no file is called owned or unowned.
+local function appendModelDirInventorySection(diagnostics, bundleDir)
+    local status = "temporarily unavailable (deferred)"
+    local detail = "No model file was inspected or classified. This does not indicate a problem with the installed models."
+    writeFile(
+        joinPath(bundleDir, "model_dir_inventory.txt"),
+        "Model-ownership inventory: " .. status .. "\n" .. detail .. "\n",
+        "wb"
+    )
+    appendLine(diagnostics, "Model Ownership Inventory")
+    appendKey(diagnostics, "Status", status)
+    appendLine(diagnostics, detail)
+    appendLine(diagnostics, "")
+end
+
 local function performBundleCollection()
+    -- Every report written here comes from live paths, so all of them are redacted.
+    local writeFile = function(path, data, mode) return writeFile(path, redactIdentity(data), mode) end
     local resourcePath = getResourcePath()
     local _, bundleSuffix = timestampParts(os.time())
     local bundleName = "STEMwerk-support-bundle-" .. bundleSuffix
     local bundleParent = joinPath(resourcePath, "STEMwerk-support-bundles")
     local bundleDir = joinPath(bundleParent, bundleName)
 
-    if not ensureDir(bundleParent) or not ensureDir(bundleDir) then
+    local haveSystem, system = pcall(function() return dofile(SCRIPT_DIR .. "_internal/STEMwerk_System.lua") end)
+    if not ensureDir(bundleParent) or not ensureDir(bundleDir)
+        or (haveSystem and not system.isWritableDirectory(bundleDir)) then
         return false, "Could not create bundle folder:\n" .. tostring(bundleDir)
     end
 
@@ -6058,6 +7103,8 @@ local function performBundleCollection()
     end
 
     local function phaseStart(name)
+        -- The caller draws its window and lets REAPER breathe between two steps.
+        if coroutine.isyieldable() then coroutine.yield(name) end
         timingEvent(
             name,
             "start",
@@ -6103,9 +7150,11 @@ local function performBundleCollection()
     local probeRuntimeDriftReason = "unknown"
     do
         local coreTorch = probeTorchVersion:match("([0-9]+%.[0-9]+%.[0-9]+)") or probeTorchVersion:match("([0-9]+%.[0-9]+)")
-        local major, minor = coreTorch and coreTorch:match("^(%d+)%.(%d+)")
+        local major, minor
+        if coreTorch then major, minor = coreTorch:match("^(%d+)%.(%d+)") end
         if major and minor then
             local torchTooNew = (tonumber(major) or 999) > 2 or ((tonumber(major) or 999) == 2 and (tonumber(minor) or 999) >= 6)
+            if pythonProbe.data.cuda_stack_identity == "true" or pythonProbe.data.rocm_gfx1201_compatible == "true" then torchTooNew = false end
             probeTorchSupported = torchTooNew and "no" or "yes"
             probeTorchaudioPresent = (probeTorchaudioVersion ~= "" and not probeTorchaudioVersion:find("missing", 1, true) and not probeTorchaudioVersion:find("import_error", 1, true)) and "yes" or "no"
             if torchTooNew then
@@ -6124,9 +7173,17 @@ local function performBundleCollection()
     local diagnostics = {}
     appendLine(diagnostics, "=== COPY/PASTE VERSION AND PLATFORM SUMMARY ===")
     appendKey(diagnostics, "STEMwerk package version", packageVersion ~= "" and packageVersion or "missing")
+    do
+        -- Local development build provenance (BUILD_INFO). The display version above comes from the VERSION file;
+        -- the script headers below keep their historical @version values on purpose.
+        local bi = (PATH_HELPER and PATH_HELPER.readBuildInfo and PATH_HELPER.readBuildInfo(SCRIPT_DIR)) or {}
+        appendKey(diagnostics, "Build channel", bi.channel == "development" and "development" or "release/unknown")
+        for _, k in ipairs({ "source_revision", "candidate_tree", "amd_parent", "nvidia_parent" }) do
+            if bi[k] and #bi[k] == 40 and bi[k]:match("^%x+$") then appendKey(diagnostics, "Build " .. k, bi[k]) end
+        end
+    end
     appendKey(diagnostics, "ReaPack version", reapackVersion)
     appendKey(diagnostics, "Main script @version", mainHeaderVersion ~= "" and mainHeaderVersion or "missing")
-    appendKey(diagnostics, "Main script APP_VERSION", mainAppVersion ~= "" and mainAppVersion or "missing")
     appendKey(diagnostics, "OS", platform.osName)
     appendKey(diagnostics, "OS version", platform.osVersion)
     appendKey(diagnostics, "Architecture", platform.architecture)
@@ -6295,6 +7352,8 @@ local function performBundleCollection()
     )) do
         appendLine(diagnostics, line)
     end
+    local evidenceManifest = joinPath(bundleDir, "support_evidence_manifest.txt")
+    writeFile(evidenceManifest, readFile(evidenceManifest), "wb")
     appendLine(diagnostics, "")
 
     local drumsepDiagnosticsStartedAt = phaseStart("collect_drumsep_runtime")
@@ -6354,7 +7413,7 @@ local function performBundleCollection()
     appendKey(diagnostics, "Quality/model mode", selectedModel .. " (" .. modelModeLabel(selectedModel) .. ")")
     appendKey(diagnostics, "Output track mode", extBool("createNewTracks") and "new tracks" or "in place / takes")
     appendKey(diagnostics, "Create folder", boolLabel(extBool("createFolder")))
-    appendKey(diagnostics, "Stem file destination", trim(extStateValue("stemFileDestination")) ~= "" and trim(extStateValue("stemFileDestination")) or "temp")
+    appendKey(diagnostics, "Stem file destination", trim(extStateValue("stemFileDestination")) ~= "" and trim(extStateValue("stemFileDestination")) or "project_media")
     appendKey(diagnostics, "Custom stem folder", sanitizeUserFolder(extStateValue("customStemDir")))
     appendKey(diagnostics, "Post-process takes", trim(extStateValue("postProcessTakes")) ~= "" and trim(extStateValue("postProcessTakes")) or "none")
     appendKey(diagnostics, "Language", trim(extStateValue("language")) ~= "" and trim(extStateValue("language")) or "system/default")
@@ -6396,6 +7455,8 @@ local function performBundleCollection()
     appendKey(diagnostics, "Recent stderr.txt", tempSummary.stderr and "present" or "missing")
     appendLine(diagnostics, "")
 
+    appendModelDirInventorySection(diagnostics, bundleDir)
+
     appendLine(diagnostics, "Collected Files")
     if #copiedFiles == 0 then
         appendLine(diagnostics, "- no files copied")
@@ -6427,6 +7488,7 @@ local function performBundleCollection()
         "- support_evidence_manifest.txt and semantic current-session evidence when supplied",
         "- processing_summary.txt with recent processing speed/results",
         "- minimal temp_inventory.txt from recent STEMwerk temp folders",
+        "- model_dir_inventory.txt, stating that the model-ownership inventory is temporarily unavailable",
         "- support_bundle_timings.txt with phase timing checkpoints",
         "- platform_details.txt with platform probe output",
         "- python_diagnostics.txt with dependency probe output when available",
@@ -6479,7 +7541,7 @@ local function performBundleCollection()
     phaseTimingsWall.total = math.max(0, os.time() - totalWallStartedAt)
     timingEvent("total", "end", string.format("cpu_duration=%.3f wall_duration=%d", phaseTimings.total, phaseTimingsWall.total))
     finalizeTimingsAfterZip()
-    if zipOk and zipPath and zipPath ~= "" then
+    if zipOk and zipMethod == "python" then
         updateZipTimingFile(zipPath, bundleDir, timingsFile, detectedPythonPath)
     end
     writeFile(
@@ -6508,7 +7570,7 @@ local function performBundleCollection()
     }
 end
 
-local function runWithBusyWindow()
+local function runWithBusyWindow(embedded)
     local busyTitle = "STEMwerk Support Bundle"
     local busyText = "Saving Support Bundle..."
     local busySubtitle = "Collecting logs and diagnostics. This should only take a few seconds."
@@ -6571,8 +7633,24 @@ local function runWithBusyWindow()
         end
     end
 
+    local task
     local function runTask()
-        local resultOk, resultValue = performBundleCollection()
+        task = task or coroutine.create(performBundleCollection)
+        local completed, resultOk, resultValue = coroutine.resume(task)
+        if completed and coroutine.status(task) ~= "dead" then
+            if embedded then
+                showCollectingStatus()
+            elseif busyOpen then
+                drawBusyWindow()
+            end
+            if reaper and reaper.defer then return reaper.defer(runTask) end
+            return runTask()
+        end
+        STEMWERK_SUPPORT_BUNDLE_RUNNING = nil
+        if not completed then
+            resultOk, resultValue = false, resultOk
+        end
+        if embedded and reaper and reaper.TrackCtl_SetToolTip then reaper.TrackCtl_SetToolTip("", 0, 0, true) end
         closeBusyWindow()
         if reaper and reaper.defer then
             reaper.defer(function() showResult(resultOk, resultValue) end)
@@ -6581,7 +7659,13 @@ local function runWithBusyWindow()
         end
     end
 
-    if gfx and gfx.init and reaper and reaper.defer then
+    if embedded and reaper and reaper.defer then
+        -- Setup owns this ReaScript's gfx window and stays usable meanwhile, so a second click is ignored.
+        if STEMWERK_SUPPORT_BUNDLE_RUNNING then return end
+        STEMWERK_SUPPORT_BUNDLE_RUNNING = true
+        showCollectingStatus()
+        reaper.defer(runTask)
+    elseif gfx and gfx.init and reaper and reaper.defer then
         gfx.init(busyTitle, 700, 140, 0)
         busyOpen = true
         drawBusyWindow()
@@ -6599,4 +7683,4 @@ local function runWithBusyWindow()
     end
 end
 
-runWithBusyWindow()
+runWithBusyWindow(...)

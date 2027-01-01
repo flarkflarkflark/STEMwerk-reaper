@@ -128,6 +128,10 @@ python3 "$BRANDING_RENDERER" \
   "$BRANDING_RESIZE" \
   "$INSTALLER_RESOURCES/stemwerk.png"
 rm -f "$BRANDING_RESIZE"
+cp "$INSTALLER_RESOURCES/stemwerk.png" "$INSTALLER_RESOURCES/stemwerk-dark.png"
+for language in en nl de; do
+  cp -R "$ROOT_DIR/installer/macos/resources/$language.lproj" "$INSTALLER_RESOURCES/"
+done
 
 PAYLOAD_ROOT="$STAGE/Users/Shared/STEMwerk-reaper"
 awk -F '\t' '
@@ -142,6 +146,7 @@ while IFS=$'\t' read -r source destination; do
   mkdir -p "$(dirname "$PAYLOAD_ROOT/$destination")"
   cp -p "$ROOT_DIR/$source" "$PAYLOAD_ROOT/$destination"
 done < "$PAYLOAD_MANIFEST"
+python3 "$ROOT_DIR/tools/generate_build_info.py" --output "$PAYLOAD_ROOT/BUILD_INFO"
 
 case "$VARIANT" in
   online)

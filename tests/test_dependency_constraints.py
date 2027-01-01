@@ -601,9 +601,12 @@ def test_linux_bootstrap_gfx1201_prefers_rocm7_stack_not_251_pin():
     assert 'if [ "${ROCM_GFX1201}" -eq 1 ] && [ "${rocm_fail_reason}" = "rocm_wheel_not_found" ]; then' in script
     assert 'rocm_fail_reason="rocm7_stack_unavailable_for_gfx1201"' in script
     assert 'TORCH_RUNTIME_POLICY="rocm_gfx1201_allow_2_10_rocm7"' in script
-    assert script.index('ACTIVE_TORCH_VERSION="${PINNED_TORCH_VERSION}"') < script.index('install_linux_torch_stack "cpu" || true')
-    assert script.index('ACTIVE_TORCHVISION_VERSION="${PINNED_TORCHVISION_VERSION}"') < script.index('install_linux_torch_stack "cpu" || true')
-    assert script.index('ACTIVE_TORCHAUDIO_VERSION="${PINNED_TORCHAUDIO_VERSION}"') < script.index('install_linux_torch_stack "cpu" || true')
+    fallback = script.split('log_step "ROCm torch install/probe failed; falling back to CPU', 1)[1]
+    fallback = fallback.split('TORCH_RUNTIME_POLICY="service_line_default_torch_lt_2_6"', 1)[0]
+    install = fallback.index('install_linux_torch_stack "cpu" || {')
+    for package in ("TORCH", "TORCHVISION", "TORCHAUDIO"):
+        assert fallback.index(f'ACTIVE_{package}_VERSION="${{PINNED_{package}_VERSION}}"') < install
+    assert '[ "${_torch_rc}" -ne 3 ] || exit 1' in fallback[install:]
 
 
 def test_linux_bootstrap_gfx1201_requires_rx9070_or_gfx1201_device_visibility():
@@ -648,7 +651,7 @@ def test_linux_setup_reports_five_top_level_steps_when_ready_runtime_runs():
     assert 'local segment = 100 / total' in setup_internal
     assert '"3. STEMwerk runtime"' in setup_internal
     assert '"4. FFmpeg"' in setup_internal
-    assert '"5. Drum Kit runtime"' in setup_internal
+    assert '"5. Kit Split runtime"' in setup_internal
 
 
 def test_macos_setup_reports_four_intel_steps_and_five_apple_silicon_steps():
@@ -659,8 +662,8 @@ def test_macos_setup_reports_four_intel_steps_and_five_apple_silicon_steps():
     assert 'set_progress "2" "${STEP_TOTAL}" "Installing Python runtime"' in bootstrap
     assert 'set_progress "3" "${STEP_TOTAL}" "Installing STEMwerk runtime"' in bootstrap
     assert 'set_progress "4" "${STEP_TOTAL}" "Checking FFmpeg"' in bootstrap
-    assert 'set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"' in bootstrap
-    assert 'if [ "${MAC_ARCH}" != "x86_64" ]; then\n  set_progress "5" "${STEP_TOTAL}" "Preparing Drum Kit runtime"\nfi' in bootstrap
+    assert 'set_progress "5" "${STEP_TOTAL}" "Preparing Kit Split runtime"' in bootstrap
+    assert 'if [ "${MAC_ARCH}" != "x86_64" ]; then\n  set_progress "5" "${STEP_TOTAL}" "Preparing Kit Split runtime"\nfi' in bootstrap
     assert 'set_progress "4" "${STEP_TOTAL}" "Finalizing setup"' not in bootstrap
 
 
@@ -1686,7 +1689,10 @@ def test_setup_open_capabilities_uses_dedicated_reveal_helper_and_safe_quoting()
     setup_internal = Path("scripts/reaper/_internal/STEMwerk_Setup_Internal.lua").read_text()
 
     assert "function openCapabilitiesPath(path)" in setup_internal
-    assert 'tryExec("open -R " .. quoteArg(capPath) .. " >/dev/null 2>&1 &")' in setup_internal
+    # the reveal launches /usr/bin/open -R with the path as one literal positional
+    # argument through the POSIX argv boundary; no shell re-parses it
+    assert 'setupPosixArgvCommand(\'"$1" -R "$2" </dev/null >/dev/null 2>&1 & printf launched\', { "/usr/bin/open", capPath })' in setup_internal
+    assert 'quoteArg(capPath)' not in setup_internal
     assert 'msgBox("STEMwerk Setup", "Capabilities file not found:\\n\\n" .. tostring(capPath), 0)' in setup_internal
     assert "openCapabilitiesPath(LINUX_SETUP.capFile)" in setup_internal
 
@@ -1761,7 +1767,7 @@ def test_intel_mac_drumsep_policy_blocks_dks_before_runtime_setup():
 
     assert 'local function intelMacDrumsepUnsupported()' in main_script
     assert 'return OS == "macOS" and (ARCH == "x86_64" or ARCH == "amd64")' in main_script
-    assert 'trSafeValue("drumsep_intel_mac_unsupported_title", "Drum Kit Split unavailable on Intel Mac")' in main_script
+    assert 'trSafeValue("drumsep_intel_mac_unsupported_title", "Kit Split unavailable on Intel Mac")' in main_script
     assert '"drumsep_intel_mac_unsupported_body",' in main_script
     assert 'if isDrumKitWorkflow and intelMacDrumsepUnsupported() then' in main_script
     assert 'showIntelMacDrumsepUnsupportedMessage()' in main_script
@@ -1999,8 +2005,11 @@ def test_rebuild_venv_canonicalization_rejects_crash_text_as_path():
     assert 'lower:find("error", 1, true)' in script
     assert 'return nil, "canonical_multiline_output"' in script
     assert 'return nil, "canonical_not_absolute"' in script
-    assert "function stemwerkSetupDirectShellCapture(cmd)" in script
-    assert 'return nil, canonErr or "canonical_invalid_output"' in script
+    assert "function stemwerkSetupDirectShellCapture(cmd)" not in script
+    assert "return stemwerkSetupCanonicalOutputToPath(out)" in script
+    canonical = script.split("local function canonicalizeDir(path)", 1)[1].split("local function canonicalizeParentAndJoin", 1)[0]
+    assert "setupPosixFilesystemCapture(" in canonical
+    assert "execCapture(" not in canonical and "io.popen(" not in canonical
 
 
 def test_rebuild_venv_safety_reports_canonical_failure_without_using_raw_output_as_path():
@@ -2156,17 +2165,20 @@ def test_linux_torch_stack_verify_helper_checks_backend_and_all_three_packages()
     assert "verify_current_torch_stack()" in script
     assert "import torchvision" in script
     assert "import torchaudio" in script
-    assert 'if core(torchvision_ver) != expected_torchvision:' in script
+    assert 'if core(torchvision_ver) != core(expected_torchvision):' in script
+    assert 'torchvision_ver != expected_torchvision or torchaudio_ver != expected_torchaudio or cuda != "12.8" or hip' in script
     assert 'if expected_backend == "rocm" and (hip is None or str(hip) == ""):' in script
     assert 'if expected_backend == "cuda" and (cuda is None or str(cuda) == ""):' in script
     assert 'log_step "torch_stack_verify_after_install=ok context=${_label} detail=${_probe}"' in script
     assert 'log_step "torch_stack_verify_after_install=failed context=${_label} detail=${_probe}"' in script
 
 
-def test_linux_constraints_use_public_torch_versions_and_runtime_pins():
+def test_linux_constraints_use_installed_torch_versions_and_runtime_pins():
     script = Path("scripts/reaper/STEMwerk_Bootstrap_Linux.sh").read_text()
 
-    assert 'str(getattr(m, "__version__", "")).split("+", 1)[0]' in script
+    assert 'ver = str(getattr(m, "__version__", ""))' in script
+    # The local version (+rocm7.0, +cpu, +cu128) stays: the wheel cache compares pins exactly.
+    assert 'ver = ver.split("+", 1)[0]' not in script
     assert 'echo "numpy==${PINNED_NUMPY_VERSION}"' in script
     assert 'echo "llvmlite==${PINNED_LLVM_VERSION}"' in script
     assert 'echo "numba==${PINNED_NUMBA_VERSION}"' in script
@@ -2349,7 +2361,7 @@ def test_linux_managed_diffq_wheelhouse_flow_is_enforced_for_managed_py312():
 def test_linux_managed_wheel_missing_skips_no_deps_fallback_and_fails_clear():
     script = Path("scripts/reaper/STEMwerk_Bootstrap_Linux.sh").read_text()
 
-    assert 'if [ "${audio_install_rc}" -ne 0 ] && [ "${managed_diffq_required}" -eq 0 ]; then' in script
+    assert 'if [ "${audio_deterministic_failure}" -eq 0 ] && [ "${audio_install_rc}" -ne 0 ] && [ "${managed_diffq_required}" -eq 0 ]; then' in script
     assert 'log_step "Managed wheel path required for Linux managed Python 3.12; skipping no-deps fallback"' in script
     assert 'log_step "Managed wheel path required for Linux managed Python 3.12; full dependency repair cannot continue without diffq wheel"' in script
 
@@ -2487,7 +2499,7 @@ def test_drumkit_direct_dks_mode_wires_stage2_preflight_markers():
     assert "workflow_source=" in script
     assert "DRUMSEP_RUNTIME_DIRNAME = \".venv-drumsep\"" in script
     assert "DRUMSEP_RUNTIME_ROCM_DIRNAME = \".venv-drumsep-rocm\"" in script
-    assert "DRUMSEP_RUNTIME_GUIDANCE = \"Run Setup/Repair Drum Kit Split runtime.\"" in script
+    assert "DRUMSEP_RUNTIME_GUIDANCE = \"Run Setup/Repair Kit Split runtime.\"" in script
     assert "def _drumsep_runtime_python_path(" in script
     assert "def _main_runtime_python_path(" in script
     assert "def _macos_ready_drumsep_main_runtime_candidates(" in script
@@ -3288,6 +3300,8 @@ def test_run_direct_dks_drumsep_helper_uses_cpu_device_and_isolated_env(monkeypa
     captured = {}
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         def __init__(self):
             self.returncode = 0
 
@@ -3321,9 +3335,11 @@ def test_run_direct_dks_drumsep_helper_uses_cpu_device_and_isolated_env(monkeypa
     assert detail == ""
     assert stems["kick"].endswith("kick.wav")
     assert captured["cmd"][0] == str(drumsep_python)
-    assert captured["cmd"][2] == "--input"
-    assert captured["cmd"][16] == "--device"
-    assert captured["cmd"][17] == "cpu"
+    assert captured["cmd"][1].endswith("stemwerk_drumsep_launcher.py")
+    assert captured["cmd"][2] == str(helper_path)
+    assert captured["cmd"][3] == "--input"
+    assert captured["cmd"][17] == "--device"
+    assert captured["cmd"][18] == "cpu"
     assert captured["env"]["VIRTUAL_ENV"] == expected_runtime_venv
     assert captured["env"]["CUDA_VISIBLE_DEVICES"] == ""
     assert captured["env"]["NVIDIA_VISIBLE_DEVICES"] == ""
@@ -3382,6 +3398,8 @@ def test_run_direct_dks_drumsep_helper_uses_rocm_device_and_isolated_env(monkeyp
     captured = {}
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         def __init__(self):
             self.returncode = 0
 
@@ -3414,7 +3432,7 @@ def test_run_direct_dks_drumsep_helper_uses_rocm_device_and_isolated_env(monkeyp
     assert reason == ""
     assert detail == ""
     assert stems["kick"].endswith("kick.wav")
-    assert captured["cmd"][17] == "rocm"
+    assert captured["cmd"][18] == "rocm"
     assert captured["env"]["VIRTUAL_ENV"] == expected_runtime_venv
     assert "CUDA_VISIBLE_DEVICES" not in captured["env"] or captured["env"]["CUDA_VISIBLE_DEVICES"] != ""
     assert "NVIDIA_VISIBLE_DEVICES" not in captured["env"] or captured["env"]["NVIDIA_VISIBLE_DEVICES"] != ""
@@ -3470,6 +3488,8 @@ def test_run_direct_dks_drumsep_helper_uses_cuda_device_and_isolated_env(monkeyp
     captured = {}
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         def __init__(self):
             self.returncode = 0
 
@@ -3502,7 +3522,7 @@ def test_run_direct_dks_drumsep_helper_uses_cuda_device_and_isolated_env(monkeyp
     assert reason == ""
     assert detail == ""
     assert stems["kick"].endswith("kick.wav")
-    assert captured["cmd"][17] == "cuda"
+    assert captured["cmd"][18] == "cuda"
     assert captured["env"]["VIRTUAL_ENV"] == expected_runtime_venv
     assert captured["env"].get("CUDA_VISIBLE_DEVICES", None) != ""
     assert captured["env"].get("NVIDIA_VISIBLE_DEVICES", None) != ""
@@ -3644,7 +3664,7 @@ def test_drumsep_runtime_missing_is_detected_before_stage2_model_load(tmp_path, 
     assert detail == "missing"
     assert "error_stage=stage2_runtime" in captured.err
     assert "error_reason=drumsep_runtime_missing" in captured.err
-    assert "guidance=Run Setup/Repair Drum Kit Split runtime." in captured.err
+    assert "guidance=Run Setup/Repair Kit Split runtime." in captured.err
     assert "stage2_model_load" not in captured.err
 
 
@@ -3738,6 +3758,7 @@ def test_drumsep_runtime_selector_reports_missing_for_stale_ok_without_existing_
 
 
 def test_direct_dks_preflight_rewrites_dead_ckpt_url_and_downloads_assets(tmp_path, monkeypatch):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_audio_separator_process_module()
     # This test exercises catalog/URL resolution with synthetic fixture bytes,
     # not asset-content integrity (see tests/test_drumsep_asset_integrity.py
@@ -3820,6 +3841,7 @@ def test_direct_dks_preflight_rewrites_dead_ckpt_url_and_downloads_assets(tmp_pa
 
 
 def test_direct_dks_preflight_fetches_authoritative_catalog_when_download_checks_are_missing(tmp_path, monkeypatch):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_audio_separator_process_module()
     # Fixture-bytes test, not an integrity test -- see comment on the
     # sibling test above.
@@ -4056,6 +4078,7 @@ def test_direct_dks_preflight_allows_linux_rocm_runtime_with_six_output_capable_
 
 
 def test_direct_dks_preflight_reports_source_and_target_on_download_failure(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_audio_separator_process_module()
     model_cache_dir = tmp_path / "model cache with spaces"
     repo_checks = tmp_path / "download_checks.json"
@@ -4108,6 +4131,7 @@ def test_direct_dks_preflight_reports_source_and_target_on_download_failure(tmp_
 
 
 def test_direct_dks_preflight_reports_yaml_schema_details_on_invalid_yaml(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("STEMWERK_PROCESSING_MAY_DOWNLOAD", raising=False)  # Setup-mode preflight, not processing
     module = _load_audio_separator_process_module()
     # This test is about YAML schema validation, not asset-content integrity;
     # disable the pinned-hash gate so the deliberately-invalid-schema fixture
@@ -4414,10 +4438,10 @@ def test_drumkit_direct_dks_mode_wires_lua_launch_and_failure_mapping():
     assert "error_reason=drumsep_model_load_failed" in main_script
     assert "error_reason=drumsep_separate_failed" in main_script
     assert "error_reason=drumsep_output_count_mismatch" in main_script
-    assert 'trSafeValue("drumsep_backend_limited_title", "Drum Kit backend not yet supported.")' in main_script
+    assert 'trSafeValue("drumsep_backend_limited_title", "Kit Split backend not yet supported.")' in main_script
     assert 'file = "hi-hat.wav"' in main_script
     assert "activateWorkflowStemSet(isDirectDKS)" in main_script
-    assert "Run Setup/Repair Drum Kit Split runtime." in main_script
+    assert "Run Setup/Repair Kit Split runtime." in main_script
     assert "Run Setup/Repair to install the Apple MPS Drum Kit Split runtime." in main_script
     assert 'elseif OS == "Linux" then' in main_script
     assert "error_stage=stage2_model_load" in main_script
@@ -4540,10 +4564,10 @@ def test_linux_main_audio_install_fallback_and_repair_routes_preserve_librosa_pi
         'if [ "${audio_install_rc}" -eq 0 ] && [ "${STATUS}" = "ok" ]; then', 1
     )[0]
     initial_route, after_initial = audio_routes.split(
-        'if [ "${audio_install_rc}" -ne 0 ] && [ "${PACKAGE}" != "audio-separator==0.23.0" ]; then', 1
+        'if [ "${audio_deterministic_failure}" -eq 0 ] && [ "${audio_install_rc}" -ne 0 ] && [ "${PACKAGE}" != "audio-separator==0.23.0" ]; then', 1
     )
     fallback_route, repair_route = after_initial.split(
-        'if [ "${audio_install_rc}" -ne 0 ] && [ "${managed_diffq_required}" -eq 0 ]; then', 1
+        'if [ "${audio_deterministic_failure}" -eq 0 ] && [ "${audio_install_rc}" -ne 0 ] && [ "${managed_diffq_required}" -eq 0 ]; then', 1
     )
 
     assert _quoted_librosa_requirements(pin_enforcement) == ["librosa==0.11.0"]
@@ -4826,6 +4850,8 @@ def test_run_direct_dks_drumsep_helper_preserves_cuda_illegal_memory_access_reas
     )
 
     class FakeProcess:
+
+        pid = 4242  # logged as drumsep_helper_pid
         returncode = 1
 
         def poll(self):
@@ -4865,7 +4891,7 @@ def test_direct_dks_cpu_runtime_missing_guidance_is_explicit(capsys):
     )
     stderr = capsys.readouterr().err
     assert "error_reason=drumsep_cpu_runtime_missing" in stderr
-    assert "CPU Drum Kit Split runtime is missing or broken." in stderr
+    assert "CPU Kit Split runtime is missing or broken." in stderr
 
 
 def test_source_contamination_diagnostics_flag_unc_and_pythonpath(monkeypatch, capsys):
@@ -5019,11 +5045,12 @@ def test_windows_bootstrap_has_drumsep_directml_runtime_mode_and_state_fields():
     assert '$env:IMAGEIO_FFMPEG_EXE = $FfmpegPath' in script
     assert 'WriteDrumsepDirectmlState "error" "ok" "ffmpeg_missing"' in script
     assert '$drumsepModelCkptMinimumBytes = 104857600' in script
-    assert 'Downloading " + $Label + " with curl (preferred for large assets): ' in script
+    assert 'Invoke-StemwerkDownload $Url $tmpPath (Split-Path -Leaf $TargetPath)' in script
+    assert 'Retrying " + $Label + " with curl: ' in script
     assert '"--connect-timeout", "30"' in script
     assert '"--max-time", "1800"' in script
     assert 'curl download failed for " + $Label + " exit=' in script
-    assert 'Invoke-WebRequest failed for " + $Label + " attempt " + $attempt + ": " + $_.Exception.Message + " url=" + $Url' in script
+    assert 'Download failed for " + $Label + " attempt " + $attempt + ": " + $_.Exception.Message + " url=" + $Url' in script
 
 
 def test_windows_offline_drumsep_payload_builder_and_inno_wiring_present():
@@ -5065,8 +5092,13 @@ def test_windows_installers_remove_stemwerk_owned_runtime_and_reaper_scripts_on_
     online_ps1 = Path("installer/windows/build_online_installers.ps1").read_text(encoding="utf-8")
 
     assert "[UninstallDelete]" in iss
-    assert 'Type: filesandordirs; Name: "{localappdata}\\STEMwerk"' in iss
-    assert 'Type: filesandordirs; Name: "{userappdata}\\REAPER\\Scripts\\STEMwerk-reaper"' in iss
+    # Only STEMwerk-created folders are removed. Models stay unless the user asks,
+    # and a fixed profile path is not deleted when REAPER is installed elsewhere.
+    for owned in (".venv", ".venv-drumsep-directml", "python", "ffmpeg", "logs"):
+        assert f'Type: filesandordirs; Name: "{{localappdata}}\\STEMwerk\\{owned}"' in iss
+    assert 'Type: filesandordirs; Name: "{localappdata}\\STEMwerk"\n' not in iss.replace("\r\n", "\n")
+    assert 'STEMwerk\\models"' not in iss.split("[UninstallDelete]", 1)[1].split("[Icons]", 1)[0]
+    assert 'Type: dirifempty; Name: "{app}"' in iss
     assert 'Type: files; Name: "{userappdata}\\REAPER\\Scripts\\STEMwerk.lua"' in iss
     assert 'Type: files; Name: "{userappdata}\\REAPER\\Scripts\\STEMwerk_Drum_Kit_Split.lua"' in iss
     assert 'Type: files; Name: "{userappdata}\\REAPER\\Scripts\\STEMwerk_Save_Support_Bundle.lua"' in iss
@@ -5080,7 +5112,9 @@ def test_windows_installers_remove_stemwerk_owned_runtime_and_reaper_scripts_on_
 
 
 def test_shipped_windows_docs_and_dialogs_do_not_advertise_stale_release_version():
-    target_version = Path("VERSION").read_text(encoding="utf-8").strip()
+    from tools.version_contract import read_versions
+
+    target_version = read_versions(Path.cwd())[1]
     setup_guide = Path("installer/windows/STEMwerk_Windows_Setup_Guide.md").read_text(encoding="utf-8")
     setup_guide_de = Path("installer/windows/STEMwerk_Windows_Setup_Guide.de.md").read_text(encoding="utf-8")
     setup_guide_nl = Path("installer/windows/STEMwerk_Windows_Setup_Guide.nl.md").read_text(encoding="utf-8")
@@ -5092,7 +5126,11 @@ def test_shipped_windows_docs_and_dialogs_do_not_advertise_stale_release_version
     assert "install `2.3.0.6` fresh" not in setup_guide
     assert "latest Windows setup/runtime fixes from `2.3.0.4`" not in setup_guide
     assert f"This guide is for the Windows installer build of STEMwerk {target_version}." in setup_guide
-    assert f"install `{target_version}` fresh" in setup_guide
+    # An update runs over the existing install; the guides must not ask to uninstall first.
+    assert "uninstall the old version first" not in setup_guide
+    assert "Do not uninstall first" in setup_guide
+    assert "De-installeer niet eerst" in setup_guide_nl
+    assert "Deinstalliere nicht zuerst" in setup_guide_de
     assert f"latest Windows setup/runtime fixes from `{target_version}`" in setup_guide
 
     assert "STEMwerk 2.3.0.6" not in setup_guide_de
@@ -5106,7 +5144,7 @@ def test_shipped_windows_docs_and_dialogs_do_not_advertise_stale_release_version
     fallback_start = main_script.index("function showIntelMacDksPolicyBlock(")
     fallback_end = main_script.index("\nlocal function clearDialogWorkflowSelection", fallback_start)
     fallback = main_script[fallback_start:fallback_end]
-    assert "Drum Kit Split is not available on Intel Mac in this release." in fallback
+    assert "Kit Split and Direct Kit are not available on Intel Mac in this release." in fallback
     assert re.search(r"\b2\.3\.\d+\.\d+\b", fallback) is None
 
     assert "bundled 2.3.0.6 dependency policy" not in macos_bootstrap
@@ -5356,16 +5394,17 @@ def _assert_readme_release_contract(readme, target_version):
     assert "large offline/full installers deliberately remain on the `2.3.0.0` line" in readme
     assert "## Historical: what was new in 2.3.0.6 / 2.3.0.7" in readme
     assert "Apple Silicon MPS (GPU-accelerated) is validated for this release" in readme
-    assert "CPU Normal Stems are supported and validated" in readme
+    assert "CPU Stem Split is supported and validated" in readme
     assert "Direct Kit / Kit Split are unsupported by design on Intel Macs" in readme
     assert "Processing never automatically downloads a required model or asset" in readme
     assert "fails closed before doing work and directs the user back to Setup/Repair" in readme
 
 
 def test_shipped_readme_identifies_current_public_2311_release_and_assets():
-    repository_version = Path("VERSION").read_text(encoding="utf-8").strip()
-    assert repository_version == "2.3.1.3"
-    target_version = repository_version
+    from tools.version_contract import read_versions
+
+    target_version = read_versions(Path.cwd())[1]
+    assert target_version == "2.4.0.0"
 
     readme = Path("README.md").read_text(encoding="utf-8")
     _assert_readme_release_contract(readme, target_version)
@@ -5380,8 +5419,10 @@ def test_shipped_readme_release_contract_rejects_stale_mutations():
     deliberately-unpublished Linux native packages or the separate-channel
     offline/allmodels pkg advertised as release assets, and dropped published
     rows."""
-    assert Path("VERSION").read_text(encoding="utf-8").strip() == "2.3.1.3"
-    target_version = Path("VERSION").read_text(encoding="utf-8").strip()
+    from tools.version_contract import read_versions
+
+    target_version = read_versions(Path.cwd())[1]
+    assert target_version == "2.4.0.0"
     real_readme = Path("README.md").read_text(encoding="utf-8")
 
     def mutate(anchor, inserted_line):
@@ -5576,6 +5617,10 @@ def test_windows_fetch_runtime_assets_declares_pinned_checksums_and_immutable_ff
     assert shell_url.group(1) == powershell_url.group(1) == expected_url
     assert shell_sha256.group(1) == powershell_sha256.group(1) == expected_sha256
     assert shell_file.group(1) == powershell_file.group(1) == "ffmpeg-release-essentials.zip"
+    # The online installer downloads the very same file.
+    bootstrap = Path("scripts/reaper/STEMwerk_Bootstrap_Windows.ps1").read_text(encoding="utf-8-sig")
+    assert f'$ffmpegArchiveUrl = "{expected_url}"' in bootstrap
+    assert f'$ffmpegArchiveSha256 = "{expected_sha256}"' in bootstrap
     assert expected_url.endswith(f"/download/{expected_version}/{expected_archive}")
     assert stale_url not in script
     assert stale_url not in ps1
@@ -6185,18 +6230,18 @@ def test_windows_bootstrap_offline_drumsep_mode_uses_local_payload_only():
     assert 'function InstallWithPipOfflineSources' in script
     assert 'function InstallBundledDrumsepPackages' in script
     assert 'InstallWithPipOfflineSources $PythonPath $InstallArgs $Description @($bundledWheelsDir, $bundledDrumsepWheelsDir)' in script
-    assert 'LogProgress "Installing bundled Drum Kit runtime..."' in script
-    assert 'LogProgress "Installing bundled Drum Kit model assets..."' in script
-    assert 'LogProgress "Verifying bundled Drum Kit runtime..."' in script
+    assert 'LogProgress "Installing bundled Kit Split runtime..."' in script
+    assert 'LogProgress "Installing bundled Kit Split model assets..."' in script
+    assert 'LogProgress "Verifying bundled Kit Split runtime..."' in script
     assert 'Step "step_5_drumkit" "drum kit runtime and offline models"' in script
-    assert 'LogStatusDetail "Preparing Drum Kit separation runtime and offline models. This can take several minutes..."' in script
+    assert 'LogStatusDetail "Preparing Kit Split runtime and offline models. This can take several minutes..."' in script
     assert 'Offline installer is missing bundled DrumSep wheel payload.' in script
     assert 'Offline installer is missing bundled DrumSep model assets.' in script
     assert 'DRUMSEP_OFFLINE_PAYLOAD_STATUS=$script:DrumsepOfflinePayloadStatus' in script
     assert 'DRUMSEP_OFFLINE_PAYLOAD_SOURCE=$script:DrumsepOfflinePayloadSource' in script
     assert 'DRUMSEP_MODEL_SOURCE=$script:DrumsepModelSource' in script
     assert 'DRUMSEP_RUNTIME_WHEEL_SOURCE=$script:DrumsepRuntimeWheelSource' in script
-    assert 'LogProgress "Drum Kit Splitter ready."' in script
+    assert 'LogProgress "Kit Split ready."' in script
     assert '[switch]$OfflineBundledAllmodels' in installer
     assert '$env:STEMWERK_OFFLINE_BUNDLED_ALLMODELS = "1"' in installer
 
@@ -6259,9 +6304,13 @@ def test_linux_bootstrap_uses_bundled_payloads_for_models_and_offline_pip():
     assert 'log_step "Bundled main wheelhouse does not contain the requested torch stack; using CPU index fallback"' in script
     assert 'log_step "Bundled main wheelhouse does not contain the requested torch stack; using ROCm index fallback"' in script
     assert 'log_step "Bundled main wheelhouse does not contain the requested torch stack; using default pip index fallback"' in script
-    assert '[ -f "${_dir}/torch-${ACTIVE_TORCH_VERSION:-${PINNED_TORCH_VERSION}}-"*.whl ] || return 1' in script
-    assert '[ -f "${_dir}/torchvision-${ACTIVE_TORCHVISION_VERSION:-${PINNED_TORCHVISION_VERSION}}-"*.whl ] || return 1' in script
-    assert '[ -f "${_dir}/torchaudio-${ACTIVE_TORCHAUDIO_VERSION:-${PINNED_TORCHAUDIO_VERSION}}-"*.whl ] || return 1' in script
+    assert 'if [ "${_managed_helper}" -eq 0 ] && ! bundled_main_has_required_torch_stack; then' in script
+    for package in ("torch", "torchvision", "torchaudio"):
+        pin = package.upper()
+        assert (
+            f'bundled_main_wheel_present "${{_dir}}" {package} '
+            f'"${{ACTIVE_{pin}_VERSION:-${{PINNED_{pin}_VERSION}}}}" || return 1'
+        ) in script
 
 
 def test_linux_wheelhouse_builder_separates_bootstrap_downloads_from_pytorch_index():
@@ -6578,16 +6627,16 @@ def test_drumkit_completion_copy_has_localized_title_and_source_item_words():
     assert 'drumkit_complete_title = "Direct Kit completed successfully!"' in langs
     assert 'drumkit_complete_title = "Direct Kit succesvol voltooid!"' in langs
     assert 'drumkit_complete_title = "Direct Kit erfolgreich abgeschlossen!"' in langs
-    assert 'drumsep_backend_limited_title = "Drum Kit backend not yet supported."' in langs
-    assert 'drumsep_backend_limited_title = "Drum Kit-backend wordt nog niet ondersteund."' in langs
-    assert 'drumsep_backend_limited_title = "Drum-Kit-Backend wird noch nicht unterstützt."' in langs
+    assert 'drumsep_backend_limited_title = "Kit Split backend not yet supported."' in langs
+    assert 'drumsep_backend_limited_title = "Kit Split-backend wordt nog niet ondersteund."' in langs
+    assert 'drumsep_backend_limited_title = "Kit-Split-Backend wird noch nicht unterstützt."' in langs
     assert 'drumsep_backend_limited_body = "This DrumSep backend currently returned only Kick and Snare; 6 drum parts are required for Direct Kit / Kit Split."' in langs
-    assert 'drumsep_intel_mac_unsupported_title = "Drum Kit Split unavailable on Intel Mac"' in langs
-    assert 'drumsep_intel_mac_unsupported_body = "Drum Kit Split is not enabled on Intel Mac in this release. Normal CPU stem separation is available. For Drum Kit Split, use Apple Silicon or a supported GPU/accelerated platform."' in langs
-    assert 'drumsep_intel_mac_unsupported_title = "Drum Kit Split niet beschikbaar op Intel Mac"' in langs
-    assert 'drumsep_intel_mac_unsupported_body = "Drum Kit Split is in deze release niet ingeschakeld op Intel Mac. Normale CPU-stems zijn beschikbaar. Gebruik voor Drum Kit Split Apple Silicon of een ondersteund GPU/versneld platform."' in langs
-    assert 'drumsep_intel_mac_unsupported_title = "Drum Kit Split auf Intel Mac nicht verfügbar"' in langs
-    assert 'drumsep_intel_mac_unsupported_body = "Drum Kit Split ist in dieser Version auf Intel Macs nicht aktiviert. Normale CPU-Stems sind verfügbar. Verwende für Drum Kit Split Apple Silicon oder eine unterstützte GPU-/beschleunigte Plattform."' in langs
+    assert 'drumsep_intel_mac_unsupported_title = "Kit Split unavailable on Intel Mac"' in langs
+    assert 'drumsep_intel_mac_unsupported_body = "Kit Split and Direct Kit are not enabled on Intel Mac in this release. Stem Split is available on the CPU. For Kit Split or Direct Kit, use Apple Silicon or a supported GPU/accelerated platform."' in langs
+    assert 'drumsep_intel_mac_unsupported_title = "Kit Split niet beschikbaar op Intel Mac"' in langs
+    assert 'drumsep_intel_mac_unsupported_body = "Kit Split en Direct Kit zijn in deze release niet ingeschakeld op Intel Mac. Stem Split werkt op de CPU. Gebruik voor Kit Split of Direct Kit Apple Silicon of een ondersteund GPU/versneld platform."' in langs
+    assert 'drumsep_intel_mac_unsupported_title = "Kit Split auf Intel Mac nicht verfügbar"' in langs
+    assert 'drumsep_intel_mac_unsupported_body = "Kit Split und Direct Kit sind in dieser Version auf Intel Macs nicht aktiviert. Stem Split läuft auf der CPU. Verwende für Kit Split oder Direct Kit Apple Silicon oder eine unterstützte GPU-/beschleunigte Plattform."' in langs
     assert 'drumkit_result_track_many = "drum tracks"' in langs
     assert 'drumkit_result_track_many = "drumtracks"' in langs
     assert 'drumkit_result_track_many = "Drum-Tracks"' in langs
@@ -6682,8 +6731,8 @@ def test_main_ui_exposes_direct_and_extract_drumkit_presets():
     assert 'delete_original = "Original löschen"' in langs
     assert 'tooltip_close = "STEMwerk schließen (ESC)"' in langs
     assert 'progress_stage_splitting_drum_kit = "Stage 2/2: Creating drum parts…"' in langs
-    assert 'progress_stage_splitting_drum_kit = "Stap 2/2: Drumpartijen maken…"' in langs
-    assert 'progress_stage_splitting_drum_kit = "Schritt 2/2: Drum-Parts werden erstellt…"' in langs
+    assert 'progress_stage_splitting_drum_kit = "Fase 2/2: Drumpartijen maken…"' in langs
+    assert 'progress_stage_splitting_drum_kit = "Stufe 2/2: Drum-Parts werden erstellt…"' in langs
     assert 'progress_stage_preparing_direct_drum_kit = "Creating drum parts…"' in langs
     assert 'progress_stage_preparing_direct_drum_kit = "Drumpartijen maken…"' in langs
     assert 'progress_stage_preparing_direct_drum_kit = "Drum-Parts werden erstellt…"' in langs
@@ -6694,19 +6743,19 @@ def test_main_ui_exposes_direct_and_extract_drumkit_presets():
     assert 'progress_stage_queued_drumsep = "In wachtrij voor drumkit..."' in langs
     assert 'progress_stage_queued_drumsep = "In Warteschlange für Drumkit..."' in langs
     assert 'progress_stage_starting_drum_kit_runtime = "Preparing Kit Split stage 2..."' in langs
-    assert 'progress_stage_starting_drum_kit_runtime = "Kit Split stap 2 voorbereiden..."' in langs
+    assert 'progress_stage_starting_drum_kit_runtime = "Kit Split fase 2 voorbereiden..."' in langs
     assert 'progress_stage_starting_drum_kit_runtime = "Kit Split Stufe 2 vorbereiten..."' in langs
     assert 'mt_parallel_cap = "Parallel cap %d"' in langs
     assert 'mt_parallel_cap = "Parallel limiet %d"' in langs
     assert 'mt_parallel_cap = "Parallel-Limit %d"' in langs
     assert 'progress_stage_label_1_of_2 = "Stage 1/2"' in langs
     assert 'progress_stage_label_2_of_2 = "Stage 2/2"' in langs
-    assert 'progress_stage_label_1_of_2 = "Stap 1/2"' in langs
-    assert 'progress_stage_label_2_of_2 = "Stap 2/2"' in langs
-    assert 'progress_stage_label_1_of_2 = "Schritt 1/2"' in langs
-    assert 'progress_stage_label_2_of_2 = "Schritt 2/2"' in langs
+    assert 'progress_stage_label_1_of_2 = "Fase 1/2"' in langs
+    assert 'progress_stage_label_2_of_2 = "Fase 2/2"' in langs
+    assert 'progress_stage_label_1_of_2 = "Stufe 1/2"' in langs
+    assert 'progress_stage_label_2_of_2 = "Stufe 2/2"' in langs
     assert 'progress_stage2_serialized_caption = "Stage 2 serialized for stability"' in langs
-    assert 'progress_stage2_serialized_caption = "Stap 2 serieel voor stabiliteit"' in langs
+    assert 'progress_stage2_serialized_caption = "Fase 2 serieel voor stabiliteit"' in langs
     assert 'progress_stage2_serialized_caption = "Stufe 2 seriell für Stabilität"' in langs
     assert 'progress_dks_extract_route_summary = "Drums extract → Kit Split"' in langs
     assert 'progress_dks_extract_route_summary = "Drums extraheren → Kit Split"' in langs
@@ -6813,7 +6862,7 @@ def test_drumkit_ui_strings_use_safe_translation_resolution():
     assert 'function buildProgressRouteSummary(deviceDetail)' in script
     assert 'function buildDksFooterDeviceIntent(deviceDetail)' in script
     assert 'function compactProgressDeviceToken(rawDevice, friendlyDetail)' in script
-    assert 'local routeLeft = activeProcessingRouteBadge() .. " · " .. stageBadge' in script
+    assert 'local routeLeft = activeProcessingRouteBadge()' in script
     assert 'routeLeft = routeLeft .. " · " .. deviceIntent' in script
     assert 'routeLeft = routeLeft .. " · " .. tostring(deviceDetail)' not in script
     assert 'directSummary = directSummary .. " · " .. deviceIntent' in script
@@ -6830,7 +6879,7 @@ def test_drumkit_ui_strings_use_safe_translation_resolution():
     assert 'return trSafeValue("workflow_drumkit_label", "Direct Kit")' in script
     assert 'return trSafeValue("workflow_edks_short_label", "Kit Split")' in script
     assert 'return trSafeValue("workflow_drumkit_short_label", "Direct Kit")' in script
-    assert 'return trSafeValue("route_badge_normal", "Normal STEMwerk")' in script
+    assert 'return trSafeValue("route_badge_normal", "Stem Split")' in script
     assert 'setTooltipWithShortcut(col2X, stemY, colW, btnH, trSafe(tooltipKey, displayName .. " [" .. stem.key .. "]"), stem.key, stem.color)' in script
     assert 'function activeDrumKitFolderSuffix()' in script
     assert 'function activeDrumKitCompleteTitle()' in script
@@ -6859,7 +6908,7 @@ def test_single_track_footer_hides_normal_route_badge_and_shows_method_line():
     assert 'singleTrackMethodLabel = "CPU"' in script
     assert 'singleTrackMethodLabel = "GPU"' in script
     assert 'leftParts[#leftParts + 1] = string.format(trSafeValue("result_method_line", "Method: %s"), singleTrackMethodLabel)' in script
-    assert 'return trSafeValue("route_badge_normal", "Normal STEMwerk")' in script
+    assert 'return trSafeValue("route_badge_normal", "Stem Split")' in script
 
 
 def test_single_track_footer_uses_shared_runtime_resolution_without_rocm_cuda_regression():
@@ -6867,7 +6916,7 @@ def test_single_track_footer_uses_shared_runtime_resolution_without_rocm_cuda_re
 
     assert 'footerDeviceDetail = deriveResolvedRuntimeFooter(footerDeviceDetail)' in script
     assert 'function formatUserFacingProcessingDeviceLabel(...)' in script
-    assert 'local speedFmt = T("mt_footer_speed_line") or "Speed %.2fx realtime"' in script
+    assert 'local speedFmt = trSafeValue("mt_footer_est_speed_line", "Est. speed %.2fx realtime")' in script
     assert 'local mtCancel = T("mt_cancel") or "ESC=cancel"' in script
     assert 'local footerMethod = sanitizeUserFacingMethodLabel(footerDeviceDetail)' in script
     assert 'elseif footerMethod ~= "" or tostring(footerDeviceDetail or "") ~= "" then' in script
@@ -7050,7 +7099,8 @@ def test_result_and_progress_labels_prefer_explicit_runtime_over_cuda_device_tok
     assert 'if explicitLabel == rocmLabel or explicitLabel == cudaLabel or explicitLabel == "DirectML" or explicitLabel == mpsLabel or explicitLabel == cpuLabel then' in script
     explicit_label_block = script.split('local explicitLabel = formatUserFacingProcessingDeviceLabel(', 1)[1].split('local rocmLabel =', 1)[0]
     assert 'data and data.methodLabel' not in explicit_label_block
-    assert 'if runtimeSelected == "rocm" or deviceRequest == "rocm" then' in script
+    assert 'if runtimeSelected == "rocm" then' in script
+    assert 'if runtimeSelected == "rocm" or deviceRequest == "rocm" then' not in script
     assert 'return sanitizeUserFacingMethodLabel("rocm")' in script
     assert 'function sanitizeUserFacingMethodLabel(candidate)' in script
     assert 'return formatUserFacingProcessingDeviceLabel(candidate)' in script
@@ -7078,8 +7128,9 @@ def test_multitrack_progress_scroll_uses_mouse_wheel_delta_tracking():
     script = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
     assert "lastMouseWheel = 0," in script
-    assert 'local wheelDelta = (tonumber(mouseWheel) or 0) - (tonumber(multiTrackQueue.lastMouseWheel) or 0)' in script
-    assert 'multiTrackQueue.lastMouseWheel = tonumber(mouseWheel) or 0' in script
+    assert 'local wheelDelta = (tonumber((_G["gfx"] and _G["gfx"]["mouse_wheel"]) or mouseWheel) or 0) - (tonumber(multiTrackQueue.lastMouseWheel) or 0)' in script
+    assert 'multiTrackQueue.lastMouseWheel = tonumber(gfx.mouse_wheel) or 0' in script
+    assert 'multiTrackQueue.listScroll = math.max(0, math.min(maxScroll, (multiTrackQueue.listScroll or 0) + delta))' in script
 
 
 def test_multitrack_footer_hides_internal_stage2_scheduling_copy():
@@ -7090,7 +7141,7 @@ def test_multitrack_footer_hides_internal_stage2_scheduling_copy():
     assert 'local etaText = ""' in script
     assert 'local capLabel = T("mt_parallel_cap") or "Parallel cap %d"' in script
     assert "deriveMultiTrackRuntimeFooter(activeJob)" in script
-    assert 'local speedFmt = trSafeProgress("mt_footer_speed_line", "Speed %.2fx realtime")' in script
+    assert 'local speedFmt = trSafeProgress("mt_footer_est_speed_line", "Est. speed %.2fx realtime")' in script
     assert 'rightParts[#rightParts + 1] = string.format("%s (%s, %d:%02d)", currentLabel, audioDurStr, jobMins, jobSecs)' in script
 
 
@@ -7163,10 +7214,10 @@ def test_multitrack_done_and_overall_progress_are_visually_complete_and_monotoni
 def test_multitrack_row_right_column_always_shows_bounded_percentage():
     script = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
-    assert 'local doneText = T("mt_done_label") or "Done"' in script
-    assert "drawProgressText(doneText, tBarX + PS(5), yPos + PS(3), 0.95)" in script
-    assert "local rowPercent = job.done and 100 or math.max(0, math.min(99, tonumber(job.percent) or 0))" in script
-    assert 'gfx.drawstr(string.format("%d%%", rowPercent))' in script
+    assert 'local doneText = T("progress_waiting_for_import") or "Waiting for import"' in script
+    assert "drawProgressText(fitTextToBox(doneText, tBarW - PS(10), PS(9), PS(9)), tBarX + PS(5), yPos + PS(3), 0.95)" in script
+    assert "rowDetPct = UI_PROGRESS.counterPercent(job.counter)" in script
+    assert 'gfx.drawstr(rowDetPct ~= nil and string.format("%d%%", rowDetPct) or "…")' in script
     assert 'pctText = trSafeValue("progress_stage_label_2_of_2", "Stage 2/2")' not in script
     assert 'gfx.drawstr(isWaiting and (T("progress_waiting") or "Waiting") or (T("mt_done_label") or "Done"))' not in script
 
@@ -7175,16 +7226,17 @@ def test_multitrack_drumkit_prestart_rows_show_loading_while_waiting_rows_stay_q
     script = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
     assert "job.rawPercent = 0\n    job.percent = 0" in script
-    assert "local hasProgressActivity = (tonumber(job.rawPercent) or 0) > 0" in script
-    assert "or (tonumber(job.percent) or 0) > 0" in script
+    assert "local hasProgressActivity = job.counter ~= nil" in script
+    assert "or (tonumber(job.rawPercent) or 0) > 0" in script
+    assert 'or lowerJobStage:find("processing", 1, true) ~= nil' in script
     assert "local isActiveDrumKitPrestart = job.startTime ~= nil" in script
     assert "and not job.done" in script
     assert "and not hasProgressActivity" in script
     assert "and DKS_WORKFLOW.isDrumKitSource(workflowSource)" in script
-    assert "if hasProgressActivity then\n                    stageText = normalizeProgressStage(job.stage)" in script
+    assert "if hasProgressActivity then\n                    stageText = UI_PROGRESS.workCounterText(job.counter) or normalizeProgressStage(job.stage)" in script
     assert 'elseif isActiveDrumKitPrestart then\n                    stageText = T("progress_stage_loading_drum_model") or "Loading drum model..."' in script
     assert 'stageText = T("progress_queued") or "Queued"' in script
-    assert "local rowPercent = job.done and 100 or math.max(0, math.min(99, tonumber(job.percent) or 0))" in script
+    assert "rowDetPct = 100" in script
 
 
 def test_drumkit_prestart_loading_copy_is_localized_without_stage_or_debug_text():
@@ -7198,6 +7250,8 @@ def test_drumkit_prestart_loading_copy_is_localized_without_stage_or_debug_text(
     assert 'progress_stage_loading_drum_model = "Stage 2/2' not in langs
     assert 'progress_stage_loading_drum_model = "Stap 2/2' not in langs
     assert 'progress_stage_loading_drum_model = "Schritt 2/2' not in langs
+    assert 'progress_stage_loading_drum_model = "Fase 2/2' not in langs
+    assert 'progress_stage_loading_drum_model = "Stufe 2/2' not in langs
     assert "Stage 2 serialized for stability" not in script
 
 
@@ -7205,8 +7259,8 @@ def test_drumkit_visible_progress_and_support_summary_hide_raw_cuda_devices():
     py_script = Path("scripts/reaper/audio_separator_process.py").read_text()
     support_script = Path("scripts/reaper/STEMwerk_Save_Support_Bundle.lua").read_text()
 
-    assert 'print("PROGRESS:1:Extracting drums...", flush=True)' in py_script
-    assert 'emit_progress(bounded, "Extracting drums...")' in py_script
+    assert 'emit_progress(0, "Stage 1/2 - Extracting drums: Loading model...")' in py_script
+    assert 'emit_progress(0, detail)' in py_script
     assert 'Extracting drums [{stage1_runtime_device}]' not in py_script
     assert 'lines[#lines + 1] = "device: " .. tostring(entry.device or "unknown")' in support_script
     assert 'lines[#lines + 1] = "friendly_device: " .. tostring(entry.friendly_device or "unknown")' in support_script
@@ -7238,15 +7292,19 @@ def test_drumkit_progress_copy_uses_explicit_stage2_and_kit_split_wording():
     assert 'progress_stage_starting_drum_kit_runtime = "Preparing Kit Split stage 2..."' in langs
     assert 'progress_stage_splitting_drum_kit = "Stage 2/2: Creating drum parts…"' in langs
     assert 'progress_dks_extract_route_summary = "Drums extract → Kit Split"' in langs
-    assert 'progress_stage_starting_drum_kit_runtime = "Kit Split stap 2 voorbereiden..."' in langs
-    assert 'progress_stage_splitting_drum_kit = "Stap 2/2: Drumpartijen maken…"' in langs
+    assert 'progress_stage_starting_drum_kit_runtime = "Kit Split fase 2 voorbereiden..."' in langs
+    assert 'progress_stage_splitting_drum_kit = "Fase 2/2: Drumpartijen maken…"' in langs
     assert 'progress_dks_extract_route_summary = "Drums extraheren → Kit Split"' in langs
     assert 'progress_stage_starting_drum_kit_runtime = "Kit Split Stufe 2 vorbereiten..."' in langs
-    assert 'progress_stage_splitting_drum_kit = "Schritt 2/2: Drum-Parts werden erstellt…"' in langs
-    assert 'progress_stage_label_1_of_2 = "Schritt 1/2"' in langs
-    assert 'progress_stage_label_2_of_2 = "Schritt 2/2"' in langs
-    assert 'progress_stage_label_1_of_2 = "Stufe 1/2"' not in langs
-    assert 'progress_stage_label_2_of_2 = "Stufe 2/2"' not in langs
+    assert 'progress_stage_splitting_drum_kit = "Stufe 2/2: Drum-Parts werden erstellt…"' in langs
+    assert 'progress_stage_label_1_of_2 = "Fase 1/2"' in langs
+    assert 'progress_stage_label_2_of_2 = "Fase 2/2"' in langs
+    assert 'progress_stage_label_1_of_2 = "Stufe 1/2"' in langs
+    assert 'progress_stage_label_2_of_2 = "Stufe 2/2"' in langs
+    assert 'progress_stage_label_1_of_2 = "Stap 1/2"' not in langs
+    assert 'progress_stage_label_2_of_2 = "Stap 2/2"' not in langs
+    assert 'progress_stage_label_1_of_2 = "Schritt 1/2"' not in langs
+    assert 'progress_stage_label_2_of_2 = "Schritt 2/2"' not in langs
     assert 'progress_stage_extracting_drums = "Isolating drums…"' in langs
     assert 'progress_stage_extracting_drums = "Drums isoleren…"' in langs
     assert 'progress_stage_extracting_drums = "Drums werden isoliert…"' in langs
@@ -7255,43 +7313,55 @@ def test_drumkit_progress_copy_uses_explicit_stage2_and_kit_split_wording():
     assert 'Splitting kit with DrumSep' not in langs
     assert 'Kit splitten met DrumSep' not in langs
     assert 'Kit mit DrumSep aufteilen' not in langs
-    assert 'stage = stage:gsub("^[Ss]tage%s+%d+/%d+:%s*", "")' in progress_render
-    assert 'stage = stage:gsub("^[Ss]tap%s+%d+/%d+:%s*", "")' in progress_render
-    assert 'stage = stage:gsub("^[Ss]chritt%s+%d+/%d+:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tap%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]chritt%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ff]ase%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tufe%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'local flat = lower:gsub("[%s%.:]+$", "")' in progress_render
-    assert 'if flat == "starting backend"' in progress_render
+    assert 'elseif flat == "starting backend" or flat == "checking drum kit backend" then' in progress_render
     assert 'or flat == "splitting drum kit"' in progress_render
-    assert 'elseif isExtractDrumKitProgress() and (stageIndex or flat == "starting backend") then' in progress_render
+    # Reviewed single Kit Split stage designation: an extract workflow with a
+    # known stage index resolves its label through drumKitStageBaseLabel, and
+    # only the pre-stage loading/queued rows keep their own wording.
+    assert 'elseif isExtractDrumKitProgress() and stageIndex' in progress_render
+    assert 'and flat ~= "loading drum model"' in progress_render
+    assert 'and flat ~= "stage 2 queued for drumsep"' in progress_render
+    assert 'local extractLabel = drumKitStageBaseLabel(stageIndex)' in progress_render
 
 
 def test_german_kit_split_stage_prefixes_are_consistent_and_not_duplicated():
     langs = Path("scripts/reaper/i18n/languages.lua").read_text(encoding="utf-8")
 
-    stage1_prefix = 'progress_stage_label_1_of_2 = "Schritt 1/2"'
-    stage2_prefix = 'progress_stage_label_2_of_2 = "Schritt 2/2"'
-    stage2_copy = 'progress_stage_splitting_drum_kit = "Schritt 2/2: Drum-Parts werden erstellt…"'
+    stage1_prefix = 'progress_stage_label_1_of_2 = "Stufe 1/2"'
+    stage2_prefix = 'progress_stage_label_2_of_2 = "Stufe 2/2"'
+    stage2_copy = 'progress_stage_splitting_drum_kit = "Stufe 2/2: Drum-Parts werden erstellt…"'
     assert stage1_prefix in langs
     assert stage2_prefix in langs
     assert stage2_copy in langs
-    assert 'progress_stage_label_1_of_2 = "Stufe 1/2"' not in langs
-    assert 'progress_stage_label_2_of_2 = "Stufe 2/2"' not in langs
-    assert "Stufe 1/2: Schritt 1/2" not in langs
-    assert "Stufe 2/2: Schritt 2/2" not in langs
+    assert 'progress_stage_label_1_of_2 = "Schritt 1/2"' not in langs
+    assert 'progress_stage_label_2_of_2 = "Schritt 2/2"' not in langs
+    for outer in ("Stufe", "Schritt"):
+        for inner in ("Stufe", "Schritt"):
+            for number in (1, 2):
+                assert f"{outer} {number}/2: {inner} {number}/2" not in langs
 
 
 def test_direct_kit_running_rows_strip_prefixed_stage2_copy_but_extract_keeps_it():
     progress_render = Path("scripts/reaper/_internal/STEMwerk_Progress_Render.lua").read_text(encoding="utf-8")
     main_script = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
-    assert 'stage = stage:gsub("^[Ss]tage%s+%d+/%d+:%s*", "")' in progress_render
-    assert 'stage = stage:gsub("^[Ss]tap%s+%d+/%d+:%s*", "")' in progress_render
-    assert 'stage = stage:gsub("^[Ss]chritt%s+%d+/%d+:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tage%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tap%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]chritt%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ff]ase%s+%d+/%d+%s*:%s*", "")' in progress_render
+    assert 'stage = stage:gsub("^[Ss]tufe%s+%d+/%d+%s*:%s*", "")' in progress_render
     assert 'if isDirectDrumKitProgress() and stage ~= "" then' in progress_render
     assert 'or flat == "splitting drum kit"' in progress_render
     assert 'return progressUiLabel("progress_stage_preparing_direct_drum_kit", "Creating drum parts…")' in progress_render
     assert 'return progressUiLabel("progress_stage_splitting_drum_kit", "Stage 2/2: Creating drum parts…")' in progress_render
     extract_progress = main_script.split("if isExtractDrumKitWorkflowActive() then", 1)[1]
-    assert "inferProgressStageIndex(progressState.stage)" in extract_progress
+    assert "inferProgressStageIndex(progressState.rawStage or progressState.stage)" in extract_progress
     assert 'pctText = trSafeValue("progress_stage_label_2_of_2", "Stage 2/2")' not in main_script
 
 
@@ -7302,12 +7372,13 @@ def test_sync_to_reaper_does_not_overwrite_script_local_i18n_with_repo_root_i18n
 
 
 def test_german_visual_and_help_copy_uses_umlauts_for_direct_dks_paths():
-    langs = Path("scripts/reaper/i18n/languages.lua").read_text()
+    langs = Path("scripts/reaper/i18n/languages.lua").read_text(encoding="utf-8")
     assert "Audio in REAPER auswählen" in langs
     assert "Tracks, Medien-Items oder Zeitauswahl wählen" in langs
     assert "Ausgewählte Multi-Take Items" in langs
-    assert "Mehrere Modi (Fast, Quality, Expanded)" in langs
-    assert "Was jeder Stem enthält" in langs
+    # Help, rewritten on 28 December 2026.
+    assert "Wähle ein oder mehrere Items oder Spuren in REAPER aus" in langs
+    assert "Problem auf GitHub melden" in langs
 
 
 def test_selected_items_take_precedence_over_unrelated_time_selection_for_no_audio_and_dispatch():
@@ -7380,7 +7451,7 @@ def test_backend_limited_drumsep_message_preempts_model_failure_and_generic_no_s
     assert 'lowerLog:find("error_reason=drumsep_backend_runtime_limited", 1, true)' in main_script
     assert 'lowerLog:find("output_validation_reason=audio_separator_mdxc_runtime_primary_secondary_only", 1, true)' in main_script
     assert 'trSafeValue("drumsep_backend_limited_body", "This DrumSep backend currently returned only Kick and Snare; 6 drum parts are required for Direct Kit / Kit Split.")' in main_script
-    assert main_script.index('trSafeValue("drumsep_backend_limited_title", "Drum Kit backend not yet supported.")') < main_script.index('or "Model download/load failed.\\n"')
+    assert main_script.index('trSafeValue("drumsep_backend_limited_title", "Kit Split backend not yet supported.")') < main_script.index('or "Model download/load failed.\\n"')
     assert 'SW_LOG.readFileSnippet(logPath, 12000)' in main_script
 
 
@@ -7425,9 +7496,172 @@ def test_lua_wav_render_path_guards_unsigned_pack_overflow_and_invalid_samples()
     assert 'string.pack("<I4", safeRiffBytes' not in script
     assert 'safeWritePack(f, "<I4", safeRiffBytes, "riff_size", 32)' in script
     assert 'safeWritePack(f, "<I4", safeDataBytes, "data_size", 32)' in script
-    assert 'parts[i] = string.pack("<f", clampSampleFloat(buf[i] or 0.0))' in script
+    # Re-anchored per test-debt row 14 to the equivalent guard form that the
+    # actual render path executes (equivalence demonstrated behaviourally by
+    # the tests below and the review record; intent unchanged, strengthened).
+    # 2.4.0.0 packs a block per call; the same guards, written so that NaN and the infinities fail them.
+    assert 'local sample = values[i] or 0.0' in script
+    assert 'sample = clampSampleFloat(sample)' in script
+    assert 'parts[#parts + 1] = string.pack(packFormat, table.unpack(values, first, last))' in script
+    assert 'if not (sample >= -3.4028234663852886e38 and sample <= 3.4028234663852886e38) then' in script
+    assert 'closeWithError(f, acc, "non-finite float32 sample")' in script
     assert "WAV render failed:" in script
     assert "out of range for uint%d" in script
+
+
+def _lua_wav_block(script: str, header: str, indent: str = "") -> str:
+    start = script.index(indent + header)
+    end = script.index("\n" + indent + "end\n", start)
+    return script[start : end + len(indent) + 4]
+
+
+LUA_WAV_BIN = shutil.which("lua5.4") or shutil.which("lua5.3") or shutil.which("lua") or shutil.which("luajit")
+
+
+def _lua_samples_literal(values: list) -> str:
+    def literal(value):
+        if value is None:
+            return "0.0 / 0.0"
+        if value == float("inf"):
+            return "math.huge"
+        if value == float("-inf"):
+            return "-math.huge"
+        return repr(value)
+    return "{" + ", ".join(literal(value) for value in values) + "}"
+
+
+def _lua_wav_stub_program(samples_literal: str, block_text: str, checks: str) -> str:
+    return (
+        "sidx = 1\n"
+        "local SAMPLES = " + samples_literal + "\n"
+        "local reaper = {\n"
+        '    CreateTakeAudioAccessor = function() return "acc" end,\n'
+        "    GetAudioAccessorSamples = function(acc, sr, ch, t, need, buf)\n"
+        "        for i = 1, need * ch do buf[i] = SAMPLES[sidx] or 0.0; sidx = sidx + 1 end\n"
+        "        return true\n"
+        "    end,\n"
+        "    DestroyAudioAccessor = function() end,\n"
+        "    ValidatePtr = function() return true end,\n"
+        "    GetMediaItemTake_Item = function() return nil end,\n"
+        "    GetAudioAccessorStartTime = function() return nil end,\n"
+        "    GetAudioAccessorEndTime = function() return nil end,\n"
+        "    new_array = function(n) local a = {} for i = 1, n do a[i] = 0.0 end return a end,\n"
+        "}\n"
+        + block_text + "\n"
+        + checks
+    )
+
+
+def _run_lua_wav_guard(program: str, tmp_path) -> str:
+    script = tmp_path / "case.lua"
+    script.write_text(program)
+    result = subprocess.run([LUA_WAV_BIN, str(script)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "FAIL" not in result.stdout, result.stdout
+    return result.stdout
+
+
+@pytest.mark.skipif(LUA_WAV_BIN is None, reason="no lua interpreter available on this host")
+def test_lua_wav_render_guard_behaviour_rejects_non_finite_and_overflow_samples(tmp_path):
+    script = Path("scripts/reaper/STEMwerk.lua").read_text()
+    render = _lua_wav_block(script, "local function renderTakeAccessorToWav(take, startTime, endTime, outputPath, exactFloat)")
+    samples = [None] + [0.5] * 175
+    checks = (
+        'local out = "' + str(tmp_path / "case.wav") + '"\n'
+        "local ok, err = renderTakeAccessorToWav(\"take\", 0.0, 0.002, out, true)\n"
+        'print((ok == false and err == "WAV render failed: non-finite float32 sample") and "PASS nan_rejected" or "FAIL nan_rejected")\n'
+        'print((not io.open(out, "rb")) and "PASS nan_output_removed" or "FAIL nan_output_removed")\n'
+    )
+    stdout = _run_lua_wav_guard(_lua_wav_stub_program(_lua_samples_literal(samples), render, checks), tmp_path)
+    assert "PASS nan_rejected" in stdout
+    assert "PASS nan_output_removed" in stdout
+
+    samples = [0.5, 1e39] + [0.5] * 174
+    checks = (
+        'local out = "' + str(tmp_path / "case.wav") + '"\n'
+        "local ok, err = renderTakeAccessorToWav(\"take\", 0.0, 0.002, out, true)\n"
+        'print((ok == false and err == "WAV render failed: non-finite float32 sample") and "PASS overflow_rejected" or "FAIL overflow_rejected")\n'
+    )
+    stdout = _run_lua_wav_guard(_lua_wav_stub_program(_lua_samples_literal(samples), render, checks), tmp_path)
+    assert "PASS overflow_rejected" in stdout
+
+
+@pytest.mark.skipif(LUA_WAV_BIN is None, reason="no lua interpreter available on this host")
+def test_lua_wav_render_guard_behaviour_clamps_invalid_and_keeps_valid_samples(tmp_path):
+    script = Path("scripts/reaper/STEMwerk.lua").read_text()
+    render = _lua_wav_block(script, "local function renderTakeAccessorToWav(take, startTime, endTime, outputPath, exactFloat)")
+    samples = [None, float("inf"), float("-inf"), 2.0, -2.0, 0.5, -0.5, 1.0, -1.0] + [0.0] * 167
+    checks = (
+        'local out = "' + str(tmp_path / "case.wav") + '"\n'
+        "local ok, err = renderTakeAccessorToWav(\"take\", 0.0, 0.002, out, false)\n"
+        'print(ok and "PASS clamp_success" or "FAIL clamp_success")\n'
+        'local f = io.open(out, "rb")\n'
+        'local bytes = f:read("*a")\n'
+        "f:close()\n"
+        'print((select(1, string.unpack("<I4", bytes, 41)) == 176 * 4) and "PASS data_size_finalized" or "FAIL data_size_finalized")\n'
+        "local expected = {0.0, 0.0, 0.0, 1.0, -1.0, 0.5, -0.5, 1.0, -1.0}\n"
+        "local all_ok = true\n"
+        "for i = 1, 176 do\n"
+        '    local v = select(1, string.unpack("<f", bytes, 45 + (i - 1) * 4))\n'
+        "    if v ~= (expected[i] or 0.0) then all_ok = false end\n"
+        "end\n"
+        'print(all_ok and "PASS guarded_sample_bytes" or "FAIL guarded_sample_bytes")\n'
+    )
+    stdout = _run_lua_wav_guard(_lua_wav_stub_program(_lua_samples_literal(samples), render, checks), tmp_path)
+    assert "PASS clamp_success" in stdout
+    assert "PASS data_size_finalized" in stdout
+    assert "PASS guarded_sample_bytes" in stdout
+
+
+@pytest.mark.skipif(LUA_WAV_BIN is None, reason="no lua interpreter available on this host")
+def test_lua_wav_render_guard_behaviour_keeps_valid_samples_exactly(tmp_path):
+    script = Path("scripts/reaper/STEMwerk.lua").read_text()
+    render = _lua_wav_block(script, "local function renderTakeAccessorToWav(take, startTime, endTime, outputPath, exactFloat)")
+    samples = [0.125, -0.25, 0.0, 0.5] + [0.0] * 172
+    checks = (
+        'local out = "' + str(tmp_path / "case.wav") + '"\n'
+        "local ok, err = renderTakeAccessorToWav(\"take\", 0.0, 0.002, out, true)\n"
+        'print(ok and "PASS exact_float_success" or "FAIL exact_float_success")\n'
+        'local f = io.open(out, "rb")\n'
+        'local bytes = f:read("*a")\n'
+        "f:close()\n"
+        "local wanted = {0.125, -0.25, 0.0, 0.5}\n"
+        "local good = true\n"
+        "for i = 1, 4 do\n"
+        '    local v = select(1, string.unpack("<f", bytes, 45 + (i - 1) * 4))\n'
+        "    if v ~= wanted[i] then good = false end\n"
+        "end\n"
+        'print(good and "PASS valid_round_trip" or "FAIL valid_round_trip")\n'
+    )
+    stdout = _run_lua_wav_guard(_lua_wav_stub_program(_lua_samples_literal(samples), render, checks), tmp_path)
+    assert "PASS exact_float_success" in stdout
+    assert "PASS valid_round_trip" in stdout
+
+
+@pytest.mark.skipif(LUA_WAV_BIN is None, reason="no lua interpreter available on this host")
+def test_lua_wav_safeuint_contract_rejects_negative_and_overflow(tmp_path):
+    script = Path("scripts/reaper/STEMwerk.lua").read_text()
+    safe_uint = _lua_wav_block(script, "local function safeUint(name, v, bits)", indent="    ")
+    safe_uint = safe_uint.replace("local function safeUint(name, v, bits)", "function safeUint(name, v, bits)", 1)
+    checks = (
+        "function isFiniteNumber(v)\n"
+        '    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge\n'
+        "end\n"
+        'print((safeUint("x", -1, 32) == nil) and "PASS negative_rejected" or "FAIL negative_rejected")\n'
+        'print((select(2, safeUint("x", -1, 32)):match("out of range for uint32") ~= nil) and "PASS negative_message" or "FAIL negative_message")\n'
+        'print((safeUint("x", 4294967296, 32) == nil) and "PASS uint32_overflow_rejected" or "FAIL uint32_overflow_rejected")\n'
+        'print((safeUint("x", 4294967295, 32) == 4294967295) and "PASS uint32_boundary_accepted" or "FAIL uint32_boundary_accepted")\n'
+        'print((safeUint("x", 65536, 16) == nil) and "PASS uint16_overflow_rejected" or "FAIL uint16_overflow_rejected")\n'
+        'print((safeUint("x", 65535, 16) == 65535) and "PASS uint16_boundary_accepted" or "FAIL uint16_boundary_accepted")\n'
+        'print((select(2, safeUint("x", 0.0 / 0.0, 32)):find("invalid (non-finite)", 1, true) ~= nil) and "PASS non_finite_rejected" or "FAIL non_finite_rejected")\n'
+    )
+    stdout = _run_lua_wav_guard(_lua_wav_stub_program("{0.0}", safe_uint, checks), tmp_path)
+    assert "PASS negative_rejected" in stdout
+    assert "PASS negative_message" in stdout
+    assert "PASS uint32_overflow_rejected" in stdout
+    assert "PASS uint32_boundary_accepted" in stdout
+    assert "PASS uint16_boundary_accepted" in stdout
+    assert "PASS non_finite_rejected" in stdout
 
 
 def test_lua_wav_render_failures_log_context_in_item_and_time_selection_paths():
@@ -7732,7 +7966,7 @@ def test_normal_workflow_python_logs_live_device_preview_and_blocks_cpu_only_gpu
     assert "normal_workflow_backend_preview_device=" in script
     assert "normal_workflow_backend_preview_name=" in script
     assert "normal_workflow_backend_fallback_reason=live_runtime_cpu_only" in script
-    assert "if _is_unexpected_cpu_downgrade(device_preference, preview_device_id):" in script
+    assert "if _is_another_device(device_preference, preview_device_id):" in script
 
 
 def test_audio_separator_runtime_diagnostics_include_cuda_visibility():
@@ -7766,7 +8000,9 @@ def test_main_dialog_uses_fresh_live_device_cache_before_async_probe():
 def test_device_column_uses_route_aware_runtime_sources_and_can_add_explicit_mps_for_drumkit():
     script = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
-    assert 'local runtimeDevicesForUi = directDksRoute and buildDirectDksDeviceList() or RUNTIME_DEVICES' in script
+    assert 'local runtimeDevicesForUi, managedNvidia = RUNTIME_DEVICES, false' in script
+    assert 'drumDevices, managedNvidia = buildDirectDksDeviceList()' in script
+    assert 'runtimeDevicesForUi = drumDevices or runtimeDevicesForUi' in script
     assert 'stateDir .. PATH_SEP .. schedulerRuntimeStateFile("rocm")' in script
     assert 'stateDir .. PATH_SEP .. schedulerRuntimeStateFile("cuda")' in script
     assert 'stateDir .. PATH_SEP .. schedulerRuntimeStateFile("directml")' in script
@@ -7814,16 +8050,16 @@ def test_i18n_device_copy_matches_normal_auto_mps_behavior_without_experimental_
     devices = Path("scripts/reaper/_internal/STEMwerk_Devices.lua").read_text(encoding="utf-8")
     main = Path("scripts/reaper/STEMwerk.lua").read_text(encoding="utf-8")
 
-    assert 'device_auto_desc = "Automatically chooses the best available processing. On Apple Silicon, Auto uses Apple MPS for normal stems."' in languages
-    assert 'device_auto_desc = "Kiest automatisch de beste beschikbare verwerking. Op Apple Silicon gebruikt Auto Apple MPS voor normale stems."' in languages
-    assert 'device_auto_desc = "Wählt automatisch die beste verfügbare Verarbeitung. Auf Apple Silicon verwendet Auto Apple MPS für normale Stems."' in languages
+    assert 'device_auto_desc = "Automatically chooses the best available processing. On Apple Silicon, Auto uses Apple MPS for Stem Split."' in languages
+    assert 'device_auto_desc = "Kiest automatisch de beste beschikbare verwerking. Op Apple Silicon gebruikt Auto Apple MPS voor Stem Split."' in languages
+    assert 'device_auto_desc = "Wählt automatisch die beste verfügbare Verarbeitung. Auf Apple Silicon verwendet Auto Apple MPS für Stem Split."' in languages
     assert 'device_auto_dks_desc = "Automatically chooses the best available Drum Kit processing.' in languages
     assert 'device_auto_dks_desc = "Kiest automatisch de beste beschikbare Drum Kit-verwerking.' in languages
     assert 'device_auto_dks_desc = "Wählt automatisch die beste verfügbare Drum-Kit-Verarbeitung.' in languages
     assert 'device_mps_label = "Apple MPS"' in languages
-    assert 'device_mps_desc = "Use Apple MPS on Apple Silicon. Recommended for normal stems."' in languages
-    assert 'device_mps_desc = "Gebruik Apple MPS op Apple Silicon. Aanbevolen voor normale stems."' in languages
-    assert 'device_mps_desc = "Apple MPS auf Apple Silicon verwenden. Empfohlen für normale Stems."' in languages
+    assert 'device_mps_desc = "Use Apple MPS on Apple Silicon. Recommended for Stem Split."' in languages
+    assert 'device_mps_desc = "Gebruik Apple MPS op Apple Silicon. Aanbevolen voor Stem Split."' in languages
+    assert 'device_mps_desc = "Apple MPS auf Apple Silicon verwenden. Empfohlen für Stem Split."' in languages
     assert "Apple MPS (Experimental)" not in languages
     assert "Apple MPS (Experimenteel)" not in languages
     assert "Apple MPS (Experimentell)" not in languages
@@ -7859,9 +8095,9 @@ def test_cached_capability_devices_ignore_stale_raw_gpu_blocks_when_runtime_is_c
 def test_normal_runtime_cpu_only_message_distinguishes_direct_drumkit_runtime():
     workflow = Path("scripts/reaper/_internal/STEMwerk_Workflow.lua").read_text(encoding="utf-8")
 
-    assert "live normal runtime reports CPU-only devices" in workflow
-    assert "Direct Drum Kit uses a separate Drum Kit runtime" in workflow
-    assert "repair/rebuild the normal runtime" in workflow
+    assert "live Stem Split runtime reports CPU-only devices" in workflow
+    assert "Direct Kit uses a separate Kit Split runtime" in workflow
+    assert "repair/rebuild the Stem Split runtime" in workflow
 
 
 def test_result_window_sanitizes_legacy_backend_lines_and_raw_scheduler_tokens():
@@ -7895,7 +8131,7 @@ def test_result_window_keeps_method_line_and_uses_runtime_metadata_sanitizer():
     assert 'local methodLabel = resolveResultReportingTriple(data)' in script
     assert 'return sanitizeUserFacingMethodLabel(data and data.methodLabel or "")' in script
     assert 'string.format(trSafeValue("result_method_line", "Method: %s"), method)' in script
-    assert 'local methodSuffix, methodDetail = resultMethodReportingText(data)' in script
+    assert 'local methodSuffix, methodDetail, methodDeviceTip = resultMethodReportingText(data)' in script
     assert 'line2 = line2 .. methodSuffix' in script
     assert 'resultData.methodLabel = tostring(resolveResultMethodLabel(resultData) or resultData.methodLabel or "")' in script
     assert 'local resolvedMethod = resolveResultMethodLabel(data)' in script
@@ -7904,7 +8140,10 @@ def test_result_window_keeps_method_line_and_uses_runtime_metadata_sanitizer():
     assert 'data.methodLabel = sanitizeUserFacingMethodLabel("gpu")' in script
     assert 'return trSafeValue("footer_device_auto_cpu_intent", "Auto [CPU]")' in script
     assert 'return trSafeValue("footer_device_auto_gpu_intent", "Auto [GPU]")' in script
-    assert 'local preferredId, preferredName = line:match("auto_selected_preferred=([%w%-%_:%.]+)%s*%((.+)%)")' in script
+    assert 'auto_selected_preferred=' not in script
+    assert 'local actualRuntime = line:match("^runtime_selected=([%w_:%-]+)")' in script
+    assert 'local actualDevice = line:match("^selected_device=([%w_:%-]+)")' in script
+    assert 'local actualName = line:match("^selected_device_name=([^\\r\\n]+)")' in script
     assert 'local effectiveDevice = line:match("effective_device=([%w_:%-]+)")' in script
     assert 'if torchVersion and tostring(torchVersion):lower():find("rocm", 1, true) then' in script
     assert 'progressState._effectiveDevice = info.effectiveDevice' in script
@@ -7918,8 +8157,8 @@ def test_linux_rocm_labels_do_not_collapse_to_nvidia_when_device_id_is_cuda_toke
     assert 'function parseRuntimeMetadataFromLogFile(logFile, maxLines)' in script
     assert 'progressState._backendRuntime,' in script
     assert 'progressState._runtimeDeviceNames,' in script
-    assert 'local previewDeviceName = line:match("normal_workflow_backend_preview_name=([^\\r\\n]+)")' in script
-    assert 'info.devName = previewDeviceName' in script
+    assert 'local actualName = line:match("^selected_device_name=([^\\r\\n]+)")' in script
+    assert 'if actualName and actualName ~= "" then info.devName = actualName end' in script
     assert 'local backend = line:match("^backend=([%w_:%-]+)")' in script
     assert 'info.backendRuntime = backend' in script
     assert 'local drumsepTorchHip = line:match("drumsep_torch_hip=([^\\r\\n]+)")' in script
@@ -7944,8 +8183,9 @@ def test_normal_workflow_parser_reads_backend_preview_name_for_live_rocm_labels(
     assert 'print(f"normal_workflow_backend_preview_name={preview_device_name}", file=sys.stderr)' in py_script
     assert 'print(f"backend={backend}", file=sys.stderr)' in py_script
     assert 'local previewDeviceId = line:match("normal_workflow_backend_preview_device=([%w%-%_:%.]+)")' in script
-    assert 'local previewDeviceName = line:match("normal_workflow_backend_preview_name=([^\\r\\n]+)")' in script
-    assert 'if previewDeviceName and previewDeviceName ~= "" and (not info.devName or info.devName == "") then' in script
+    assert 'local actualRuntime = line:match("^runtime_selected=([%w_:%-]+)")' in script
+    assert 'local actualName = line:match("^selected_device_name=([^\\r\\n]+)")' in script
+    assert 'if actualName and actualName ~= "" then info.devName = actualName end' in script
     assert 'local backend = line:match("^backend=([%w_:%-]+)")' in script
     assert 'local drumsepTorchHip = line:match("drumsep_torch_hip=([^\\r\\n]+)")' in script
 
@@ -7961,7 +8201,7 @@ def test_linux_setup_existing_runtime_view_uses_compact_top_right_mode_summary()
     assert 'local function compactModeSummaryLabel(choice)' in setup_script
     assert 'if id == "support-bundle" then return setupSummaryLabel(id, "Save bundle") end' in setup_script
     assert 'if id == "open-logs" then return setupSummaryLabel(id, "Open logs") end' in setup_script
-    assert 'if id == "drumsep-rocm-runtime" then return setupSummaryLabel(id, "DrumKit ROCm") end' in setup_script
+    assert 'if id == "drumsep-rocm-runtime" then return setupSummaryLabel(id, "Kit Split ROCm") end' in setup_script
     assert 'UI_CONTROLS = dofile(RAW_SCRIPT_DIR .. "STEMwerk_UI_Controls.lua")' in setup_script
     assert 'UI_CONTROLS.drawUtilityControls({' in setup_script
     assert 'setLanguageFn = setLanguage,' in setup_script
@@ -7983,7 +8223,7 @@ def test_linux_setup_existing_runtime_view_uses_compact_top_right_mode_summary()
     assert 'local shown = math.min(#summaryRows, maxRowsThatFit)' not in setup_script
     assert 'local headerBottom = math.max(y, midPanelY + midPanelH)' in setup_script
     assert 'layout.btnY = math.max(layout.btnY, headerBottom + headerGap)' in setup_script
-    assert 'setup_summary_drumkit_rocm = "DrumKit ROCm"' in langs
+    assert 'setup_summary_drumkit_rocm = "Kit Split ROCm"' in langs
     assert 'setup_modes_title = "Modes"' in langs
     assert 'setup_modes_title = "Modi"' in langs
     assert 'setup_modes_title = "Modes"' in root_langs
@@ -8413,9 +8653,9 @@ def test_windows_ready_to_go_verify_mode_is_non_destructive_and_reuses_existing_
     assert 'RunHidden $PythonPath @("-c", $probeCode) "Probe main runtime ready" | Out-Null' in windows_bootstrap
     assert 'if ($LASTEXITCODE -eq 0 -and $probeText -eq "ok") {' in windows_bootstrap
     assert 'WriteBootstrapGuard "running" "ready_to_go_verify"' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepRuntimeStatePath) -Encoding ascii' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepDirectmlRuntimeStatePath) -Encoding ascii' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepCudaRuntimeStatePath) -Encoding ascii' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepDirectmlRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepCudaRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
     assert '$resolvedFfmpeg = ResolveWindowsFfmpegPath' in windows_bootstrap
     assert 'LogStatusDetail "FFmpeg already installed"' in windows_bootstrap
     assert 'LogProgress "FFMPEG_SOURCE=existing"' in windows_bootstrap
@@ -8437,9 +8677,9 @@ def test_windows_drumsep_runtime_writers_persist_to_dedicated_state_files():
     assert 'return Join-Path $RuntimeBase "state\\\\drumsep_runtime.env"' in windows_bootstrap
     assert 'return Join-Path $RuntimeBase "state\\\\drumsep_runtime_directml.env"' in windows_bootstrap
     assert 'return Join-Path $RuntimeBase "state\\\\drumsep_runtime_cuda.env"' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepRuntimeStatePath) -Encoding ascii' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepDirectmlRuntimeStatePath) -Encoding ascii' in windows_bootstrap
-    assert '$lines | Out-File -FilePath (GetDrumsepCudaRuntimeStatePath) -Encoding ascii' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepDirectmlRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
+    assert '[IO.File]::WriteAllLines((GetDrumsepCudaRuntimeStatePath), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))' in windows_bootstrap
 
 
 def test_windows_bootstrap_prefetch_uses_supported_demucs_model_ids():
@@ -8480,11 +8720,11 @@ def test_windows_ffmpeg_status_text_is_context_aware_for_existing_bundled_and_do
     assert 'LogProgress "Extracting FFmpeg archive (this can take a moment)"' in windows_bootstrap
     assert 'if ($script:FfmpegSource) { $lines += "FFMPEG_SOURCE=$script:FfmpegSource" }' in windows_bootstrap
 
-    assert "Detail = 'Installing bundled FFmpeg...'" in windows_iss
-    assert "Detail = 'Extracting bundled FFmpeg...'" in windows_iss
-    assert "Detail = 'Downloading FFmpeg...'" in windows_iss
-    assert "Detail = 'Extracting FFmpeg...'" in windows_iss
-    assert "Detail = 'FFmpeg already installed'" in windows_iss
+    # The page says what happens from the progress fields: fetching, unpacking or ready.
+    page = Path("installer/windows/STEMwerk_Setup_Page.iss").read_text(encoding="utf-8")
+    assert "LText('Downloading %s', '%s downloaden', '%s wird heruntergeladen')" in page
+    assert "LText('Unpacking FFmpeg', 'FFmpeg uitpakken', 'FFmpeg wird entpackt')" in page
+    assert "LText('Ready', 'Klaar', 'Bereit')" in page
     assert 'RestartIfNeededByRun=no' in windows_iss
     assert 'english.RunOpenGuide=Open Windows setup guide' in windows_iss
     assert 'english.RunOpenLog=Open setup log' in windows_iss
@@ -8497,16 +8737,18 @@ def test_windows_capabilities_write_failure_clears_stale_state_and_fails_bootstr
     assert 'for ($attempt = 1; $attempt -le 3; $attempt++) {' in windows_bootstrap
     assert '[System.IO.File]::Copy($tmpPath, $Path, $true)' in windows_bootstrap
     assert 'LogLine ("WARN: failed to write capabilities file: " + $Path + " (" + $lastErrorMessage + ")")' in windows_bootstrap
-    assert 'Remove-Item -Path $Path -Force -ErrorAction SilentlyContinue' not in windows_bootstrap
+    assert 'Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue' not in windows_bootstrap
     assert 'Set-Status "deps_failed" "capabilities_write_failed"' in windows_bootstrap
     assert '$lines += "SAMPLERATE=$SamplerateValue"' in windows_bootstrap
     assert '$lines += "JULIUS=$JuliusValue"' in windows_bootstrap
     assert 'WriteBootstrapGuard $guardStatus $guardReason ""' in windows_bootstrap
-    assert 'Remove-Item -Path $pidPath -Force -ErrorAction SilentlyContinue' in windows_bootstrap
+    assert 'Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue' in windows_bootstrap
 
 
 def test_windows_installer_license_text_matches_23_release():
-    target_version = Path("VERSION").read_text(encoding="utf-8").strip()
+    from tools.version_contract import read_versions
+
+    target_version = read_versions(Path.cwd())[1]
     text = Path("installer/windows/STEMwerk_License_Agreement.txt").read_text(encoding="utf-8")
 
     assert f"Version: {target_version}" in text
@@ -8518,7 +8760,10 @@ def test_windows_installer_keeps_finish_actions_without_forcing_restart_page():
 
     assert "RestartIfNeededByRun=no" in script
     assert "AlwaysRestart=yes" not in script
-    assert 'Description: "{cm:RunOpenGuide}"; Flags: postinstall shellexec skipifsilent' in script
+    # The guide no longer opens by itself; the last page links to it.
+    assert 'Description: "{cm:RunOpenGuide}"' not in script
+    result = Path("installer/windows/STEMwerk_Setup_Result.iss").read_text(encoding="utf-8")
+    assert "ShellExec('', GetLocalizedGuidePath(''), '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);" in result
     assert 'Description: "{cm:RunOpenLog}"; Flags: postinstall skipifsilent unchecked' in script
 
 
@@ -8534,20 +8779,15 @@ def test_windows_cpu_offline_drumkit_wheelhouse_keeps_numba_and_llvmlite_compati
     assert '"numba==$drumsepNumbaVersion"' in bootstrap
 
 
-def test_windows_installer_uses_five_step_progress_and_drumkit_finish_copy():
+def test_windows_installer_uses_four_step_progress_and_finish_copy():
     script = Path("installer/windows/STEMwerk.iss").read_text(encoding="utf-8")
 
-    assert "StepLabelW: TNewStaticText;" in script
-    assert "StepTrackW: TPanel;" in script
-    assert "StepFillW: TPanel;" in script
-    assert "StepLabelW.Caption := '5. Drum Kit';" in script
-    assert "SetStepLabelState(StepLabelW, Step = 5, RGBColor(255, 180, 90));" in script
-    assert "SetStepBarState(StepTrackW, StepFillW, 5, Step, RGBColor(255, 180, 90));" in script
-    assert "FindLastPos('[5/5]', Text)" in script
-    assert "FindLastPos('[4/5]', Text)" in script
-    assert "FindLastPos('[3/5]', Text)" in script
-    assert "FindLastPos('[2/5]', Text)" in script
-    assert "FindLastPos('[1/5]', Text)" in script
+    assert "StepLabelW" not in script and "StepTrackW" not in script
+    page = Path("installer/windows/STEMwerk_Setup_Page.iss").read_text(encoding="utf-8")
+    for color in ("255, 100, 100", "100, 200, 255", "168, 132, 255", "100, 255, 150"):
+        assert f"Result := RGBColor({color});" in page
+    assert "ProgressValue('STAGE')" in script
+    assert "FindLastPos('[5/5]', Text)" not in script
     # P2.1 replaced the overflowing narrative with native structured rows.
     assert "Installed components" in script
     assert "FinishedPathsHeading" in script
@@ -8567,8 +8807,10 @@ def test_windows_update_patch_forces_current_runtime_repair_after_script_update(
     bootstrap = Path("scripts/reaper/STEMwerk_Bootstrap_Windows.ps1").read_text(encoding="utf-8")
     assert '$bootstrap = Join-NormalizedWindowsPath $scriptRoot @("STEMwerk_Bootstrap_Windows.ps1")' in installer
     assert '$env:STEMWERK_INSTALLER = "1"' in installer
-    assert 'if (Test-Path $stateFile) { Remove-Item $stateFile -Force -ErrorAction SilentlyContinue }' in installer
-    assert 'if (Test-Path $logFile) { Remove-Item $logFile -Force -ErrorAction SilentlyContinue }' in installer
+    # bootstrap.env keeps the installed backend and FFmpeg path across a component
+    # change. A stale success is prevented by the per-run installer result instead.
+    assert 'if (Test-Path -LiteralPath $resultFile) { Remove-Item -LiteralPath $resultFile -Force }' in installer
+    assert 'if (Test-Path -LiteralPath $logFile) { Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue }' in installer
     assert 'Step "step_5_drumkit" "drum kit runtime and offline models"' in bootstrap
     assert 'WriteReadyToGoState $readyRuntime $readyRuntimeStatus $readyDrumsepModelStatus $readyCoreStatus $readyDetail $mainRuntimeStatus' in bootstrap
     assert 'WriteDrumsepCudaState "running" "missing" "creating_venv"' in bootstrap

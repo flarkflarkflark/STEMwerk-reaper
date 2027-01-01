@@ -1,6 +1,6 @@
 -- @description STEMwerk - Setup
 -- @author flarkAUDIO <flarkaudio@pm.me>
--- @version 2.3.1.3
+-- @version 2.4.0.0
 -- @changelog
 --   2026-03-15: Route setup to the internal setup bootstrap flow.
 -- @link Repository https://github.com/flarkflarkflark/STEMwerk
@@ -22,6 +22,7 @@ local function msgBox(title, text, type)
 end
 
 local rawScriptDir = getScriptDir()
+pcall(dofile, rawScriptDir .. "_internal/STEMwerk_Windows_Names.lua")  -- first: paths with "ö" or "ñ"
 local PATH_HELPER = nil
 local helperOk, helperMod = pcall(dofile, rawScriptDir .. "_internal/STEMwerk_Path_Helper.lua")
 if helperOk and type(helperMod) == "table" then

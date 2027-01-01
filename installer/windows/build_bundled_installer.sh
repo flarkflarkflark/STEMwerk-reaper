@@ -20,6 +20,7 @@ unset STEMWERK_MODEL_PAYLOAD_SUBDIR
 unset STEMWERK_WHEELHOUSE_SUBDIR
 unset STEMWERK_INCLUDE_CUDA_WHEELS
 unset STEMWERK_INCLUDE_DIRECTML_WHEELS
+python3 "$REPO_DIR/tools/generate_build_info.py" --output "$ROOT_DIR/payload/BUILD_INFO"
 wine "$INNO_EXE" "Z:${ISS_PATH//\//\\}"
 
 if [[ ! -f "$OUT_EXE" ]]; then

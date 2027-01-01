@@ -109,6 +109,9 @@ def _completion_harness() -> str:
             _extract_lua_function(main, "processStemsResult"),
             _extract_lua_function(main, "resultWindowLoop"),
             _extract_lua_function(main, "showResultWindow"),
+            _extract_lua_function(workflow, "WORKFLOW.quotePosixShellArg"),
+            _extract_lua_function(workflow, "WORKFLOW.openPosixLauncher"),
+            _extract_lua_function(workflow, "WORKFLOW.failPosixLaunch"),
             _extract_lua_function(workflow, "WORKFLOW.checkSeparationDone"),
             _extract_lua_function(workflow, "WORKFLOW.startSeparationProcess"),
             _extract_lua_function(workflow, "WORKFLOW.progressLoop"),
@@ -202,6 +205,7 @@ C = {{
 }}
 HELPERS = {{
     getNoAudibleTargetsMessage = function() return "" end,
+    isStorageNotice = function() return false end,
     getStemNamingContextForItem = function() return "Source", "input" end,
     finalizeStemFiles = function(stems) return stems end,
     forceArrangeRefresh = function() end,
@@ -231,7 +235,10 @@ PROJECT_CONTEXT = {{
 GUI = {{ _lastThemeRefresh = "", applyLiveGeometry = function(w, h) return w, h, 0, 0 end }}
 THEME = {{ text = {{1, 1, 1}}, inputBg = {{0, 0, 0}}, border = {{1, 1, 1}} }}
 UI_TOKENS = {{ result = {{ padding = {{}}, fonts = {{}} }} }}
+DEREVERB_WORKFLOW = {{ plusSpec = function() return nil end }}
+_wrapTextToWidth = dofile({_lua_path(MAIN_LUA.parent / "_internal/STEMwerk_UI_Draw.lua")})._wrapTextToWidth
 gfx = {{
+    texth = 11,
     mouse_cap = 0,
     x = 0,
     y = 0,
@@ -343,7 +350,7 @@ renderResultMessageBox = function(...)
 end
 function drawResultWindow()
     renderResultMessageBox({{ w = 840, h = 600, PS = function(value) return value end }})
-    return true
+    return "dismiss"
 end
 
 local originalExecute = os.execute
