@@ -8,6 +8,8 @@ Split a song into stems without leaving REAPER. Select an item, a track or a tim
 
 STEMwerk is free and open source, runs on Windows, macOS and Linux, and works on your own computer. Your audio is never uploaded.
 
+**Website:** [flarkflarkflark.github.io/STEMwerk-reaper](https://flarkflarkflark.github.io/STEMwerk-reaper/), in English, Dutch, German, Spanish and Portuguese.
+
 ![STEMwerk in action](docs/assets/stemwerk_fullscreen.gif)
 
 ## What it does
