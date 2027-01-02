@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>STEMwerk: stem separation inside REAPER</title>
-<meta name="description" content="Split a song into stems without leaving REAPER. Free and open source, for Windows, macOS and Linux. Your audio stays on your own computer.">
+<meta name="description" id="meta-desc" content="Split music into stems without leaving REAPER. Free and open source, for Windows, macOS and Linux. Your audio stays on your own computer.">
 <link rel="canonical" href="https://flarkflarkflark.github.io/STEMwerk-reaper/">
 <link rel="alternate" hreflang="x-default" href="https://flarkflarkflark.github.io/STEMwerk-reaper/">
 <link rel="alternate" hreflang="en" href="https://flarkflarkflark.github.io/STEMwerk-reaper/?lang=en">
@@ -13,12 +13,44 @@
 <link rel="alternate" hreflang="es" href="https://flarkflarkflark.github.io/STEMwerk-reaper/?lang=es">
 <link rel="alternate" hreflang="pt-BR" href="https://flarkflarkflark.github.io/STEMwerk-reaper/?lang=pt">
 <meta property="og:type" content="website">
+<meta property="og:site_name" content="STEMwerk by flarkAUDIO">
 <meta property="og:title" content="STEMwerk: stem separation inside REAPER">
-<meta property="og:description" content="Split a song into stems without leaving REAPER. Free and open source, for Windows, macOS and Linux.">
+<meta property="og:description" content="Split music into stems without leaving REAPER. Free and open source, for Windows, macOS and Linux. Your audio never leaves your computer.">
 <meta property="og:url" content="https://flarkflarkflark.github.io/STEMwerk-reaper/">
 <meta property="og:image" content="https://flarkflarkflark.github.io/STEMwerk-reaper/assets/social.png">
+<meta property="og:image:width" content="961">
+<meta property="og:image:height" content="597">
+<meta property="og:image:alt" content="STEMwerk inside REAPER: split music into stems on new tracks">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="STEMwerk: stem separation inside REAPER">
+<meta name="twitter:description" content="Split music into stems without leaving REAPER. Free and open source, for Windows, macOS and Linux.">
+<meta name="twitter:image" content="https://flarkflarkflark.github.io/STEMwerk-reaper/assets/social.png">
+<link rel="preload" href="assets/open-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="icon" type="image/png" href="assets/icon-main.png">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "STEMwerk",
+  "applicationCategory": "MultimediaApplication",
+  "operatingSystem": "Windows, macOS, Linux",
+  "softwareRequirements": "REAPER (64-bit)",
+  "license": "https://github.com/flarkflarkflark/STEMwerk-reaper/blob/main/LICENSE",
+  "url": "https://flarkflarkflark.github.io/STEMwerk-reaper/",
+  "downloadUrl": "https://github.com/flarkflarkflark/STEMwerk-reaper/releases/latest",
+  "description": "Local AI stem separation inside REAPER for Windows, macOS and Linux. Free and open source.",
+  "author": {
+    "@type": "Organization",
+    "name": "flarkAUDIO",
+    "url": "https://github.com/flarkflarkflark"
+  },
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "EUR"
+  }
+}
+</script>
 <script>
 (function (d) {
   var t = null;
@@ -35,17 +67,22 @@
 
 <header class="bar">
   <div class="wrap bar-in">
-    <a class="logo" href="#top" aria-label="STEMwerk by flarkAUDIO">
-      <span class="logo-stem" aria-hidden="true"><i>S</i><i>T</i><i>E</i><i>M</i><i>w</i><i>e</i><i>r</i><i>k</i></span>
-    </a>
-    <nav aria-label="Main">
+    <div class="brand">
+      <a class="logo" href="#top" aria-label="STEMwerk by flarkAUDIO">
+        <span class="logo-stem" aria-hidden="true"><i>S</i><i>T</i><i>E</i><i>M</i><i>w</i><i>e</i><i>r</i><i>k</i></span>
+        <span class="logo-by" aria-hidden="true">flarkAUDIO</span>
+      </a>
+      <a class="ver-pill" href="https://github.com/flarkflarkflark/STEMwerk-reaper/releases/latest" data-tip="tip_ver" data-version></a>
+    </div>
+    <nav id="nav-main" aria-label="Main">
+      <a href="#workflows" data-t="nav_wf">Workflows</a>
       <a href="#download" data-t="nav_dl">Download</a>
       <a href="#cards" data-t="nav_cards">Graphics cards</a>
       <a href="#help" data-t="nav_help">Help</a>
       <a href="https://github.com/flarkflarkflark/STEMwerk-reaper">GitHub</a>
     </nav>
     <div class="opts">
-      <div class="langs" role="group" aria-label="Language">
+      <div class="langs" id="lang-group" role="group" aria-label="Language">
         <button type="button" data-lang="en" data-say="English" lang="en" aria-label="English" aria-pressed="true">EN</button>
         <button type="button" data-lang="nl" data-say="Nederlands" lang="nl" aria-label="Nederlands" aria-pressed="false">NL</button>
         <button type="button" data-lang="de" data-say="Deutsch" lang="de" aria-label="Deutsch" aria-pressed="false">DE</button>
@@ -62,16 +99,29 @@
 
 <main id="main">
   <section class="hero wrap" id="top">
-    <h1 data-t="h1">Split a song into stems without leaving REAPER</h1>
+    <div class="hero-main">
+      <h1 data-t="h1">Split music into stems without leaving REAPER</h1>
+      <ul class="facts" aria-label="Key facts" id="facts-list">
+        <li data-t="f_local">100% local &amp; offline after setup</li>
+        <li data-t="f_free">Free &amp; MIT open source</li>
+        <li data-t="f_os">Windows · macOS · Linux</li>
+        <li data-t="f_daw">64-bit REAPER</li>
+      </ul>
+    </div>
     <div class="hero-side">
       <p data-t="lead1">Select an item, a track or a time range and click Process. The stems land on new tracks, in the right place.</p>
-      <p data-t="lead2">STEMwerk is free and open source, for Windows, macOS and Linux. It works on your own computer, so your audio is never uploaded.</p>
-      <a class="process" href="#download" data-t="cta">Download STEMwerk</a>
+      <p data-t="lead2">STEMwerk works on your own computer, so your audio is never uploaded.</p>
+      <div class="hero-actions">
+        <a class="process" href="#download" data-t="cta">Download STEMwerk</a>
+        <a class="ghost-cta" href="#workflows" data-t="cta_listen">Hear the stems ↓</a>
+      </div>
     </div>
   </section>
 
-  <section class="wrap" aria-labelledby="wf-title">
-    <h2 id="wf-title" class="wf-title" data-t="wf">Pick a workflow and see which tracks you get</h2>
+  <section class="wrap" id="workflows" aria-labelledby="wf-title">
+    <div class="wf-head">
+      <h2 id="wf-title" class="wf-title" data-t="wf">Pick a workflow, solo the tracks and hear what you get</h2>
+    </div>
     <div class="arrange">
       <div class="tools" role="group" aria-labelledby="wf-title">
         <button type="button" data-wf="stem" data-tip="tip_stem" aria-pressed="true"><img src="assets/icon-all_stems.png" alt="" width="32" height="32">Stem Split</button>
@@ -81,34 +131,72 @@
         <button type="button" data-wf="dereverb" data-tip="tip_dereverb" aria-pressed="false"><img src="assets/icon-vocals_dereverb.png" alt="" width="32" height="32">Vocals De-Reverb</button>
       </div>
       <div class="says" aria-live="polite">
-        <p data-says="stem" data-t="says_stem"><strong>Stem Split</strong> takes a whole song apart: vocals, drums, bass and other. The 6-Stem model also gives you guitar and piano. Not sure where to start? Start here.</p>
-        <div class="model" id="model" role="group" aria-label="Model" hidden>
-          <button type="button" data-six="0" data-tip="tip_four" aria-pressed="true" data-t="four">4 stems</button>
-          <button type="button" data-six="1" data-tip="tip_six" aria-pressed="false">6-Stem</button>
+        <div class="says-text">
+          <p data-says="stem" data-t="says_stem"><strong>Stem Split</strong> takes music apart: vocals, drums, bass and other. The 6-Stem model also gives you guitar and piano. Not sure where to start? Start here.</p>
+          <div class="model" id="model" role="group" aria-label="Model" hidden>
+            <button type="button" data-six="0" data-tip="tip_four" aria-pressed="true" data-t="four">4 stems</button>
+            <button type="button" data-six="1" data-tip="tip_six" aria-pressed="false">6-Stem</button>
+          </div>
+          <p data-says="kit" data-t="says_kit"><strong>Kit Split</strong> finds the drums in your music and splits them into kick, snare, toms, hi-hat, ride and crash.</p>
+          <p data-says="direct" data-t="says_direct"><strong>Direct Kit</strong> gives you the same six drum parts from a drum track, loop or break that you already have.</p>
+          <p data-says="hq" data-t="says_hq"><strong>Vocals HQ</strong> gives you the vocals and the instrumental in the best quality. It takes longer than Stem Split.</p>
+          <p data-says="dereverb" data-t="says_dereverb"><strong>Vocals De-Reverb</strong> gives you the dry vocal, its reverb and the instrumental, each on its own track.</p>
         </div>
-        <p data-says="kit" data-t="says_kit"><strong>Kit Split</strong> finds the drums in a song and splits them into kick, snare, toms, hi-hat, ride and crash.</p>
-        <p data-says="direct" data-t="says_direct"><strong>Direct Kit</strong> gives you the same six drum parts from a drum track, loop or break that you already have.</p>
-        <p data-says="hq" data-t="says_hq"><strong>Vocals HQ</strong> gives you the vocals and the instrumental in the best quality. It takes longer than Stem Split.</p>
-        <p data-says="dereverb" data-t="says_dereverb"><strong>Vocals De-Reverb</strong> gives you the dry vocal, its reverb and the instrumental, each on its own track.</p>
+        <div class="transport" id="transport">
+          <button type="button" class="play-btn" id="play" aria-pressed="false">
+            <span class="play-ico" aria-hidden="true"></span>
+            <span id="play-label" data-t="play">Listen to stems</span>
+          </button>
+          <button type="button" class="reset-ms" id="reset-ms" hidden data-t="reset_ms">Reset M/S</button>
+          <span class="pos" id="pos" aria-hidden="true">1.1.00</span>
+          <span class="ms-hint" id="ms-hint" data-t="ms_hint">Real STEMwerk 2.4 output · click <b>S</b> to solo or <b>M</b> to mute</span>
+        </div>
       </div>
-      <div class="view" id="view" aria-hidden="true"></div>
+      <div class="view" id="view"></div>
+      <div class="out-bar">
+        <span id="out-line"></span>
+        <span class="demo-credit" data-t="demo_credit">Music: “La” by <a href="https://www.silvermansound.com">Shane Ivers</a>, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. Eight bars, separated with STEMwerk.</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap fit" aria-labelledby="fit-title">
+    <h2 id="fit-title" class="sr-only" data-t="fit_h">Made for how REAPER works</h2>
+    <div class="fit-grid">
+      <div class="fit-card">
+        <h3 data-t="fit1_h">Items, tracks or a time selection</h3>
+        <p data-t="fit1_p">Separate a whole song, a loop, a sample or just an 8-bar break. Your original audio files on disk are never changed.</p>
+      </div>
+      <div class="fit-card">
+        <h3 data-t="fit2_h">Tracks, a folder, or takes in place</h3>
+        <p data-t="fit2_p">Put stems on new tracks, neatly inside a Track Folder, or as takes on the same item. Stems stay in your project folder by default.</p>
+      </div>
+      <div class="fit-card">
+        <h3 data-t="fit3_h">Toolbar icons &amp; Action List</h3>
+        <p data-t="fit3_p">Every workflow has its own toolbar button and REAPER action—ready for keyboard shortcuts, custom actions and radial menus.</p>
+      </div>
     </div>
   </section>
 
   <section class="wrap look" aria-labelledby="look-title">
     <h2 id="look-title" data-t="look">This is how it looks in REAPER</h2>
     <div class="look-row">
-      <video id="clip" src="assets/stemwerk.mp4" poster="assets/stemwerk-poster.webp" width="960" height="688" controls muted loop playsinline preload="none" aria-label="Screen recording of STEMwerk separating a song in REAPER, without sound"></video>
+      <div class="vid-box" id="vid-box">
+        <video id="clip" src="assets/stemwerk.mp4" poster="assets/stemwerk-poster.webp" width="960" height="688" controls muted loop playsinline preload="none" aria-label="Screen recording of STEMwerk separating a song in REAPER, without sound"></video>
+        <button type="button" class="vid-play" id="vid-play" aria-label="Play screen recording">
+          <span class="vid-play-pill"><span class="tri" aria-hidden="true"></span><span data-t="vid_btn">Watch workflow in REAPER</span></span>
+        </button>
+      </div>
       <p class="aside" data-t="clip">STEMwerk at work on a song. It has two looks with the same functions: REAPER Native, calm and compact, and the colorful flarkAUDIO Visual.</p>
     </div>
     <div class="look-row">
       <div class="shots">
         <div class="tools shots-bar">
-          <div class="set" role="group" aria-label="Look">
+          <div class="set" id="look-group" role="group" aria-label="Look">
             <button type="button" data-look="native" data-tip="tip_native" aria-pressed="false">REAPER Native</button>
             <button type="button" data-look="visual" data-tip="tip_visual" aria-pressed="true">flarkAUDIO Visual</button>
           </div>
-          <div class="set" role="group" aria-label="Window">
+          <div class="set" id="win-group" role="group" aria-label="Window">
             <button type="button" data-shot="simple" aria-pressed="true">Simple</button>
             <button type="button" data-shot="advanced" aria-pressed="false">Advanced</button>
             <button type="button" data-shot="welcome" aria-pressed="false">Help</button>
@@ -119,12 +207,18 @@
             <button type="button" data-shot="about" aria-pressed="false">About</button>
           </div>
         </div>
-        <img id="shot" src="assets/visual-simple.webp" width="961" height="597" alt="The STEMwerk window in the flarkAUDIO Visual look, Simple view with workflow, stems, model, device and output">
+        <button type="button" class="zoom-trigger" id="zoom-shot" aria-label="Enlarge screenshot">
+          <img id="shot" src="assets/visual-simple.webp" width="961" height="597" alt="The STEMwerk window in the flarkAUDIO Visual look, Simple view with workflow, stems, model, device and output">
+          <span class="zoom-pill" aria-hidden="true" data-t="zoom_hint">Click to enlarge</span>
+        </button>
       </div>
       <p class="aside" id="shot-text" aria-live="polite">Simple shows only what you need: workflow, stems, model and device. The line at the bottom tells you what you will get.</p>
     </div>
     <div class="look-row">
-      <img src="assets/setup-macos.webp" width="1280" height="928" loading="lazy" alt="Component setup with Stem Split, Kit Split, Vocals HQ and Vocals De-Reverb, all ready">
+      <button type="button" class="zoom-trigger zoom-plain" id="zoom-setup" aria-label="Enlarge Setup screenshot">
+        <img id="setup-img" src="assets/setup-macos.webp" width="1280" height="928" loading="lazy" alt="Component setup with Stem Split, Kit Split, Vocals HQ and Vocals De-Reverb, all ready">
+        <span class="zoom-pill" aria-hidden="true" data-t="zoom_hint">Click to enlarge</span>
+      </button>
       <p class="aside" data-t="setup">In Setup you choose the components, and only those are installed. This is Setup on an Apple M1.</p>
     </div>
   </section>
@@ -132,42 +226,55 @@
   <section class="sheet" id="download" aria-labelledby="dl-title">
     <div class="wrap">
       <div class="dl-head">
-        <h2 id="dl-title" data-t="dl">Download</h2>
-        <p data-t="dl_sub">All files are on the release page. Take the one for your system.</p>
-        <a class="process" href="https://github.com/flarkflarkflark/STEMwerk-reaper/releases/latest" data-t="dl_go">Go to the latest release</a>
+        <div>
+          <h2 id="dl-title" data-t="dl">Download</h2>
+          <p data-t="dl_sub">All files are on the GitHub release page. Pick the one that fits your system below.</p>
+        </div>
+        <a class="process" href="https://github.com/flarkflarkflark/STEMwerk-reaper/releases/latest"><span data-t="dl_go">Go to latest release</span> <span class="dl-ver" data-version></span></a>
       </div>
 
-      <div class="system">
-        <h3 class="ico os-win">Windows</h3>
+      <div class="system" data-os="win">
         <div>
-          <p data-t="win1">Take <b class="file">STEMwerk-Setup</b>, for a first installation and for every update. The file with <b class="file">bundled</b> in its name also includes Python and <span class="term" tabindex="0" data-tip="tip_ffmpeg">FFmpeg</span>.</p>
-          <p data-t="win2">Setup opens REAPER with the STEMwerk toolbar when it is ready.</p>
+          <h3 class="ico os-win">Windows</h3>
+          <span class="yours" hidden data-t="yours">Detected system</span>
+        </div>
+        <div>
+          <p data-t="win1">Take <b class="file">STEMwerk-Setup-…-bundled.exe</b> (recommended: includes Python and <span class="term" tabindex="0" data-tip="tip_ffmpeg">FFmpeg</span>) or the smaller standard <b class="file">STEMwerk-Setup-….exe</b>.</p>
+          <p data-t="win2">Use this Windows installer for both your first installation and every update (do not update via ReaPack on Windows). Setup opens REAPER with the STEMwerk toolbar when ready.</p>
         </div>
       </div>
-      <div class="system">
-        <h3 class="ico os-mac">macOS</h3>
+      <div class="system" data-os="mac">
         <div>
-          <p data-t="mac1">Apple Silicon (M1 or newer): take the package with <b class="file">bundled-apple-silicon</b> in its name. Intel: take the other <b class="file">.pkg</b>.</p>
-          <p data-t="mac2">The packages are not signed by Apple. Does macOS block yours? Open System Settings, Privacy &amp; Security, and choose Open Anyway.</p>
+          <h3 class="ico os-mac">macOS</h3>
+          <span class="yours" hidden data-t="yours">Detected system</span>
+        </div>
+        <div>
+          <p data-t="mac1"><b>Apple Silicon (M1 or newer):</b> take <b class="file">…-bundled-apple-silicon.pkg</b> (includes FFmpeg). <b>Intel Mac:</b> take the standard <b class="file">.pkg</b> (needs <span class="term" tabindex="0" data-tip="tip_ffmpeg">FFmpeg</span>, e.g. via Homebrew). Script updates can also come through <span class="term" tabindex="0" data-tip="tip_reapack">ReaPack</span>, or via <b class="file term" tabindex="0" data-tip="tip_reaperpkg">.ReaperPkg</b> in REAPER 7.86+.</p>
+          <p data-t="mac2">The packages are not signed by Apple. Does macOS block yours? Open System Settings → Privacy &amp; Security, and choose Open Anyway.</p>
         </div>
       </div>
-      <div class="system">
-        <h3 class="ico os-lin">Linux</h3>
+      <div class="system" data-os="lin">
         <div>
-          <p data-t="lin1">Use <span class="term" tabindex="0" data-tip="tip_reapack">ReaPack</span>, or take the <b class="file term" tabindex="0" data-tip="tip_appimage">.AppImage</b>. In ReaPack, choose Import repositories and add this address:</p>
+          <h3 class="ico os-lin">Linux</h3>
+          <span class="yours" hidden data-t="yours">Detected system</span>
+        </div>
+        <div>
+          <p data-t="lin1">Use <span class="term" tabindex="0" data-tip="tip_reapack">ReaPack</span> (recommended for easy updates), or take the <b class="file term" tabindex="0" data-tip="tip_appimage">.AppImage</b> from the release page. In ReaPack, choose Import repositories and add this address:</p>
           <div class="copy">
             <code id="repo">https://raw.githubusercontent.com/flarkflarkflark/STEMwerk-reaper/main/index.xml</code>
             <button type="button" id="copy" hidden data-t="copy">Copy address</button>
           </div>
-          <p data-t="lin2">With REAPER 7.86 or newer you can also drag the <b class="file term" tabindex="0" data-tip="tip_reaperpkg">.ReaperPkg</b> onto the REAPER window.</p>
+          <p data-t="lin2">With REAPER 7.86 or newer on Linux or macOS, you can also drag the <b class="file term" tabindex="0" data-tip="tip_reaperpkg">.ReaperPkg</b> straight onto the REAPER window.</p>
         </div>
       </div>
 
       <div class="system">
-        <h3 class="ico os-go" data-t="then">And then</h3>
         <div>
-          <p data-t="then1">On macOS and Linux, run <b class="file">STEMwerk: Setup</b> in REAPER after every installation or update. It downloads the models you choose from their original source. After that, everything works offline.</p>
-          <p data-t="then2">Start <b class="file">STEMwerk: Main</b>, select something and click Process.</p>
+          <h3 class="ico os-go" data-t="then">And then</h3>
+        </div>
+        <div>
+          <p data-t="then1">On macOS and Linux, run <b class="file">STEMwerk: Setup</b> in REAPER after every installation or update. It downloads only the models you choose from their original source. After that, everything works 100% offline.</p>
+          <p data-t="then2">Plan about <b>8 to 19 GB</b> of free disk space for the runtime and models (depending on your system and chosen components). Then select audio, open <b class="file">STEMwerk: Main</b> and click Process.</p>
         </div>
       </div>
     </div>
@@ -182,23 +289,53 @@
       <table>
         <thead><tr><th scope="col" data-t="c_sys">System</th><th scope="col" data-t="c_card">Graphics card</th><th scope="col" data-t="c_runs">What runs on the card</th></tr></thead>
         <tbody>
-          <tr><th scope="rowgroup" rowspan="3" class="ico os-win">Windows</th><td class="ico nv" data-t="c_nv">NVIDIA GeForce GTX 900 series or newer, 6 GB or more</td><td data-t="c_all">Everything</td></tr>
-          <tr><td class="ico amd" data-t="c_rxw">Radeon RX, 12 GB or more</td><td data-t="c_all">Everything</td></tr>
-          <tr><td class="ico any" data-t="c_lessw">The same cards with less memory</td><td data-t="c_three">Stem Split, Kit Split and Direct Kit</td></tr>
+          <tr>
+            <th scope="rowgroup" rowspan="3" class="ico os-win">Windows</th>
+            <td class="ico nv" data-t="c_nv">NVIDIA GeForce GTX 900 to RTX 50 series, 6 GB or more</td>
+            <td><span class="m-lbl" data-t="m_runs">On the card: </span><span data-t="c_all">Everything</span></td>
+          </tr>
+          <tr>
+            <td class="ico amd" data-t="c_rxw">AMD Radeon RX (DirectML), 12 GB or more</td>
+            <td><span class="m-lbl" data-t="m_runs">On the card: </span><span data-t="c_all">Everything</span></td>
+          </tr>
+          <tr>
+            <td class="ico any" data-t="c_lessw">The same cards with less memory, or integrated Radeon (e.g. 780M)</td>
+            <td><span class="m-lbl" data-t="m_runs">On the card: </span><span data-t="c_three">Stem Split, Kit Split and Direct Kit</span></td>
+          </tr>
         </tbody>
         <tbody>
-          <tr><th scope="rowgroup" rowspan="4" class="ico os-lin">Linux</th><td class="ico nv" data-t="c_nv">NVIDIA GeForce GTX 900 series or newer, 6 GB or more</td><td data-t="c_all">Everything</td></tr>
-          <tr><td class="ico amd" data-t="c_rxl">Radeon RX 6600 to 6900, 7600 to 7900, 9060 and 9070 series, 6 GB or more</td><td data-t="c_all">Everything</td></tr>
-          <tr><td class="ico any" data-t="c_lessl">Radeon RX 6500 series, and the cards above with less memory</td><td data-t="c_three">Stem Split, Kit Split and Direct Kit</td></tr>
-          <tr><td class="ico amd" data-t="c_vega">Radeon RX Vega and Radeon VII</td><td>Stem Split</td></tr>
+          <tr>
+            <th scope="rowgroup" rowspan="4" class="ico os-lin">Linux</th>
+            <td class="ico nv" data-t="c_nv">NVIDIA GeForce GTX 900 to RTX 50 series, 6 GB or more</td>
+            <td><span class="m-lbl" data-t="m_runs">On the card: </span><span data-t="c_all">Everything</span></td>
+          </tr>
+          <tr>
+            <td class="ico amd" data-t="c_rxl">Radeon RX 6600–6900, 7600–7900, 9060 &amp; 9070 series (ROCm), 6 GB or more</td>
+            <td><span class="m-lbl" data-t="m_runs">On the card: </span><span data-t="c_all">Everything</span></td>
+          </tr>
+          <tr>
+            <td class="ico any" data-t="c_lessl">Radeon RX 6500 series, and the cards above with less memory</td>
+            <td><span class="m-lbl" data-t="m_runs">On the card: </span><span data-t="c_three">Stem Split, Kit Split and Direct Kit</span></td>
+          </tr>
+          <tr>
+            <td class="ico amd" data-t="c_vega">Radeon RX Vega and Radeon VII</td>
+            <td><span class="m-lbl" data-t="m_runs">On the card: </span><span>Stem Split</span></td>
+          </tr>
         </tbody>
         <tbody>
-          <tr><th scope="rowgroup" rowspan="2" class="ico os-mac">macOS</th><td class="ico chip" data-t="c_m1">Apple Silicon (M1 or newer)</td><td data-t="c_all">Everything</td></tr>
-          <tr><td class="ico chip">Intel Mac</td><td data-t="c_intel">Nothing: Stem Split works on the processor, the rest is not available</td></tr>
+          <tr>
+            <th scope="rowgroup" rowspan="2" class="ico os-mac">macOS</th>
+            <td class="ico chip" data-t="c_m1">Apple Silicon (M1 or newer, MPS)</td>
+            <td><span class="m-lbl" data-t="m_chip">On the chip: </span><span data-t="c_m1_runs">Everything (on an 8 GB M1, Vocals HQ takes ~6–9 min per minute of music)</span></td>
+          </tr>
+          <tr>
+            <td class="ico chip">Intel Mac</td>
+            <td><span class="m-lbl" data-t="m_runs">On the card: </span><span data-t="c_intel">Processor only: Stem Split works on CPU; the other workflows are unavailable</span></td>
+          </tr>
         </tbody>
       </table>
     </div>
-    <p class="note" data-t="note1">On Linux with an NVIDIA card, turn on "Kit Split on NVIDIA CUDA" in Setup if you want Kit Split on the card.</p>
+    <p class="note" data-t="note1">On Linux with an NVIDIA card, turn on "Kit Split on NVIDIA CUDA" in Setup if you want Kit Split on the card. On untested AMD and older GTX cards on Linux, Setup automatically verifies calculation accuracy before enabling GPU mode.</p>
     <p data-t="note2">We test with a GeForce RTX 3060, a Radeon RX 9070 and an Apple M1. Other cards should work, but we could not try them all. Does yours work, or not? <a href="https://github.com/flarkflarkflark/STEMwerk-reaper/issues">Tell us on GitHub</a>.</p>
   </section>
 
@@ -228,8 +365,20 @@
     <p data-t="foot2">Made by flarkAUDIO, under the <a href="https://github.com/flarkflarkflark/STEMwerk-reaper/blob/main/LICENSE">MIT license</a>. REAPER is made by Cockos; STEMwerk is an independent project. This page uses no cookies and no trackers.</p>
   </div>
 </footer>
+
+<dialog id="lightbox" closedby="any" aria-labelledby="lb-caption">
+  <div class="lb-head">
+    <h1 id="lb-caption" class="lb-title">STEMwerk</h1>
+    <form method="dialog">
+      <button type="submit" class="lb-close" id="lb-close" autofocus data-t="close">Close</button>
+    </form>
+  </div>
+  <img id="lb-img" src="assets/visual-simple.webp" alt="">
+</dialog>
+
 <div id="tip" role="tooltip" hidden></div>
 <script src="assets/texts.js"></script>
+<script src="assets/demo.js"></script>
 <script src="assets/page.js"></script>
 </body>
 </html>
